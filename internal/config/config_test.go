@@ -174,12 +174,12 @@ clash_provider:
   public_host: 192.168.1.4
 endpoints:
   - name: vm-vless
-    server_addr: 45.66.218.3:40443
+    server_addr: 203.0.113.10:40443
     vless:
       listen: 0.0.0.0:10811
       uuid: 11111111-2222-3333-4444-555555555555
   - name: sb-vless
-    server_addr: 45.129.9.105:40443
+    server_addr: 203.0.113.20:40443
     vless:
       listen: 0.0.0.0:10812
       uuid: 11111111-2222-3333-4444-555555555555

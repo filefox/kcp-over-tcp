@@ -36,37 +36,43 @@ func sendARP(dstIP, srcIP [4]byte) ([6]byte, error) {
 	return mac, nil
 }
 
-func discoverWindowsGateway(localIP [4]byte) ([4]byte, error) {
-	var gw [4]byte
+func discoverWindowsRoutes() ([]winDefaultRoute, error) {
 	out, err := exec.Command("route", "print", "-4", "0.0.0.0").CombinedOutput()
 	if err != nil {
-		return gw, err
+		return nil, err
 	}
-	wantLocal := formatIPv4(localIP)
-	for _, line := range strings.Split(string(out), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) >= 5 && fields[0] == "0.0.0.0" && fields[1] == "0.0.0.0" {
-			if fields[3] == wantLocal || gw == ([4]byte{}) {
-				ip := net.ParseIP(fields[2])
-				if ip != nil && ip.To4() != nil {
-					copy(gw[:], ip.To4())
-					if fields[3] == wantLocal {
-						return gw, nil
-					}
-				}
-			}
+	routes := parseWindowsDefaultRoutes(string(out))
+	if len(routes) == 0 {
+		return nil, errors.New("default physical IPv4 gateway not found in route print")
+	}
+	return routes, nil
+}
+
+func findPhysicalInterfaceByIP(ifaces []net.Interface, ip [4]byte) *net.Interface {
+	for i := range ifaces {
+		if ifaces[i].Flags&net.FlagUp == 0 || ifaces[i].Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		if len(ifaces[i].HardwareAddr) != 6 {
+			continue
+		}
+		if isVirtualAdapterName(ifaces[i].Name) {
+			continue
+		}
+		if ifIP, err := interfaceIPv4(&ifaces[i]); err == nil && ifIP == ip {
+			return &ifaces[i]
 		}
 	}
-	if gw == ([4]byte{}) {
-		return gw, errors.New("default IPv4 gateway not found in route print")
-	}
-	return gw, nil
+	return nil
 }
 
 func DiscoverNetEnv(targetIP [4]byte, ifaceOverride, localIPOverride, gatewayMACOverride string) (*NetEnv, error) {
 	env := &NetEnv{}
+	ifaces, _ := net.Interfaces()
 
 	var localIP [4]byte
+	var discoveredGW [4]byte
+
 	if localIPOverride != "" {
 		ip, err := parseOverrideIPv4(localIPOverride)
 		if err != nil {
@@ -74,17 +80,34 @@ func DiscoverNetEnv(targetIP [4]byte, ifaceOverride, localIPOverride, gatewayMAC
 		}
 		localIP = ip
 	} else {
-		probeTarget := targetIP
-		if probeTarget == ([4]byte{}) {
-			probeTarget = [4]byte{8, 8, 8, 8}
+		// Prefer parsing physical default routes first so Clash/Mihomo TUN mode
+		// (which installs a virtual Wintun default route) cannot hijack local IP discovery.
+		if routes, err := discoverWindowsRoutes(); err == nil {
+			for _, r := range routes {
+				if findPhysicalInterfaceByIP(ifaces, r.LocalIP) != nil {
+					localIP = r.LocalIP
+					discoveredGW = r.Gateway
+					break
+				}
+			}
+			if localIP == ([4]byte{}) {
+				localIP = routes[0].LocalIP
+				discoveredGW = routes[0].Gateway
+			}
 		}
-		conn, err := net.Dial("udp4", fmt.Sprintf("%s:9", formatIPv4(probeTarget)))
-		if err != nil {
-			return nil, fmt.Errorf("discover local IP: %w", err)
+		if localIP == ([4]byte{}) {
+			probeTarget := targetIP
+			if probeTarget == ([4]byte{}) {
+				probeTarget = [4]byte{8, 8, 8, 8}
+			}
+			conn, err := net.Dial("udp4", fmt.Sprintf("%s:9", formatIPv4(probeTarget)))
+			if err != nil {
+				return nil, fmt.Errorf("discover local IP: %w", err)
+			}
+			ua := conn.LocalAddr().(*net.UDPAddr)
+			_ = conn.Close()
+			copy(localIP[:], ua.IP.To4())
 		}
-		ua := conn.LocalAddr().(*net.UDPAddr)
-		_ = conn.Close()
-		copy(localIP[:], ua.IP.To4())
 	}
 	env.LocalIP = localIP
 
@@ -98,14 +121,13 @@ func DiscoverNetEnv(targetIP [4]byte, ifaceOverride, localIPOverride, gatewayMAC
 		}
 	}
 	if iface == nil {
-		ifaces, err := net.Interfaces()
-		if err == nil {
-			for i := range ifaces {
-				ip, err := interfaceIPv4(&ifaces[i])
-				if err == nil && ip == localIP {
-					iface = &ifaces[i]
-					break
-				}
+		iface = findPhysicalInterfaceByIP(ifaces, localIP)
+	}
+	if iface == nil {
+		for i := range ifaces {
+			if ip, err := interfaceIPv4(&ifaces[i]); err == nil && ip == localIP {
+				iface = &ifaces[i]
+				break
 			}
 		}
 	}
@@ -115,6 +137,12 @@ func DiscoverNetEnv(targetIP [4]byte, ifaceOverride, localIPOverride, gatewayMAC
 		}
 		if len(iface.HardwareAddr) == 6 {
 			copy(env.LocalMAC[:], iface.HardwareAddr)
+		}
+	}
+	// Resolve the Npcap device path (\Device\NPF_{GUID}) automatically when possible.
+	if !strings.HasPrefix(strings.ToUpper(env.InterfaceName), `\DEVICE\NPF_`) {
+		if npcapDev, err := resolveWindowsPcapDeviceByIP(localIP); err == nil {
+			env.InterfaceName = npcapDev
 		}
 	}
 	if env.InterfaceName == "" {
@@ -131,15 +159,27 @@ func DiscoverNetEnv(targetIP [4]byte, ifaceOverride, localIPOverride, gatewayMAC
 	}
 
 	if targetIP != ([4]byte{}) {
-		// Try direct ARP first (same subnet), otherwise resolve default gateway MAC.
+		// Try direct ARP first (same subnet), otherwise resolve physical default gateway MAC.
 		if mac, err := sendARP(targetIP, localIP); err == nil {
 			env.GatewayIP = targetIP
 			env.GatewayMAC = mac
 			return env, nil
 		}
-		gw, err := discoverWindowsGateway(localIP)
-		if err != nil {
-			return nil, fmt.Errorf("gateway discovery failed: %w", err)
+		gw := discoveredGW
+		if gw == ([4]byte{}) {
+			routes, err := discoverWindowsRoutes()
+			if err != nil {
+				return nil, fmt.Errorf("gateway discovery failed: %w", err)
+			}
+			for _, r := range routes {
+				if r.LocalIP == localIP {
+					gw = r.Gateway
+					break
+				}
+			}
+			if gw == ([4]byte{}) {
+				gw = routes[0].Gateway
+			}
 		}
 		mac, err := sendARP(gw, localIP)
 		if err != nil {

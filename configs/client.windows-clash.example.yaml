@@ -1,0 +1,45 @@
+# Windows Desktop (No Soft Router) + Clash Verge Rev / Mihomo Party Example Config
+# Copy to C:\ProgramData\kcp-over-tcp\client.yaml or run .\scripts\install-windows.ps1
+#
+# Local Clash URLs served automatically by kcp-over-tcp.exe:
+#   - Full Clash Profile (direct import, includes anti-loop DIRECT rules): http://127.0.0.1:18080/clash.yaml
+#   - Merge override snippet (for existing Clash subscriptions):           http://127.0.0.1:18080/merge.yaml
+#   - Pure proxy-providers fragment:                                       http://127.0.0.1:18080/proxies.yaml
+
+mode: client
+psk: "replace-with-random-hex-psk"
+cipher: aes-256-gcm
+verify_checksum: true
+keepalive_interval: 20s
+conn_num: 1
+
+tls:
+  enabled: true
+  sni: "www.microsoft.com"
+  alpn: ["h2", "http/1.1"]
+  fingerprint: chrome
+
+kcp:
+  mode: fast2
+  mtu: 1350
+  sndwnd: 2048
+  rcvwnd: 2048
+  data_shards: 10
+  parity_shards: 3
+
+clash_provider:
+  listen: "127.0.0.1:18080"
+  public_host: "127.0.0.1"
+
+endpoints:
+  - name: "jp-faketcp-vless"
+    server_addr: "203.0.113.10:40443"
+    vless:
+      listen: "127.0.0.1:10811"
+      uuid: "11111111-2222-3333-4444-555555555555"
+
+  - name: "hk-faketcp-vless"
+    server_addr: "203.0.113.20:40443"
+    vless:
+      listen: "127.0.0.1:10812"
+      uuid: "11111111-2222-3333-4444-555555555555"
