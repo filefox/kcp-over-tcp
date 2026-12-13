@@ -123,6 +123,25 @@ func TestValidateRejectsInvalidConfig(t *testing.T) {
 			mode: "client",
 			yaml: "psk: s\nserver_addr: 203.0.113.10:443\ntls:\n  enabled: true\nkcp:\n  mtu: 1424\n  data_shards: 4\n  parity_shards: 2\n",
 		},
+		{
+			name: "invalid vless uuid",
+			mode: "client",
+			yaml: "psk: s\nserver_addr: 203.0.113.10:443\nvless:\n  listen: 0.0.0.0:10811\n  uuid: not-a-uuid\n",
+		},
+		{
+			name: "duplicate endpoint inbound port",
+			mode: "client",
+			yaml: `
+psk: shared-psk
+endpoints:
+  - name: a
+    server_addr: 203.0.113.10:443
+    vless: { listen: "0.0.0.0:10811", uuid: "11111111-2222-3333-4444-555555555555" }
+  - name: b
+    server_addr: 203.0.113.11:443
+    vless: { listen: "0.0.0.0:10811", uuid: "11111111-2222-3333-4444-555555555555" }
+`,
+		},
 	}
 
 	for _, tc := range cases {
@@ -135,5 +154,54 @@ func TestValidateRejectsInvalidConfig(t *testing.T) {
 				t.Errorf("expected Validate(%q) error for case %q, got nil", tc.mode, tc.name)
 			}
 		})
+	}
+}
+
+func TestMultiEndpointInheritanceAndValidation(t *testing.T) {
+	raw := []byte(`
+psk: shared-psk
+cipher: aes-256-gcm
+tls:
+  enabled: true
+  sni: www.microsoft.com
+kcp:
+  mode: fast2
+  mtu: 1350
+  data_shards: 10
+  parity_shards: 3
+clash_provider:
+  listen: 0.0.0.0:18080
+  public_host: 192.168.1.4
+endpoints:
+  - name: vm-vless
+    server_addr: 45.66.218.3:40443
+    vless:
+      listen: 0.0.0.0:10811
+      uuid: 11111111-2222-3333-4444-555555555555
+  - name: sb-vless
+    server_addr: 45.129.9.105:40443
+    vless:
+      listen: 0.0.0.0:10812
+      uuid: 11111111-2222-3333-4444-555555555555
+    forward:
+      listen: 127.0.0.1:10443
+      target: 127.0.0.1:443
+`)
+	cfg, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	if err := cfg.Validate("client"); err != nil {
+		t.Fatalf("Validate(client) failed: %v", err)
+	}
+	eps := cfg.ResolvedEndpoints()
+	if len(eps) != 2 {
+		t.Fatalf("len(ResolvedEndpoints) = %d, want 2", len(eps))
+	}
+	if eps[0].PSK != "shared-psk" || !eps[0].TLS.Enabled || eps[0].KCP.DataShards != 10 {
+		t.Errorf("endpoint 0 did not inherit top-level defaults: %+v", eps[0])
+	}
+	if eps[0].SOCKS5.Listen != "" {
+		t.Errorf("endpoint 0 should not force default socks5 listen, got %q", eps[0].SOCKS5.Listen)
 	}
 }

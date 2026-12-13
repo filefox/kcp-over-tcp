@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"io"
 	"net"
 	"strconv"
@@ -13,11 +14,13 @@ import (
 	"time"
 
 	"kcp-over-tcp/internal/config"
+	"kcp-over-tcp/internal/crypto"
 	"kcp-over-tcp/internal/faketcp"
 	"kcp-over-tcp/internal/rawlink"
 	"kcp-over-tcp/internal/socks5"
 	"kcp-over-tcp/internal/stats"
 	"kcp-over-tcp/internal/tunnel"
+	"kcp-over-tcp/internal/vless"
 )
 
 func TestFirewallRulesSubcommand(t *testing.T) {
@@ -228,5 +231,176 @@ func TestEndToEndSOCKS5OverFakeTCPKCP(t *testing.T) {
 
 	if counters.TxPackets.Load() == 0 || counters.RxPackets.Load() == 0 {
 		t.Errorf("expected stats counters > 0, got tx=%d rx=%d", counters.TxPackets.Load(), counters.RxPackets.Load())
+	}
+}
+
+func TestClashProviderSubcommand(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{
+		"clash-provider",
+		"-c", "../../configs/client.clash-multi.example.yaml",
+		"--host", "192.168.1.50",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("runCLI exit=%d stderr=%s", code, stderr.String())
+	}
+	out := stdout.String()
+	if !strings.Contains(out, "type: vless") || !strings.Contains(out, "server: 192.168.1.50") || !strings.Contains(out, "vm-faketcp-vless") {
+		t.Fatalf("unexpected clash-provider output:\n%s", out)
+	}
+}
+
+func TestEndToEndVLESSOverFakeTCPKCPTLS(t *testing.T) {
+	tcpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpLn.Close()
+	go func() {
+		for {
+			c, err := tcpLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	udpEcho, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpEcho.Close()
+	go func() {
+		buf := make([]byte, 65536)
+		for {
+			n, addr, err := udpEcho.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_, _ = udpEcho.WriteTo(buf[:n], addr)
+		}
+	}()
+
+	cliLink, srvLink := rawlink.NewMockPair()
+	defer srvLink.Close()
+	var cDrop, sDrop atomic.Uint64
+	cliLink.SetDropFunc(func([]byte) bool { return (cDrop.Add(1)*5)%100 < 5 })
+	srvLink.SetDropFunc(func([]byte) bool { return (sDrop.Add(1)*5)%100 < 5 })
+
+	cliEnv := rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       [4]byte{192, 168, 1, 4},
+		LocalMAC:      [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x55},
+		GatewayMAC:    [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}
+	srvEnv := rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       [4]byte{203, 0, 113, 10},
+		LocalMAC:      [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}
+
+	cfg, _ := config.Parse([]byte("psk: vless-e2e-psk\nserver_addr: 203.0.113.10:443\nlisten_addr: 203.0.113.10:443\ntls:\n  enabled: true\n"))
+	cfg.KCP.Mode = "fast3"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srvConn, _ := faketcp.ListenServer(srvLink, faketcp.ServerConfig{
+		Env: srvEnv, ListenPort: 443, PSK: []byte(cfg.PSK), Cipher: cfg.Cipher, VerifyChecksum: true,
+		TLS: crypto.TLSOptions{Enabled: true, ServerNames: []string{"www.microsoft.com"}},
+	})
+	tunSrv, _ := tunnel.NewServer(srvConn, cfg, func(stream net.Conn) {
+		socks5.HandleServerStream(ctx, stream, 5*time.Second)
+	})
+	go func() { _ = tunSrv.Serve(ctx) }()
+	defer tunSrv.Close()
+
+	mux := faketcp.NewClientMux(cliLink, true)
+	defer mux.Close()
+	pool, _ := tunnel.NewClientPool(func(dctx context.Context) (*faketcp.ClientConn, error) {
+		return faketcp.DialClientOnMux(dctx, mux, faketcp.ClientConfig{
+			Env: cliEnv, ServerIP: srvEnv.LocalIP, ServerPort: 443,
+			PSK: []byte(cfg.PSK), Cipher: cfg.Cipher, VerifyChecksum: true,
+			TLS: crypto.TLSOptions{Enabled: true, SNI: "www.microsoft.com", Fingerprint: "chrome"},
+		})
+	}, cfg, nil)
+	defer pool.Close()
+
+	uuidStr := "11111111-2222-3333-4444-555555555555"
+	uuidBytes, _ := config.ParseUUID(uuidStr)
+	vs, err := vless.NewServer("127.0.0.1:0", uuidStr, pool.OpenStream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = vs.Serve(ctx) }()
+	defer vs.Close()
+	for vs.Addr() == nil {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 1. VLESS TCP over FakeTCP + KCP + TLS 1.3
+	c, err := net.DialTimeout("tcp", vs.Addr().String(), 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	tcpPort := uint16(tcpLn.Addr().(*net.TCPAddr).Port)
+	var hdr bytes.Buffer
+	hdr.WriteByte(vless.Version0)
+	hdr.Write(uuidBytes[:])
+	hdr.WriteByte(0)
+	hdr.WriteByte(vless.CmdTCP)
+	_ = binary.Write(&hdr, binary.BigEndian, tcpPort)
+	hdr.WriteByte(vless.AddrIPv4)
+	hdr.Write([]byte{127, 0, 0, 1})
+
+	data := make([]byte, 32*1024)
+	_, _ = rand.Read(data)
+	_, _ = c.Write(append(hdr.Bytes(), data...))
+
+	var resp [2]byte
+	if _, err := io.ReadFull(c, resp[:]); err != nil || resp != [2]byte{0, 0} {
+		t.Fatalf("VLESS TCP resp: %v %v", resp, err)
+	}
+	got := make([]byte, len(data))
+	if _, err := io.ReadFull(c, got); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("VLESS TCP e2e mismatch: %v", err)
+	}
+
+	// 2. VLESS UDP over FakeTCP + KCP + TLS 1.3
+	uc, err := net.DialTimeout("tcp", vs.Addr().String(), 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer uc.Close()
+	udpPort := uint16(udpEcho.LocalAddr().(*net.UDPAddr).Port)
+	hdr.Reset()
+	hdr.WriteByte(vless.Version0)
+	hdr.Write(uuidBytes[:])
+	hdr.WriteByte(0)
+	hdr.WriteByte(vless.CmdUDP)
+	_ = binary.Write(&hdr, binary.BigEndian, udpPort)
+	hdr.WriteByte(vless.AddrIPv4)
+	hdr.Write([]byte{127, 0, 0, 1})
+
+	udpMsg := []byte("vless-udp-over-faketcp-tls-e2e")
+	_ = binary.Write(&hdr, binary.BigEndian, uint16(len(udpMsg)))
+	hdr.Write(udpMsg)
+	_, _ = uc.Write(hdr.Bytes())
+
+	if _, err := io.ReadFull(uc, resp[:]); err != nil || resp != [2]byte{0, 0} {
+		t.Fatalf("VLESS UDP resp: %v %v", resp, err)
+	}
+	var ulen [2]byte
+	if _, err := io.ReadFull(uc, ulen[:]); err != nil {
+		t.Fatal(err)
+	}
+	ugot := make([]byte, binary.BigEndian.Uint16(ulen[:]))
+	if _, err := io.ReadFull(uc, ugot); err != nil || !bytes.Equal(ugot, udpMsg) {
+		t.Fatalf("VLESS UDP e2e got (%q, %v)", ugot, err)
 	}
 }

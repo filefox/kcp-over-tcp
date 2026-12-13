@@ -181,6 +181,88 @@ func NewManager(osName, mode, serverIP string, serverPort uint16, backend string
 	}, nil
 }
 
+type Target struct {
+	IP   string
+	Port uint16
+}
+
+// NewMultiClientManager creates a firewall Manager covering one or more client server endpoints
+// without clobbering shared nftables tables across endpoints.
+func NewMultiClientManager(osName string, targets []Target, backend string, execFn func(cmd string) error) (*Manager, error) {
+	if len(targets) == 0 {
+		return nil, errors.New("at least one target is required")
+	}
+	if len(targets) == 1 {
+		return NewManager(osName, "client", targets[0].IP, targets[0].Port, backend, execFn)
+	}
+
+	osNameLower := strings.ToLower(osName)
+	backendLower := strings.ToLower(backend)
+	if backendLower == "" {
+		if osNameLower == "windows" {
+			backendLower = "netsh"
+		} else {
+			backendLower = "iptables"
+		}
+	}
+	if execFn == nil {
+		execFn = defaultExec(osNameLower)
+	}
+
+	var applyRules, cleanupRules []string
+	switch backendLower {
+	case "nftables":
+		applyRules = append(applyRules,
+			fmt.Sprintf("nft add table inet %s", nftTableName),
+			fmt.Sprintf("nft add chain inet %s raw_prerouting '{ type filter hook prerouting priority raw; policy accept; }'", nftTableName),
+			fmt.Sprintf("nft add chain inet %s raw_output '{ type filter hook output priority raw; policy accept; }'", nftTableName),
+			fmt.Sprintf("nft add chain inet %s filter_input '{ type filter hook input priority filter; policy accept; }'", nftTableName),
+			fmt.Sprintf("nft add chain inet %s filter_output '{ type filter hook output priority filter; policy accept; }'", nftTableName),
+		)
+		for _, t := range targets {
+			applyRules = append(applyRules,
+				fmt.Sprintf("nft add rule inet %s raw_prerouting ip saddr %s tcp sport %d notrack", nftTableName, t.IP, t.Port),
+				fmt.Sprintf("nft add rule inet %s raw_output ip daddr %s tcp dport %d notrack", nftTableName, t.IP, t.Port),
+				fmt.Sprintf("nft add rule inet %s filter_input ip saddr %s tcp sport %d drop", nftTableName, t.IP, t.Port),
+				fmt.Sprintf("nft add rule inet %s filter_output ip daddr %s tcp dport %d tcp flags '&' rst == rst drop", nftTableName, t.IP, t.Port),
+			)
+		}
+		cleanupRules = []string{fmt.Sprintf("nft delete table inet %s", nftTableName)}
+	default:
+		for i, t := range targets {
+			r, err := RenderRules(osNameLower, "client", t.IP, t.Port, backendLower)
+			if err != nil {
+				return nil, err
+			}
+			c, err := RenderCleanupRules(osNameLower, "client", t.IP, t.Port, backendLower)
+			if err != nil {
+				return nil, err
+			}
+			if backendLower == "netsh" {
+				suffix := fmt.Sprintf("-%d", i+1)
+				for j := range r {
+					r[j] = strings.Replace(r[j], winRuleInName, winRuleInName+suffix, 1)
+					r[j] = strings.Replace(r[j], winRuleOutName, winRuleOutName+suffix, 1)
+				}
+				for j := range c {
+					c[j] = strings.Replace(c[j], winRuleInName, winRuleInName+suffix, 1)
+					c[j] = strings.Replace(c[j], winRuleOutName, winRuleOutName+suffix, 1)
+				}
+			}
+			applyRules = append(applyRules, r...)
+			cleanupRules = append(cleanupRules, c...)
+		}
+	}
+
+	return &Manager{
+		osName:       osNameLower,
+		backend:      backendLower,
+		applyRules:   applyRules,
+		cleanupRules: cleanupRules,
+		execFn:       execFn,
+	}, nil
+}
+
 func (m *Manager) Apply() error {
 	// Pre-clean stale rules on Windows/nftables for idempotency.
 	if m.backend == "netsh" || m.backend == "nftables" {

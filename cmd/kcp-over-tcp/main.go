@@ -10,9 +10,11 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"sync"
 	"syscall"
 	"time"
 
+	"kcp-over-tcp/internal/clash"
 	"kcp-over-tcp/internal/config"
 	"kcp-over-tcp/internal/crypto"
 	"kcp-over-tcp/internal/faketcp"
@@ -21,6 +23,7 @@ import (
 	"kcp-over-tcp/internal/socks5"
 	"kcp-over-tcp/internal/stats"
 	"kcp-over-tcp/internal/tunnel"
+	"kcp-over-tcp/internal/vless"
 )
 
 func main() {
@@ -28,11 +31,12 @@ func main() {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "Usage: kcp-over-tcp <client|server|firewall-rules> [flags]")
+	fmt.Fprintln(w, "Usage: kcp-over-tcp <client|server|firewall-rules|clash-provider> [flags]")
 	fmt.Fprintln(w, "Subcommands:")
-	fmt.Fprintln(w, "  client          Run SOCKS5 client over KCP-over-FakeTCP")
+	fmt.Fprintln(w, "  client          Run SOCKS5/VLESS/Forward client over KCP-over-FakeTCP")
 	fmt.Fprintln(w, "  server          Run KCP-over-FakeTCP proxy server")
 	fmt.Fprintln(w, "  firewall-rules  Print exact OS firewall rules to suppress kernel RST packets")
+	fmt.Fprintln(w, "  clash-provider  Print OpenClash/Mihomo proxy-providers YAML for configured endpoints")
 }
 
 func runCLI(args []string, stdout, stderr io.Writer) int {
@@ -48,6 +52,8 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return runProxy("server", args[1:], stdout, stderr)
 	case "firewall-rules":
 		return runFirewallRules(args[1:], stdout, stderr)
+	case "clash-provider":
+		return runClashProvider(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		printUsage(stdout)
 		return 0
@@ -56,6 +62,36 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		printUsage(stderr)
 		return 2
 	}
+}
+
+func runClashProvider(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("clash-provider", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cfgPath := fs.String("c", "", "path to YAML config file")
+	publicHost := fs.String("host", "", "public/LAN IP advertised in Clash proxy entries")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *cfgPath == "" {
+		fmt.Fprintln(stderr, "error: -c <config.yaml> is required")
+		return 2
+	}
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if err := cfg.Validate("client"); err != nil {
+		fmt.Fprintf(stderr, "error: invalid config: %v\n", err)
+		return 1
+	}
+	yml, err := clash.RenderProviderYAML(cfg, *publicHost)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	fmt.Fprint(stdout, yml)
+	return 0
 }
 
 func runFirewallRules(args []string, stdout, stderr io.Writer) int {
@@ -81,7 +117,7 @@ func runFirewallRules(args []string, stdout, stderr io.Writer) int {
 	if resolvedMode == "" {
 		if cfg.Mode != "" {
 			resolvedMode = cfg.Mode
-		} else if cfg.ServerAddr != "" {
+		} else if cfg.ServerAddr != "" || len(cfg.Endpoints) > 0 {
 			resolvedMode = "client"
 		} else {
 			resolvedMode = "server"
@@ -92,26 +128,31 @@ func runFirewallRules(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	var serverIP string
-	var port uint16
 	if resolvedMode == "client" {
-		ip4, p, err := config.ParseIPv4HostPort(cfg.ServerAddr)
-		if err != nil {
-			fmt.Fprintf(stderr, "error: %v\n", err)
-			return 1
+		for _, ep := range cfg.ResolvedEndpoints() {
+			ip4, p, err := config.ParseIPv4HostPort(ep.ServerAddr)
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 1
+			}
+			rules, err := firewall.RenderRules(*osName, "client", net.IP(ip4[:]).String(), p, *backend)
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 1
+			}
+			for _, r := range rules {
+				fmt.Fprintln(stdout, r)
+			}
 		}
-		serverIP = net.IP(ip4[:]).String()
-		port = p
-	} else {
-		_, p, err := config.ParseIPv4HostPort(cfg.ListenAddr)
-		if err != nil {
-			fmt.Fprintf(stderr, "error: %v\n", err)
-			return 1
-		}
-		port = p
+		return 0
 	}
 
-	rules, err := firewall.RenderRules(*osName, resolvedMode, serverIP, port, *backend)
+	_, p, err := config.ParseIPv4HostPort(cfg.ListenAddr)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	rules, err := firewall.RenderRules(*osName, "server", "", p, *backend)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -164,8 +205,8 @@ func runProxy(mode string, args []string, stdout, stderr io.Writer) int {
 	return runServer(ctx, cfg, *autoFW, *fwBackend, counters, logger)
 }
 
-func setupFirewall(mode, serverIP string, port uint16, autoFW bool, backend string, logger *log.Logger) func() {
-	rules, err := firewall.RenderRules(runtime.GOOS, mode, serverIP, port, backend)
+func setupServerFirewall(port uint16, autoFW bool, backend string, logger *log.Logger) func() {
+	rules, err := firewall.RenderRules(runtime.GOOS, "server", "", port, backend)
 	if err != nil {
 		logger.Printf("firewall rules unavailable for %s: %v", runtime.GOOS, err)
 		return func() {}
@@ -177,7 +218,7 @@ func setupFirewall(mode, serverIP string, port uint16, autoFW bool, backend stri
 		}
 		return func() {}
 	}
-	mgr, err := firewall.NewManager(runtime.GOOS, mode, serverIP, port, backend, nil)
+	mgr, err := firewall.NewManager(runtime.GOOS, "server", "", port, backend, nil)
 	if err != nil {
 		logger.Printf("firewall manager init failed: %v", err)
 		return func() {}
@@ -196,92 +237,213 @@ func setupFirewall(mode, serverIP string, port uint16, autoFW bool, backend stri
 	}
 }
 
-func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend string, counters *stats.Counters, logger *log.Logger) int {
-	serverIP, serverPort, err := config.ParseIPv4HostPort(cfg.ServerAddr)
+func setupClientFirewall(targets []firewall.Target, autoFW bool, backend string, logger *log.Logger) func() {
+	if !autoFW {
+		logger.Println("NOTE: host firewall was NOT modified. Ensure RST-suppression rules are active for all endpoints.")
+		for _, t := range targets {
+			if rules, err := firewall.RenderRules(runtime.GOOS, "client", t.IP, t.Port, backend); err == nil {
+				for _, r := range rules {
+					logger.Printf("  %s", r)
+				}
+			}
+		}
+		return func() {}
+	}
+	mgr, err := firewall.NewMultiClientManager(runtime.GOOS, targets, backend, nil)
 	if err != nil {
-		logger.Printf("invalid server_addr: %v", err)
-		return 1
+		logger.Printf("firewall manager init failed: %v", err)
+		return func() {}
+	}
+	if err := mgr.Apply(); err != nil {
+		logger.Printf("apply --auto-firewall failed: %v", err)
+		return func() {}
+	}
+	logger.Printf("applied --auto-firewall RST-suppression rules for %d endpoint(s)", len(targets))
+	return func() {
+		if err := mgr.Cleanup(); err != nil {
+			logger.Printf("cleanup firewall rules warning: %v", err)
+		} else {
+			logger.Println("cleaned up --auto-firewall rules")
+		}
+	}
+}
+
+func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend string, counters *stats.Counters, logger *log.Logger) int {
+	endpoints := cfg.ResolvedEndpoints()
+
+	var fwTargets []firewall.Target
+	for _, ep := range endpoints {
+		ip4, port, err := config.ParseIPv4HostPort(ep.ServerAddr)
+		if err != nil {
+			logger.Printf("endpoint %q invalid server_addr: %v", ep.Name, err)
+			return 1
+		}
+		fwTargets = append(fwTargets, firewall.Target{IP: net.IP(ip4[:]).String(), Port: port})
 	}
 
-	cleanupFW := setupFirewall("client", net.IP(serverIP[:]).String(), serverPort, autoFW, fwBackend, logger)
+	cleanupFW := setupClientFirewall(fwTargets, autoFW, fwBackend, logger)
 	defer cleanupFW()
 
-	env, err := rawlink.DiscoverNetEnv(serverIP, cfg.Interface, cfg.LocalIP, cfg.GatewayMAC)
-	if err != nil {
-		logger.Printf("network environment discovery failed: %v", err)
-		return 1
+	if cfg.ClashProvider.Listen != "" {
+		_, addr, err := clash.ServeProviderHTTP(ctx, cfg.ClashProvider.Listen, cfg, cfg.ClashProvider.PublicHost)
+		if err != nil {
+			logger.Printf("start clash_provider HTTP server failed: %v", err)
+			return 1
+		}
+		logger.Printf("OpenClash proxy-provider HTTP serving at http://%s/proxies.yaml", addr.String())
 	}
-	spec := rawlink.FilterSpec{
-		IsServer: false,
-		LocalIP:  env.LocalIP,
-		RemoteIP: serverIP,
-		Port:     serverPort,
-	}
-	logger.Printf("client iface=%s local=%s (%s) gw_mac=%s server=%s:%d bpf=%q",
-		env.InterfaceName, net.IP(env.LocalIP[:]), net.HardwareAddr(env.LocalMAC[:]),
-		net.HardwareAddr(env.GatewayMAC[:]), net.IP(serverIP[:]), serverPort, spec.BPFString())
 
-	link, err := rawlink.OpenLive(env.InterfaceName, spec)
-	if err != nil {
-		logger.Printf("open rawlink failed: %v", err)
-		return 1
-	}
-	mux := faketcp.NewClientMux(link, cfg.VerifyChecksumEnabled())
-	defer mux.Close()
+	var wg sync.WaitGroup
+	errCh := make(chan error, len(endpoints)*3)
+	var closers []func()
+	defer func() {
+		for _, fn := range closers {
+			fn()
+		}
+	}()
 
-	hooks := faketcp.Hooks{
-		OnTx:       counters.AddTx,
-		OnRx:       counters.AddRx,
-		OnAuthDrop: counters.IncAuthDrop,
-		OnClose: func(err error) {
-			if err != nil && err != faketcp.ErrConnClosed {
-				logger.Printf("[faketcp] client conn closed: %v", err)
+	for _, ep := range endpoints {
+		ep := ep
+		serverIP, serverPort, err := config.ParseIPv4HostPort(ep.ServerAddr)
+		if err != nil {
+			logger.Printf("[%s] invalid server_addr: %v", ep.Name, err)
+			return 1
+		}
+
+		env, err := rawlink.DiscoverNetEnv(serverIP, ep.Interface, ep.LocalIP, ep.GatewayMAC)
+		if err != nil {
+			logger.Printf("[%s] network environment discovery failed: %v", ep.Name, err)
+			return 1
+		}
+		spec := rawlink.FilterSpec{
+			IsServer: false,
+			LocalIP:  env.LocalIP,
+			RemoteIP: serverIP,
+			Port:     serverPort,
+		}
+		logger.Printf("[%s] client iface=%s local=%s (%s) gw_mac=%s server=%s:%d bpf=%q",
+			ep.Name, env.InterfaceName, net.IP(env.LocalIP[:]), net.HardwareAddr(env.LocalMAC[:]),
+			net.HardwareAddr(env.GatewayMAC[:]), net.IP(serverIP[:]), serverPort, spec.BPFString())
+
+		link, err := rawlink.OpenLive(env.InterfaceName, spec)
+		if err != nil {
+			logger.Printf("[%s] open rawlink failed: %v", ep.Name, err)
+			return 1
+		}
+		mux := faketcp.NewClientMux(link, ep.VerifyChecksumEnabled())
+		closers = append(closers, func() { _ = mux.Close() })
+
+		hooks := faketcp.Hooks{
+			OnTx:       counters.AddTx,
+			OnRx:       counters.AddRx,
+			OnAuthDrop: counters.IncAuthDrop,
+			OnClose: func(err error) {
+				if err != nil && err != faketcp.ErrConnClosed {
+					logger.Printf("[%s][faketcp] client conn closed: %v", ep.Name, err)
+				}
+			},
+		}
+		tlsOpts := crypto.TLSOptions{
+			Enabled:     ep.TLS.Enabled,
+			SNI:         ep.TLS.SNI,
+			ALPN:        ep.TLS.ALPN,
+			Fingerprint: ep.TLS.Fingerprint,
+		}
+
+		pool, err := tunnel.NewClientPool(func(dctx context.Context) (*faketcp.ClientConn, error) {
+			return faketcp.DialClientOnMux(dctx, mux, faketcp.ClientConfig{
+				Env:               *env,
+				ServerIP:          serverIP,
+				ServerPort:        serverPort,
+				PSK:               []byte(ep.PSK),
+				Cipher:            ep.Cipher,
+				TLS:               tlsOpts,
+				VerifyChecksum:    ep.VerifyChecksumEnabled(),
+				KeepaliveInterval: ep.KeepaliveInterval,
+				HandshakeTimeout:  ep.PendingTimeout,
+				Hooks:             hooks,
+			})
+		}, ep, counters.IncReconnect)
+		if err != nil {
+			logger.Printf("[%s] init tunnel client pool failed: %v", ep.Name, err)
+			return 1
+		}
+		closers = append(closers, func() { _ = pool.Close() })
+
+		if ep.SOCKS5.Listen != "" {
+			s5 := socks5.NewClientServer(ep.SOCKS5.Listen, ep.SOCKS5.Username, ep.SOCKS5.Password, pool.OpenStream, socks5.StreamCallbacks{
+				OnStreamOpen:  counters.IncStream,
+				OnStreamClose: counters.DecStream,
+				OnError: func(dir string, err error) {
+					logger.Printf("[%s][socks5] relay error (%s): %v", ep.Name, dir, err)
+				},
+			})
+			logger.Printf("[%s] SOCKS5 listening on %s (cipher=%s tls=%v sni=%s fp=%s kcp=%s mtu=%d fec=%d/%d conns=%d)",
+				ep.Name, ep.SOCKS5.Listen, ep.Cipher, ep.TLS.Enabled, ep.TLS.SNI, ep.TLS.Fingerprint, ep.KCP.Mode, ep.KCP.MTU, ep.KCP.DataShards, ep.KCP.ParityShards, ep.ConnNum)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := s5.Serve(ctx); err != nil {
+					errCh <- fmt.Errorf("[%s] socks5: %w", ep.Name, err)
+				}
+			}()
+		}
+
+		if ep.VLESS.Listen != "" {
+			vs, err := vless.NewServer(ep.VLESS.Listen, ep.VLESS.UUID, pool.OpenStream, vless.Callbacks{
+				OnStreamOpen:  counters.IncStream,
+				OnStreamClose: counters.DecStream,
+				OnError: func(dir string, err error) {
+					logger.Printf("[%s][vless] relay error (%s): %v", ep.Name, dir, err)
+				},
+			})
+			if err != nil {
+				logger.Printf("[%s] init VLESS inbound failed: %v", ep.Name, err)
+				return 1
 			}
-		},
+			logger.Printf("[%s] VLESS listening on %s (uuid=%s tls=%v sni=%s kcp=%s mtu=%d fec=%d/%d)",
+				ep.Name, ep.VLESS.Listen, ep.VLESS.UUID, ep.TLS.Enabled, ep.TLS.SNI, ep.KCP.Mode, ep.KCP.MTU, ep.KCP.DataShards, ep.KCP.ParityShards)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := vs.Serve(ctx); err != nil {
+					errCh <- fmt.Errorf("[%s] vless: %w", ep.Name, err)
+				}
+			}()
+		}
+
+		if ep.Forward.Listen != "" {
+			fwd := vless.NewForwardServer(ep.Forward.Listen, ep.Forward.Target, pool.OpenStream, vless.Callbacks{
+				OnStreamOpen:  counters.IncStream,
+				OnStreamClose: counters.DecStream,
+				OnError: func(dir string, err error) {
+					logger.Printf("[%s][forward] relay error (%s): %v", ep.Name, dir, err)
+				},
+			})
+			logger.Printf("[%s] TCP forward listening on %s -> remote %s", ep.Name, ep.Forward.Listen, ep.Forward.Target)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := fwd.Serve(ctx); err != nil {
+					errCh <- fmt.Errorf("[%s] forward: %w", ep.Name, err)
+				}
+			}()
+		}
 	}
 
-	tlsOpts := crypto.TLSOptions{
-		Enabled:     cfg.TLS.Enabled,
-		SNI:         cfg.TLS.SNI,
-		ALPN:        cfg.TLS.ALPN,
-		Fingerprint: cfg.TLS.Fingerprint,
-	}
+	doneCh := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(doneCh)
+	}()
 
-	pool, err := tunnel.NewClientPool(func(dctx context.Context) (*faketcp.ClientConn, error) {
-		return faketcp.DialClientOnMux(dctx, mux, faketcp.ClientConfig{
-			Env:               *env,
-			ServerIP:          serverIP,
-			ServerPort:        serverPort,
-			PSK:               []byte(cfg.PSK),
-			Cipher:            cfg.Cipher,
-			TLS:               tlsOpts,
-			VerifyChecksum:    cfg.VerifyChecksumEnabled(),
-			KeepaliveInterval: cfg.KeepaliveInterval,
-			HandshakeTimeout:  cfg.PendingTimeout,
-			Hooks:             hooks,
-		})
-	}, cfg, counters.IncReconnect)
-	if err != nil {
-		logger.Printf("init tunnel client pool failed: %v", err)
+	select {
+	case err := <-errCh:
+		logger.Printf("inbound server failed: %v", err)
 		return 1
+	case <-doneCh:
+		return 0
 	}
-	defer pool.Close()
-
-	s5 := socks5.NewClientServer(cfg.SOCKS5.Listen, cfg.SOCKS5.Username, cfg.SOCKS5.Password, pool.OpenStream, socks5.StreamCallbacks{
-		OnStreamOpen:  counters.IncStream,
-		OnStreamClose: counters.DecStream,
-		OnError: func(dir string, err error) {
-			logger.Printf("[socks5] relay error (%s): %v", dir, err)
-		},
-	})
-	logger.Printf("SOCKS5 proxy listening on %s (cipher=%s tls=%v sni=%s fp=%s kcp=%s mtu=%d fec=%d/%d conns=%d)",
-		cfg.SOCKS5.Listen, cfg.Cipher, cfg.TLS.Enabled, cfg.TLS.SNI, cfg.TLS.Fingerprint, cfg.KCP.Mode, cfg.KCP.MTU, cfg.KCP.DataShards, cfg.KCP.ParityShards, cfg.ConnNum)
-
-	if err := s5.Serve(ctx); err != nil {
-		logger.Printf("SOCKS5 server exited with error: %v", err)
-		return 1
-	}
-	return 0
 }
 
 func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend string, counters *stats.Counters, logger *log.Logger) int {
@@ -291,7 +453,7 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 		return 1
 	}
 
-	cleanupFW := setupFirewall("server", "", listenPort, autoFW, fwBackend, logger)
+	cleanupFW := setupServerFirewall(listenPort, autoFW, fwBackend, logger)
 	defer cleanupFW()
 
 	localIPOverride := cfg.LocalIP

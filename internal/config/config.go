@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -33,23 +34,28 @@ const (
 )
 
 type Config struct {
-	Mode              string        `yaml:"mode"`
-	PSK               string        `yaml:"psk"`
-	Cipher            string        `yaml:"cipher"`
-	Interface         string        `yaml:"interface"`
-	LocalIP           string        `yaml:"local_ip"`
-	GatewayMAC        string        `yaml:"gateway_mac"`
-	ServerAddr        string        `yaml:"server_addr"`
-	ListenAddr        string        `yaml:"listen_addr"`
-	VerifyChecksum    *bool         `yaml:"verify_checksum"`
-	KeepaliveInterval time.Duration `yaml:"keepalive_interval"`
-	SessionTimeout    time.Duration `yaml:"session_timeout"`
-	PendingLimit      int           `yaml:"pending_limit"`
-	PendingTimeout    time.Duration `yaml:"pending_timeout"`
-	ConnNum           int           `yaml:"conn_num"`
-	TLS               TLSConfig     `yaml:"tls"`
-	KCP               KCPConfig     `yaml:"kcp"`
-	SOCKS5            SOCKS5Config  `yaml:"socks5"`
+	Name              string              `yaml:"name"`
+	Mode              string              `yaml:"mode"`
+	PSK               string              `yaml:"psk"`
+	Cipher            string              `yaml:"cipher"`
+	Interface         string              `yaml:"interface"`
+	LocalIP           string              `yaml:"local_ip"`
+	GatewayMAC        string              `yaml:"gateway_mac"`
+	ServerAddr        string              `yaml:"server_addr"`
+	ListenAddr        string              `yaml:"listen_addr"`
+	VerifyChecksum    *bool               `yaml:"verify_checksum"`
+	KeepaliveInterval time.Duration       `yaml:"keepalive_interval"`
+	SessionTimeout    time.Duration       `yaml:"session_timeout"`
+	PendingLimit      int                 `yaml:"pending_limit"`
+	PendingTimeout    time.Duration       `yaml:"pending_timeout"`
+	ConnNum           int                 `yaml:"conn_num"`
+	TLS               TLSConfig           `yaml:"tls"`
+	KCP               KCPConfig           `yaml:"kcp"`
+	SOCKS5            SOCKS5Config        `yaml:"socks5"`
+	VLESS             VLESSConfig         `yaml:"vless"`
+	Forward           ForwardConfig       `yaml:"forward"`
+	ClashProvider     ClashProviderConfig `yaml:"clash_provider"`
+	Endpoints         []EndpointConfig    `yaml:"endpoints"`
 }
 
 type TLSConfig struct {
@@ -73,6 +79,34 @@ type SOCKS5Config struct {
 	Listen   string `yaml:"listen"`
 	Username string `yaml:"username"`
 	Password string `yaml:"password"`
+}
+
+type VLESSConfig struct {
+	Listen string `yaml:"listen"`
+	UUID   string `yaml:"uuid"`
+}
+
+type ForwardConfig struct {
+	Listen string `yaml:"listen"`
+	Target string `yaml:"target"`
+}
+
+type ClashProviderConfig struct {
+	Listen     string `yaml:"listen"`
+	PublicHost string `yaml:"public_host"`
+}
+
+type EndpointConfig struct {
+	Name       string         `yaml:"name"`
+	ServerAddr string         `yaml:"server_addr"`
+	PSK        string         `yaml:"psk"`
+	Cipher     string         `yaml:"cipher"`
+	ConnNum    int            `yaml:"conn_num"`
+	TLS        *TLSConfig     `yaml:"tls"`
+	KCP        *KCPConfig     `yaml:"kcp"`
+	SOCKS5     *SOCKS5Config  `yaml:"socks5"`
+	VLESS      *VLESSConfig   `yaml:"vless"`
+	Forward    *ForwardConfig `yaml:"forward"`
 }
 
 func Load(path string) (*Config, error) {
@@ -127,7 +161,8 @@ func (c *Config) applyDefaults() {
 	if c.KCP.RcvWnd == 0 {
 		c.KCP.RcvWnd = DefaultRcvWnd
 	}
-	if c.SOCKS5.Listen == "" {
+	// Only default SOCKS5 listen in single-endpoint mode when no other inbound is specified.
+	if len(c.Endpoints) == 0 && c.SOCKS5.Listen == "" && c.VLESS.Listen == "" && c.Forward.Listen == "" {
 		c.SOCKS5.Listen = DefaultSOCKS5Listen
 	}
 	if c.TLS.SNI == "" {
@@ -148,6 +183,82 @@ func (c *Config) VerifyChecksumEnabled() bool {
 	return *c.VerifyChecksum
 }
 
+// ResolvedEndpoints expands multi-endpoint client configurations into fully
+// populated per-endpoint Config instances inheriting top-level defaults.
+// For single-endpoint configs, it returns a slice containing a copy of c.
+func (c *Config) ResolvedEndpoints() []*Config {
+	if len(c.Endpoints) == 0 {
+		cp := *c
+		if cp.Name == "" {
+			cp.Name = "kcp-over-tcp"
+		}
+		return []*Config{&cp}
+	}
+
+	out := make([]*Config, 0, len(c.Endpoints))
+	for i, ep := range c.Endpoints {
+		ec := *c
+		ec.Endpoints = nil
+		ec.SOCKS5 = SOCKS5Config{}
+		ec.VLESS = VLESSConfig{}
+		ec.Forward = ForwardConfig{}
+		ec.Name = ep.Name
+		if ec.Name == "" {
+			ec.Name = fmt.Sprintf("endpoint-%d", i+1)
+		}
+		ec.ServerAddr = ep.ServerAddr
+		if ep.PSK != "" {
+			ec.PSK = ep.PSK
+		}
+		if ep.Cipher != "" {
+			ec.Cipher = ep.Cipher
+		}
+		if ep.ConnNum > 0 {
+			ec.ConnNum = ep.ConnNum
+		}
+		if ep.TLS != nil {
+			t := *ep.TLS
+			if t.SNI == "" {
+				t.SNI = c.TLS.SNI
+			}
+			if t.Fingerprint == "" {
+				t.Fingerprint = c.TLS.Fingerprint
+			}
+			if len(t.ALPN) == 0 {
+				t.ALPN = append([]string(nil), c.TLS.ALPN...)
+			}
+			ec.TLS = t
+		}
+		if ep.KCP != nil {
+			k := *ep.KCP
+			if k.Mode == "" {
+				k.Mode = c.KCP.Mode
+			}
+			if k.MTU == 0 {
+				k.MTU = c.KCP.MTU
+			}
+			if k.SndWnd == 0 {
+				k.SndWnd = c.KCP.SndWnd
+			}
+			if k.RcvWnd == 0 {
+				k.RcvWnd = c.KCP.RcvWnd
+			}
+			ec.KCP = k
+		}
+		if ep.SOCKS5 != nil {
+			ec.SOCKS5 = *ep.SOCKS5
+		}
+		if ep.VLESS != nil {
+			ec.VLESS = *ep.VLESS
+		}
+		if ep.Forward != nil {
+			ec.Forward = *ep.Forward
+		}
+		out = append(out, &ec)
+	}
+	return out
+}
+
 func (c *Config) Validate(mode string) error {
 	if mode == "" {
 		mode = c.Mode
@@ -155,6 +266,33 @@ func (c *Config) Validate(mode string) error {
 	if mode != "client" && mode != "server" {
 		return fmt.Errorf("invalid mode %q: must be client or server", mode)
 	}
+	if c.ClashProvider.Listen != "" {
+		if _, _, err := net.SplitHostPort(c.ClashProvider.Listen); err != nil {
+			return fmt.Errorf("invalid clash_provider.listen %q: %w", c.ClashProvider.Listen, err)
+		}
+	}
+	if mode == "client" && len(c.Endpoints) > 0 {
+		seenListen := make(map[string]string)
+		for _, ep := range c.ResolvedEndpoints() {
+			if err := ep.validateSingle("client"); err != nil {
+				return fmt.Errorf("endpoint %q: %w", ep.Name, err)
+			}
+			for _, addr := range []string{ep.SOCKS5.Listen, ep.VLESS.Listen, ep.Forward.Listen} {
+				if addr == "" {
+					continue
+				}
+				if prev, dup := seenListen[addr]; dup {
+					return fmt.Errorf("duplicate inbound listen address %q shared by %q and %q", addr, prev, ep.Name)
+				}
+				seenListen[addr] = ep.Name
+			}
+		}
+		return nil
+	}
+	return c.validateSingle(mode)
+}
+
+func (c *Config) validateSingle(mode string) error {
 	if strings.TrimSpace(c.PSK) == "" {
 		return errors.New("psk is required")
 	}
@@ -232,8 +370,29 @@ func (c *Config) Validate(mode string) error {
 		if _, _, err := ParseIPv4HostPort(c.ServerAddr); err != nil {
 			return fmt.Errorf("invalid server_addr: %w", err)
 		}
-		if _, _, err := net.SplitHostPort(c.SOCKS5.Listen); err != nil {
-			return fmt.Errorf("invalid socks5.listen %q: %w", c.SOCKS5.Listen, err)
+		if c.SOCKS5.Listen == "" && c.VLESS.Listen == "" && c.Forward.Listen == "" {
+			return errors.New("at least one inbound (socks5.listen, vless.listen, or forward.listen) must be configured")
+		}
+		if c.SOCKS5.Listen != "" {
+			if _, _, err := net.SplitHostPort(c.SOCKS5.Listen); err != nil {
+				return fmt.Errorf("invalid socks5.listen %q: %w", c.SOCKS5.Listen, err)
+			}
+		}
+		if c.VLESS.Listen != "" {
+			if _, _, err := net.SplitHostPort(c.VLESS.Listen); err != nil {
+				return fmt.Errorf("invalid vless.listen %q: %w", c.VLESS.Listen, err)
+			}
+			if _, err := ParseUUID(c.VLESS.UUID); err != nil {
+				return fmt.Errorf("invalid vless.uuid: %w", err)
+			}
+		}
+		if c.Forward.Listen != "" {
+			if _, _, err := net.SplitHostPort(c.Forward.Listen); err != nil {
+				return fmt.Errorf("invalid forward.listen %q: %w", c.Forward.Listen, err)
+			}
+			if _, _, err := net.SplitHostPort(c.Forward.Target); err != nil {
+				return fmt.Errorf("invalid forward.target %q: %w", c.Forward.Target, err)
+			}
 		}
 	} else {
 		if _, _, err := ParseIPv4HostPort(c.ListenAddr); err != nil {
@@ -241,6 +400,21 @@ func (c *Config) Validate(mode string) error {
 		}
 	}
 	return nil
+}
+
+// ParseUUID parses a canonical 36-char hyphenated UUID or 32-char hex string into 16 bytes.
+func ParseUUID(s string) ([16]byte, error) {
+	var out [16]byte
+	clean := strings.ReplaceAll(strings.TrimSpace(s), "-", "")
+	if len(clean) != 32 {
+		return out, fmt.Errorf("uuid %q must contain 32 hex chars", s)
+	}
+	b, err := hex.DecodeString(clean)
+	if err != nil || len(b) != 16 {
+		return out, fmt.Errorf("invalid hex in uuid %q", s)
+	}
+	copy(out[:], b)
+	return out, nil
 }
 
 func ParseIPv4HostPort(addr string) ([4]byte, uint16, error) {

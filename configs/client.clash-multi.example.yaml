@@ -1,0 +1,36 @@
+# Multi-Endpoint OpenClash Gateway Example (VLESS + Auto Proxy-Provider)
+mode: client
+psk: "change-this-to-a-strong-random-pre-shared-key"
+cipher: aes-256-gcm
+
+tls:
+  enabled: true
+  sni: "www.microsoft.com"
+  alpn: ["h2", "http/1.1"]
+  fingerprint: chrome
+
+kcp:
+  mode: fast2
+  mtu: 1350
+  sndwnd: 2048
+  rcvwnd: 2048
+  data_shards: 10
+  parity_shards: 3
+
+# Serve OpenClash proxy-providers YAML at http://<public_host>:18080/proxies.yaml
+clash_provider:
+  listen: "0.0.0.0:18080"
+  public_host: "192.168.1.4"
+
+endpoints:
+  - name: "vm-faketcp-vless"
+    server_addr: "45.66.218.3:40443"
+    vless:
+      listen: "0.0.0.0:10811"
+      uuid: "11111111-2222-3333-4444-555555555555"
+
+  - name: "sb-faketcp-vless"
+    server_addr: "45.129.9.105:40443"
+    vless:
+      listen: "0.0.0.0:10812"
+      uuid: "11111111-2222-3333-4444-555555555555"
