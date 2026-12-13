@@ -1,4 +1,4 @@
-//go:build pcap && cgo
+//go:build pcap && cgo && !(linux && amd64)
 
 package rawlink
 
