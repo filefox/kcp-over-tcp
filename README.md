@@ -1,0 +1,199 @@
+<div align="center">
+
+# kcp-over-tcp
+
+**High-Performance KCP-over-FakeTCP Proxy with Xray-Style TLS 1.3 Camouflage, Zero-Alloc Packet Pipeline, and `fastcgo` Assembly Trampolines**
+
+[![Go Version](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPLv3-blue.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows-lightgrey)](#build-from-source)
+[![Inbound](https://img.shields.io/badge/Inbound-VLESS%20%7C%20SOCKS5%20%7C%20Forward-success)](#openclash--mihomo-integration)
+
+</div>
+
+---
+
+`kcp-over-tcp` tunnels **KCP** (fast ARQ + optional Reed-Solomon FEC) inside a **stateful Fake-TCP** transport with **Xray REALITY-style TLS 1.3 camouflage**, enabling low-latency, high-throughput proxy connections over high-loss WAN links and UDP-throttled networks without suffering TCP-over-TCP meltdown or kernel `RST` storms.
+
+## Key Features
+
+- **Stateful Fake-TCP NAT Traversal**: Simulates real TCP 3-way handshakes (`SYN` / `SYN-ACK` / `ACK` with `MSS=1460`, `SACKPerm`, `Window Scale=7`), advances `seq`/`ack` using RFC 1982 wrap-around arithmetic, sends NAT keepalives, and validates in-window `RST` without adding Fake-TCP-level retransmission or head-of-line blocking.
+- **Xray-Style TLS 1.3 Camouflage**:
+  - **1-RTT Authenticated Handshake**: Sends realistic `chrome` / `firefox` / `safari` TLS 1.3 `ClientHello` frames (verified parseable by Go stdlib `crypto/tls`) embedding ephemeral **X25519** keys in `key_share`, nonces in `Random`, and PSK HMAC-SHA256 authentication bound to `ISN_c || ISN_s || SNI` inside the 32-byte `SessionID`.
+  - **Server SNI Allowlist (`server_names`) & Silent Drop**: Unauthenticated probes, replayed handshakes, and disallowed SNIs are silently dropped without emitting `RST`.
+  - **TLS 1.3 Record + QUIC-Style Header Protection**: Every data frame is wrapped in a standard `17 03 03 <len>` Application Data record, with its 8-byte anti-replay counter masked via `AES-256(hpKey, AEADTag)` to eliminate plaintext counter patterns on the wire.
+- **Zero-Allocation Hot Path (`0 B/op, 0 allocs/op`)**:
+  - Pooled `[1600]byte` buffers with 54-byte L2/L3/L4 header templates seal AEAD ciphertext directly in-place and compute incremental RFC 1071 checksums without `gopacket.SerializeLayers` / `gopacket.NewPacket`.
+  - **Assembly `fastcgo` Trampolines** (`amd64`, zero `//go:linkname`): Cuts C call overhead from `23.05 ns/op` down to **`3.12 ns/op` (7.4× faster)** for `libpcap` `pcap_sendpacket` and non-blocking `pcap_next_ex` (with `unix.Poll` backoff when idle).
+  - Also includes a **pure-Go zero-CGO Linux `AF_PACKET` + kernel cBPF** backend (`CGO_ENABLED=0`).
+- **Multi-Protocol Inbounds & OpenClash Ready**:
+  - Native **VLESS v0** (TCP + UDP, UUID auth, zero double encryption), **SOCKS5** (RFC 1928/1929 `CONNECT` + `UDP ASSOCIATE`), and transparent **TCP Port Forwarding**.
+  - Single-process **multi-endpoint** client with built-in **OpenClash / Mihomo `proxy-providers`** YAML export (`clash-provider` CLI & HTTP `/proxies.yaml`).
+
+## Architecture
+
+```text
+[Local Apps / OpenClash (Mihomo)]                          [Remote Internet]
+        │ (VLESS TCP/UDP | SOCKS5 | Forward)                       ▲ (TCP / UDP)
+        ▼                                                          │
+  VLESS / SOCKS5 / Forward Inbound                           Target Dialer
+        │                                                          ▲
+        ▼                                                          │
+  smux v2 Pool (Multiplexing + Auto-Reconnect) ◄── Streams ──► smux v2 Server
+        │                                                          ▲
+        ▼                                                          │
+  kcp-go v5 (ARQ + Optional Reed-Solomon FEC)  ◄── KCP ──────► kcp-go Listener
+        │                                                          ▲
+        ▼                                                          │
+  AEAD (AES-256-GCM / ChaCha20) + AES-HP + 128-bit Anti-Replay + TLS 1.3 Camouflage
+        │                                                          ▲
+        ▼                                                          │
+  Stateful Fake-TCP (Zero-Copy 54B Headroom Frame Pool + ClientMux / 4-Tuple Demux)
+        │ (Eth + IPv4 + TCP L2 Frames)                             ▲
+        ▼                                                          │
+  fastcgo libpcap / Npcap / AF_PACKET ◄═══ Internet (Fake-TCP) ══► fastcgo libpcap
+  (+ nftables / iptables / netsh RST suppression)            (+ nftables / iptables)
+```
+
+## Benchmarks
+
+### Micro-Benchmarks (1350B payload, `x86_64`)
+
+| Operation | Latency | Memory / Allocs |
+| :--- | :---: | :---: |
+| `BenchmarkBuildDataFrame` (Eth+IPv4+TCP + Checksums) | `333.2 ns/op` | `0 B/op`, `0 allocs/op` |
+| `BenchmarkParseFrame` (Zero-copy raw parser + VLAN) | `335.9 ns/op` | `0 B/op`, `0 allocs/op` |
+| `BenchmarkTLSSealOpenAESGCM` (TLS 1.3 Record + AES-HP + AEAD) | `590.2 ns/op` | `0 B/op`, `0 allocs/op` |
+| `BenchmarkStandardCGO` vs **`BenchmarkFastCGO`** | `23.05 ns/op` → **`3.12 ns/op`** | `0 B/op`, `0 allocs/op` (**7.4× faster**) |
+
+### Real-World High-Loss WAN 1 GiB Download (`fast2`, `FEC 10/3`, TLS 1.3 Chrome, `fastcgo`)
+
+| WAN Condition | Direct TCP | `kcp-over-tcp` (VLESS/SOCKS5) | Speedup | Kernel `RST` / Integrity |
+| :--- | :---: | :---: | :---: | :---: |
+| **20% Loss, ~193ms RTT** (Residential Broadband) | `18.8 KB/s` | **`4.99 MB/s`** (~40 Mbps) | **265×** | `RST=0`, 1 GiB SHA-256 bit-exact |
+| **45% Loss, ~120ms RTT** (Residential Broadband) | `1.93 MB/s` | **`5.03 MB/s`** (~40.2 Mbps) | **2.61×** | `RST=0`, 0 reconnects |
+| **~0% Loss, ~105ms RTT** (Cross-Ocean VPS) | `26.65 MB/s` | **`12.43–12.78 MB/s`** (peak wire `18.9 MB/s`) | — | `RST=0`, 1 GiB SHA-256 bit-exact |
+
+---
+
+## Quick Start (One-Click Deployment)
+
+### 1. Deploy Server (Linux)
+
+```bash
+git clone <repo-url> kcp-over-tcp && cd kcp-over-tcp
+sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec 10/3
+```
+
+The script automatically installs `libpcap` + `nftables`/`iptables`, compiles the `fastcgo` binary, generates a random PSK, installs `/etc/kcp-over-tcp/server.yaml`, and starts `kcp-over-tcp-server.service` with `--auto-firewall`.
+
+### 2. Deploy Client / OpenClash Gateway (Linux)
+
+```bash
+sudo ./scripts/deploy.sh client \
+  --server 203.0.113.10:40443 \
+  --psk "<PSK_FROM_SERVER>" \
+  --sni www.microsoft.com \
+  --fec 10/3 \
+  --vless-port 10811 \
+  --clash-port 18080
+```
+
+Check status or uninstall cleanly at any time:
+
+```bash
+sudo ./scripts/deploy.sh status
+sudo ./scripts/deploy.sh uninstall
+```
+
+---
+
+## Build From Source
+
+```bash
+# 1. Linux with fastcgo assembly + libpcap (recommended; requires libpcap-dev & gcc)
+CGO_ENABLED=1 go build -tags pcap -trimpath -ldflags="-s -w" -o kcp-over-tcp ./cmd/kcp-over-tcp
+
+# 2. Linux pure-Go static binary (zero CGO, uses native AF_PACKET + kernel cBPF)
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o kcp-over-tcp ./cmd/kcp-over-tcp
+
+# 3. Windows client (requires Npcap + MinGW-w64 + Npcap SDK for -tags pcap)
+CGO_ENABLED=1 go build -tags pcap -o kcp-over-tcp.exe ./cmd/kcp-over-tcp
+
+# Run full unit, crypto, Fake-TCP, KCP/smux, SOCKS5, VLESS & E2E test suite
+go test -tags pcap ./... -race
+```
+
+---
+
+## OpenClash / Mihomo Integration
+
+See [configs/client.clash-multi.example.yaml](configs/client.clash-multi.example.yaml) for a multi-endpoint gateway configuration.
+
+### Option A: `proxy-providers` Subscription URL (Recommended)
+
+Enable `clash_provider` in `client.yaml` (or run `kcp-over-tcp clash-provider -c client.yaml`), then add a provider in OpenClash / Mihomo:
+
+```yaml
+proxy-providers:
+  kcp-faketcp:
+    type: http
+    url: "http://192.168.1.4:18080/proxies.yaml"
+    interval: 3600
+    path: ./proxy_providers/kcp-faketcp.yaml
+    health-check:
+      enable: true
+      url: http://www.gstatic.com/generate_204
+      interval: 300
+```
+
+### Option B: Direct Node / `dialer-proxy` Chaining
+
+```yaml
+proxies:
+  - name: "kcp-faketcp-vless"
+    type: vless
+    server: 192.168.1.4
+    port: 10811
+    uuid: "11111111-2222-3333-4444-555555555555"
+    udp: true
+    tls: false
+    network: tcp
+
+  # Optional: accelerate any existing landing node over KCP-FakeTCP
+  - name: "landing-via-kcp"
+    type: vless
+    server: landing.example.com
+    port: 443
+    uuid: "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+    udp: true
+    dialer-proxy: "kcp-faketcp-vless"
+```
+
+---
+
+## Firewall & Kernel `RST` Suppression
+
+Because `kcp-over-tcp` injects raw TCP frames below the OS network stack, the host OS firewall **must** drop incoming Fake-TCP packets before the kernel stack sees them (otherwise the kernel emits `RST` and tears down NAT state).
+
+By default, `kcp-over-tcp` **never mutates host firewall rules** unless `--auto-firewall` is explicitly passed (which installs scoped rules on startup and cleans them up on `SIGINT`/`SIGTERM`). You can print exact rules for manual inspection or installation:
+
+```bash
+./kcp-over-tcp firewall-rules -c configs/server.example.yaml --os linux --backend nftables
+./kcp-over-tcp firewall-rules -c configs/server.example.yaml --os linux --backend iptables
+./kcp-over-tcp firewall-rules -c configs/client.example.yaml --os windows --backend netsh
+```
+
+> **Windows Clients**: Ensure **Npcap** is installed and **Windows Defender Firewall is enabled** (stealth mode) so WFP drops incoming packets before `tcpip.sys` can generate `RST`.
+
+---
+
+## Configuration Examples
+
+- [configs/server.example.yaml](configs/server.example.yaml) — Linux server with TLS 1.3 SNI allowlist (`server_names`) and optional FEC
+- [configs/client.example.yaml](configs/client.example.yaml) — Single-endpoint SOCKS5 client
+- [configs/client.clash-multi.example.yaml](configs/client.clash-multi.example.yaml) — Multi-endpoint VLESS gateway + OpenClash `proxy-providers` HTTP server
+
+## License
+
+This project is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)** — see the [LICENSE](LICENSE) file for full details.
