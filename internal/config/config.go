@@ -18,7 +18,10 @@ const (
 	DefaultKCPMTU            = 1350
 	MinKCPMTU                = 256
 	MaxPlaintextMTU          = 1435
+	TLSExtraOverhead         = 4 // TLS 1.3 Record (5B) vs native FrameType (1B)
 	FECHeaderOverhead        = 8
+	DefaultTLSSNI            = "www.microsoft.com"
+	DefaultTLSFingerprint    = "chrome"
 	DefaultSndWnd            = 1024
 	DefaultRcvWnd            = 1024
 	DefaultConnNum           = 1
@@ -44,8 +47,17 @@ type Config struct {
 	PendingLimit      int           `yaml:"pending_limit"`
 	PendingTimeout    time.Duration `yaml:"pending_timeout"`
 	ConnNum           int           `yaml:"conn_num"`
+	TLS               TLSConfig     `yaml:"tls"`
 	KCP               KCPConfig     `yaml:"kcp"`
 	SOCKS5            SOCKS5Config  `yaml:"socks5"`
+}
+
+type TLSConfig struct {
+	Enabled     bool     `yaml:"enabled"`
+	SNI         string   `yaml:"sni"`
+	ServerNames []string `yaml:"server_names"`
+	ALPN        []string `yaml:"alpn"`
+	Fingerprint string   `yaml:"fingerprint"`
 }
 
 type KCPConfig struct {
@@ -118,6 +130,15 @@ func (c *Config) applyDefaults() {
 	if c.SOCKS5.Listen == "" {
 		c.SOCKS5.Listen = DefaultSOCKS5Listen
 	}
+	if c.TLS.SNI == "" {
+		c.TLS.SNI = DefaultTLSSNI
+	}
+	if c.TLS.Fingerprint == "" {
+		c.TLS.Fingerprint = DefaultTLSFingerprint
+	}
+	if len(c.TLS.ALPN) == 0 {
+		c.TLS.ALPN = []string{"h2", "http/1.1"}
+	}
 }
 
 func (c *Config) VerifyChecksumEnabled() bool {
@@ -154,11 +175,24 @@ func (c *Config) Validate(mode string) error {
 		return errors.New("kcp.data_shards and kcp.parity_shards must both be 0 or both > 0")
 	}
 	maxMTU := MaxPlaintextMTU
+	if c.TLS.Enabled {
+		maxMTU -= TLSExtraOverhead
+	}
 	if c.KCP.DataShards > 0 {
 		maxMTU -= FECHeaderOverhead
 	}
 	if c.KCP.MTU < MinKCPMTU || c.KCP.MTU > maxMTU {
 		return fmt.Errorf("kcp.mtu %d out of range [%d, %d]", c.KCP.MTU, MinKCPMTU, maxMTU)
+	}
+	switch c.TLS.Fingerprint {
+	case "chrome", "firefox", "safari":
+	default:
+		return fmt.Errorf("unsupported tls.fingerprint %q: must be chrome, firefox, or safari", c.TLS.Fingerprint)
+	}
+	if c.TLS.Enabled && mode == "client" {
+		if len(c.TLS.SNI) == 0 || len(c.TLS.SNI) > 253 {
+			return fmt.Errorf("invalid tls.sni %q", c.TLS.SNI)
+		}
 	}
 	if c.KCP.SndWnd <= 0 || c.KCP.RcvWnd <= 0 {
 		return errors.New("kcp.sndwnd and kcp.rcvwnd must be > 0")

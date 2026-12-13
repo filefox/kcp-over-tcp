@@ -20,6 +20,7 @@ type ClientConfig struct {
 	ServerPort        uint16
 	PSK               []byte
 	Cipher            string
+	TLS               crypto.TLSOptions
 	VerifyChecksum    bool
 	KeepaliveInterval time.Duration
 	HandshakeTimeout  time.Duration
@@ -40,14 +41,16 @@ type ClientConn struct {
 	pool       *packet.FramePool
 	tpl        packet.HeaderTemplate
 
-	stateMu   sync.Mutex
-	phase     uint8 // 0=synSent, 1=authSent, 2=established
-	isnC      uint32
-	isnS      uint32
-	sndNxt    uint32
-	rcvNxt    uint32
-	handshake *crypto.ClientHandshake
-	cipher    *crypto.SessionCipher
+	stateMu        sync.Mutex
+	phase          uint8 // 0=synSent, 1=authSent, 2=established
+	isnC           uint32
+	isnS           uint32
+	sndNxt         uint32
+	rcvNxt         uint32
+	authPayloadLen uint32
+	handshake      *crypto.ClientHandshake
+	tlsHandshake   *crypto.TLSClientHandshake
+	cipher         *crypto.SessionCipher
 
 	synAckCh     chan uint32
 	authDoneCh   chan struct{}
@@ -196,7 +199,15 @@ func (c *ClientConn) performHandshake(ctx context.Context) error {
 	}
 
 synDone:
-	ch, clientAuth, err := crypto.NewClientHandshake(c.cfg.PSK, c.isnC, isnS)
+	var ch *crypto.ClientHandshake
+	var tlsCH *crypto.TLSClientHandshake
+	var clientAuth []byte
+	var err error
+	if c.cfg.TLS.Enabled {
+		tlsCH, clientAuth, err = crypto.NewTLSClientHandshake(c.cfg.PSK, c.isnC, isnS, c.cfg.TLS)
+	} else {
+		ch, clientAuth, err = crypto.NewClientHandshake(c.cfg.PSK, c.isnC, isnS)
+	}
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrHandshakeFail, err)
 	}
@@ -205,7 +216,9 @@ synDone:
 	c.isnS = isnS
 	c.sndNxt = c.isnC + 1
 	c.rcvNxt = isnS + 1
+	c.authPayloadLen = uint32(len(clientAuth))
 	c.handshake = ch
+	c.tlsHandshake = tlsCH
 	c.phase = clientPhaseAuthSent
 	authSeq := c.sndNxt
 	ackNum := c.rcvNxt
@@ -298,6 +311,7 @@ func (c *ClientConn) handleFrame(pkt *packet.ParsedFrame) {
 	rcvNxt := c.rcvNxt
 	cipher := c.cipher
 	hs := c.handshake
+	tlsHS := c.tlsHandshake
 	c.stateMu.Unlock()
 
 	if phase == clientPhaseSynSent {
@@ -319,8 +333,21 @@ func (c *ClientConn) handleFrame(pkt *packet.ParsedFrame) {
 	}
 
 	if phase == clientPhaseAuthSent {
-		if len(pkt.Payload) == crypto.AuthFrameLen && pkt.Payload[0] == crypto.FrameServerAuth && hs != nil {
-			sessCipher, err := hs.Complete(pkt.Payload, c.cfg.Cipher)
+		var sessCipher *crypto.SessionCipher
+		var err error
+		matched := false
+		if c.cfg.TLS.Enabled {
+			if len(pkt.Payload) > 5 && pkt.Payload[0] == crypto.TLSRecordHandshake && tlsHS != nil {
+				matched = true
+				sessCipher, err = tlsHS.Complete(pkt.Payload, c.cfg.Cipher)
+			}
+		} else {
+			if len(pkt.Payload) == crypto.AuthFrameLen && pkt.Payload[0] == crypto.FrameServerAuth && hs != nil {
+				matched = true
+				sessCipher, err = hs.Complete(pkt.Payload, c.cfg.Cipher)
+			}
+		}
+		if matched {
 			if err != nil {
 				if c.cfg.Hooks.OnAuthDrop != nil {
 					c.cfg.Hooks.OnAuthDrop()
@@ -331,7 +358,8 @@ func (c *ClientConn) handleFrame(pkt *packet.ParsedFrame) {
 			if c.phase == clientPhaseAuthSent {
 				c.cipher = sessCipher
 				c.handshake = nil
-				c.sndNxt = c.isnC + 1 + crypto.AuthFrameLen
+				c.tlsHandshake = nil
+				c.sndNxt = c.isnC + 1 + c.authPayloadLen
 				endSeq := pkt.Seq + uint32(len(pkt.Payload))
 				if SeqAfter(endSeq, c.rcvNxt) {
 					c.rcvNxt = endSeq
@@ -348,7 +376,17 @@ func (c *ClientConn) handleFrame(pkt *packet.ParsedFrame) {
 	if len(pkt.Payload) == 0 {
 		return
 	}
-	if pkt.Payload[0] != crypto.FrameData || cipher == nil {
+	if c.cfg.TLS.Enabled {
+		if pkt.Payload[0] == crypto.TLSRecordChangeCipherSpec {
+			return
+		}
+		if pkt.Payload[0] != crypto.TLSRecordAppData || cipher == nil {
+			if c.cfg.Hooks.OnAuthDrop != nil {
+				c.cfg.Hooks.OnAuthDrop()
+			}
+			return
+		}
+	} else if pkt.Payload[0] != crypto.FrameData || cipher == nil {
 		if c.cfg.Hooks.OnAuthDrop != nil {
 			c.cfg.Hooks.OnAuthDrop()
 		}
@@ -462,15 +500,14 @@ func (c *ClientConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 	default:
 	}
 
-	if len(p) > packet.MaxPlaintextLen {
-		return 0, packet.ErrPayloadTooLarge
-	}
-
 	c.stateMu.Lock()
 	cipher := c.cipher
 	c.stateMu.Unlock()
 	if cipher == nil {
 		return 0, ErrConnClosed
+	}
+	if len(p) > cipher.MaxPlaintextLen() {
+		return 0, packet.ErrPayloadTooLarge
 	}
 
 	frame := c.pool.Get()

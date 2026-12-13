@@ -477,3 +477,109 @@ func TestClientMuxMultiConn(t *testing.T) {
 		t.Fatalf("c2 got (%q, %v)", buf[:n2], err)
 	}
 }
+
+func TestTLSCamouflageHandshakeDataAndSNIEnforcement(t *testing.T) {
+	cliLink, srvLink := rawlink.NewMockPair()
+	defer cliLink.Close()
+	defer srvLink.Close()
+	cliEnv, srvEnv := testEnvs()
+
+	srv, err := ListenServer(srvLink, ServerConfig{
+		Env:        srvEnv,
+		ListenPort: 443,
+		PSK:        []byte("tls-faketcp-psk"),
+		Cipher:     "aes-256-gcm",
+		TLS: crypto.TLSOptions{
+			Enabled:     true,
+			ServerNames: []string{"www.microsoft.com"},
+		},
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("ListenServer: %v", err)
+	}
+	defer srv.Close()
+
+	// Inspect every wire TCP payload leaving the client to assert valid TLS 1.3 record types.
+	var sawClientHello, sawAppData atomic.Int32
+	cliLink.SetOnWrite(func(raw []byte) {
+		var pf packet.ParsedFrame
+		if packet.ParseFrame(raw, false, &pf) == nil && len(pf.Payload) > 5 {
+			switch pf.Payload[0] {
+			case crypto.TLSRecordHandshake:
+				sawClientHello.Add(1)
+			case crypto.TLSRecordAppData:
+				sawAppData.Add(1)
+			default:
+				t.Errorf("unexpected non-TLS record type 0x%02x on wire", pf.Payload[0])
+			}
+		}
+	})
+
+	mux := NewClientMux(cliLink, true)
+	defer mux.Close()
+
+	// 1. Client with disallowed SNI times out (silently dropped by server)
+	badCtx, badCancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+	defer badCancel()
+	if _, err := DialClientOnMux(badCtx, mux, ClientConfig{
+		Env:        cliEnv,
+		ServerIP:   srvEnv.LocalIP,
+		ServerPort: 443,
+		PSK:        []byte("tls-faketcp-psk"),
+		Cipher:     "aes-256-gcm",
+		TLS: crypto.TLSOptions{
+			Enabled:     true,
+			SNI:         "evil.example.com",
+			Fingerprint: "firefox",
+		},
+		VerifyChecksum:   true,
+		HandshakeTimeout: 350 * time.Millisecond,
+	}); err == nil {
+		t.Fatalf("expected DialClient with disallowed SNI to fail")
+	}
+
+	// 2. Client with allowed SNI succeeds and transfers 1350B bidirectionally inside TLS AppData records
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cli, err := DialClientOnMux(ctx, mux, ClientConfig{
+		Env:        cliEnv,
+		ServerIP:   srvEnv.LocalIP,
+		ServerPort: 443,
+		PSK:        []byte("tls-faketcp-psk"),
+		Cipher:     "aes-256-gcm",
+		TLS: crypto.TLSOptions{
+			Enabled:     true,
+			SNI:         "www.microsoft.com",
+			ALPN:        []string{"h2", "http/1.1"},
+			Fingerprint: "chrome",
+		},
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("DialClientOnMux(TLS): %v", err)
+	}
+	defer cli.Close()
+
+	payload := bytes.Repeat([]byte{0x7C}, 1350)
+	if _, err := cli.WriteTo(payload, cli.RemoteAddr()); err != nil {
+		t.Fatalf("cli.WriteTo: %v", err)
+	}
+	buf := make([]byte, 1600)
+	n, from, err := srv.ReadFrom(buf)
+	if err != nil || !bytes.Equal(buf[:n], payload) {
+		t.Fatalf("srv.ReadFrom mismatch: n=%d err=%v", n, err)
+	}
+	reply := bytes.Repeat([]byte{0xC7}, 1350)
+	if _, err := srv.WriteTo(reply, from); err != nil {
+		t.Fatalf("srv.WriteTo: %v", err)
+	}
+	n, _, err = cli.ReadFrom(buf)
+	if err != nil || !bytes.Equal(buf[:n], reply) {
+		t.Fatalf("cli.ReadFrom mismatch: n=%d err=%v", n, err)
+	}
+
+	if sawClientHello.Load() == 0 || sawAppData.Load() == 0 {
+		t.Errorf("expected ClientHello (%d) and TLS AppData (%d) frames on wire", sawClientHello.Load(), sawAppData.Load())
+	}
+}

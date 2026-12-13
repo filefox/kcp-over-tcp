@@ -19,6 +19,14 @@ pending_limit: 4096
 pending_timeout: 5s
 session_timeout: 90s
 
+# Xray-style TLS 1.3 camouflage (must match client tls.enabled)
+tls:
+  enabled: true
+  # Allowed SNI allowlist (like Xray REALITY serverNames; empty allows any valid SNI)
+  server_names:
+    - "www.microsoft.com"
+    - "www.apple.com"
+
 kcp:
   mode: fast2
   mtu: 1350

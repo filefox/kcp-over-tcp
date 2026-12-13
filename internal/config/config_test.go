@@ -108,6 +108,21 @@ func TestValidateRejectsInvalidConfig(t *testing.T) {
 			mode: "client",
 			yaml: "psk: s\nserver_addr: 203.0.113.10:443\ngateway_mac: not-a-mac\n",
 		},
+		{
+			name: "invalid tls fingerprint",
+			mode: "client",
+			yaml: "psk: s\nserver_addr: 203.0.113.10:443\ntls:\n  enabled: true\n  fingerprint: ie6\n",
+		},
+		{
+			name: "mtu too large with tls",
+			mode: "client",
+			yaml: "psk: s\nserver_addr: 203.0.113.10:443\ntls:\n  enabled: true\nkcp:\n  mtu: 1432\n",
+		},
+		{
+			name: "mtu too large with tls and fec",
+			mode: "client",
+			yaml: "psk: s\nserver_addr: 203.0.113.10:443\ntls:\n  enabled: true\nkcp:\n  mtu: 1424\n  data_shards: 4\n  parity_shards: 2\n",
+		},
 	}
 
 	for _, tc := range cases {

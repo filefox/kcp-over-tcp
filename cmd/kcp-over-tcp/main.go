@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"kcp-over-tcp/internal/config"
+	"kcp-over-tcp/internal/crypto"
 	"kcp-over-tcp/internal/faketcp"
 	"kcp-over-tcp/internal/firewall"
 	"kcp-over-tcp/internal/rawlink"
@@ -229,6 +230,13 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 		OnAuthDrop: counters.IncAuthDrop,
 	}
 
+	tlsOpts := crypto.TLSOptions{
+		Enabled:     cfg.TLS.Enabled,
+		SNI:         cfg.TLS.SNI,
+		ALPN:        cfg.TLS.ALPN,
+		Fingerprint: cfg.TLS.Fingerprint,
+	}
+
 	pool, err := tunnel.NewClientPool(func(dctx context.Context) (*faketcp.ClientConn, error) {
 		return faketcp.DialClientOnMux(dctx, mux, faketcp.ClientConfig{
 			Env:               *env,
@@ -236,6 +244,7 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 			ServerPort:        serverPort,
 			PSK:               []byte(cfg.PSK),
 			Cipher:            cfg.Cipher,
+			TLS:               tlsOpts,
 			VerifyChecksum:    cfg.VerifyChecksumEnabled(),
 			KeepaliveInterval: cfg.KeepaliveInterval,
 			HandshakeTimeout:  cfg.PendingTimeout,
@@ -252,8 +261,8 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 		OnStreamOpen:  counters.IncStream,
 		OnStreamClose: counters.DecStream,
 	})
-	logger.Printf("SOCKS5 proxy listening on %s (cipher=%s kcp=%s mtu=%d fec=%d/%d conns=%d)",
-		cfg.SOCKS5.Listen, cfg.Cipher, cfg.KCP.Mode, cfg.KCP.MTU, cfg.KCP.DataShards, cfg.KCP.ParityShards, cfg.ConnNum)
+	logger.Printf("SOCKS5 proxy listening on %s (cipher=%s tls=%v sni=%s fp=%s kcp=%s mtu=%d fec=%d/%d conns=%d)",
+		cfg.SOCKS5.Listen, cfg.Cipher, cfg.TLS.Enabled, cfg.TLS.SNI, cfg.TLS.Fingerprint, cfg.KCP.Mode, cfg.KCP.MTU, cfg.KCP.DataShards, cfg.KCP.ParityShards, cfg.ConnNum)
 
 	if err := s5.Serve(ctx); err != nil {
 		logger.Printf("SOCKS5 server exited with error: %v", err)
@@ -296,10 +305,14 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 	defer link.Close()
 
 	srvConn, err := faketcp.ListenServer(link, faketcp.ServerConfig{
-		Env:            *env,
-		ListenPort:     listenPort,
-		PSK:            []byte(cfg.PSK),
-		Cipher:         cfg.Cipher,
+		Env:        *env,
+		ListenPort: listenPort,
+		PSK:        []byte(cfg.PSK),
+		Cipher:     cfg.Cipher,
+		TLS: crypto.TLSOptions{
+			Enabled:     cfg.TLS.Enabled,
+			ServerNames: cfg.TLS.ServerNames,
+		},
 		VerifyChecksum: cfg.VerifyChecksumEnabled(),
 		PendingLimit:   cfg.PendingLimit,
 		PendingTimeout: cfg.PendingTimeout,
@@ -327,8 +340,8 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 	}
 	defer tunSrv.Close()
 
-	logger.Printf("Fake-TCP KCP server ready on %s:%d (cipher=%s kcp=%s mtu=%d fec=%d/%d)",
-		net.IP(env.LocalIP[:]), listenPort, cfg.Cipher, cfg.KCP.Mode, cfg.KCP.MTU, cfg.KCP.DataShards, cfg.KCP.ParityShards)
+	logger.Printf("Fake-TCP KCP server ready on %s:%d (cipher=%s tls=%v kcp=%s mtu=%d fec=%d/%d)",
+		net.IP(env.LocalIP[:]), listenPort, cfg.Cipher, cfg.TLS.Enabled, cfg.KCP.Mode, cfg.KCP.MTU, cfg.KCP.DataShards, cfg.KCP.ParityShards)
 
 	if err := tunSrv.Serve(ctx); err != nil {
 		logger.Printf("tunnel server exited with error: %v", err)

@@ -17,6 +17,7 @@ type ServerConfig struct {
 	ListenPort     uint16
 	PSK            []byte
 	Cipher         string
+	TLS            crypto.TLSOptions
 	VerifyChecksum bool
 	PendingLimit   int
 	PendingTimeout time.Duration
@@ -167,6 +168,27 @@ func (s *ServerConn) handleFrame(pkt *packet.ParsedFrame) {
 		return
 	}
 
+	if s.cfg.TLS.Enabled {
+		switch pkt.Payload[0] {
+		case crypto.TLSRecordHandshake:
+			s.handleClientAuth(key, pkt, now)
+		case crypto.TLSRecordAppData:
+			s.handleData(key, pkt, now)
+		case crypto.TLSRecordChangeCipherSpec:
+			s.mu.RLock()
+			ap := s.active[key]
+			s.mu.RUnlock()
+			if ap != nil {
+				ap.lastSeen.Store(now.UnixNano())
+			}
+		default:
+			if s.cfg.Hooks.OnAuthDrop != nil {
+				s.cfg.Hooks.OnAuthDrop()
+			}
+		}
+		return
+	}
+
 	switch pkt.Payload[0] {
 	case crypto.FrameClientAuth:
 		s.handleClientAuth(key, pkt, now)
@@ -268,7 +290,14 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 		return
 	}
 
-	serverAuth, sessCipher, err := crypto.ServerHandleClientAuth(s.cfg.PSK, pe.isnC, pe.isnS, pkt.Payload, s.cfg.Cipher)
+	var serverAuth []byte
+	var sessCipher *crypto.SessionCipher
+	var err error
+	if s.cfg.TLS.Enabled {
+		serverAuth, sessCipher, err = crypto.ServerHandleTLSClientHello(s.cfg.PSK, pe.isnC, pe.isnS, pkt.Payload, s.cfg.Cipher, s.cfg.TLS)
+	} else {
+		serverAuth, sessCipher, err = crypto.ServerHandleClientAuth(s.cfg.PSK, pe.isnC, pe.isnS, pkt.Payload, s.cfg.Cipher)
+	}
 	if err != nil {
 		if s.cfg.Hooks.OnAuthDrop != nil {
 			s.cfg.Hooks.OnAuthDrop()
@@ -419,9 +448,6 @@ func (s *ServerConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		return 0, ErrConnClosed
 	default:
 	}
-	if len(p) > packet.MaxPlaintextLen {
-		return 0, packet.ErrPayloadTooLarge
-	}
 	pa, ok := addr.(*PeerAddr)
 	if !ok {
 		return 0, ErrUnknownPeer
@@ -432,6 +458,9 @@ func (s *ServerConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	s.mu.RUnlock()
 	if peer == nil {
 		return 0, ErrUnknownPeer
+	}
+	if len(p) > peer.cipher.MaxPlaintextLen() {
+		return 0, packet.ErrPayloadTooLarge
 	}
 
 	frame := s.pool.Get()

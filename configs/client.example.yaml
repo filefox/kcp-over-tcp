@@ -20,6 +20,14 @@ verify_checksum: true
 keepalive_interval: 20s
 conn_num: 1
 
+# Xray-style TLS 1.3 camouflage (ClientHello with SNI/ALPN/KeyShare + SessionID auth + TLS AppData records)
+tls:
+  enabled: true
+  sni: "www.microsoft.com"
+  alpn: ["h2", "http/1.1"]
+  # Browser fingerprint preset: chrome (default), firefox, safari
+  fingerprint: chrome
+
 kcp:
   # Preset: normal, fast, fast2 (default), fast3
   mode: fast2

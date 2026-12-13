@@ -19,9 +19,12 @@ const (
 	MaxFrameSize     = 1600
 	MaxEthernetFrame = 1514
 	MaxTCPPayload    = 1460
-	AEADHeaderLen    = 9
-	AEADTagLen       = 16
-	MaxPlaintextLen  = MaxTCPPayload - AEADHeaderLen - AEADTagLen // 1435
+	AEADHeaderLen      = 9
+	AEADTagLen         = 16
+	MaxPlaintextLen    = MaxTCPPayload - AEADHeaderLen - AEADTagLen // 1435
+	TLSRecordHeaderLen = 5
+	TLSDataHeaderLen   = TLSRecordHeaderLen + 8                       // 13 (5B TLS hdr + 8B masked counter)
+	MaxTLSPlaintextLen = MaxTCPPayload - TLSDataHeaderLen - AEADTagLen // 1431
 
 	EtherTypeIPv4 uint16 = 0x0800
 	EtherTypeVLAN uint16 = 0x8100
