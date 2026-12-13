@@ -1,0 +1,236 @@
+package packet
+
+import (
+	"bytes"
+	"encoding/binary"
+	"net"
+	"testing"
+)
+
+func testTemplate() HeaderTemplate {
+	srcMAC := net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x01}
+	dstMAC := net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x02}
+	return NewHeaderTemplate(srcMAC, dstMAC, [4]byte{192, 168, 100, 10}, [4]byte{203, 0, 113, 10}, 45000, 443)
+}
+
+func TestBuildAndParseControlAndDataFrames(t *testing.T) {
+	tpl := testTemplate()
+	pool := NewFramePool()
+	buf := pool.Get()
+	defer pool.Put(buf)
+
+	var parsed ParsedFrame
+
+	// SYN
+	n := tpl.BuildSYN(buf[:], 1000, 1)
+	if n != SYNFrameLen {
+		t.Fatalf("BuildSYN len = %d, want %d", n, SYNFrameLen)
+	}
+	if err := ParseFrame(buf[:n], true, &parsed); err != nil {
+		t.Fatalf("ParseFrame(SYN) failed: %v", err)
+	}
+	if parsed.Flags != FlagSYN || parsed.Seq != 1000 || parsed.Window != DefaultWindow || len(parsed.Payload) != 0 {
+		t.Errorf("unexpected SYN parsed: %+v", parsed)
+	}
+	// Verify TCP DataOffset = 8 (32B) and 12B options present
+	if buf[46]>>4 != 8 {
+		t.Errorf("SYN DataOffset = %d, want 8", buf[46]>>4)
+	}
+
+	// SYN-ACK
+	n = tpl.BuildSYNACK(buf[:], 2000, 1001, 2)
+	if n != SYNFrameLen {
+		t.Fatalf("BuildSYNACK len = %d, want %d", n, SYNFrameLen)
+	}
+	if err := ParseFrame(buf[:n], true, &parsed); err != nil {
+		t.Fatalf("ParseFrame(SYNACK) failed: %v", err)
+	}
+	if parsed.Flags != (FlagSYN|FlagACK) || parsed.Seq != 2000 || parsed.Ack != 1001 {
+		t.Errorf("unexpected SYNACK parsed: %+v", parsed)
+	}
+
+	// ACK
+	n = tpl.BuildACK(buf[:], 1001, 2001, 3)
+	if n != FixedHeaderLen {
+		t.Fatalf("BuildACK len = %d, want %d", n, FixedHeaderLen)
+	}
+	if err := ParseFrame(buf[:n], true, &parsed); err != nil {
+		t.Fatalf("ParseFrame(ACK) failed: %v", err)
+	}
+	if parsed.Flags != FlagACK || parsed.Seq != 1001 || parsed.Ack != 2001 {
+		t.Errorf("unexpected ACK parsed: %+v", parsed)
+	}
+
+	// RST
+	n = tpl.BuildRST(buf[:], 1001, 2001, 4)
+	if n != FixedHeaderLen {
+		t.Fatalf("BuildRST len = %d, want %d", n, FixedHeaderLen)
+	}
+	if err := ParseFrame(buf[:n], true, &parsed); err != nil {
+		t.Fatalf("ParseFrame(RST) failed: %v", err)
+	}
+	if parsed.Flags != (FlagRST | FlagACK) {
+		t.Errorf("unexpected RST flags: 0x%x", parsed.Flags)
+	}
+
+	// Data frame (zero-copy headroom)
+	payload := []byte("hello zero-copy faketcp payload!")
+	copy(buf[FixedHeaderLen:], payload)
+	n, err := tpl.BuildDataFrame(buf[:], len(payload), 1001, 2001, 5)
+	if err != nil {
+		t.Fatalf("BuildDataFrame failed: %v", err)
+	}
+	if n != FixedHeaderLen+len(payload) {
+		t.Fatalf("BuildDataFrame len = %d, want %d", n, FixedHeaderLen+len(payload))
+	}
+	if err := ParseFrame(buf[:n], true, &parsed); err != nil {
+		t.Fatalf("ParseFrame(Data) failed: %v", err)
+	}
+	if parsed.Flags != (FlagPSH|FlagACK) || !bytes.Equal(parsed.Payload, payload) {
+		t.Errorf("unexpected data frame: flags=0x%x payload=%q", parsed.Flags, parsed.Payload)
+	}
+	// Verify parsed.Payload aliases buf directly (zero copy)
+	if &parsed.Payload[0] != &buf[FixedHeaderLen] {
+		t.Errorf("parsed.Payload does not alias input buffer")
+	}
+}
+
+func TestParseFrameMalformedAndVLAN(t *testing.T) {
+	tpl := testTemplate()
+	var buf [MaxFrameSize]byte
+	copy(buf[FixedHeaderLen:], []byte("vlan-test"))
+	n, err := tpl.BuildDataFrame(buf[:], 9, 10, 20, 7)
+	if err != nil {
+		t.Fatalf("BuildDataFrame failed: %v", err)
+	}
+
+	// 1. Insert 4-byte 802.1Q VLAN tag (0x8100, VID=100)
+	vlanFrame := make([]byte, n+4)
+	copy(vlanFrame[0:12], buf[0:12])
+	binary.BigEndian.PutUint16(vlanFrame[12:14], EtherTypeVLAN)
+	binary.BigEndian.PutUint16(vlanFrame[14:16], 100)
+	copy(vlanFrame[16:], buf[12:n])
+
+	var parsed ParsedFrame
+	if err := ParseFrame(vlanFrame, true, &parsed); err != nil {
+		t.Fatalf("ParseFrame(VLAN) failed: %v", err)
+	}
+	if string(parsed.Payload) != "vlan-test" {
+		t.Errorf("VLAN payload = %q, want vlan-test", parsed.Payload)
+	}
+
+	// 2. Non-IPv4 EtherType (ARP 0x0806)
+	arp := append([]byte(nil), buf[:n]...)
+	binary.BigEndian.PutUint16(arp[12:14], 0x0806)
+	if err := ParseFrame(arp, true, &parsed); err == nil {
+		t.Errorf("expected error for ARP frame")
+	}
+
+	// 3. Truncated Ethernet (<14B)
+	if err := ParseFrame(buf[:10], true, &parsed); err == nil {
+		t.Errorf("expected error for truncated Eth")
+	}
+
+	// 4. Truncated VLAN (<18B)
+	if err := ParseFrame(vlanFrame[:16], true, &parsed); err == nil {
+		t.Errorf("expected error for truncated VLAN")
+	}
+
+	// 5. IPv4 IHL < 5
+	badIHL := append([]byte(nil), buf[:n]...)
+	badIHL[14] = 0x43
+	if err := ParseFrame(badIHL, false, &parsed); err == nil {
+		t.Errorf("expected error for IHL < 5")
+	}
+
+	// 6. IPv4 TotalLength > len
+	badTot := append([]byte(nil), buf[:n]...)
+	binary.BigEndian.PutUint16(badTot[16:18], 999)
+	if err := ParseFrame(badTot, false, &parsed); err == nil {
+		t.Errorf("expected error for TotalLength > len")
+	}
+
+	// 7. TCP DataOffset < 5
+	badDO := append([]byte(nil), buf[:n]...)
+	badDO[46] = 0x30
+	if err := ParseFrame(badDO, false, &parsed); err == nil {
+		t.Errorf("expected error for TCP DataOffset < 5")
+	}
+
+	// 8. TCP DataOffset*4 > tcpLen
+	badDO2 := append([]byte(nil), buf[:n]...)
+	badDO2[46] = 0xF0 // 60B > tcpLen
+	if err := ParseFrame(badDO2, false, &parsed); err == nil {
+		t.Errorf("expected error for TCP DataOffset exceeding tcpLen")
+	}
+
+	// 9. Bad IPv4 checksum
+	badIPCS := append([]byte(nil), buf[:n]...)
+	badIPCS[24] ^= 0xFF
+	if err := ParseFrame(badIPCS, true, &parsed); err == nil {
+		t.Errorf("expected error for bad IPv4 checksum")
+	}
+
+	// 10. Bad TCP checksum
+	badTCPCS := append([]byte(nil), buf[:n]...)
+	badTCPCS[n-1] ^= 0x01
+	if err := ParseFrame(badTCPCS, true, &parsed); err == nil {
+		t.Errorf("expected error for bad TCP checksum")
+	}
+}
+
+func TestSealDataFrameRejectsOversizedPayload(t *testing.T) {
+	tpl := testTemplate()
+	var buf [MaxFrameSize]byte
+	if _, err := tpl.BuildDataFrame(buf[:], MaxTCPPayload+1, 1, 1, 1); err == nil {
+		t.Fatalf("expected error for oversized payload (%d bytes)", MaxTCPPayload+1)
+	}
+}
+
+func TestBuildAndParseZeroAllocs(t *testing.T) {
+	tpl := testTemplate()
+	var buf [MaxFrameSize]byte
+	var parsed ParsedFrame
+
+	allocsBuild := testing.AllocsPerRun(1000, func() {
+		_, err := tpl.BuildDataFrame(buf[:], 1350, 100, 200, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocsBuild != 0 {
+		t.Errorf("BuildDataFrame allocs = %v, want 0", allocsBuild)
+	}
+
+	n, _ := tpl.BuildDataFrame(buf[:], 1350, 100, 200, 1)
+	allocsParse := testing.AllocsPerRun(1000, func() {
+		if err := ParseFrame(buf[:n], true, &parsed); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocsParse != 0 {
+		t.Errorf("ParseFrame allocs = %v, want 0", allocsParse)
+	}
+}
+
+func BenchmarkBuildDataFrame(b *testing.B) {
+	tpl := testTemplate()
+	var buf [MaxFrameSize]byte
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = tpl.BuildDataFrame(buf[:], 1350, uint32(i), 100, uint16(i))
+	}
+}
+
+func BenchmarkParseFrame(b *testing.B) {
+	tpl := testTemplate()
+	var buf [MaxFrameSize]byte
+	n, _ := tpl.BuildDataFrame(buf[:], 1350, 1, 100, 1)
+	var parsed ParsedFrame
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = ParseFrame(buf[:n], true, &parsed)
+	}
+}
