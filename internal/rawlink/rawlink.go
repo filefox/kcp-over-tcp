@@ -21,6 +21,21 @@ type NetEnv struct {
 	GatewayMAC    [6]byte
 }
 
+// FilterSpec describes the Fake-TCP flow to capture in the kernel BPF filter.
+type FilterSpec struct {
+	IsServer bool
+	LocalIP  [4]byte
+	RemoteIP [4]byte
+	Port     uint16
+}
+
+func (s FilterSpec) BPFString() string {
+	if s.IsServer {
+		return BuildServerBPF(s.LocalIP, s.Port)
+	}
+	return BuildClientBPF(s.LocalIP, s.RemoteIP, s.Port)
+}
+
 func formatIPv4(ip [4]byte) string {
 	return net.IP(ip[:]).String()
 }

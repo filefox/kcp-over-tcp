@@ -23,6 +23,11 @@ type pcapLink struct {
 	closeMu sync.Mutex
 }
 
+// OpenLive delegates to libpcap/Npcap when built with -tags pcap.
+func OpenLive(ifaceName string, spec FilterSpec) (RawLink, error) {
+	return OpenPcap(ifaceName, spec.BPFString())
+}
+
 // OpenPcap opens a live libpcap/Npcap handle in immediate mode with kernel BPF filtering.
 // Only Ethernet link type is supported in v1.
 func OpenPcap(ifaceName, bpfFilter string) (RawLink, error) {

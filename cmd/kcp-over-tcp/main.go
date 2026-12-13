@@ -211,14 +211,19 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 		logger.Printf("network environment discovery failed: %v", err)
 		return 1
 	}
-	bpf := rawlink.BuildClientBPF(env.LocalIP, serverIP, serverPort)
+	spec := rawlink.FilterSpec{
+		IsServer: false,
+		LocalIP:  env.LocalIP,
+		RemoteIP: serverIP,
+		Port:     serverPort,
+	}
 	logger.Printf("client iface=%s local=%s (%s) gw_mac=%s server=%s:%d bpf=%q",
 		env.InterfaceName, net.IP(env.LocalIP[:]), net.HardwareAddr(env.LocalMAC[:]),
-		net.HardwareAddr(env.GatewayMAC[:]), net.IP(serverIP[:]), serverPort, bpf)
+		net.HardwareAddr(env.GatewayMAC[:]), net.IP(serverIP[:]), serverPort, spec.BPFString())
 
-	link, err := rawlink.OpenPcap(env.InterfaceName, bpf)
+	link, err := rawlink.OpenLive(env.InterfaceName, spec)
 	if err != nil {
-		logger.Printf("open pcap failed: %v", err)
+		logger.Printf("open rawlink failed: %v", err)
 		return 1
 	}
 	mux := faketcp.NewClientMux(link, cfg.VerifyChecksumEnabled())
@@ -301,13 +306,17 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 	if listenIP != ([4]byte{}) {
 		env.LocalIP = listenIP
 	}
-	bpf := rawlink.BuildServerBPF(env.LocalIP, listenPort)
+	spec := rawlink.FilterSpec{
+		IsServer: true,
+		LocalIP:  env.LocalIP,
+		Port:     listenPort,
+	}
 	logger.Printf("server iface=%s listen=%s:%d mac=%s bpf=%q",
-		env.InterfaceName, net.IP(env.LocalIP[:]), listenPort, net.HardwareAddr(env.LocalMAC[:]), bpf)
+		env.InterfaceName, net.IP(env.LocalIP[:]), listenPort, net.HardwareAddr(env.LocalMAC[:]), spec.BPFString())
 
-	link, err := rawlink.OpenPcap(env.InterfaceName, bpf)
+	link, err := rawlink.OpenLive(env.InterfaceName, spec)
 	if err != nil {
-		logger.Printf("open pcap failed: %v", err)
+		logger.Printf("open rawlink failed: %v", err)
 		return 1
 	}
 	defer link.Close()
