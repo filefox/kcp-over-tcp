@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -38,6 +40,9 @@ func OpenPcap(ifaceName, bpfFilter string) (RawLink, error) {
 	}
 	if err := inactive.SetImmediateMode(true); err != nil {
 		return nil, fmt.Errorf("SetImmediateMode: %w", err)
+	}
+	if err := inactive.SetBufferSize(4 * 1024 * 1024); err != nil {
+		return nil, fmt.Errorf("SetBufferSize: %w", err)
 	}
 	// Use a bounded read timeout so Close() can promptly unblock ZeroCopyReadPacketData.
 	if err := inactive.SetTimeout(100 * time.Millisecond); err != nil {
@@ -81,13 +86,40 @@ func (p *pcapLink) ZeroCopyReadPacketData() ([]byte, error) {
 	}
 }
 
+func isTransientSendErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "resource temporarily unavailable") ||
+		strings.Contains(msg, "no buffer space available") ||
+		strings.Contains(msg, "would block")
+}
+
 func (p *pcapLink) WritePacketData(data []byte) error {
 	p.writeMu.Lock()
 	defer p.writeMu.Unlock()
 	if p.closed.Load() {
 		return ErrLinkClosed
 	}
-	return p.handle.WritePacketData(data)
+	var err error
+	for attempt := 0; attempt < 4; attempt++ {
+		err = p.handle.WritePacketData(data)
+		if err == nil {
+			return nil
+		}
+		if !isTransientSendErr(err) {
+			return err
+		}
+		if attempt == 0 {
+			runtime.Gosched()
+		} else {
+			time.Sleep(time.Duration(attempt) * 200 * time.Microsecond)
+		}
+	}
+	// Treat sustained NIC TX ring saturation as best-effort L2 packet drop so
+	// KCP ARQ recovers cleanly instead of tearing down the entire smux session.
+	return nil
 }
 
 func (p *pcapLink) Close() error {

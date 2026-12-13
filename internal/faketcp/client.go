@@ -442,7 +442,8 @@ func (c *ClientConn) keepaliveLoop() {
 
 func (c *ClientConn) fail(err error) {
 	c.closeMu.Lock()
-	if !c.closed {
+	first := !c.closed
+	if first {
 		c.closed = true
 		c.closeErr = err
 		close(c.doneCh)
@@ -451,6 +452,9 @@ func (c *ClientConn) fail(err error) {
 		}
 	}
 	c.closeMu.Unlock()
+	if first && c.cfg.Hooks.OnClose != nil {
+		c.cfg.Hooks.OnClose(err)
+	}
 }
 
 // Done returns a channel closed when the Fake-TCP connection is closed or reset.

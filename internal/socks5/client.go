@@ -31,28 +31,36 @@ var copyBufPool = sync.Pool{
 	},
 }
 
-func relayConn(a, b net.Conn) {
+func relayConn(a, b net.Conn, onErr ...func(dir string, err error)) {
 	var wg sync.WaitGroup
 	wg.Add(2)
-	cp := func(dst, src net.Conn) {
+	var logErr func(string, error)
+	if len(onErr) > 0 {
+		logErr = onErr[0]
+	}
+	cp := func(dir string, dst, src net.Conn) {
 		defer wg.Done()
 		bp := copyBufPool.Get().(*[]byte)
-		_, _ = io.CopyBuffer(dst, src, *bp)
+		_, err := io.CopyBuffer(dst, src, *bp)
 		copyBufPool.Put(bp)
+		if err != nil && !errors.Is(err, io.EOF) && logErr != nil {
+			logErr(dir, err)
+		}
 		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		} else {
 			_ = dst.Close()
 		}
 	}
-	go cp(a, b)
-	go cp(b, a)
+	go cp("a<-b", a, b)
+	go cp("b<-a", b, a)
 	wg.Wait()
 }
 
 type StreamCallbacks struct {
 	OnStreamOpen  func()
 	OnStreamClose func()
+	OnError       func(context string, err error)
 }
 
 type ClientServer struct {
@@ -265,7 +273,7 @@ func (s *ClientServer) handleConnect(ctx context.Context, conn net.Conn, target 
 	if err := writeSOCKS5Reply(conn, repSucceeded, "0.0.0.0:0"); err != nil {
 		return
 	}
-	relayConn(conn, stream)
+	relayConn(conn, stream, s.callbacks.OnError)
 }
 
 func (s *ClientServer) handleUDPAssociate(ctx context.Context, tcpConn net.Conn) {

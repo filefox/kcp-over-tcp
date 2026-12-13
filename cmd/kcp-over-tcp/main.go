@@ -228,6 +228,11 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 		OnTx:       counters.AddTx,
 		OnRx:       counters.AddRx,
 		OnAuthDrop: counters.IncAuthDrop,
+		OnClose: func(err error) {
+			if err != nil && err != faketcp.ErrConnClosed {
+				logger.Printf("[faketcp] client conn closed: %v", err)
+			}
+		},
 	}
 
 	tlsOpts := crypto.TLSOptions{
@@ -260,6 +265,9 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 	s5 := socks5.NewClientServer(cfg.SOCKS5.Listen, cfg.SOCKS5.Username, cfg.SOCKS5.Password, pool.OpenStream, socks5.StreamCallbacks{
 		OnStreamOpen:  counters.IncStream,
 		OnStreamClose: counters.DecStream,
+		OnError: func(dir string, err error) {
+			logger.Printf("[socks5] relay error (%s): %v", dir, err)
+		},
 	})
 	logger.Printf("SOCKS5 proxy listening on %s (cipher=%s tls=%v sni=%s fp=%s kcp=%s mtu=%d fec=%d/%d conns=%d)",
 		cfg.SOCKS5.Listen, cfg.Cipher, cfg.TLS.Enabled, cfg.TLS.SNI, cfg.TLS.Fingerprint, cfg.KCP.Mode, cfg.KCP.MTU, cfg.KCP.DataShards, cfg.KCP.ParityShards, cfg.ConnNum)
