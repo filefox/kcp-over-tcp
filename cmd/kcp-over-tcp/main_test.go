@@ -245,7 +245,7 @@ func TestClashProviderSubcommand(t *testing.T) {
 		t.Fatalf("runCLI exit=%d stderr=%s", code, stderr.String())
 	}
 	out := stdout.String()
-	if !strings.Contains(out, "type: vless") || !strings.Contains(out, "server: 192.168.1.50") || !strings.Contains(out, "vm-faketcp-vless") {
+	if !strings.Contains(out, "type: vless") || !strings.Contains(out, "server: 192.168.1.50") || !strings.Contains(out, "node-a-faketcp-vless") {
 		t.Fatalf("unexpected clash-provider output:\n%s", out)
 	}
 }
