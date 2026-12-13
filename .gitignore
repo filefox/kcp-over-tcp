@@ -1,0 +1,9 @@
+# Binaries
+/kcp-over-tcp
+/kcp-over-tcp.exe
+/bin/
+
+# IDE & OS
+.DS_Store
+*.swp
+*.log
