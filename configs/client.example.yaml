@@ -1,0 +1,38 @@
+# KCP-over-FakeTCP Client Configuration Example
+mode: client
+psk: "change-this-to-a-strong-random-pre-shared-key"
+
+# AEAD cipher: "aes-256-gcm" (default, hardware AES-NI) or "chacha20-poly1305"
+cipher: aes-256-gcm
+
+# Server IPv4 address and Fake-TCP port
+server_addr: "203.0.113.10:443"
+
+# Optional manual overrides (leave empty for automatic route/ARP discovery)
+interface: ""
+local_ip: ""
+gateway_mac: ""
+
+# Verify incoming IPv4/TCP checksums (set false only when testing NIC checksum offload quirks)
+verify_checksum: true
+
+# NAT keepalive interval and tunnel connection pool size
+keepalive_interval: 20s
+conn_num: 1
+
+kcp:
+  # Preset: normal, fast, fast2 (default), fast3
+  mode: fast2
+  # Must fit Ethernet 1500B MTU minus IPv4(20)+TCP(20)+AEAD(25)=1435B (<=1427B with FEC)
+  mtu: 1350
+  sndwnd: 1024
+  rcvwnd: 1024
+  # Reed-Solomon FEC (0/0 disables FEC; e.g. 10/3 for high-loss links)
+  data_shards: 0
+  parity_shards: 0
+
+socks5:
+  listen: "127.0.0.1:1080"
+  # Optional RFC 1929 authentication (leave both empty for no-auth)
+  username: ""
+  password: ""
