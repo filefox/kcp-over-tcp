@@ -69,6 +69,7 @@ func runClashProvider(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	cfgPath := fs.String("c", "", "path to YAML config file")
 	publicHost := fs.String("host", "", "public/LAN IP advertised in Clash proxy entries")
+	format := fs.String("format", "provider", "output format: provider, profile, or merge")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -85,7 +86,18 @@ func runClashProvider(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "error: invalid config: %v\n", err)
 		return 1
 	}
-	yml, err := clash.RenderProviderYAML(cfg, *publicHost)
+	var yml string
+	switch *format {
+	case "provider", "":
+		yml, err = clash.RenderProviderYAML(cfg, *publicHost)
+	case "profile":
+		yml, err = clash.RenderFullProfileYAML(cfg, *publicHost)
+	case "merge":
+		yml, err = clash.RenderMergeYAML(cfg, "")
+	default:
+		fmt.Fprintf(stderr, "error: unsupported -format %q (expected provider|profile|merge)\n", *format)
+		return 2
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -290,7 +302,7 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 			logger.Printf("start clash_provider HTTP server failed: %v", err)
 			return 1
 		}
-		logger.Printf("OpenClash proxy-provider HTTP serving at http://%s/proxies.yaml", addr.String())
+		logger.Printf("Clash HTTP server ready: profile=http://%s/clash.yaml provider=http://%s/proxies.yaml merge=http://%s/merge.yaml", addr.String(), addr.String(), addr.String())
 	}
 
 	var wg sync.WaitGroup

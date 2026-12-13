@@ -106,6 +106,34 @@ sudo ./scripts/deploy.sh status
 sudo ./scripts/deploy.sh uninstall
 ```
 
+### 3. Deploy Client on Windows (No Linux / No Soft Router) + Clash
+
+Run PowerShell as Administrator (or let the script auto-elevate via UAC):
+
+```powershell
+# Interactive wizard (installs Npcap if missing, registers auto-start background task, launches Clash import)
+.\scripts\install-windows.ps1
+
+# Non-interactive multi-node install + one-click Clash Verge Rev / Mihomo Party import
+.\scripts\install-windows.ps1 `
+  -ServerAddr "jp=203.0.113.10:40443,hk=203.0.113.20:40443" `
+  -PSK "<PSK_FROM_SERVER>" `
+  -SNI "www.microsoft.com" `
+  -OpenClash
+
+# Check running status / logs or uninstall cleanly
+.\scripts\install-windows.ps1 -Status
+.\scripts\install-windows.ps1 -Uninstall
+```
+
+Once started, `kcp-over-tcp.exe` dynamically loads Npcap (`wpcap.dll`, zero CGO build), automatically bypasses Clash TUN/Wintun virtual adapters to bind your physical Ethernet/Wi-Fi NIC, installs Windows Firewall RST-suppression rules (`--auto-firewall`), and serves three local Clash URLs:
+
+| Endpoint | Use Case |
+| :--- | :--- |
+| `http://127.0.0.1:18080/clash.yaml` | **Standalone Clash Profile** — paste directly into Clash Verge Rev / Mihomo Party / FlClash (includes `proxy-groups` and `IP-CIDR,<VPS_IP>/32,DIRECT,no-resolve` anti-loop rules safe for TUN mode) |
+| `http://127.0.0.1:18080/merge.yaml` | **Merge into Existing Subscription** — paste into Clash Verge Rev / Mihomo Party Merge/Override config to add FakeTCP nodes + anti-loop `prepend-rules` to your existing subscription |
+| `http://127.0.0.1:18080/proxies.yaml` | **Pure `proxy-providers` Fragment** — for OpenClash or custom Mihomo configs |
+
 ---
 
 ## Build From Source
@@ -117,8 +145,8 @@ CGO_ENABLED=1 go build -tags pcap -trimpath -ldflags="-s -w" -o kcp-over-tcp ./c
 # 2. Linux pure-Go static binary (zero CGO, uses native AF_PACKET + kernel cBPF)
 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o kcp-over-tcp ./cmd/kcp-over-tcp
 
-# 3. Windows client (requires Npcap + MinGW-w64 + Npcap SDK for -tags pcap)
-CGO_ENABLED=1 go build -tags pcap -o kcp-over-tcp.exe ./cmd/kcp-over-tcp
+# 3. Windows amd64 single-file binary (ZERO CGO, dynamically loads Npcap wpcap.dll at runtime — no MinGW/Npcap SDK required!)
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o kcp-over-tcp.exe ./cmd/kcp-over-tcp
 
 # Run full unit, crypto, Fake-TCP, KCP/smux, SOCKS5, VLESS & E2E test suite
 go test -tags pcap ./... -race
@@ -193,6 +221,7 @@ By default, `kcp-over-tcp` **never mutates host firewall rules** unless `--auto-
 - [configs/server.example.yaml](configs/server.example.yaml) — Linux server with TLS 1.3 SNI allowlist (`server_names`) and optional FEC
 - [configs/client.example.yaml](configs/client.example.yaml) — Single-endpoint SOCKS5 client
 - [configs/client.clash-multi.example.yaml](configs/client.clash-multi.example.yaml) — Multi-endpoint VLESS gateway + OpenClash `proxy-providers` HTTP server
+- [configs/client.windows-clash.example.yaml](configs/client.windows-clash.example.yaml) — Windows desktop (no soft router) multi-endpoint VLESS + Clash Verge Rev / Mihomo Party config
 
 ## License
 
