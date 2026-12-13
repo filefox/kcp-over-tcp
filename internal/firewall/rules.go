@@ -215,7 +215,7 @@ func defaultExec(osName string) func(string) error {
 		if strings.EqualFold(osName, "windows") {
 			c = exec.Command("cmd", "/C", cmdStr)
 		} else {
-			c = exec.Command("sh", "-c", cmdStr)
+			c = exec.Command("sh", "-c", `PATH="/usr/sbin:/sbin:$PATH" `+cmdStr)
 		}
 		out, err := c.CombinedOutput()
 		if err != nil {
