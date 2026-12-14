@@ -128,32 +128,43 @@ func TestHandshakeReplayAndCounterWindow(t *testing.T) {
 		t.Errorf("expected replay of counter 3 to fail")
 	}
 
-	// 4. Advance counter to 200, then verify counter 50 (>128 behind) fails
+	// 4. Advance counter to 9000: verify 5000 (within 8128 window) succeeds,
+	//    replaying 5000 fails, and 50 (>8128 behind 9000) fails.
 	cliCipher.txCounter = 49
 	buf50 := make([]byte, 64)
 	n50, _ := cliCipher.SealInto(buf50, []byte{50})
 
-	cliCipher.txCounter = 199
-	buf200 := make([]byte, 64)
-	n200, _ := cliCipher.SealInto(buf200, []byte{200})
+	cliCipher.txCounter = 4999
+	buf5000 := make([]byte, 64)
+	n5000, _ := cliCipher.SealInto(buf5000, []byte{42})
 
-	if _, err := srvCipher.OpenInto(plain[:], buf200[:n200]); err != nil {
-		t.Fatalf("OpenInto 200 failed: %v", err)
+	cliCipher.txCounter = 8999
+	buf9000 := make([]byte, 64)
+	n9000, _ := cliCipher.SealInto(buf9000, []byte{99})
+
+	if _, err := srvCipher.OpenInto(plain[:], buf9000[:n9000]); err != nil {
+		t.Fatalf("OpenInto 9000 failed: %v", err)
+	}
+	if out, err := srvCipher.OpenInto(plain[:], buf5000[:n5000]); err != nil || len(out) != 1 || out[0] != 42 {
+		t.Fatalf("expected out-of-order counter 5000 (within %d window) to succeed: out=%v err=%v", ReplayWindowSize, out, err)
+	}
+	if _, err := srvCipher.OpenInto(plain[:], buf5000[:n5000]); err == nil {
+		t.Errorf("expected replay of counter 5000 to fail")
 	}
 	if _, err := srvCipher.OpenInto(plain[:], buf50[:n50]); err == nil {
-		t.Errorf("expected stale counter 50 (>128 behind 200) to fail")
+		t.Errorf("expected stale counter 50 (>%d behind 9000) to fail", ReplayWindowSize)
 	}
 
-	// 5. Tampered ciphertext with valid counter 201 fails AND does not mark 201 seen
-	buf201 := make([]byte, 64)
-	n201, _ := cliCipher.SealInto(buf201, []byte{201})
-	tampered := append([]byte(nil), buf201[:n201]...)
+	// 5. Tampered ciphertext with valid counter 9001 fails AND does not mark 9001 seen
+	buf9001 := make([]byte, 64)
+	n9001, _ := cliCipher.SealInto(buf9001, []byte{100})
+	tampered := append([]byte(nil), buf9001[:n9001]...)
 	tampered[len(tampered)-1] ^= 0x80
 	if _, err := srvCipher.OpenInto(plain[:], tampered); err == nil {
-		t.Fatalf("expected tampered packet 201 to fail")
+		t.Fatalf("expected tampered packet 9001 to fail")
 	}
-	if _, err := srvCipher.OpenInto(plain[:], buf201[:n201]); err != nil {
-		t.Fatalf("valid packet 201 should still succeed after tampered attempt: %v", err)
+	if _, err := srvCipher.OpenInto(plain[:], buf9001[:n9001]); err != nil {
+		t.Fatalf("valid packet 9001 should still succeed after tampered attempt: %v", err)
 	}
 }
 
