@@ -23,8 +23,10 @@ const (
 	FECHeaderOverhead        = 8
 	DefaultTLSSNI            = "www.microsoft.com"
 	DefaultTLSFingerprint    = "chrome"
-	DefaultSndWnd            = 1024
-	DefaultRcvWnd            = 1024
+	DefaultSndWnd            = 2048
+	DefaultRcvWnd            = 2048
+	DefaultBrutalMaxLoss     = 0.50
+	DefaultBrutalBurstKB     = 48
 	DefaultConnNum           = 1
 	DefaultKeepaliveInterval = 20 * time.Second
 	DefaultSessionTimeout    = 90 * time.Second
@@ -67,12 +69,20 @@ type TLSConfig struct {
 }
 
 type KCPConfig struct {
-	Mode         string `yaml:"mode"`
-	MTU          int    `yaml:"mtu"`
-	SndWnd       int    `yaml:"sndwnd"`
-	RcvWnd       int    `yaml:"rcvwnd"`
-	DataShards   int    `yaml:"data_shards"`
-	ParityShards int    `yaml:"parity_shards"`
+	Mode          string  `yaml:"mode"`
+	MTU           int     `yaml:"mtu"`
+	SndWnd        int     `yaml:"sndwnd"`
+	RcvWnd        int     `yaml:"rcvwnd"`
+	DataShards    int     `yaml:"data_shards"`
+	ParityShards  int     `yaml:"parity_shards"`
+	Interval      int     `yaml:"interval,omitempty"`
+	Resend        *int    `yaml:"resend,omitempty"`
+	NoDelay       *int    `yaml:"nodelay,omitempty"`
+	NC            *int    `yaml:"nc,omitempty"`
+	ACKNoDelay    *bool   `yaml:"ack_nodelay,omitempty"`
+	BandwidthMbps int     `yaml:"bandwidth_mbps,omitempty"`
+	BrutalMaxLoss float64 `yaml:"brutal_max_loss,omitempty"`
+	BrutalBurstKB int     `yaml:"brutal_burst_kb,omitempty"`
 }
 
 type SOCKS5Config struct {
@@ -156,10 +166,24 @@ func (c *Config) applyDefaults() {
 		c.KCP.MTU = DefaultKCPMTU
 	}
 	if c.KCP.SndWnd == 0 {
-		c.KCP.SndWnd = DefaultSndWnd
+		if c.KCP.Mode == "brutal" {
+			c.KCP.SndWnd = 4096
+		} else {
+			c.KCP.SndWnd = DefaultSndWnd
+		}
 	}
 	if c.KCP.RcvWnd == 0 {
-		c.KCP.RcvWnd = DefaultRcvWnd
+		if c.KCP.Mode == "brutal" {
+			c.KCP.RcvWnd = 4096
+		} else {
+			c.KCP.RcvWnd = DefaultRcvWnd
+		}
+	}
+	if c.KCP.BrutalMaxLoss == 0 {
+		c.KCP.BrutalMaxLoss = DefaultBrutalMaxLoss
+	}
+	if c.KCP.BrutalBurstKB == 0 {
+		c.KCP.BrutalBurstKB = DefaultBrutalBurstKB
 	}
 	// Only default SOCKS5 listen in single-endpoint mode when no other inbound is specified.
 	if len(c.Endpoints) == 0 && c.SOCKS5.Listen == "" && c.VLESS.Listen == "" && c.Forward.Listen == "" {
@@ -243,6 +267,30 @@ func (c *Config) ResolvedEndpoints() []*Config {
 			if k.RcvWnd == 0 {
 				k.RcvWnd = c.KCP.RcvWnd
 			}
+			if k.Interval == 0 {
+				k.Interval = c.KCP.Interval
+			}
+			if k.Resend == nil {
+				k.Resend = c.KCP.Resend
+			}
+			if k.NoDelay == nil {
+				k.NoDelay = c.KCP.NoDelay
+			}
+			if k.NC == nil {
+				k.NC = c.KCP.NC
+			}
+			if k.ACKNoDelay == nil {
+				k.ACKNoDelay = c.KCP.ACKNoDelay
+			}
+			if k.BandwidthMbps == 0 {
+				k.BandwidthMbps = c.KCP.BandwidthMbps
+			}
+			if k.BrutalMaxLoss == 0 {
+				k.BrutalMaxLoss = c.KCP.BrutalMaxLoss
+			}
+			if k.BrutalBurstKB == 0 {
+				k.BrutalBurstKB = c.KCP.BrutalBurstKB
+			}
 			ec.KCP = k
 		}
 		if ep.SOCKS5 != nil {
@@ -302,9 +350,21 @@ func (c *Config) validateSingle(mode string) error {
 		return fmt.Errorf("unsupported cipher %q: must be aes-256-gcm or chacha20-poly1305", c.Cipher)
 	}
 	switch c.KCP.Mode {
-	case "fast", "fast2", "fast3", "normal":
+	case "fast", "fast2", "fast3", "normal", "brutal":
 	default:
-		return fmt.Errorf("unsupported kcp.mode %q: must be fast, fast2, fast3, or normal", c.KCP.Mode)
+		return fmt.Errorf("unsupported kcp.mode %q: must be fast, fast2, fast3, normal, or brutal", c.KCP.Mode)
+	}
+	if c.KCP.Interval < 0 || c.KCP.Interval > 1000 {
+		return fmt.Errorf("kcp.interval %d out of range [0, 1000]", c.KCP.Interval)
+	}
+	if c.KCP.BandwidthMbps < 0 || c.KCP.BandwidthMbps > 10000 {
+		return fmt.Errorf("kcp.bandwidth_mbps %d out of range [0, 10000]", c.KCP.BandwidthMbps)
+	}
+	if c.KCP.BrutalMaxLoss < 0 || c.KCP.BrutalMaxLoss > 0.80 {
+		return fmt.Errorf("kcp.brutal_max_loss %.2f out of range [0, 0.80]", c.KCP.BrutalMaxLoss)
+	}
+	if c.KCP.BrutalBurstKB < 0 || c.KCP.BrutalBurstKB > 4096 {
+		return fmt.Errorf("kcp.brutal_burst_kb %d out of range [0, 4096]", c.KCP.BrutalBurstKB)
 	}
 	if c.KCP.DataShards < 0 || c.KCP.ParityShards < 0 {
 		return errors.New("kcp.data_shards and kcp.parity_shards must be >= 0")

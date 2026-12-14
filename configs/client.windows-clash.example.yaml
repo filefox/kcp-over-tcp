@@ -20,12 +20,15 @@ tls:
   fingerprint: chrome
 
 kcp:
-  mode: fast2
+  mode: brutal
   mtu: 1350
-  sndwnd: 2048
-  rcvwnd: 2048
+  sndwnd: 4096
+  rcvwnd: 4096
   data_shards: 10
   parity_shards: 3
+  bandwidth_mbps: 250
+  brutal_max_loss: 0.50
+  brutal_burst_kb: 48
 
 clash_provider:
   listen: "127.0.0.1:18080"

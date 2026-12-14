@@ -4,6 +4,8 @@ import (
 	"context"
 	"sync/atomic"
 	"time"
+
+	kcp "github.com/xtaci/kcp-go/v5"
 )
 
 type Counters struct {
@@ -52,6 +54,7 @@ func (c *Counters) StartReporter(ctx context.Context, interval time.Duration, lo
 		defer ticker.Stop()
 
 		var prevTxPkt, prevRxPkt, prevTxB, prevRxB uint64
+		var prevOutSegs, prevRetrans, prevFastRetrans, prevEarlyRetrans, prevLost, prevFECRec uint64
 		secs := interval.Seconds()
 		for {
 			select {
@@ -69,8 +72,20 @@ func (c *Counters) StartReporter(ctx context.Context, interval time.Duration, lo
 				rxKBps := float64(rxB-prevRxB) / secs / 1024.0
 
 				prevTxPkt, prevRxPkt, prevTxB, prevRxB = txPkt, rxPkt, txB, rxB
-				logf("[stats] tx=%.1f pps (%.1f KB/s) rx=%.1f pps (%.1f KB/s) streams=%d auth_drops=%d reconnects=%d",
-					txPPS, txKBps, rxPPS, rxKBps, c.ActiveStreams.Load(), c.AuthDrops.Load(), c.Reconnects.Load())
+
+				snap := kcp.DefaultSnmp.Copy()
+				dOut := snap.OutSegs - prevOutSegs
+				dRet := snap.RetransSegs - prevRetrans
+				dFast := snap.FastRetransSegs - prevFastRetrans
+				dEarly := snap.EarlyRetransSegs - prevEarlyRetrans
+				dLost := snap.LostSegs - prevLost
+				dFEC := snap.FECRecovered - prevFECRec
+				prevOutSegs, prevRetrans, prevFastRetrans, prevEarlyRetrans, prevLost, prevFECRec =
+					snap.OutSegs, snap.RetransSegs, snap.FastRetransSegs, snap.EarlyRetransSegs, snap.LostSegs, snap.FECRecovered
+
+				logf("[stats] tx=%.1f pps (%.1f KB/s) rx=%.1f pps (%.1f KB/s) streams=%d auth_drops=%d reconnects=%d kcp(out=%d retrans=%d fast=%d early=%d lost=%d fec_rec=%d)",
+					txPPS, txKBps, rxPPS, rxKBps, c.ActiveStreams.Load(), c.AuthDrops.Load(), c.Reconnects.Load(),
+					dOut, dRet, dFast, dEarly, dLost, dFEC)
 			}
 		}
 	}()

@@ -28,7 +28,8 @@ func NewServer(conn *faketcp.ServerConn, cfg *config.Config, handler func(stream
 		return nil, errors.New("conn, cfg, and handler are required")
 	}
 	// Built-in kcp-go BlockCrypt is explicitly disabled (nil); AEAD runs inside faketcp.
-	lis, err := kcp.ServeConn(nil, cfg.KCP.DataShards, cfg.KCP.ParityShards, conn)
+	pktConn := WrapBrutalPacketConn(conn, cfg.KCP)
+	lis, err := kcp.ServeConn(nil, cfg.KCP.DataShards, cfg.KCP.ParityShards, pktConn)
 	if err != nil {
 		return nil, err
 	}
