@@ -9,6 +9,8 @@
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows-lightgrey)](#build-from-source)
 [![Inbound](https://img.shields.io/badge/Inbound-VLESS%20%7C%20SOCKS5%20%7C%20Forward-success)](#openclash--mihomo-integration)
 
+**English** | [简体中文](README.zh-CN.md)
+
 </div>
 
 ---
@@ -24,16 +26,17 @@
   - **TLS 1.3 Record + QUIC-Style Header Protection**: Every data frame is wrapped in a standard `17 03 03 <len>` Application Data record, with its 8-byte anti-replay counter masked via `AES-256(hpKey, AEADTag)` to eliminate plaintext counter patterns on the wire.
 - **Zero-Allocation Hot Path (`0 B/op, 0 allocs/op`)**:
   - Pooled `[1600]byte` buffers with 54-byte L2/L3/L4 header templates seal AEAD ciphertext directly in-place and compute incremental RFC 1071 checksums without `gopacket.SerializeLayers` / `gopacket.NewPacket`.
-  - **Assembly `fastcgo` Trampolines** (`amd64`, zero `//go:linkname`): Cuts C call overhead from `23.05 ns/op` down to **`3.12 ns/op` (7.4× faster)** for `libpcap` `pcap_sendpacket` and non-blocking `pcap_next_ex` (with `unix.Poll` backoff when idle).
-  - Also includes a **pure-Go zero-CGO Linux `AF_PACKET` + kernel cBPF** backend (`CGO_ENABLED=0`).
-- **Multi-Protocol Inbounds & OpenClash Ready**:
+  - **Assembly `fastcgo` Trampolines** (`linux/amd64`, zero `//go:linkname`): Cuts C call overhead from `23.05 ns/op` down to **`3.12 ns/op` (7.4× faster)** for `libpcap` `pcap_sendpacket` and non-blocking `pcap_next_ex` (with `unix.Poll` backoff when idle).
+  - **Pure-Go Zero-CGO Linux Backend**: Native `AF_PACKET` + kernel cBPF (`CGO_ENABLED=0`) with ~25–36% lower memory usage and zero `.so`/glibc dependencies.
+  - **Zero-CGO Windows Npcap Backend**: Dynamically loads `C:\Windows\System32\Npcap\wpcap.dll` at runtime (`CGO_ENABLED=0`), automatically maps physical NIC IPv4 to `\Device\NPF_{GUID}`, and bypasses Clash TUN/Wintun virtual adapters.
+- **Multi-Protocol Inbounds & Clash / OpenClash Ready**:
   - Native **VLESS v0** (TCP + UDP, UUID auth, zero double encryption), **SOCKS5** (RFC 1928/1929 `CONNECT` + `UDP ASSOCIATE`), and transparent **TCP Port Forwarding**.
-  - Single-process **multi-endpoint** client with built-in **OpenClash / Mihomo `proxy-providers`** YAML export (`clash-provider` CLI & HTTP `/proxies.yaml`).
+  - Single-process **multi-endpoint** client with built-in HTTP server exporting `/clash.yaml` (standalone profile with anti-loop `DIRECT` rules), `/merge.yaml` (override snippet for existing subscriptions), and `/proxies.yaml` (`proxy-providers` fragment).
 
 ## Architecture
 
 ```text
-[Local Apps / OpenClash (Mihomo)]                          [Remote Internet]
+[Local Apps / Clash Verge / OpenClash]                     [Remote Internet]
         │ (VLESS TCP/UDP | SOCKS5 | Forward)                       ▲ (TCP / UDP)
         ▼                                                          │
   VLESS / SOCKS5 / Forward Inbound                           Target Dialer
@@ -51,7 +54,7 @@
   Stateful Fake-TCP (Zero-Copy 54B Headroom Frame Pool + ClientMux / 4-Tuple Demux)
         │ (Eth + IPv4 + TCP L2 Frames)                             ▲
         ▼                                                          │
-  fastcgo libpcap / Npcap / AF_PACKET ◄═══ Internet (Fake-TCP) ══► fastcgo libpcap
+  fastcgo libpcap / Npcap / AF_PACKET ◄═══ Internet (Fake-TCP) ══► fastcgo libpcap / AF_PACKET
   (+ nftables / iptables / netsh RST suppression)            (+ nftables / iptables)
 ```
 
@@ -66,7 +69,15 @@
 | `BenchmarkTLSSealOpenAESGCM` (TLS 1.3 Record + AES-HP + AEAD) | `590.2 ns/op` | `0 B/op`, `0 allocs/op` |
 | `BenchmarkStandardCGO` vs **`BenchmarkFastCGO`** | `23.05 ns/op` → **`3.12 ns/op`** | `0 B/op`, `0 allocs/op` (**7.4× faster**) |
 
-### Real-World High-Loss WAN 1 GiB Download (`fast2`, `FEC 10/3`, TLS 1.3 Chrome, `fastcgo`)
+### `fastcgo + libpcap` vs Pure-Go `AF_PACKET` (`x86_64`, TLS 1.3 + `aes-256-gcm` + KCP `fast2`)
+
+| Scenario | `fastcgo + libpcap` | Pure-Go `AF_PACKET` | Notes |
+| :--- | :---: | :---: | :--- |
+| **Max Throughput** (`netns`, 0% loss, 0ms RTT, no FEC, 512 MiB) | **`262.13 MB/s`** (RSS `47.8 MB`) | `225.52 MB/s` (RSS **`35.1 MB`**) | `fastcgo` **`+16.2%`** throughput |
+| **Standard Encrypted + FEC** (`netns`, 0% loss, 20ms RTT, FEC 10/3) | **`99.26 MB/s`** (RSS `44.0 MB`) | `88.10 MB/s` (RSS **`33.0 MB`**) | `fastcgo` **`+12.7%`** throughput |
+| **Real WAN A/B/A/B** (Residential broadband, ~68ms RTT, FEC 10/3) | **`17.28 MB/s`** (peak `19.01 MB/s`) | `16.67 MB/s` (peak `18.19 MB/s`) | `fastcgo` `+3.7%` speed / `-3.4%` CPU; Pure-Go `-23%~36%` RAM |
+
+### Real-World High-Loss WAN 1 GiB Download (`fast2`, `FEC 10/3`, TLS 1.3 Chrome)
 
 | WAN Condition | Direct TCP | `kcp-over-tcp` (VLESS/SOCKS5) | Speedup | Kernel `RST` / Integrity |
 | :--- | :---: | :---: | :---: | :---: |
@@ -85,7 +96,13 @@ git clone <repo-url> kcp-over-tcp && cd kcp-over-tcp
 sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec 10/3
 ```
 
-The script automatically installs `libpcap` + `nftables`/`iptables`, compiles the `fastcgo` binary, generates a random PSK, installs `/etc/kcp-over-tcp/server.yaml`, and starts `kcp-over-tcp-server.service` with `--auto-firewall`.
+Using a prebuilt release binary (no Go toolchain required):
+
+```bash
+sudo ./deploy.sh server --binary ./kcp-over-tcp-fastcgo --port 40443 --sni www.microsoft.com --fec 10/3
+# Or zero-dependency static binary:
+sudo ./deploy.sh server --binary ./kcp-over-tcp-static --no-cgo --port 40443 --sni www.microsoft.com --fec 10/3
+```
 
 ### 2. Deploy Client / OpenClash Gateway (Linux)
 
@@ -108,7 +125,7 @@ sudo ./scripts/deploy.sh uninstall
 
 ### 3. Deploy Client on Windows (No Linux / No Soft Router) + Clash
 
-Run PowerShell as Administrator (or let the script auto-elevate via UAC):
+Run PowerShell as Administrator (or double-click `一键安装.bat` in the Windows release archive):
 
 ```powershell
 # Interactive wizard (installs Npcap if missing, registers auto-start background task, launches Clash import)
