@@ -99,9 +99,47 @@ All WAN tests below measure **pure single-thread (`1-stream`)** HTTPS downloads 
 | **HK VPS B** (`287M` Up, High Loss) | — | `4.62 MB/s` | **`9.87–12.95 MB/s`** (`11.91 MB/s` HTTPS) | **2.1×–2.8×** vs 1-pipe |
 | **HK VPS C** (`200M`, Low Loss, `stripe_conns: 1`) | `13.39 MB/s` | **`21.51 MB/s`** | **`14.12–21.51 MB/s`** (`stripe_conns: 1`) | **`+60.6%`** peak (~86% of 200M port) |
 
-> **Defaults & Tuning Tips**:
-> - **Zero mandatory bandwidth input**: Both `deploy.sh` and `install-windows.ps1` ship with safe defaults (`--bandwidth 250`, `--stripe 3`). You can skip specifying them completely; client and server automatically negotiate `min(server, client)` per IP and protect against hard-port policer collapse.
-> - **Optional per-node tuning**: Pass `--bandwidth <mbps>` (or `-Bandwidth <mbps>` on Windows) if your VPS port or broadband differs significantly (e.g. `200` on a 200M port), and override `stripe_conns: 1` per-endpoint on clean low-loss links.
+### How to Calculate `kcp.bandwidth_mbps` (Recommended Sizing Formula)
+
+`bandwidth_mbps` is **NOT** the VPS datacenter NIC speed reported by a local Speedtest (e.g., 4.5 Gbps inside Tokyo). It is the **target goodput** fed into the Brutal wire-rate compensator:
+
+```text
+ActualWireRate = bandwidth_mbps × FEC_Factor × 1.08 / (1 - min(loss, brutal_max_loss))
+```
+
+- With default `FEC 10/3` (`FEC_Factor = 1.30`), actual packets put on the wire are **`1.4×` at 0% loss** and up to **`2.8×` at 50% loss** (`brutal_max_loss = 0.50`).
+- Every proxy path has **three independent bottlenecks**, and `bandwidth_mbps` must match the **narrowest** one:
+
+```text
+PathBottleneck = min(VPS_Upload_Port, Local_Broadband_Down, Cross_Border_ISP_Route)
+```
+
+> **Why a 4.5 Gbps VPS should NOT use `bandwidth_mbps: 4500`**: A local Speedtest on the VPS only measures its datacenter NIC (`VPS_Upload_Port`). If the cross-border ISP exit (`Cross_Border_ISP_Route`) only passes ~300–500 Mbps of raw wire packets, setting `bandwidth_mbps: 4500` floods the border router at multi-gigabit line rate, causing >90% tail-drop and severe KCP RTO storms that **cut single-thread speed in half**.
+
+#### Step-by-Step Sizing Formula
+
+1. **Zero-Config Default (Recommended for Most Users)**:
+   Leave `bandwidth_mbps` at the built-in default (**`250`**). Client and server automatically negotiate `min(server_mbps, client_mbps)` per client IP, and Brutal overload self-protection automatically backs off if a hard-capped port collapses.
+2. **Small / Hard-Capped Port VPS (`VPS_Upload_Port ≤ 350 Mbps`)**:
+   ```text
+   Recommended bandwidth_mbps ≈ min(VPS_Upload_Port, Local_Broadband_Down) × K
+   ```
+   - `K = 0.75 – 0.85` for high-loss links with `FEC 10/3` (leaves room for FEC + retransmits inside the hard port policer; e.g., `285M` port → **`220`**, `200M` port → **`160–200`**).
+   - `K = 0.85 – 0.95` for clean low-loss links or `FEC 0/0` (e.g., `200M` clean port → **`200`** with `stripe_conns: 1`; `312M` port → **`300`**).
+3. **Large-Port VPS (`VPS_Upload_Port ≥ 1000 Mbps`, Cross-Border Route Limited)**:
+   Because `Cross_Border_ISP_Route` cannot be measured by a local VPS Speedtest, find the **inflection point** in 2 minutes:
+   - Start at `bandwidth_mbps: 300`, measure 1-thread speed.
+   - Step up (`300 → 500 → 700`), stopping as soon as 1-thread speed **stops increasing or starts dipping** (for example, if `300M` and `500M` plateau and `800M` drops, pick **`400`**; if speed climbs through `750M`, pick **`700`**).
+
+| Typical Scenario | `VPS_Upload_Port` | Recommended `bandwidth_mbps` | Recommended `stripe_conns` |
+| :--- | :---: | :---: | :---: |
+| **Default / Unknown** | Any | **`250`** (default, auto-negotiated) | `3` |
+| **200M Hard-Capped Port (Low Loss)** | `200 Mbps` | **`160 – 200`** | `1` |
+| **300M Port (High Loss / Asymmetric)** | `280 – 312 Mbps` | **`220 – 300`** | `3` |
+| **1G / 10G Port (Severe Evening Loss)** | `≥ 1000 Mbps` | **`300 – 450`** | `3` |
+| **1G / 10G Port (Good Cross-Border Route)** | `≥ 1000 Mbps` | **`500 – 700`** | `3` |
+
+> **Rule of Thumb**: On the **server**, set `bandwidth_mbps` to the node's own sweet spot (`min(VPS_Upload_Port, Cross_Border_Route)`); on the **client**, set it to your local broadband downlink (or leave default `250`). Both ends automatically negotiate `min(server, client)` per IP.
 
 ---
 
