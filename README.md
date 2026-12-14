@@ -45,10 +45,16 @@
   VLESS / SOCKS5 / Forward Inbound                           Target Dialer
         │                                                          ▲
         ▼                                                          │
-  smux v2 Pool (Multiplexing + Auto-Reconnect) ◄── Streams ──► smux v2 Server
+  StripedConn (InFlight-Aware Multi-Pipe) ◄── 0x02/0x01 ───► stripeHub / prefixConn
         │                                                          ▲
         ▼                                                          │
-  kcp-go v5 (ARQ + Optional Reed-Solomon FEC)  ◄── KCP ──────► kcp-go Listener
+  smux v2 Pool (16M/32M High-BDP + Reconnect) ◄─ Streams ──► smux v2 Server
+        │                                                          ▲
+        ▼                                                          │
+  kcp-go v5 (mode: brutal + FEC + Shared Per-IP Bucket) ◄──► kcp-go Listener
+        │                                                          ▲
+        ▼                                                          │
+  Brutal Wire Pacer (Per-IP Shared Token Bucket + Zero-Delay ACK Bypass)
         │                                                          ▲
         ▼                                                          │
   AEAD (AES-256-GCM / ChaCha20) + AES-HP + 128-bit Anti-Replay + TLS 1.3 Camouflage
@@ -87,6 +93,30 @@
 | **20% Loss, ~193ms RTT** (Residential Broadband) | `18.8 KB/s` | **`4.99 MB/s`** (~40 Mbps) | **265×** | `RST=0`, 1 GiB SHA-256 bit-exact |
 | **45% Loss, ~120ms RTT** (Residential Broadband) | `1.93 MB/s` | **`5.03 MB/s`** (~40.2 Mbps) | **2.61×** | `RST=0`, 0 reconnects |
 | **~0% Loss, ~105ms RTT** (Cross-Ocean VPS) | `26.65 MB/s` | **`12.43–12.78 MB/s`** (peak wire `18.9 MB/s`) | — | `RST=0`, 1 GiB SHA-256 bit-exact |
+
+### Single-Thread (`1-Stream`) `v1.1.0` Optimization: Brutal Pacing + Multi-Pipe Striping
+
+#### 1. Isolated `netns` Benchmark (150ms RTT, 20% Bidirectional Loss, Single-Thread 32 MiB)
+
+| Configuration | Cold Run 1 | Warm Run 2 | Average | Gain vs 1-Pipe |
+| :--- | ---: | ---: | ---: | ---: |
+| `stripe_conns: 1` (`mode: brutal`, `bw=300`, baseline) | `6.03 MB/s` | `7.45 MB/s` | **`6.74 MB/s`** | Baseline |
+| `stripe_conns: 3` + `InFlight` scheduling (`bw=150/pipe`) | `10.34 MB/s` | **`15.61 MB/s`** | **`12.98 MB/s`** | **`+92.6%`** (warm **`+109.5%`**) |
+| `stripe_conns: 4` + `InFlight` scheduling (`bw=300/pipe`) | `7.83 MB/s` | **`17.43 MB/s`** | **`12.63 MB/s`** | warm **`+134.0%`** |
+
+#### 2. Real Evening-Peak WAN Single-Thread (`1-Stream`) HTTPS Download (50 MiB, `FEC 10/3`, `sndwnd/rcvwnd=4096`)
+
+| Anonymized Node (Port Cap) | Pre-`v1.1` Baseline | `mode: brutal` (1-Pipe) | `v1.1.0` Brutal Shared Bucket + `stripe_conns: 3` | Single-Thread Gain |
+| :--- | ---: | ---: | ---: | ---: |
+| **JP VPS A** (`1000M`, High Loss) | `7.73 MB/s` | `6.05–8.86 MB/s` | **`14.17–16.27 MB/s`** | **`+83% ~ +110%`** (`+134%` vs evening 1-pipe) |
+| **JP VPS B** (`1000M`, ~48% Evening Loss) | `7.16 MB/s` | `4.89–10.98 MB/s` | **`10.73–12.41 MB/s`** | **`+73%`** (`+154%` vs evening 1-pipe) |
+| **HK VPS A** (`1000M`, High Loss) | `3.52 MB/s` | `4.32–7.06 MB/s` | **`10.84–12.36 MB/s`** | **`+208% ~ +251%`** |
+| **HK VPS B** (`300M`, High Loss) | — | `4.62 MB/s` | **`9.02–9.42 MB/s`** | **`+95% ~ +104%`** vs 1-pipe |
+| **HK VPS C** (`200M`, Low Loss) | `13.39 MB/s` | **`21.51 MB/s`** | Use `stripe_conns: 1` (zero striping overhead) | **`+60.6%`** (~86% of 200M port) |
+
+> **Tuning Tips**:
+> - Set `kcp.bandwidth_mbps` to the bottleneck capacity (e.g., `200` for a 200M port, `250–300` for evening-peak residential broadband). The server shares one token bucket & KCP admission bucket per client IP across all striped pipes automatically.
+> - Use `stripe_conns: 3` (with `conn_num: 3`) on high-loss links to eliminate single-KCP RTO head-of-line stalls, and override `stripe_conns: 1` per-endpoint on clean low-loss links.
 
 ---
 
@@ -128,7 +158,7 @@ sudo ./scripts/deploy.sh uninstall
 
 ### 3. Deploy Client on Windows (No Linux / No Soft Router) + Clash
 
-Run PowerShell as Administrator (or double-click `一键安装.bat` in the Windows release archive):
+Run PowerShell (standard or Administrator — the script auto-elevates via UAC while preserving all CLI parameters, supports `-Hosts` as an alias for `-ServerAddr`, and defaults to `mode: brutal` + `stripe_conns: 3`; or double-click `一键安装.bat` in the Windows release archive):
 
 ```powershell
 # Interactive wizard (installs Npcap if missing, registers auto-start background task, launches Clash import)
