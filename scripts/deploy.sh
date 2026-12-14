@@ -25,6 +25,9 @@ MTU="1350"
 WND="4096"
 FEC="10/3"
 BANDWIDTH_MBPS="250"
+BANDWIDTH_SET="false"
+STRIPE_CONNS="3"
+STRIPE_SET="false"
 VLESS_PORT="10811"
 VLESS_UUID=""
 SOCKS5_PORT=""
@@ -70,7 +73,8 @@ Common Options:
   --mtu <bytes>              KCP MTU (default: 1350)
   --wnd <packets>            KCP SndWnd/RcvWnd (default: 4096)
   --fec <data/parity>        Reed-Solomon FEC shards, e.g. 10/3 (default) or 0/0 to disable
-  --bandwidth-mbps <mbps>    Brutal target goodput Mbps (default: 250; 0 to disable pacing)
+  --bandwidth-mbps <mbps>    Brutal target bandwidth Mbps (alias: --bandwidth; default: 250, 0=off)
+  --stripe-conns <N>         Client single-stream multi-pipe count (alias: --stripe; default: 3, 1=off)
   --fw-backend <backend>     auto (default) | nftables | iptables
   --binary <path>            Use a pre-built kcp-over-tcp binary instead of building from source
   --no-cgo                   Build pure-Go zero-CGO AF_PACKET binary instead of fastcgo+libpcap
@@ -233,6 +237,7 @@ deploy_server() {
         PSK="$(gen_psk)"
         info "Auto-generated PSK."
     fi
+    [[ "$BANDWIDTH_MBPS" =~ ^[0-9]+$ ]] || fatal "Invalid --bandwidth-mbps '$BANDWIDTH_MBPS' (must be integer >= 0)"
 
     mkdir -p "$CONFIG_DIR"
     if [ -f "$CONFIG_DIR/server.yaml" ]; then
@@ -297,12 +302,12 @@ EOF
     echo "  PSK         : ${PSK}"
     echo "  Cipher      : ${CIPHER}"
     echo "  TLS 1.3 SNI : ${SNI} (enabled=${TLS_ENABLED})"
-    echo "  KCP / FEC   : mode=${KCP_MODE}, mtu=${MTU}, wnd=${WND}, fec=${DATA_SHARDS}/${PARITY_SHARDS}"
+    echo "  KCP / FEC   : mode=${KCP_MODE}, mtu=${MTU}, wnd=${WND}, fec=${DATA_SHARDS}/${PARITY_SHARDS}, bw=${BANDWIDTH_MBPS}Mbps"
     echo "  Firewall    : ${fw} (--auto-firewall)"
     echo "  Config      : ${CONFIG_DIR}/server.yaml"
     echo "------------------------------------------------------------------"
     echo "Client deploy command:"
-    echo "  sudo ./scripts/deploy.sh client --server ${LISTEN_IP}:${PORT} --psk '${PSK}' --sni ${SNI} --fec ${DATA_SHARDS}/${PARITY_SHARDS}"
+    echo "  sudo ./scripts/deploy.sh client --server ${LISTEN_IP}:${PORT} --psk '${PSK}' --sni ${SNI} --fec ${DATA_SHARDS}/${PARITY_SHARDS} --bandwidth ${BANDWIDTH_MBPS} --stripe 3"
 }
 
 deploy_client() {
@@ -312,20 +317,42 @@ deploy_client() {
     local fw
     fw="$(detect_fw_backend)"
 
+    local interactive_wizard="false"
     if [ -z "$SERVER_ADDR" ]; then
         if [ "$NON_INTERACTIVE" = "true" ]; then
             fatal "--server <ip:port> is required in client mode"
         fi
+        interactive_wizard="true"
         read -rp "Remote Fake-TCP server (IPv4:Port): " SERVER_ADDR
     fi
     if [ -z "$PSK" ]; then
         if [ "$NON_INTERACTIVE" = "true" ]; then
             fatal "--psk <secret> is required in client mode"
         fi
+        interactive_wizard="true"
         read -rp "Pre-shared key (PSK): " PSK
     fi
     [ -n "$SERVER_ADDR" ] || fatal "Server address cannot be empty"
     [ -n "$PSK" ] || fatal "PSK cannot be empty"
+
+    if [ "$interactive_wizard" = "true" ] && [ "$BANDWIDTH_SET" != "true" ] && [ -t 0 ]; then
+        read -rp "Brutal target bandwidth Mbps (Enter to skip, default: ${BANDWIDTH_MBPS}): " bw_in
+        if [ -n "$bw_in" ]; then
+            BANDWIDTH_MBPS="$bw_in"
+        fi
+    fi
+    if [ "$interactive_wizard" = "true" ] && [ "$STRIPE_SET" != "true" ] && [ -t 0 ]; then
+        read -rp "Single-stream multi-pipe striping (Enter to skip, default: ${STRIPE_CONNS}): " st_in
+        if [ -n "$st_in" ]; then
+            STRIPE_CONNS="$st_in"
+        fi
+    fi
+    [[ "$BANDWIDTH_MBPS" =~ ^[0-9]+$ ]] || fatal "Invalid --bandwidth-mbps '$BANDWIDTH_MBPS' (must be integer >= 0)"
+    [[ "$STRIPE_CONNS" =~ ^[0-9]+$ ]] && [ "$STRIPE_CONNS" -le 8 ] || fatal "Invalid --stripe-conns '$STRIPE_CONNS' (must be 0..8)"
+    local eff_conn_num=1
+    if [ "$STRIPE_CONNS" -gt 1 ]; then
+        eff_conn_num="$STRIPE_CONNS"
+    fi
 
     if [ -z "$PUBLIC_HOST" ]; then
         PUBLIC_HOST="$(detect_local_ipv4)"
@@ -347,7 +374,8 @@ psk: "${PSK}"
 cipher: ${CIPHER}
 verify_checksum: true
 keepalive_interval: 20s
-conn_num: 1
+conn_num: ${eff_conn_num}
+stripe_conns: ${STRIPE_CONNS}
 
 tls:
   enabled: ${TLS_ENABLED}
@@ -491,7 +519,8 @@ while [ $# -gt 0 ]; do
         --mtu)            MTU="$2"; shift 2 ;;
         --wnd)            WND="$2"; shift 2 ;;
         --fec)            FEC="$2"; shift 2 ;;
-        --bandwidth-mbps) BANDWIDTH_MBPS="$2"; shift 2 ;;
+        --bandwidth-mbps|--bandwidth) BANDWIDTH_MBPS="$2"; BANDWIDTH_SET="true"; shift 2 ;;
+        --stripe-conns|--stripe)      STRIPE_CONNS="$2"; STRIPE_SET="true"; shift 2 ;;
         --name)           NODE_NAME="$2"; shift 2 ;;
         --vless-port)     VLESS_PORT="$2"; shift 2 ;;
         --uuid)           VLESS_UUID="$2"; shift 2 ;;

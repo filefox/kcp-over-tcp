@@ -126,9 +126,15 @@ func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isRecon
 			continue
 		}
 		ApplyKCPConfig(kcpSess, p.cfg.KCP)
+		if paced != nil {
+			paced.RegisterKCPSession(fakeConn.RemoteAddr(), kcpSess)
+		}
 
 		smuxSess, err := smux.Client(kcpSess, NewSmuxConfig())
 		if err != nil {
+			if paced != nil {
+				paced.UnregisterKCPSession(fakeConn.RemoteAddr(), kcpSess)
+			}
 			_ = kcpSess.Close()
 			_ = fakeConn.Close()
 			lastErr = err
@@ -140,8 +146,17 @@ func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isRecon
 		slot.kcpSess = kcpSess
 		slot.smuxSess = smuxSess
 
+		// Negotiate min(server, client) Brutal bandwidth asynchronously (backwards-compatible).
+		if p.cfg.KCP.BandwidthMbps > 0 {
+			go negotiateClientBandwidth(smuxSess, p.cfg.KCP.BandwidthMbps, func(_ int, effUpMbps int) {
+				if paced != nil && effUpMbps > 0 {
+					paced.SetHostTargetMbps(fakeConn.RemoteAddr(), effUpMbps)
+				}
+			})
+		}
+
 		// Tear down smux/KCP promptly if underlying Fake-TCP receives valid RST or closes.
-		go func(fc *faketcp.ClientConn, ks *kcp.UDPSession, ss *smux.Session) {
+		go func(fc *faketcp.ClientConn, pc *PacedPacketConn, ks *kcp.UDPSession, ss *smux.Session) {
 			select {
 			case <-fc.Done():
 				_ = ss.Close()
@@ -151,7 +166,10 @@ func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isRecon
 				_ = fc.Close()
 			case <-p.doneCh:
 			}
-		}(fakeConn, kcpSess, smuxSess)
+			if pc != nil {
+				pc.UnregisterKCPSession(fc.RemoteAddr(), ks)
+			}
+		}(fakeConn, paced, kcpSess, smuxSess)
 
 		if isReconnect && p.onReconnect != nil {
 			p.onReconnect()

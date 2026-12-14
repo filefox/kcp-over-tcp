@@ -29,9 +29,10 @@
   - **Assembly `fastcgo` Trampolines** (`linux/amd64`, zero `//go:linkname`): Cuts C call overhead from `23.05 ns/op` down to **`3.12 ns/op` (7.4× faster)** for `libpcap` `pcap_sendpacket` and non-blocking `pcap_next_ex` (with `unix.Poll` backoff when idle).
   - **Pure-Go Zero-CGO Linux Backend**: Native `AF_PACKET` + kernel cBPF (`CGO_ENABLED=0`) with ~25–36% lower memory usage and zero `.so`/glibc dependencies.
   - **Zero-CGO Windows Npcap Backend**: Dynamically loads `C:\Windows\System32\Npcap\wpcap.dll` at runtime (`CGO_ENABLED=0`), automatically maps physical NIC IPv4 to `\Device\NPF_{GUID}`, and bypasses Clash TUN/Wintun virtual adapters.
-- **Brutal Wire Pacing & Single-Stream Multi-Pipe Striping (`mode: brutal`, `stripe_conns`)**:
-  - **Loss-Compensated Wire Pacer**: Inspects KCP/FEC headers in real time to bypass pure ACK packets (zero extra ACK latency), estimate live packet loss via `PUSH` sequence numbers, and smoothly pace aggregate per-IP traffic (`1.08 × target × fecFactor / (1 - loss)`) with a shared per-IP KCP admission bucket so multiple pipes never overshoot ISP policers.
-  - **In-Flight-Aware Multi-Pipe Striping (`stripe_conns: 2–8`)**: Transparently bonds `N` independent Fake-TCP+KCP sessions into a single ordered TCP stream, routing 32 KiB chunks away from stalled pipes using real-time KCP in-flight backlog (`txMaxSN - rxUNA`) to multiply single-thread throughput on high-loss links while remaining 100% backwards-compatible with un-striped clients.
+- **Brutal Wire Pacing, Auto-Negotiation & Single-Stream Multi-Pipe Striping (`mode: brutal`, `stripe_conns`)**:
+  - **Loss-Compensated Wire Pacer + Overload Self-Protection**: Inspects KCP/FEC headers in real time to bypass pure ACK packets (zero extra ACK latency), estimates live loss via `PUSH` sequence numbers, paces aggregate per-IP traffic (`1.08 × target × fecFactor / (1 - loss)`), and automatically steps down gently if sustained `>55%` loss indicates a hard-port policer collapse (then smoothly ramps back up once loss drops below `32%`).
+  - **Encrypted Bandwidth Negotiation (`CtrlMagic 0x03`)**: On tunnel connect, client and server automatically negotiate `min(server_mbps, client_mbps)` per client IP (default `250 Mbps`, optional — never required to configure manually) while remaining 100% backwards-compatible with older binaries.
+  - **In-Flight-Aware Multi-Pipe Striping (`stripe_conns: 2–8`)**: Transparently bonds `N` independent Fake-TCP+KCP sessions into a single ordered TCP stream, routing 32 KiB frames away from stalled pipes using real-time KCP in-flight backlog (`txMaxSN - rxUNA`) to multiply single-thread throughput on high-loss links while remaining 100% backwards-compatible with un-striped clients (`0x01` vs `0x02`).
 - **Multi-Protocol Inbounds & Clash / OpenClash Ready**:
   - Native **VLESS v0** (TCP + UDP, UUID auth, zero double encryption), **SOCKS5** (RFC 1928/1929 `CONNECT` + `UDP ASSOCIATE`), and transparent **TCP Port Forwarding**.
   - Single-process **multi-endpoint** client with built-in HTTP server exporting `/clash.yaml` (standalone profile with anti-loop `DIRECT` rules), `/merge.yaml` (override snippet for existing subscriptions), and `/proxies.yaml` (`proxy-providers` fragment).
@@ -73,50 +74,34 @@
 
 | Operation | Latency | Memory / Allocs |
 | :--- | :---: | :---: |
-| `BenchmarkBuildDataFrame` (Eth+IPv4+TCP + Checksums) | `333.2 ns/op` | `0 B/op`, `0 allocs/op` |
-| `BenchmarkParseFrame` (Zero-copy raw parser + VLAN) | `335.9 ns/op` | `0 B/op`, `0 allocs/op` |
-| `BenchmarkTLSSealOpenAESGCM` (TLS 1.3 Record + AES-HP + AEAD) | `590.2 ns/op` | `0 B/op`, `0 allocs/op` |
-| `BenchmarkStandardCGO` vs **`BenchmarkFastCGO`** | `23.05 ns/op` → **`3.12 ns/op`** | `0 B/op`, `0 allocs/op` (**7.4× faster**) |
+| `BenchmarkBuildDataFrame` (Eth+IPv4+TCP + Checksums) | `346.3 ns/op` | `0 B/op`, `0 allocs/op` |
+| `BenchmarkParseFrame` (Zero-copy raw parser + VLAN) | `332.4 ns/op` | `0 B/op`, `0 allocs/op` |
+| `BenchmarkTLSSealOpenAESGCM` (TLS 1.3 Record + AES-HP + AEAD) | `606.0 ns/op` | `0 B/op`, `0 allocs/op` |
+| `BenchmarkStandardCGO` vs **`BenchmarkFastCGO`** | `23.30 ns/op` → **`3.15 ns/op`** | `0 B/op`, `0 allocs/op` (**7.4× faster**) |
 
-### `fastcgo + libpcap` vs Pure-Go `AF_PACKET` (`x86_64`, TLS 1.3 + `aes-256-gcm` + KCP `fast2`)
+### `fastcgo + libpcap` vs Pure-Go `AF_PACKET` (Latest `mode: brutal`, `4096` wnd, TLS 1.3 + `aes-256-gcm`, Single-Thread)
 
-| Scenario | `fastcgo + libpcap` | Pure-Go `AF_PACKET` | Notes |
+| Scenario (`netns`, `x86_64`) | `fastcgo + libpcap` | Pure-Go `AF_PACKET` | Notes |
 | :--- | :---: | :---: | :--- |
-| **Max Throughput** (`netns`, 0% loss, 0ms RTT, no FEC, 512 MiB) | **`262.13 MB/s`** (RSS `47.8 MB`) | `225.52 MB/s` (RSS **`35.1 MB`**) | `fastcgo` **`+16.2%`** throughput |
-| **Standard Encrypted + FEC** (`netns`, 0% loss, 20ms RTT, FEC 10/3) | **`99.26 MB/s`** (RSS `44.0 MB`) | `88.10 MB/s` (RSS **`33.0 MB`**) | `fastcgo` **`+12.7%`** throughput |
-| **Real WAN A/B/A/B** (Residential broadband, ~68ms RTT, FEC 10/3) | **`17.28 MB/s`** (peak `19.01 MB/s`) | `16.67 MB/s` (peak `18.19 MB/s`) | `fastcgo` `+3.7%` speed / `-3.4%` CPU; Pure-Go `-23%~36%` RAM |
+| **Max Throughput** (0% loss, 0ms RTT, no FEC, 256 MiB) | `178.58 MB/s` (RSS `40.0 MB`) | **`189.66 MB/s`** (RSS **`29.0 MB`**) | Pure-Go **`-27.5%`** RAM |
+| **Encrypted + FEC 10/3** (0% loss, 20ms RTT, 128 MiB) | **`140.48 MB/s`** (peak **`153.93 MB/s`**, RSS `44.2 MB`) | `119.19 MB/s` (RSS **`35.0 MB`**) | `fastcgo` **`+17.9%`** vs Pure-Go (**`+41.5%`** vs legacy `fast2`) |
+| **High-Loss Single-Thread** (20% bidirectional loss, 150ms RTT, `stripe_conns: 3`, 32 MiB) | **`10.35 MB/s`** (RSS `74.8 MB`) | `9.94 MB/s` (warm **`11.52 MB/s`**, RSS **`59.8 MB`**) | **`+81.9%`** vs 1-pipe (`5.69 MB/s`); Pure-Go **`-20.1%`** RAM |
 
-### Real-World High-Loss WAN 1 GiB Download (`fast2`, `FEC 10/3`, TLS 1.3 Chrome)
+### Single-Thread (`1-Stream`) Real-World High-Loss WAN Benchmarks (Legacy `v1.0 fast2` vs Latest Brutal + Striping)
 
-| WAN Condition | Direct TCP | `kcp-over-tcp` (VLESS/SOCKS5) | Speedup | Kernel `RST` / Integrity |
-| :--- | :---: | :---: | :---: | :---: |
-| **20% Loss, ~193ms RTT** (Residential Broadband) | `18.8 KB/s` | **`4.99 MB/s`** (~40 Mbps) | **265×** | `RST=0`, 1 GiB SHA-256 bit-exact |
-| **45% Loss, ~120ms RTT** (Residential Broadband) | `1.93 MB/s` | **`5.03 MB/s`** (~40.2 Mbps) | **2.61×** | `RST=0`, 0 reconnects |
-| **~0% Loss, ~105ms RTT** (Cross-Ocean VPS) | `26.65 MB/s` | **`12.43–12.78 MB/s`** (peak wire `18.9 MB/s`) | — | `RST=0`, 1 GiB SHA-256 bit-exact |
+All WAN tests below measure **pure single-thread (`1-stream`)** HTTPS downloads (`FEC 10/3`, TLS 1.3 Chrome, `4096` wnd, shared per-IP Brutal bucket + bandwidth negotiation + overload self-protection):
 
-### Single-Thread (`1-Stream`) `v1.1.0` Optimization: Brutal Pacing + Multi-Pipe Striping
-
-#### 1. Isolated `netns` Benchmark (150ms RTT, 20% Bidirectional Loss, Single-Thread 32 MiB)
-
-| Configuration | Cold Run 1 | Warm Run 2 | Average | Gain vs 1-Pipe |
+| Anonymized Node (Port Cap / Condition) | Legacy `v1.0` (`fast2`) | Brutal 1-Pipe | Latest Brutal + `stripe_conns: 3` | Single-Thread Gain |
 | :--- | ---: | ---: | ---: | ---: |
-| `stripe_conns: 1` (`mode: brutal`, `bw=300`, baseline) | `6.03 MB/s` | `7.45 MB/s` | **`6.74 MB/s`** | Baseline |
-| `stripe_conns: 3` + `InFlight` scheduling (`bw=150/pipe`) | `10.34 MB/s` | **`15.61 MB/s`** | **`12.98 MB/s`** | **`+92.6%`** (warm **`+109.5%`**) |
-| `stripe_conns: 4` + `InFlight` scheduling (`bw=300/pipe`) | `7.83 MB/s` | **`17.43 MB/s`** | **`12.63 MB/s`** | warm **`+134.0%`** |
+| **JP VPS A** (`1000M`, High Loss, ~230ms RTT) | `4.99–7.73 MB/s` | `6.05–8.86 MB/s` | **`11.34–16.27 MB/s`** | **2.1×–3.3×** vs `v1.0` (`+83% ~ +134%` peak) |
+| **JP VPS B** (`1000M`, 25%–48% Evening Loss) | `5.03–7.16 MB/s` | `4.89–10.98 MB/s` | **`12.22–13.40 MB/s`** | **2.4×–2.7×** vs `v1.0` (`+154%` vs evening 1-pipe) |
+| **HK VPS A** (`1000M`, High Loss) | `3.52 MB/s` | `4.32–7.06 MB/s` | **`13.58–14.10 MB/s`** | **3.9×–4.0×** vs `v1.0` (**`+286% ~ +300%`**) |
+| **HK VPS B** (`300M`, High Loss) | — | `4.62 MB/s` | **`9.87–9.94 MB/s`** | **2.1×** vs 1-pipe (**`+115%`**) |
+| **HK VPS C** (`200M`, Low Loss, `stripe_conns: 1`) | `13.39 MB/s` | **`21.51 MB/s`** | **`13.96–21.51 MB/s`** (`stripe_conns: 1`) | **`+60.6%`** peak (~86% of 200M port) |
 
-#### 2. Real Evening-Peak WAN Single-Thread (`1-Stream`) HTTPS Download (50 MiB, `FEC 10/3`, `sndwnd/rcvwnd=4096`)
-
-| Anonymized Node (Port Cap) | Pre-`v1.1` Baseline | `mode: brutal` (1-Pipe) | `v1.1.0` Brutal Shared Bucket + `stripe_conns: 3` | Single-Thread Gain |
-| :--- | ---: | ---: | ---: | ---: |
-| **JP VPS A** (`1000M`, High Loss) | `7.73 MB/s` | `6.05–8.86 MB/s` | **`14.17–16.27 MB/s`** | **`+83% ~ +110%`** (`+134%` vs evening 1-pipe) |
-| **JP VPS B** (`1000M`, ~48% Evening Loss) | `7.16 MB/s` | `4.89–10.98 MB/s` | **`10.73–12.41 MB/s`** | **`+73%`** (`+154%` vs evening 1-pipe) |
-| **HK VPS A** (`1000M`, High Loss) | `3.52 MB/s` | `4.32–7.06 MB/s` | **`10.84–12.36 MB/s`** | **`+208% ~ +251%`** |
-| **HK VPS B** (`300M`, High Loss) | — | `4.62 MB/s` | **`9.02–9.42 MB/s`** | **`+95% ~ +104%`** vs 1-pipe |
-| **HK VPS C** (`200M`, Low Loss) | `13.39 MB/s` | **`21.51 MB/s`** | Use `stripe_conns: 1` (zero striping overhead) | **`+60.6%`** (~86% of 200M port) |
-
-> **Tuning Tips**:
-> - Set `kcp.bandwidth_mbps` to the bottleneck capacity (e.g., `200` for a 200M port, `250–300` for evening-peak residential broadband). The server shares one token bucket & KCP admission bucket per client IP across all striped pipes automatically.
-> - Use `stripe_conns: 3` (with `conn_num: 3`) on high-loss links to eliminate single-KCP RTO head-of-line stalls, and override `stripe_conns: 1` per-endpoint on clean low-loss links.
+> **Defaults & Tuning Tips**:
+> - **Zero mandatory bandwidth input**: Both `deploy.sh` and `install-windows.ps1` ship with safe defaults (`--bandwidth 250`, `--stripe 3`). You can skip specifying them completely; client and server automatically negotiate `min(server, client)` per IP and protect against hard-port policer collapse.
+> - **Optional per-node tuning**: Pass `--bandwidth <mbps>` (or `-Bandwidth <mbps>` on Windows) if your VPS port or broadband differs significantly (e.g. `200` on a 200M port), and override `stripe_conns: 1` per-endpoint on clean low-loss links.
 
 ---
 
@@ -126,6 +111,7 @@
 
 ```bash
 git clone <repo-url> kcp-over-tcp && cd kcp-over-tcp
+# Uses safe defaults (brutal 250 Mbps, FEC 10/3); optional --bandwidth <mbps>
 sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec 10/3
 ```
 
@@ -140,6 +126,7 @@ sudo ./deploy.sh server --binary ./kcp-over-tcp-static --no-cgo --port 40443 --s
 ### 2. Deploy Client / OpenClash Gateway (Linux)
 
 ```bash
+# Uses defaults (--bandwidth 250 --stripe 3); both flags are optional
 sudo ./scripts/deploy.sh client \
   --server 203.0.113.10:40443 \
   --psk "<PSK_FROM_SERVER>" \
