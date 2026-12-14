@@ -1,12 +1,20 @@
 package crypto
 
-// ReplayWindow implements a 128-bit sliding anti-replay window for monotonically
-// increasing 64-bit packet counters starting from 1.
+const (
+	replayRingWords  = 128 // 128 * 64 = 8192 bits (1 KiB); power-of-two for bitmask indexing
+	replayRingMask   = replayRingWords - 1
+	// ReplayWindowSize is the exact RFC 6479 non-aliasing sliding window capacity:
+	// (replayRingWords - 1) * 64 = 8128 packets (~300ms reordering tolerance at 300 Mbps,
+	// ~90ms at 1000 Mbps) while keeping Check/Accept O(1) with 0 allocations.
+	ReplayWindowSize = (replayRingWords - 1) * 64
+)
+
+// ReplayWindow implements an RFC 6479 8128-packet sliding anti-replay window for
+// monotonically increasing 64-bit packet counters starting from 1.
 // Check is read-only so unauthenticated packets cannot poison window state.
 type ReplayWindow struct {
 	maxSeq uint64
-	lo     uint64 // offsets [0..63] behind maxSeq
-	hi     uint64 // offsets [64..127] behind maxSeq
+	ring   [replayRingWords]uint64
 }
 
 func (w *ReplayWindow) Check(counter uint64) bool {
@@ -16,14 +24,12 @@ func (w *ReplayWindow) Check(counter uint64) bool {
 	if w.maxSeq == 0 || counter > w.maxSeq {
 		return true
 	}
-	diff := w.maxSeq - counter
-	if diff >= 128 {
+	if w.maxSeq-counter >= ReplayWindowSize {
 		return false
 	}
-	if diff < 64 {
-		return (w.lo & (uint64(1) << diff)) == 0
-	}
-	return (w.hi & (uint64(1) << (diff - 64))) == 0
+	word := (counter >> 6) & replayRingMask
+	bit := counter & 63
+	return (w.ring[word] & (uint64(1) << bit)) == 0
 }
 
 func (w *ReplayWindow) Accept(counter uint64) {
@@ -32,33 +38,25 @@ func (w *ReplayWindow) Accept(counter uint64) {
 	}
 	if w.maxSeq == 0 {
 		w.maxSeq = counter
-		w.lo = 1
-		w.hi = 0
+		w.ring[(counter>>6)&replayRingMask] = uint64(1) << (counter & 63)
 		return
 	}
 	if counter > w.maxSeq {
-		shift := counter - w.maxSeq
-		switch {
-		case shift >= 128:
-			w.lo = 1
-			w.hi = 0
-		case shift >= 64:
-			w.hi = w.lo << (shift - 64)
-			w.lo = 1
-		default:
-			w.hi = (w.hi << shift) | (w.lo >> (64 - shift))
-			w.lo = (w.lo << shift) | 1
+		oldBlock := w.maxSeq >> 6
+		newBlock := counter >> 6
+		if newBlock-oldBlock >= replayRingWords {
+			w.ring = [replayRingWords]uint64{}
+		} else {
+			for b := oldBlock + 1; b <= newBlock; b++ {
+				w.ring[b&replayRingMask] = 0
+			}
 		}
 		w.maxSeq = counter
+		w.ring[newBlock&replayRingMask] |= uint64(1) << (counter & 63)
 		return
 	}
-	diff := w.maxSeq - counter
-	if diff >= 128 {
+	if w.maxSeq-counter >= ReplayWindowSize {
 		return
 	}
-	if diff < 64 {
-		w.lo |= uint64(1) << diff
-	} else {
-		w.hi |= uint64(1) << (diff - 64)
-	}
+	w.ring[(counter>>6)&replayRingMask] |= uint64(1) << (counter & 63)
 }
