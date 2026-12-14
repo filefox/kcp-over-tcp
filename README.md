@@ -134,12 +134,8 @@ Run PowerShell as Administrator (or double-click `一键安装.bat` in the Windo
 # Interactive wizard (installs Npcap if missing, registers auto-start background task, launches Clash import)
 .\scripts\install-windows.ps1
 
-# Non-interactive multi-node install + one-click Clash Verge Rev / Mihomo Party import
-.\scripts\install-windows.ps1 `
-  -ServerAddr "jp=203.0.113.10:40443,hk=203.0.113.20:40443" `
-  -PSK "<PSK_FROM_SERVER>" `
-  -SNI "www.microsoft.com" `
-  -OpenClash
+# Non-interactive multi-node install + one-click Clash Verge Rev / Mihomo Party import (single line)
+.\scripts\install-windows.ps1 -ServerAddr "jp=203.0.113.10:40443,hk=203.0.113.20:40443" -PSK "<PSK_FROM_SERVER>" -SNI "www.microsoft.com" -OpenClash
 
 # Check running status / logs or uninstall cleanly
 .\scripts\install-windows.ps1 -Status

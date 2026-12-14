@@ -134,12 +134,8 @@ sudo ./scripts/deploy.sh uninstall
 # 交互式安装向导（自动检查/引导安装 Npcap、注册开机后台任务、唤起 Clash 导入）
 .\scripts\install-windows.ps1
 
-# 非交互多节点一键安装 + 自动唤起 Clash Verge Rev / Mihomo Party 导入
-.\scripts\install-windows.ps1 `
-  -ServerAddr "jp=203.0.113.10:40443,hk=203.0.113.20:40443" `
-  -PSK "<服务端PSK>" `
-  -SNI "www.microsoft.com" `
-  -OpenClash
+# 非交互多节点一键安装 + 自动唤起 Clash Verge Rev / Mihomo Party 导入（单行可直接复制）
+.\scripts\install-windows.ps1 -ServerAddr "jp=203.0.113.10:40443,hk=203.0.113.20:40443" -PSK "<服务端PSK>" -SNI "www.microsoft.com" -OpenClash
 
 # 查看运行状态/日志 或 彻底卸载并清理防火墙规则
 .\scripts\install-windows.ps1 -Status

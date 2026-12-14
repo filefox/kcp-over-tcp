@@ -23,7 +23,8 @@
 
 [CmdletBinding()]
 param(
-    [string]$ServerAddr = "",
+    [Alias("Hosts", "Servers", "Endpoints")]
+    [string[]]$ServerAddr = @(),
     [string]$PSK = "",
     [string]$UUID = "",
     [string]$SNI = "www.microsoft.com",
@@ -31,6 +32,8 @@ param(
     [int]$BasePort = 10811,
     [int]$ClashPort = 18080,
     [int]$BandwidthMbps = 250,
+    [int]$ConnNum = 0,
+    [int]$StripeConns = 3,
     [string]$ConfigFile = "",
     [string]$BinaryPath = "",
     [string]$DownloadUrl = "",
@@ -39,6 +42,13 @@ param(
     [switch]$Status,
     [switch]$Uninstall
 )
+
+# Capture script-level bound parameters BEFORE entering any function (inside functions,
+# $PSBoundParameters refers to the function's own parameters, not the script's!).
+$ScriptBoundParams = @{}
+foreach ($kv in $PSBoundParameters.GetEnumerator()) {
+    $ScriptBoundParams[$kv.Key] = $kv.Value
+}
 
 $ErrorActionPreference = "Stop"
 
@@ -65,12 +75,14 @@ function Ensure-Admin {
     if (Test-IsAdmin) { return }
     Write-Info "Requesting Administrator privileges (UAC)..."
     $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"")
-    foreach ($kv in $PSBoundParameters.GetEnumerator()) {
+    foreach ($kv in $ScriptBoundParams.GetEnumerator()) {
         if ($kv.Value -is [switch]) {
             if ($kv.Value.IsPresent) { $argList += "-$($kv.Key)" }
         } else {
+            $rawVal = if ($kv.Value -is [System.Array]) { $kv.Value -join "," } else { [string]$kv.Value }
+            $escaped = $rawVal -replace '"', '\"'
             $argList += "-$($kv.Key)"
-            $argList += "`"$($kv.Value)`""
+            $argList += "`"$escaped`""
         }
     }
     Start-Process -FilePath "powershell.exe" -ArgumentList $argList -Verb RunAs
@@ -266,12 +278,13 @@ function Write-ClientConfig {
     }
 
     $endpoints = @()
-    if ($ServerAddr -ne "") {
+    $serverAddrJoined = ($ServerAddr -join ",").Trim()
+    if ($serverAddrJoined -ne "") {
         if ($PSK -eq "") {
             $PSK = Read-Host "Enter Pre-Shared Key (PSK, must match server)"
         }
         $idx = 0
-        foreach ($entry in ($ServerAddr -split ",")) {
+        foreach ($entry in ($serverAddrJoined -split "[,;\s]+")) {
             $e = $entry.Trim()
             if ($e -eq "") { continue }
             if ($e -match "^([^=]+)=(.+)$") {
@@ -317,13 +330,23 @@ function Write-ClientConfig {
         }
     }
 
+    $effConnNum = $ConnNum
+    if ($effConnNum -le 0) {
+        $effConnNum = if ($StripeConns -gt 1) { $StripeConns } else { 1 }
+    } elseif ($StripeConns -gt $effConnNum) {
+        $effConnNum = $StripeConns
+    }
+
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.AppendLine("mode: client")
     [void]$sb.AppendLine("psk: `"$PSK`"")
     [void]$sb.AppendLine("cipher: aes-256-gcm")
     [void]$sb.AppendLine("verify_checksum: true")
     [void]$sb.AppendLine("keepalive_interval: 20s")
-    [void]$sb.AppendLine("conn_num: 1")
+    [void]$sb.AppendLine("conn_num: $effConnNum")
+    if ($StripeConns -gt 1) {
+        [void]$sb.AppendLine("stripe_conns: $StripeConns")
+    }
     [void]$sb.AppendLine("")
     [void]$sb.AppendLine("tls:")
     [void]$sb.AppendLine("  enabled: true")
