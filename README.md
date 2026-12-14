@@ -58,7 +58,7 @@
   Brutal Wire Pacer (Per-IP Shared Token Bucket + Zero-Delay ACK Bypass)
         │                                                          ▲
         ▼                                                          │
-  AEAD (AES-256-GCM / ChaCha20) + AES-HP + 128-bit Anti-Replay + TLS 1.3 Camouflage
+  AEAD (AES-256-GCM / ChaCha20) + AES-HP + 8128-Packet Anti-Replay + TLS 1.3 Camouflage
         │                                                          ▲
         ▼                                                          │
   Stateful Fake-TCP (Zero-Copy 54B Headroom Frame Pool + ClientMux / 4-Tuple Demux)
@@ -93,11 +93,11 @@ All WAN tests below measure **pure single-thread (`1-stream`)** HTTPS downloads 
 
 | Anonymized Node (Port Cap / Condition) | Legacy `v1.0` (`fast2`) | Brutal 1-Pipe | Latest Brutal + `stripe_conns: 3` | Single-Thread Gain |
 | :--- | ---: | ---: | ---: | ---: |
-| **JP VPS A** (`1000M`, High Loss, ~230ms RTT) | `4.99–7.73 MB/s` | `6.05–8.86 MB/s` | **`11.34–16.27 MB/s`** | **2.1×–3.3×** vs `v1.0` (`+83% ~ +134%` peak) |
-| **JP VPS B** (`1000M`, 25%–48% Evening Loss) | `5.03–7.16 MB/s` | `4.89–10.98 MB/s` | **`12.22–13.40 MB/s`** | **2.4×–2.7×** vs `v1.0` (`+154%` vs evening 1-pipe) |
-| **HK VPS A** (`1000M`, High Loss) | `3.52 MB/s` | `4.32–7.06 MB/s` | **`13.58–14.10 MB/s`** | **3.9×–4.0×** vs `v1.0` (**`+286% ~ +300%`**) |
-| **HK VPS B** (`300M`, High Loss) | — | `4.62 MB/s` | **`9.87–9.94 MB/s`** | **2.1×** vs 1-pipe (**`+115%`**) |
-| **HK VPS C** (`200M`, Low Loss, `stripe_conns: 1`) | `13.39 MB/s` | **`21.51 MB/s`** | **`13.96–21.51 MB/s`** (`stripe_conns: 1`) | **`+60.6%`** peak (~86% of 200M port) |
+| **JP VPS A** (`1000M`, High Loss, ~230ms RTT) | `4.99–7.73 MB/s` | `6.05–8.86 MB/s` | **`16.27–22.68 MB/s`** (`21.15 MB/s` HTTPS) | **2.9×–4.5×** vs `v1.0` |
+| **JP VPS B** (`1000M`, 25%–48% Evening Loss) | `5.03–7.16 MB/s` | `4.89–10.98 MB/s` | **`12.22–15.09 MB/s`** | **2.4×–3.0×** vs `v1.0` |
+| **HK VPS A** (`312M` Up, High Loss) | `3.52 MB/s` | `4.32–7.06 MB/s` | **`13.58–17.42 MB/s`** (`16.19 MB/s` HTTPS) | **3.9×–4.9×** vs `v1.0` |
+| **HK VPS B** (`287M` Up, High Loss) | — | `4.62 MB/s` | **`9.87–12.95 MB/s`** (`11.91 MB/s` HTTPS) | **2.1×–2.8×** vs 1-pipe |
+| **HK VPS C** (`200M`, Low Loss, `stripe_conns: 1`) | `13.39 MB/s` | **`21.51 MB/s`** | **`14.12–21.51 MB/s`** (`stripe_conns: 1`) | **`+60.6%`** peak (~86% of 200M port) |
 
 > **Defaults & Tuning Tips**:
 > - **Zero mandatory bandwidth input**: Both `deploy.sh` and `install-windows.ps1` ship with safe defaults (`--bandwidth 250`, `--stripe 3`). You can skip specifying them completely; client and server automatically negotiate `min(server, client)` per IP and protect against hard-port policer collapse.
