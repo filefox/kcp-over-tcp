@@ -23,6 +23,7 @@ type DialFakeTCPFunc func(ctx context.Context) (*faketcp.ClientConn, error)
 type poolSlot struct {
 	mu       sync.Mutex
 	fakeConn *faketcp.ClientConn
+	paced    *PacedPacketConn
 	kcpSess  *kcp.UDPSession
 	smuxSess *smux.Session
 }
@@ -71,6 +72,9 @@ func NewClientPool(dialFn DialFakeTCPFunc, cfg *config.Config, onReconnect func(
 		return nil, errors.New("dialFn and cfg are required")
 	}
 	n := cfg.ConnNum
+	if cfg.StripeConns > n {
+		n = cfg.StripeConns
+	}
 	if n <= 0 {
 		n = 1
 	}
@@ -114,6 +118,7 @@ func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isRecon
 
 		// Built-in kcp-go BlockCrypt is explicitly disabled (nil); AEAD runs inside faketcp.
 		pktConn := WrapBrutalPacketConn(fakeConn, p.cfg.KCP)
+		paced, _ := pktConn.(*PacedPacketConn)
 		kcpSess, err := kcp.NewConn2(fakeConn.RemoteAddr(), nil, p.cfg.KCP.DataShards, p.cfg.KCP.ParityShards, pktConn)
 		if err != nil {
 			_ = fakeConn.Close()
@@ -131,6 +136,7 @@ func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isRecon
 		}
 
 		slot.fakeConn = fakeConn
+		slot.paced = paced
 		slot.kcpSess = kcpSess
 		slot.smuxSess = smuxSess
 
@@ -155,37 +161,102 @@ func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isRecon
 	return fmt.Errorf("dial tunnel slot failed: %w", lastErr)
 }
 
-// OpenStream opens a multiplexed smux stream, dialing or reconnecting a Fake-TCP+KCP slot as needed.
-func (p *ClientPool) OpenStream(ctx context.Context) (net.Conn, error) {
-	if p.isClosed() {
-		return nil, ErrPoolClosed
-	}
-	idx := int(p.rr.Add(1)-1) % len(p.slots)
-	slot := p.slots[idx]
-
+func (p *ClientPool) openSlotStream(ctx context.Context, slot *poolSlot) (net.Conn, func() int, error) {
 	slot.mu.Lock()
 	defer slot.mu.Unlock()
 
 	if p.isClosed() {
-		return nil, ErrPoolClosed
+		return nil, nil, ErrPoolClosed
+	}
+
+	makeLoadFn := func() func() int {
+		if slot.paced != nil && slot.fakeConn != nil && slot.fakeConn.RemoteAddr() != nil {
+			paced := slot.paced
+			peerAddr := slot.fakeConn.RemoteAddr().String()
+			return func() int { return paced.InFlight(peerAddr) }
+		}
+		return nil
 	}
 
 	if slot.isHealthyLocked() {
 		if st, err := slot.smuxSess.OpenStream(); err == nil {
-			return st, nil
+			return st, makeLoadFn(), nil
 		}
 		// Session just died; fall through to reconnect.
 		if err := p.dialSlotLocked(ctx, slot, true); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return slot.smuxSess.OpenStream()
+		st, err := slot.smuxSess.OpenStream()
+		return st, makeLoadFn(), err
 	}
 
 	wasPreviouslyDialed := slot.fakeConn != nil || slot.smuxSess != nil
 	if err := p.dialSlotLocked(ctx, slot, wasPreviouslyDialed); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return slot.smuxSess.OpenStream()
+	st, err := slot.smuxSess.OpenStream()
+	return st, makeLoadFn(), err
+}
+
+// OpenStream opens a multiplexed smux stream, dialing or reconnecting Fake-TCP+KCP slot(s) as needed.
+// When cfg.StripeConns >= 2, it opens N parallel pipes across distinct KCP sessions and returns a
+// transparently bonded *StripedConn so a single TCP stream can utilize N tunnels simultaneously.
+func (p *ClientPool) OpenStream(ctx context.Context) (net.Conn, error) {
+	if p.isClosed() {
+		return nil, ErrPoolClosed
+	}
+	stripeN := p.cfg.StripeConns
+	if stripeN < 2 || len(p.slots) < 2 {
+		idx := int(p.rr.Add(1)-1) % len(p.slots)
+		st, _, err := p.openSlotStream(ctx, p.slots[idx])
+		return st, err
+	}
+	if stripeN > len(p.slots) {
+		stripeN = len(p.slots)
+	}
+	if stripeN > stripeMaxPipes {
+		stripeN = stripeMaxPipes
+	}
+
+	baseIdx := int(p.rr.Add(1)-1) % len(p.slots)
+	flowID := randomFlowID()
+	pipes := make([]net.Conn, stripeN)
+	loadFns := make([]func() int, stripeN)
+	errs := make([]error, stripeN)
+
+	var wg sync.WaitGroup
+	for i := 0; i < stripeN; i++ {
+		wg.Add(1)
+		go func(pipeIdx int) {
+			defer wg.Done()
+			slot := p.slots[(baseIdx+pipeIdx)%len(p.slots)]
+			st, loadFn, err := p.openSlotStream(ctx, slot)
+			if err != nil {
+				errs[pipeIdx] = err
+				return
+			}
+			if err := writeStripePipeHeader(st, flowID, uint8(stripeN), uint8(pipeIdx)); err != nil {
+				_ = st.Close()
+				errs[pipeIdx] = err
+				return
+			}
+			pipes[pipeIdx] = st
+			loadFns[pipeIdx] = loadFn
+		}(i)
+	}
+	wg.Wait()
+
+	for _, err := range errs {
+		if err != nil {
+			for _, st := range pipes {
+				if st != nil {
+					_ = st.Close()
+				}
+			}
+			return nil, err
+		}
+	}
+	return NewStripedConnWithLoad(pipes, loadFns), nil
 }
 
 func (p *ClientPool) isClosed() bool {

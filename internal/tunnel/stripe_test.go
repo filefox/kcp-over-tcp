@@ -1,0 +1,296 @@
+package tunnel
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"io"
+	"net"
+	"sync"
+	"testing"
+	"time"
+
+	"kcp-over-tcp/internal/config"
+	"kcp-over-tcp/internal/faketcp"
+	"kcp-over-tcp/internal/rawlink"
+)
+
+type delayedWriteConn struct {
+	net.Conn
+	delay time.Duration
+}
+
+func (d *delayedWriteConn) Write(p []byte) (int, error) {
+	if d.delay > 0 {
+		time.Sleep(d.delay)
+	}
+	return d.Conn.Write(p)
+}
+
+func TestStripedConnOutOfOrderAndHalfClose(t *testing.T) {
+	const numPipes = 3
+	aPipes := make([]net.Conn, numPipes)
+	bPipes := make([]net.Conn, numPipes)
+	for i := 0; i < numPipes; i++ {
+		c1, c2 := net.Pipe()
+		if i == 0 {
+			// Slow pipe 0 forces heavy out-of-order reassembly while pipes 1 & 2 race ahead.
+			aPipes[i] = &delayedWriteConn{Conn: c1, delay: 8 * time.Millisecond}
+		} else {
+			aPipes[i] = c1
+		}
+		bPipes[i] = c2
+	}
+
+	scA := NewStripedConn(aPipes)
+	scB := NewStripedConn(bPipes)
+	defer scA.Close()
+	defer scB.Close()
+
+	// 4 MiB random payload
+	payload := make([]byte, 4*1024*1024)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	wantSum := sha256.Sum256(payload)
+
+	// Echo server on scB: read until EOF, then echo back and CloseWrite.
+	var srvErr error
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		data, err := io.ReadAll(scB)
+		if err != nil {
+			srvErr = err
+			return
+		}
+		if _, err := scB.Write(data); err != nil {
+			srvErr = err
+			return
+		}
+		if err := scB.CloseWrite(); err != nil {
+			srvErr = err
+			return
+		}
+	}()
+
+	// Write payload from A in irregular chunk sizes, then half-close.
+	var writeErr error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		pos := 0
+		step := 17777
+		for pos < len(payload) {
+			end := pos + step
+			if end > len(payload) {
+				end = len(payload)
+			}
+			if _, err := scA.Write(payload[pos:end]); err != nil {
+				writeErr = err
+				return
+			}
+			pos = end
+		}
+		if err := scA.CloseWrite(); err != nil {
+			writeErr = err
+		}
+	}()
+
+	got, err := io.ReadAll(scA)
+	wg.Wait()
+	if err != nil {
+		t.Fatalf("client ReadAll: %v", err)
+	}
+	if writeErr != nil {
+		t.Fatalf("client Write/CloseWrite: %v", writeErr)
+	}
+	if srvErr != nil {
+		t.Fatalf("server echo: %v", srvErr)
+	}
+	if len(got) != len(payload) {
+		t.Fatalf("len mismatch: got %d want %d", len(got), len(payload))
+	}
+	gotSum := sha256.Sum256(got)
+	if gotSum != wantSum {
+		t.Fatalf("SHA-256 mismatch across out-of-order striped pipes")
+	}
+}
+
+func TestStripedConnPartialPipeEOF(t *testing.T) {
+	c1a, c1b := net.Pipe()
+	c2a, c2b := net.Pipe()
+
+	scRecv := NewStripedConn([]net.Conn{c1b, c2b})
+	defer scRecv.Close()
+
+	// Manually push seq 1 on pipe 1 and close pipe 1 immediately (EOF),
+	// then delay 30ms before pushing seq 0 and FIN (seq 2) on pipe 0.
+	go func() {
+		f1 := getStripeFrame(5)
+		copy(f1[8:], "world")
+		f1[3] = 1
+		f1[7] = 5
+		_, _ = c2a.Write(f1)
+		_ = c2a.Close() // Pipe 1 hits EOF before seq 0 arrives on pipe 0!
+
+		time.Sleep(30 * time.Millisecond)
+		f0 := getStripeFrame(6)
+		copy(f0[8:], "hello ")
+		f0[3] = 0
+		f0[7] = 6
+		_, _ = c1a.Write(f0)
+
+		fin := getStripeFrame(0)
+		fin[3] = 2
+		_, _ = c1a.Write(fin)
+		_ = c1a.Close()
+	}()
+
+	got, err := io.ReadAll(scRecv)
+	if err != nil {
+		t.Fatalf("ReadAll failed on partial pipe EOF: %v", err)
+	}
+	if string(got) != "hello world" {
+		t.Fatalf("got %q want %q", string(got), "hello world")
+	}
+}
+
+func TestStripedTunnelE2EAndBackwardsCompat(t *testing.T) {
+	cliLink, srvLink := rawlink.NewMockPair()
+
+	cliEnv := rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       [4]byte{192, 168, 100, 10},
+		LocalMAC:      [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x55},
+		GatewayMAC:    [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}
+	srvEnv := rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       [4]byte{203, 0, 113, 10},
+		LocalMAC:      [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}
+
+	srvCfg, err := config.Parse([]byte("psk: stripe-e2e-psk\nserver_addr: 203.0.113.10:443\nlisten_addr: 203.0.113.10:443\n"))
+	if err != nil {
+		t.Fatalf("config.Parse server: %v", err)
+	}
+	srvCfg.KCP.Mode = "brutal"
+	srvCfg.KCP.DataShards = 10
+	srvCfg.KCP.ParityShards = 3
+
+	srvConn, err := faketcp.ListenServer(srvLink, faketcp.ServerConfig{
+		Env:            srvEnv,
+		ListenPort:     443,
+		PSK:            []byte(srvCfg.PSK),
+		Cipher:         srvCfg.Cipher,
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("ListenServer: %v", err)
+	}
+
+	srv, err := NewServer(srvConn, srvCfg, func(stream net.Conn) {
+		defer stream.Close()
+		_, _ = io.Copy(stream, stream)
+		if cw, ok := stream.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Serve(ctx) }()
+	defer srv.Close()
+
+	mux := faketcp.NewClientMux(cliLink, true)
+	defer mux.Close()
+	defer srvLink.Close()
+
+	dialFn := func(dctx context.Context) (*faketcp.ClientConn, error) {
+		return faketcp.DialClientOnMux(dctx, mux, faketcp.ClientConfig{
+			Env:              cliEnv,
+			ServerIP:         srvEnv.LocalIP,
+			ServerPort:       443,
+			PSK:              []byte(srvCfg.PSK),
+			Cipher:           srvCfg.Cipher,
+			VerifyChecksum:   true,
+			HandshakeTimeout: 4 * time.Second,
+		})
+	}
+
+	// 1. Striped client (stripe_conns: 3)
+	stripedCfg, err := config.Parse([]byte("psk: stripe-e2e-psk\nserver_addr: 203.0.113.10:443\nstripe_conns: 3\n"))
+	if err != nil {
+		t.Fatalf("config.Parse striped: %v", err)
+	}
+	stripedCfg.KCP = srvCfg.KCP
+	stripedPool, err := NewClientPool(dialFn, stripedCfg, nil)
+	if err != nil {
+		t.Fatalf("NewClientPool striped: %v", err)
+	}
+	defer stripedPool.Close()
+
+	// 2. Legacy un-striped client (stripe_conns: 0) hitting the exact same server
+	legacyCfg, err := config.Parse([]byte("psk: stripe-e2e-psk\nserver_addr: 203.0.113.10:443\nconn_num: 1\n"))
+	if err != nil {
+		t.Fatalf("config.Parse legacy: %v", err)
+	}
+	legacyCfg.KCP = srvCfg.KCP
+	legacyPool, err := NewClientPool(dialFn, legacyCfg, nil)
+	if err != nil {
+		t.Fatalf("NewClientPool legacy: %v", err)
+	}
+	defer legacyPool.Close()
+
+	// Verify striped 1 MiB echo (starts with 0x01 like SOCKS5/VLESS header byte).
+	stStriped, err := stripedPool.OpenStream(ctx)
+	if err != nil {
+		t.Fatalf("striped OpenStream: %v", err)
+	}
+	payload := make([]byte, 1024*1024)
+	payload[0] = 0x01
+	_, _ = rand.Read(payload[1:])
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = stStriped.Write(payload)
+		if cw, ok := stStriped.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+	}()
+	echoed, err := io.ReadAll(stStriped)
+	wg.Wait()
+	_ = stStriped.Close()
+	if err != nil {
+		t.Fatalf("striped ReadAll: %v", err)
+	}
+	if !bytes.Equal(echoed, payload) {
+		t.Fatalf("striped payload mismatch: got %d want %d", len(echoed), len(payload))
+	}
+
+	// Verify legacy un-striped stream (starts with 0x01, handled by prefixConn on server).
+	stLegacy, err := legacyPool.OpenStream(ctx)
+	if err != nil {
+		t.Fatalf("legacy OpenStream: %v", err)
+	}
+	legacyMsg := append([]byte{0x01}, []byte("legacy-unstriped-stream-payload")...)
+	if _, err := stLegacy.Write(legacyMsg); err != nil {
+		t.Fatalf("legacy Write: %v", err)
+	}
+	gotLegacy := make([]byte, len(legacyMsg))
+	if _, err := io.ReadFull(stLegacy, gotLegacy); err != nil {
+		t.Fatalf("legacy ReadFull: %v", err)
+	}
+	_ = stLegacy.Close()
+	if !bytes.Equal(gotLegacy, legacyMsg) {
+		t.Fatalf("legacy payload mismatch: got %q want %q", gotLegacy, legacyMsg)
+	}
+}

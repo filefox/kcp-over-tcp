@@ -83,10 +83,11 @@ func TestBrutalPacerACKBypassAndFECLossCompensation(t *testing.T) {
 
 	// 3. Simulate 25% retransmissions across >250ms window and verify Brutal wire rate increases
 	pp := pacer.getPeer(peer)
-	baseWire := pp.wireBps
-	pp.mu.Lock()
-	pp.winStart = time.Now().Add(-300 * time.Millisecond)
-	pp.mu.Unlock()
+	hp := pp.host
+	hp.mu.Lock()
+	baseWire := hp.wireBps
+	hp.winStart = time.Now().Add(-300 * time.Millisecond)
+	hp.mu.Unlock()
 
 	for i := uint32(1); i <= 24; i++ {
 		_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, i, 64), peer)
@@ -103,7 +104,24 @@ func TestBrutalPacerACKBypassAndFECLossCompensation(t *testing.T) {
 	if st.LossRatio <= 0.01 {
 		t.Errorf("expected positive LossRatio after retransmits, got %.4f", st.LossRatio)
 	}
-	if pp.wireBps <= baseWire {
-		t.Errorf("expected Brutal compensated wireBps (%.0f) > baseWire (%.0f)", pp.wireBps, baseWire)
+	hp.mu.Lock()
+	curWire := hp.wireBps
+	hp.mu.Unlock()
+	if curWire <= baseWire {
+		t.Errorf("expected Brutal compensated wireBps (%.0f) > baseWire (%.0f)", curWire, baseWire)
+	}
+
+	// 4. Verify sibling striped sessions from the same client IP share one hostPacer & KCPBucket
+	//    while maintaining independent per-session maxSN tracking.
+	peer2 := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 40444}
+	pp2 := pacer.getPeer(peer2)
+	if pp2.host != pp.host {
+		t.Fatalf("expected sibling ports on same IP to share hostPacer")
+	}
+	if pacer.KCPBucket(peer) != pacer.KCPBucket(peer2) {
+		t.Fatalf("expected sibling ports on same IP to share KCPBucket")
+	}
+	if pp2 == pp {
+		t.Fatalf("expected distinct peerSession per remote port")
 	}
 }

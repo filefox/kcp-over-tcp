@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/juju/ratelimit"
+
 	"kcp-over-tcp/internal/config"
 )
 
@@ -27,25 +29,41 @@ type BrutalStats struct {
 	BypassedACKs uint64
 }
 
-type peerPacer struct {
+// peerSession tracks strictly per-KCP-session sequence state (maxSN, rxUNA for InFlight).
+type peerSession struct {
+	snMu         sync.Mutex
+	hasMaxSN     bool
+	maxSN        uint32
+	txMaxSN      atomic.Uint32
+	rxUNA        atomic.Uint32
+	hasRxUNA     atomic.Bool
+	lastActiveNs atomic.Int64
+	host         *hostPacer
+}
+
+// hostPacer aggregates Brutal pacing and loss estimation per remote IP across all
+// parallel/striped KCP sessions sharing the same physical path. This guarantees that
+// N striped pipes share the configured target bandwidth_mbps rather than bursting N*target
+// into ISP policers, while allowing healthy pipes to immediately borrow bandwidth when a
+// sibling pipe stalls.
+type hostPacer struct {
 	mu           sync.Mutex
 	tokens       float64
 	lastRefill   time.Time
-	hasMaxSN     bool
-	maxSN        uint32
 	winNew       uint64
 	winRetrans   uint64
 	winStart     time.Time
 	lossEWMA     float64
 	wireBps      float64
+	kcpBucket    *ratelimit.Bucket
 	lastActiveNs atomic.Int64
 }
 
 // PacedPacketConn wraps a net.PacketConn with a Hysteria/Brutal-inspired wire pacer:
 //   - Pure KCP ACK/control frames bypass pacing completely (zero extra ACK RTT).
-//   - Tracks live KCP PUSH sequence numbers per peer to estimate real-time packet loss.
+//   - Tracks live KCP PUSH sequence numbers per session and aggregates loss/pacing per remote IP.
 //   - Smoothly paces outgoing data & FEC packets at:
-//       wireRate = targetGoodputBps * fecFactor / (1 - min(lossEWMA, maxLoss))
+//       wireRate = 1.08 * targetGoodputBps * fecFactor / (1 - min(lossEWMA, maxLoss))
 //     preventing KCP mega-bursts from overflowing ISP queues while maintaining target goodput under loss.
 type PacedPacketConn struct {
 	net.PacketConn
@@ -56,7 +74,8 @@ type PacedPacketConn struct {
 	fecEnabled bool
 
 	peersMu sync.RWMutex
-	peers   map[string]*peerPacer
+	peers   map[string]*peerSession
+	hosts   map[string]*hostPacer
 
 	pacedPkts    atomic.Uint64
 	bypassedACKs atomic.Uint64
@@ -95,11 +114,23 @@ func WrapBrutalPacketConn(base net.PacketConn, cfg config.KCPConfig) net.PacketC
 		maxLoss:    maxLoss,
 		minBurst:   float64(burstKB * 1024),
 		fecEnabled: fecEnabled,
-		peers:      make(map[string]*peerPacer),
+		peers:      make(map[string]*peerSession),
+		hosts:      make(map[string]*hostPacer),
 		doneCh:     make(chan struct{}),
 	}
 	go p.gcLoop()
 	return p
+}
+
+func hostKey(addr net.Addr) string {
+	if addr == nil {
+		return ""
+	}
+	s := addr.String()
+	if h, _, err := net.SplitHostPort(s); err == nil && h != "" {
+		return h
+	}
+	return s
 }
 
 func (p *PacedPacketConn) gcLoop() {
@@ -112,9 +143,14 @@ func (p *PacedPacketConn) gcLoop() {
 		case now := <-ticker.C:
 			cutoff := now.Add(-2 * time.Minute).UnixNano()
 			p.peersMu.Lock()
-			for k, pp := range p.peers {
-				if pp.lastActiveNs.Load() < cutoff {
+			for k, ps := range p.peers {
+				if ps.lastActiveNs.Load() < cutoff {
 					delete(p.peers, k)
+				}
+			}
+			for hk, hp := range p.hosts {
+				if hp.lastActiveNs.Load() < cutoff {
+					delete(p.hosts, hk)
 				}
 			}
 			p.peersMu.Unlock()
@@ -122,37 +158,76 @@ func (p *PacedPacketConn) gcLoop() {
 	}
 }
 
-func (p *PacedPacketConn) getPeer(addr net.Addr) *peerPacer {
+func (p *PacedPacketConn) newHostPacerLocked(now time.Time) *hostPacer {
+	// Keep wire drain rate slightly above application admission (1.08x vs 0.98x) so kcp-go's
+	// internal sender.queue never builds backlog and never triggers queueing-induced RTOs.
+	const wireHeadroom = 1.08
+	initWire := p.targetBps * p.fecFactor * wireHeadroom
+	appBps := p.targetBps * 0.98
+	kcpCap := int64(appBps * 0.10)
+	if kcpCap < 256*1024 {
+		kcpCap = 256 * 1024
+	}
+	hp := &hostPacer{
+		tokens:     p.burstFor(initWire),
+		lastRefill: now,
+		winStart:   now,
+		wireBps:    initWire,
+		kcpBucket:  ratelimit.NewBucketWithRate(appBps, kcpCap),
+	}
+	hp.lastActiveNs.Store(now.UnixNano())
+	return hp
+}
+
+func (p *PacedPacketConn) getHostLocked(addr net.Addr, now time.Time) *hostPacer {
+	hk := hostKey(addr)
+	if hp, ok := p.hosts[hk]; ok {
+		return hp
+	}
+	hp := p.newHostPacerLocked(now)
+	p.hosts[hk] = hp
+	return hp
+}
+
+// KCPBucket returns the shared application-layer ratelimit.Bucket for all KCP sessions
+// belonging to addr's remote IP so striped sessions share the target aggregate rate.
+func (p *PacedPacketConn) KCPBucket(addr net.Addr) *ratelimit.Bucket {
+	hk := hostKey(addr)
+	p.peersMu.RLock()
+	hp := p.hosts[hk]
+	p.peersMu.RUnlock()
+	if hp != nil {
+		return hp.kcpBucket
+	}
+	p.peersMu.Lock()
+	hp = p.getHostLocked(addr, time.Now())
+	p.peersMu.Unlock()
+	return hp.kcpBucket
+}
+
+func (p *PacedPacketConn) getPeer(addr net.Addr) *peerSession {
 	key := ""
 	if addr != nil {
 		key = addr.String()
 	}
 	p.peersMu.RLock()
-	pp := p.peers[key]
+	ps := p.peers[key]
 	p.peersMu.RUnlock()
-	if pp != nil {
-		return pp
+	if ps != nil {
+		return ps
 	}
 	now := time.Now()
-	// Keep wire drain rate slightly above application admission (1.08x) so kcp-go's
-	// internal sender.queue never builds backlog and never triggers queueing-induced RTOs.
-	const wireHeadroom = 1.08
-	initWire := p.targetBps * p.fecFactor * wireHeadroom
-	pp = &peerPacer{
-		tokens:     p.burstFor(initWire),
-		lastRefill: now,
-		winStart:   now,
-		wireBps:    initWire,
-	}
-	pp.lastActiveNs.Store(now.UnixNano())
 	p.peersMu.Lock()
 	if existing, ok := p.peers[key]; ok {
 		p.peersMu.Unlock()
 		return existing
 	}
-	p.peers[key] = pp
+	hp := p.getHostLocked(addr, now)
+	ps = &peerSession{host: hp}
+	ps.lastActiveNs.Store(now.UnixNano())
+	p.peers[key] = ps
 	p.peersMu.Unlock()
-	return pp
+	return ps
 }
 
 func (p *PacedPacketConn) burstFor(wireBps float64) float64 {
@@ -199,77 +274,94 @@ func (p *PacedPacketConn) inspectOutgoing(pkt []byte) (isACKOnly bool, isPush bo
 	return true, false, 0
 }
 
-func (p *PacedPacketConn) pace(pp *peerPacer, pktLen int, isPush bool, sn uint32) {
+func (p *PacedPacketConn) pace(ps *peerSession, pktLen int, isPush bool, sn uint32) {
 	now := time.Now()
-	pp.lastActiveNs.Store(now.UnixNano())
+	nowNs := now.UnixNano()
+	ps.lastActiveNs.Store(nowNs)
 
-	pp.mu.Lock()
-	// 1. Update real-time KCP retransmission/loss estimator (Brutal feedback loop).
+	// 1. Classify new vs retransmitted PUSH strictly per KCP session.
+	var isNew, isRetrans bool
 	if isPush {
-		if !pp.hasMaxSN {
-			pp.hasMaxSN = true
-			pp.maxSN = sn
-			pp.winNew++
-		} else if int32(sn-pp.maxSN) > 0 {
-			pp.maxSN = sn
-			pp.winNew++
+		ps.snMu.Lock()
+		if !ps.hasMaxSN {
+			ps.hasMaxSN = true
+			ps.maxSN = sn
+			ps.txMaxSN.Store(sn)
+			isNew = true
+		} else if int32(sn-ps.maxSN) > 0 {
+			ps.maxSN = sn
+			ps.txMaxSN.Store(sn)
+			isNew = true
 		} else {
-			pp.winRetrans++
+			isRetrans = true
 		}
+		ps.snMu.Unlock()
+	}
 
-		total := pp.winNew + pp.winRetrans
-		elapsedWin := now.Sub(pp.winStart)
+	hp := ps.host
+	hp.lastActiveNs.Store(nowNs)
+
+	hp.mu.Lock()
+	// 2. Update host-level real-time loss estimator (Brutal feedback loop).
+	if isNew {
+		hp.winNew++
+	} else if isRetrans {
+		hp.winRetrans++
+	}
+	if isPush {
+		total := hp.winNew + hp.winRetrans
+		elapsedWin := now.Sub(hp.winStart)
 		if elapsedWin >= 250*time.Millisecond && total >= 16 {
-			sampleLoss := float64(pp.winRetrans) / float64(total)
-			pp.lossEWMA = 0.7*pp.lossEWMA + 0.3*sampleLoss
-			effLoss := pp.lossEWMA
+			sampleLoss := float64(hp.winRetrans) / float64(total)
+			hp.lossEWMA = 0.7*hp.lossEWMA + 0.3*sampleLoss
+			effLoss := hp.lossEWMA
 			if effLoss > p.maxLoss {
 				effLoss = p.maxLoss
 			}
-			pp.wireBps = (p.targetBps * p.fecFactor * 1.08) / (1.0 - effLoss)
-			pp.winNew = 0
-			pp.winRetrans = 0
-			pp.winStart = now
+			hp.wireBps = (p.targetBps * p.fecFactor * 1.08) / (1.0 - effLoss)
+			hp.winNew = 0
+			hp.winRetrans = 0
+			hp.winStart = now
 		} else if elapsedWin >= time.Second {
 			// Idle decay toward zero loss when traffic pauses.
-			pp.lossEWMA *= 0.5
-			effLoss := pp.lossEWMA
+			hp.lossEWMA *= 0.5
+			effLoss := hp.lossEWMA
 			if effLoss > p.maxLoss {
 				effLoss = p.maxLoss
 			}
-			pp.wireBps = (p.targetBps * p.fecFactor * 1.08) / (1.0 - effLoss)
-			pp.winNew = 0
-			pp.winRetrans = 0
-			pp.winStart = now
+			hp.wireBps = (p.targetBps * p.fecFactor * 1.08) / (1.0 - effLoss)
+			hp.winNew = 0
+			hp.winRetrans = 0
+			hp.winStart = now
 		}
 	}
 
-	// 2. Token-bucket pacing calculation.
-	dt := now.Sub(pp.lastRefill).Seconds()
+	// 3. Shared per-host token-bucket pacing calculation.
+	dt := now.Sub(hp.lastRefill).Seconds()
 	if dt > 0 {
-		pp.tokens += dt * pp.wireBps
-		maxBurst := p.burstFor(pp.wireBps)
-		if pp.tokens > maxBurst {
-			pp.tokens = maxBurst
+		hp.tokens += dt * hp.wireBps
+		maxBurst := p.burstFor(hp.wireBps)
+		if hp.tokens > maxBurst {
+			hp.tokens = maxBurst
 		}
-		pp.lastRefill = now
+		hp.lastRefill = now
 	}
 
 	need := float64(pktLen)
 	var waitDur time.Duration
-	if pp.tokens >= need {
-		pp.tokens -= need
+	if hp.tokens >= need {
+		hp.tokens -= need
 	} else {
-		deficit := need - pp.tokens
-		pp.tokens = 0
-		waitDur = time.Duration((deficit / pp.wireBps) * float64(time.Second))
+		deficit := need - hp.tokens
+		hp.tokens = 0
+		waitDur = time.Duration((deficit / hp.wireBps) * float64(time.Second))
 		// Clamp individual packet wait so sudden pauses never stall shutdown.
 		if waitDur > 50*time.Millisecond {
 			waitDur = 50 * time.Millisecond
 		}
-		pp.lastRefill = now.Add(waitDur)
+		hp.lastRefill = now.Add(waitDur)
 	}
-	pp.mu.Unlock()
+	hp.mu.Unlock()
 
 	if waitDur > 0 {
 		timer := time.NewTimer(waitDur)
@@ -294,6 +386,76 @@ func (p *PacedPacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 	return p.PacketConn.WriteTo(b, addr)
 }
 
+func (p *PacedPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
+	n, addr, err := p.PacketConn.ReadFrom(b)
+	if err == nil && n > 0 && addr != nil {
+		if una, ok := p.inspectIncomingUNA(b[:n]); ok {
+			p.recordIncomingUNA(addr, una)
+		}
+	}
+	return n, addr, err
+}
+
+func (p *PacedPacketConn) inspectIncomingUNA(pkt []byte) (uint32, bool) {
+	off := 0
+	if p.fecEnabled {
+		if len(pkt) < fecHeaderLen {
+			return 0, false
+		}
+		fecType := binary.LittleEndian.Uint16(pkt[4:6])
+		if fecType == fecTypeParity {
+			return 0, false
+		}
+		if fecType == fecTypeData {
+			off = fecHeaderLen + 2
+		}
+	}
+	if len(pkt) < off+kcpMinHeader {
+		return 0, false
+	}
+	return binary.LittleEndian.Uint32(pkt[off+16 : off+20]), true
+}
+
+func (p *PacedPacketConn) recordIncomingUNA(addr net.Addr, una uint32) {
+	p.peersMu.RLock()
+	ps := p.peers[addr.String()]
+	p.peersMu.RUnlock()
+	if ps == nil {
+		return
+	}
+	if !ps.hasRxUNA.Load() {
+		ps.rxUNA.Store(una)
+		ps.hasRxUNA.Store(true)
+		return
+	}
+	for {
+		cur := ps.rxUNA.Load()
+		if int32(una-cur) <= 0 {
+			return
+		}
+		if ps.rxUNA.CompareAndSwap(cur, una) {
+			return
+		}
+	}
+}
+
+// InFlight returns the estimated number of unacknowledged KCP packets currently
+// in flight to peer addr (txMaxSN - rxUNA), used by StripedConn to steer chunks
+// away from pipes experiencing loss or RTO stalls.
+func (p *PacedPacketConn) InFlight(addr string) int {
+	p.peersMu.RLock()
+	ps := p.peers[addr]
+	p.peersMu.RUnlock()
+	if ps == nil || !ps.hasRxUNA.Load() {
+		return 0
+	}
+	diff := int32(ps.txMaxSN.Load() - ps.rxUNA.Load())
+	if diff <= 0 {
+		return 0
+	}
+	return int(diff)
+}
+
 func (p *PacedPacketConn) Close() error {
 	if !p.closed.Swap(true) {
 		close(p.doneCh)
@@ -301,7 +463,7 @@ func (p *PacedPacketConn) Close() error {
 	return p.PacketConn.Close()
 }
 
-// Stats returns aggregate Brutal pacing telemetry across active peers.
+// Stats returns aggregate Brutal pacing telemetry across active hosts.
 func (p *PacedPacketConn) Stats() BrutalStats {
 	s := BrutalStats{
 		TargetMbps:   p.targetBps * 8.0 / 1_000_000.0,
@@ -309,15 +471,15 @@ func (p *PacedPacketConn) Stats() BrutalStats {
 		BypassedACKs: p.bypassedACKs.Load(),
 	}
 	p.peersMu.RLock()
-	for _, pp := range p.peers {
-		pp.mu.Lock()
-		if pp.wireBps > s.WireMbps {
-			s.WireMbps = pp.wireBps
+	for _, hp := range p.hosts {
+		hp.mu.Lock()
+		if hp.wireBps > s.WireMbps {
+			s.WireMbps = hp.wireBps
 		}
-		if pp.lossEWMA > s.LossRatio {
-			s.LossRatio = pp.lossEWMA
+		if hp.lossEWMA > s.LossRatio {
+			s.LossRatio = hp.lossEWMA
 		}
-		pp.mu.Unlock()
+		hp.mu.Unlock()
 	}
 	p.peersMu.RUnlock()
 	s.WireMbps = s.WireMbps * 8.0 / 1_000_000.0

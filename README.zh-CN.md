@@ -29,6 +29,9 @@
   - **`fastcgo` 汇编 Trampoline**（`linux/amd64`，零 `//go:linkname`）：将 CGO 调用耗时从 `23.05 ns/op` 降至 **`3.12 ns/op`（提速 7.4 倍）**，驱动 `libpcap` 高速发包与非阻塞收包（空闲自动 `unix.Poll` 休眠）。
   - **纯 Go 零 CGO Linux 后端**：内置原生 `AF_PACKET` + 内核 cBPF（`CGO_ENABLED=0`），零动态库/glibc 依赖，内存占用低约 25%~36%。
   - **零 CGO Windows Npcap 后端**：运行时动态加载 `C:\Windows\System32\Npcap\wpcap.dll`（无需 MinGW/Npcap SDK 编译），自动将物理网卡 IP 映射为 `\Device\NPF_{GUID}`，并主动跳过 Clash TUN/Wintun 虚拟网卡避免回环。
+- **Brutal 线速平滑与单流多管道条带化（`mode: brutal`、`stripe_conns`）**：
+  - **丢包补偿 Brutal Pacer**：实时解析 KCP/FEC 报文头，纯 ACK 帧零延迟直通，按 `PUSH` 序列号估算实时丢包率并按客户端 IP 聚合共享令牌桶与 KCP 准入速率（`1.08 × target × fecFactor / (1 - loss)`），多管道协同发包不触发 ISP 突发限速。
+  - **在途包感知多管道条带化（`stripe_conns: 2–8`）**：将单条 TCP 流透明拆分至 `N` 条独立 Fake-TCP + KCP 隧道并行传输，结合 KCP 实时在途包数（`txMaxSN - rxUNA`）自动避让丢包卡顿管道，在严重丢包晚高峰下实现**单线程吞吐翻倍**，同时服务端 100% 向后兼容旧版非条带客户端。
 - **多协议入站与 Clash / OpenClash 原生集成**：
   - 原生支持 **VLESS v0**（TCP + UDP，UUID 鉴权，避免双重加密）、**SOCKS5**（`CONNECT` + `UDP ASSOCIATE`）与透明 **TCP 端口转发**。
   - 单进程多服务端汇聚（`endpoints`），内置 HTTP 服务自动提供 `/clash.yaml`（独立完整订阅，含防回环直连规则）、`/merge.yaml`（合并到现有订阅的覆写片段）及 `/proxies.yaml`（`proxy-providers` 节点源）。
