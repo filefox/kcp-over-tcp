@@ -51,6 +51,7 @@ type Config struct {
 	PendingLimit      int                 `yaml:"pending_limit"`
 	PendingTimeout    time.Duration       `yaml:"pending_timeout"`
 	ConnNum           int                 `yaml:"conn_num"`
+	StripeConns       int                 `yaml:"stripe_conns,omitempty"`
 	TLS               TLSConfig           `yaml:"tls"`
 	KCP               KCPConfig           `yaml:"kcp"`
 	SOCKS5            SOCKS5Config        `yaml:"socks5"`
@@ -111,7 +112,8 @@ type EndpointConfig struct {
 	ServerAddr string         `yaml:"server_addr"`
 	PSK        string         `yaml:"psk"`
 	Cipher     string         `yaml:"cipher"`
-	ConnNum    int            `yaml:"conn_num"`
+	ConnNum     int            `yaml:"conn_num"`
+	StripeConns int            `yaml:"stripe_conns,omitempty"`
 	TLS        *TLSConfig     `yaml:"tls"`
 	KCP        *KCPConfig     `yaml:"kcp"`
 	SOCKS5     *SOCKS5Config  `yaml:"socks5"`
@@ -155,6 +157,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.PendingTimeout == 0 {
 		c.PendingTimeout = DefaultPendingTimeout
+	}
+	if c.StripeConns > 1 && c.ConnNum < c.StripeConns {
+		c.ConnNum = c.StripeConns
 	}
 	if c.ConnNum == 0 {
 		c.ConnNum = DefaultConnNum
@@ -239,6 +244,12 @@ func (c *Config) ResolvedEndpoints() []*Config {
 		}
 		if ep.ConnNum > 0 {
 			ec.ConnNum = ep.ConnNum
+		}
+		if ep.StripeConns > 0 {
+			ec.StripeConns = ep.StripeConns
+			if ec.ConnNum < ec.StripeConns {
+				ec.ConnNum = ec.StripeConns
+			}
 		}
 		if ep.TLS != nil {
 			t := *ep.TLS
@@ -353,6 +364,9 @@ func (c *Config) validateSingle(mode string) error {
 	case "fast", "fast2", "fast3", "normal", "brutal":
 	default:
 		return fmt.Errorf("unsupported kcp.mode %q: must be fast, fast2, fast3, normal, or brutal", c.KCP.Mode)
+	}
+	if c.StripeConns < 0 || c.StripeConns > 8 {
+		return fmt.Errorf("stripe_conns %d out of range [0, 8]", c.StripeConns)
 	}
 	if c.KCP.Interval < 0 || c.KCP.Interval > 1000 {
 		return fmt.Errorf("kcp.interval %d out of range [0, 1000]", c.KCP.Interval)

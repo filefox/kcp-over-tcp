@@ -3,6 +3,7 @@ package tunnel
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"sync"
 
@@ -18,6 +19,8 @@ type Server struct {
 	cfg      *config.Config
 	handler  func(stream net.Conn)
 	listener *kcp.Listener
+	paced    *PacedPacketConn
+	stripes  *stripeHub
 
 	closeMu sync.Mutex
 	closed  bool
@@ -29,6 +32,7 @@ func NewServer(conn *faketcp.ServerConn, cfg *config.Config, handler func(stream
 	}
 	// Built-in kcp-go BlockCrypt is explicitly disabled (nil); AEAD runs inside faketcp.
 	pktConn := WrapBrutalPacketConn(conn, cfg.KCP)
+	paced, _ := pktConn.(*PacedPacketConn)
 	lis, err := kcp.ServeConn(nil, cfg.KCP.DataShards, cfg.KCP.ParityShards, pktConn)
 	if err != nil {
 		return nil, err
@@ -38,6 +42,8 @@ func NewServer(conn *faketcp.ServerConn, cfg *config.Config, handler func(stream
 		cfg:      cfg,
 		handler:  handler,
 		listener: lis,
+		paced:    paced,
+		stripes:  newStripeHub(),
 	}, nil
 }
 
@@ -59,6 +65,9 @@ func (s *Server) Serve(ctx context.Context) error {
 			return err
 		}
 		ApplyKCPConfig(kcpSess, s.cfg.KCP)
+		if s.paced != nil {
+			kcpSess.SetBucket(s.paced.KCPBucket(kcpSess.RemoteAddr()))
+		}
 		go s.serveSession(ctx, kcpSess)
 	}
 }
@@ -79,13 +88,39 @@ func (s *Server) serveSession(ctx context.Context, kcpSess *kcp.UDPSession) {
 		}
 	}()
 
+	var loadFn func() int
+	if s.paced != nil && kcpSess.RemoteAddr() != nil {
+		peerAddr := kcpSess.RemoteAddr().String()
+		loadFn = func() int { return s.paced.InFlight(peerAddr) }
+	}
+
 	for {
 		stream, err := smuxSess.AcceptStream()
 		if err != nil {
 			return
 		}
-		go s.handler(stream)
+		go s.dispatchStream(stream, loadFn)
 	}
+}
+
+func (s *Server) dispatchStream(stream net.Conn, loadFn func() int) {
+	var first [1]byte
+	if _, err := io.ReadFull(stream, first[:]); err != nil {
+		_ = stream.Close()
+		return
+	}
+	if first[0] == StripeMagic {
+		flowID, count, idx, err := readStripePipeHeaderRest(stream)
+		if err != nil {
+			_ = stream.Close()
+			return
+		}
+		if bonded := s.stripes.addPipe(flowID, count, idx, stream, loadFn); bonded != nil {
+			s.handler(bonded)
+		}
+		return
+	}
+	s.handler(&prefixConn{Conn: stream, first: first[0]})
 }
 
 func (s *Server) Close() error {
@@ -96,6 +131,9 @@ func (s *Server) Close() error {
 	}
 	s.closed = true
 	s.closeMu.Unlock()
+	if s.stripes != nil {
+		s.stripes.close()
+	}
 	err1 := s.listener.Close()
 	err2 := s.conn.Close()
 	if err1 != nil {

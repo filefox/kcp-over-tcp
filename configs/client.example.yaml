@@ -16,9 +16,12 @@ gateway_mac: ""
 # Verify incoming IPv4/TCP checksums (set false only when testing NIC checksum offload quirks)
 verify_checksum: true
 
-# NAT keepalive interval and tunnel connection pool size
+# NAT keepalive interval, tunnel pool size, and optional single-stream multi-pipe striping
 keepalive_interval: 20s
-conn_num: 1
+conn_num: 3
+# Bond N parallel KCP sessions into a single TCP stream (2-8) to eliminate HoL stalls on high-loss links.
+# Use 1 (or omit) on low-loss links; 3 is recommended for high-loss evening-peak WAN links.
+stripe_conns: 3
 
 # Xray-style TLS 1.3 camouflage (ClientHello with SNI/ALPN/KeyShare + SessionID auth + TLS AppData records)
 tls:
@@ -29,15 +32,19 @@ tls:
   fingerprint: chrome
 
 kcp:
-  # Preset: normal, fast, fast2 (default), fast3
-  mode: fast2
+  # Preset: brutal (recommended), fast3, fast2 (default), fast, normal
+  mode: brutal
   # Must fit Ethernet 1500B MTU minus IPv4(20)+TCP(20)+AEAD(25)=1435B (<=1427B with FEC)
   mtu: 1350
-  sndwnd: 1024
-  rcvwnd: 1024
+  sndwnd: 4096
+  rcvwnd: 4096
   # Reed-Solomon FEC (0/0 disables FEC; e.g. 10/3 for high-loss links)
-  data_shards: 0
-  parity_shards: 0
+  data_shards: 10
+  parity_shards: 3
+  # Brutal target goodput in Mbps (shared per remote IP across striped pipes; 0 disables wire pacing)
+  bandwidth_mbps: 250
+  brutal_max_loss: 0.50
+  brutal_burst_kb: 48
 
 socks5:
   listen: "127.0.0.1:1080"
