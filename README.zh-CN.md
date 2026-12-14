@@ -29,9 +29,10 @@
   - **`fastcgo` 汇编 Trampoline**（`linux/amd64`，零 `//go:linkname`）：将 CGO 调用耗时从 `23.05 ns/op` 降至 **`3.12 ns/op`（提速 7.4 倍）**，驱动 `libpcap` 高速发包与非阻塞收包（空闲自动 `unix.Poll` 休眠）。
   - **纯 Go 零 CGO Linux 后端**：内置原生 `AF_PACKET` + 内核 cBPF（`CGO_ENABLED=0`），零动态库/glibc 依赖，内存占用低约 25%~36%。
   - **零 CGO Windows Npcap 后端**：运行时动态加载 `C:\Windows\System32\Npcap\wpcap.dll`（无需 MinGW/Npcap SDK 编译），自动将物理网卡 IP 映射为 `\Device\NPF_{GUID}`，并主动跳过 Clash TUN/Wintun 虚拟网卡避免回环。
-- **Brutal 线速平滑与单流多管道条带化（`mode: brutal`、`stripe_conns`）**：
-  - **丢包补偿 Brutal Pacer**：实时解析 KCP/FEC 报文头，纯 ACK 帧零延迟直通，按 `PUSH` 序列号估算实时丢包率并按客户端 IP 聚合共享令牌桶与 KCP 准入速率（`1.08 × target × fecFactor / (1 - loss)`），多管道协同发包不触发 ISP 突发限速。
-  - **在途包感知多管道条带化（`stripe_conns: 2–8`）**：将单条 TCP 流透明拆分至 `N` 条独立 Fake-TCP + KCP 隧道并行传输，结合 KCP 实时在途包数（`txMaxSN - rxUNA`）自动避让丢包卡顿管道，在严重丢包晚高峰下实现**单线程吞吐翻倍**，同时服务端 100% 向后兼容旧版非条带客户端。
+- **Brutal 线速平滑、双向带宽协商与单流多管道条带化（`mode: brutal`、`stripe_conns`）**：
+  - **丢包补偿 Brutal Pacer + 过载自保护**：实时解析 KCP/FEC 报文头，纯 ACK 帧零延迟直通，按客户端 IP 聚合共享令牌桶与 KCP 准入桶（`1.08 × target × fecFactor / (1 - loss)`）；当持续 `>55%` 丢包且实际交付速率停滞（硬限速端口雪崩特征）时自动温和降速，丢包回落至 `<32%` 后自动平滑恢复。
+  - **加密通道自动协商带宽（`CtrlMagic 0x03`）**：建连后客户端与服务端自动协商 `min(服务端上限, 客户端带宽)`（默认 `250 Mbps`，**非必填**，不传参直接生效），同时 100% 向后兼容旧版本。
+  - **在途包感知多管道条带化（`stripe_conns: 2–8`）**：将单条 TCP 流透明拆分至 `N` 条独立 Fake-TCP + KCP 隧道并行传输，结合 KCP 实时在途包数（`txMaxSN - rxUNA`）自动避让丢包卡顿管道，在严重丢包晚高峰下实现**单线程吞吐翻倍**，同时服务端 100% 向后兼容旧版非条带客户端（`0x01` / `0x02` 自动嗅探）。
 - **多协议入站与 Clash / OpenClash 原生集成**：
   - 原生支持 **VLESS v0**（TCP + UDP，UUID 鉴权，避免双重加密）、**SOCKS5**（`CONNECT` + `UDP ASSOCIATE`）与透明 **TCP 端口转发**。
   - 单进程多服务端汇聚（`endpoints`），内置 HTTP 服务自动提供 `/clash.yaml`（独立完整订阅，含防回环直连规则）、`/merge.yaml`（合并到现有订阅的覆写片段）及 `/proxies.yaml`（`proxy-providers` 节点源）。
@@ -73,50 +74,34 @@
 
 | 测试项 | 单次耗时 | 内存分配 |
 | :--- | :---: | :---: |
-| `BenchmarkBuildDataFrame`（Eth+IPv4+TCP 构包与校验和） | `333.2 ns/op` | `0 B/op`, `0 allocs/op` |
-| `BenchmarkParseFrame`（零拷贝原始解析 + VLAN） | `335.9 ns/op` | `0 B/op`, `0 allocs/op` |
-| `BenchmarkTLSSealOpenAESGCM`（TLS 1.3 记录 + AES-HP + AEAD） | `590.2 ns/op` | `0 B/op`, `0 allocs/op` |
-| `BenchmarkStandardCGO` 对比 **`BenchmarkFastCGO`** | `23.05 ns/op` → **`3.12 ns/op`** | `0 B/op`, `0 allocs/op`（**提速 7.4×**） |
+| `BenchmarkBuildDataFrame`（Eth+IPv4+TCP 构包与校验和） | `346.3 ns/op` | `0 B/op`, `0 allocs/op` |
+| `BenchmarkParseFrame`（零拷贝原始解析 + VLAN） | `332.4 ns/op` | `0 B/op`, `0 allocs/op` |
+| `BenchmarkTLSSealOpenAESGCM`（TLS 1.3 记录 + AES-HP + AEAD） | `606.0 ns/op` | `0 B/op`, `0 allocs/op` |
+| `BenchmarkStandardCGO` 对比 **`BenchmarkFastCGO`** | `23.30 ns/op` → **`3.15 ns/op`** | `0 B/op`, `0 allocs/op`（**提速 7.4×**） |
 
-### `fastcgo + libpcap` 对比 纯 Go `AF_PACKET`（`x86_64`，TLS 1.3 + `aes-256-gcm` + KCP `fast2`）
+### `fastcgo + libpcap` 对比 纯 Go `AF_PACKET`（新版 `mode: brutal`、`4096` 窗口、TLS 1.3 + `aes-256-gcm`，单线程）
 
-| 测试场景 | `fastcgo + libpcap` | 纯 Go `AF_PACKET` | 差异说明 |
+| 测试场景（`netns`，`x86_64`） | `fastcgo + libpcap` | 纯 Go `AF_PACKET` | 对比说明 |
 | :--- | :---: | :---: | :--- |
-| **极限吞吐**（`netns`，0% 丢包，0ms RTT，无 FEC，512 MiB） | **`262.13 MB/s`**（内存 `47.8 MB`） | `225.52 MB/s`（内存 **`35.1 MB`**） | `fastcgo` 吞吐领先 **`+16.2%`** |
-| **标准加密 + FEC**（`netns`，0% 丢包，20ms RTT，FEC 10/3） | **`99.26 MB/s`**（内存 `44.0 MB`） | `88.10 MB/s`（内存 **`33.0 MB`**） | `fastcgo` 吞吐领先 **`+12.7%`** |
-| **真实公网 A/B/A/B**（家庭宽带，~68ms RTT，FEC 10/3） | **`17.28 MB/s`**（峰值 `19.01 MB/s`） | `16.67 MB/s`（峰值 `18.19 MB/s`） | `fastcgo` 速度 `+3.7%` / CPU `-3.4%`；纯 Go 内存省 `23%~36%` |
+| **极限吞吐**（0% 丢包，0ms RTT，无 FEC，256 MiB） | `178.58 MB/s`（内存 `40.0 MB`） | **`189.66 MB/s`**（内存 **`29.0 MB`**） | 纯 Go 内存省 **`27.5%`** |
+| **标准加密 + FEC 10/3**（0% 丢包，20ms RTT，128 MiB） | **`140.48 MB/s`**（峰值 **`153.93 MB/s`**，内存 `44.2 MB`） | `119.19 MB/s`（内存 **`35.0 MB`**） | `fastcgo` 领先纯 Go **`+17.9%`**（较旧版 `fast2` **`+41.5%`**） |
+| **高丢包单线程条带化**（双向 20% 丢包，150ms RTT，`stripe_conns: 3`，32 MiB） | **`10.35 MB/s`**（内存 `74.8 MB`） | `9.94 MB/s`（热态 **`11.52 MB/s`**，内存 **`59.8 MB`**） | 较单管道（`5.69 MB/s`）提升 **`+81.9%`**；纯 Go 内存省 **`20.1%`** |
 
-### 真实高丢包跨国公网 1 GiB 文件下载（`fast2`，`FEC 10/3`，TLS 1.3 Chrome）
+### 真实高丢包跨国公网单线程（1-Stream）对比（旧版 `v1.0 fast2` 对比 新版 Brutal + 条带化）
 
-| 公网链路环境 | 直连 TCP | `kcp-over-tcp` (VLESS/SOCKS5) | 提速倍率 | 内核 `RST` / 完整性 |
-| :--- | :---: | :---: | :---: | :---: |
-| **20% 丢包，~193ms RTT**（家庭宽带晚高峰） | `18.8 KB/s` | **`4.99 MB/s`**（~40 Mbps） | **265×** | `RST=0`，1 GiB SHA-256 完全一致 |
-| **45% 丢包，~120ms RTT**（家庭宽带晚高峰） | `1.93 MB/s` | **`5.03 MB/s`**（~40.2 Mbps） | **2.61×** | `RST=0`，0 重连 |
-| **~0% 丢包，~105ms RTT**（跨洋 VPS 链路） | `26.65 MB/s` | **`12.43–12.78 MB/s`**（线路峰值 `18.9 MB/s`） | — | `RST=0`，1 GiB SHA-256 完全一致 |
+以下公网实测均为**纯单线程（1-stream）**HTTPS 下载（`FEC 10/3`，TLS 1.3 Chrome，`4096` 窗口，按 IP 共享 Brutal 桶 + 带宽自动协商 + 过载自保护）：
 
-### `v1.1.0` 单线程（1-Stream）极限优化：Brutal 共享限速 + 在途包感知多管道条带化
-
-#### 1. `netns` 隔离基准（150ms RTT、双向 20% 丢包，单线程 32 MiB）
-
-| 配置方案 | 冷态 Run 1 | 热态 Run 2 | 均值 | 对比单管道提升 |
+| 匿名测试节点（端口 / 链路环境） | 旧版 `v1.0`（`fast2`） | Brutal 单管道 | 新版 Brutal + `stripe_conns: 3` | 单线程综合提升 |
 | :--- | ---: | ---: | ---: | ---: |
-| `stripe_conns: 1`（`mode: brutal`，`bw=300` 基线） | `6.03 MB/s` | `7.45 MB/s` | **`6.74 MB/s`** | 基准 |
-| `stripe_conns: 3` + `InFlight` 调度（`bw=150/pipe`） | `10.34 MB/s` | **`15.61 MB/s`** | **`12.98 MB/s`** | **`+92.6%`**（热态 **`+109.5%`**） |
-| `stripe_conns: 4` + `InFlight` 调度（`bw=300/pipe`） | `7.83 MB/s` | **`17.43 MB/s`** | **`12.63 MB/s`** | 热态 **`+134.0%`** |
+| **日本节点 A**（`1000M`，高丢包，~230ms RTT） | `4.99–7.73 MB/s` | `6.05–8.86 MB/s` | **`11.34–16.27 MB/s`** | 较 `v1.0` **2.1×–3.3×**（峰值 **`+83% ~ +134%`**） |
+| **日本节点 B**（`1000M`，晚高峰 25%–48% 丢包） | `5.03–7.16 MB/s` | `4.89–10.98 MB/s` | **`12.22–13.40 MB/s`** | 较 `v1.0` **2.4×–2.7×**（较晚高峰单管道 **`+154%`**） |
+| **香港节点 A**（`1000M`，高丢包） | `3.52 MB/s` | `4.32–7.06 MB/s` | **`13.58–14.10 MB/s`** | 较 `v1.0` **3.9×–4.0×**（**`+286% ~ +300%`**） |
+| **香港节点 B**（`300M`，高丢包） | — | `4.62 MB/s` | **`9.87–9.94 MB/s`** | 较单管道 **2.1×**（**`+115%`**） |
+| **香港节点 C**（`200M`，低丢包，`stripe_conns: 1`） | `13.39 MB/s` | **`21.51 MB/s`** | **`13.96–21.51 MB/s`**（`stripe_conns: 1`） | 峰值 **`+60.6%`**（跑满 200M 端口 ~86%） |
 
-#### 2. 晚高峰高丢包公网单线程（1-Stream）50 MiB HTTPS 实测（`FEC 10/3`，`sndwnd/rcvwnd=4096`）
-
-| 匿名测试节点（端口上限） | 优化前基线 | `mode: brutal` 单管道 | `v1.1.0` 共享桶 + `stripe_conns: 3` | 单线程综合提升 |
-| :--- | ---: | ---: | ---: | ---: |
-| **日本节点 A**（`1000M`，高丢包） | `7.73 MB/s` | `6.05–8.86 MB/s` | **`14.17–16.27 MB/s`** | **`+83% ~ +110%`**（较晚高峰单管道 **`+134%`**） |
-| **日本节点 B**（`1000M`，晚高峰 ~48% 丢包） | `7.16 MB/s` | `4.89–10.98 MB/s` | **`10.73–12.41 MB/s`** | **`+73%`**（较晚高峰单管道 **`+154%`**） |
-| **香港节点 A**（`1000M`，高丢包） | `3.52 MB/s` | `4.32–7.06 MB/s` | **`10.84–12.36 MB/s`** | **`+208% ~ +251%`** |
-| **香港节点 B**（`300M`，高丢包） | — | `4.62 MB/s` | **`9.02–9.42 MB/s`** | 较单管道 **`+95% ~ +104%`** |
-| **香港节点 C**（`200M`，低丢包） | `13.39 MB/s` | **`21.51 MB/s`** | 推荐 `stripe_conns: 1`（免条带开销） | **`+60.6%`**（跑满 200M 端口 ~86%） |
-
-> **调优建议**：
-> - `kcp.bandwidth_mbps` 应设为实际瓶颈带宽（例如 200M 端口填 `200`，家庭宽带晚高峰填 `250–300`）；服务端会自动按客户端 IP 共享令牌桶与 KCP 准入桶，多管道并发也不会触发 ISP/端口超速限流。
-> - 高丢包节点推荐 `stripe_conns: 3`（配合 `conn_num: 3`）彻底消除单会话 KCP RTO 队头阻塞；低丢包优质线路可在单节点下覆写 `stripe_conns: 1`。
+> **默认值与调优说明**：
+> - **不强制选带宽**：`deploy.sh` 与 `install-windows.ps1` 均内置安全默认值（`--bandwidth 250`、`--stripe 3`），**用户完全可以不传参、不选择**，两端握手会自动协商 `min(服务端, 客户端)` 并启用过载自保护防止硬限速端口雪崩。
+> - **按需微调**：若 VPS 物理端口或本地宽带差异明显，可通过 `--bandwidth <Mbps>`（Windows 为 `-Bandwidth <Mbps>`）指定上限；低丢包优质线路可在单节点配置下覆写 `stripe_conns: 1` 省去条带开销。
 
 ---
 
@@ -126,6 +111,7 @@
 
 ```bash
 git clone <repo-url> kcp-over-tcp && cd kcp-over-tcp
+# 默认已配置 brutal 250 Mbps 与 FEC 10/3（不强制选带宽，可按需追加 --bandwidth <Mbps>）
 sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec 10/3
 ```
 
@@ -140,6 +126,7 @@ sudo ./deploy.sh server --binary ./kcp-over-tcp-static --no-cgo --port 40443 --s
 ### 2. 部署 Linux 客户端 / OpenClash 局域网网关
 
 ```bash
+# 默认内置 --bandwidth 250 与 --stripe 3（均非必填，服务端与客户端自动协商上限）
 sudo ./scripts/deploy.sh client \
   --server 203.0.113.10:40443 \
   --psk "<服务端生成的PSK>" \

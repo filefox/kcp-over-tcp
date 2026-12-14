@@ -31,8 +31,10 @@ param(
     [string]$Name = "faketcp-vless",
     [int]$BasePort = 10811,
     [int]$ClashPort = 18080,
+    [Alias("Bandwidth")]
     [int]$BandwidthMbps = 250,
     [int]$ConnNum = 0,
+    [Alias("Stripe")]
     [int]$StripeConns = 3,
     [string]$ConfigFile = "",
     [string]$BinaryPath = "",
@@ -306,8 +308,12 @@ function Write-ClientConfig {
         Write-Host "=== Configure FakeTCP Server Endpoint(s) ===" -ForegroundColor Cyan
         $PSK = Read-Host "Pre-Shared Key (PSK, must match server)"
         if ($PSK -eq "") { throw "PSK cannot be empty." }
-        $sniIn = Read-Host "TLS 1.3 Camouflage SNI [default: $SNI]"
+        $sniIn = Read-Host "TLS 1.3 Camouflage SNI (Enter for default: $SNI)"
         if ($sniIn -ne "") { $SNI = $sniIn }
+        $bwIn = Read-Host "Brutal target bandwidth Mbps (optional, Enter for default: $BandwidthMbps)"
+        if ($bwIn -match "^\d+$") { $BandwidthMbps = [int]$bwIn }
+        $stIn = Read-Host "Single-stream stripe pipes 3=high-loss / 1=low-loss (optional, Enter for default: $StripeConns)"
+        if ($stIn -match "^\d+$") { $StripeConns = [int]$stIn }
 
         $idx = 0
         while ($true) {

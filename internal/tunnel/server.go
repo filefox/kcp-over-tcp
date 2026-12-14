@@ -65,15 +65,17 @@ func (s *Server) Serve(ctx context.Context) error {
 			return err
 		}
 		ApplyKCPConfig(kcpSess, s.cfg.KCP)
-		if s.paced != nil {
-			kcpSess.SetBucket(s.paced.KCPBucket(kcpSess.RemoteAddr()))
-		}
 		go s.serveSession(ctx, kcpSess)
 	}
 }
 
 func (s *Server) serveSession(ctx context.Context, kcpSess *kcp.UDPSession) {
 	defer kcpSess.Close()
+	peerAddr := kcpSess.RemoteAddr()
+	if s.paced != nil && peerAddr != nil {
+		s.paced.RegisterKCPSession(peerAddr, kcpSess)
+		defer s.paced.UnregisterKCPSession(peerAddr, kcpSess)
+	}
 	smuxSess, err := smux.Server(kcpSess, NewSmuxConfig())
 	if err != nil {
 		return
@@ -89,9 +91,9 @@ func (s *Server) serveSession(ctx context.Context, kcpSess *kcp.UDPSession) {
 	}()
 
 	var loadFn func() int
-	if s.paced != nil && kcpSess.RemoteAddr() != nil {
-		peerAddr := kcpSess.RemoteAddr().String()
-		loadFn = func() int { return s.paced.InFlight(peerAddr) }
+	if s.paced != nil && peerAddr != nil {
+		peerKey := peerAddr.String()
+		loadFn = func() int { return s.paced.InFlight(peerKey) }
 	}
 
 	for {
@@ -99,14 +101,18 @@ func (s *Server) serveSession(ctx context.Context, kcpSess *kcp.UDPSession) {
 		if err != nil {
 			return
 		}
-		go s.dispatchStream(stream, loadFn)
+		go s.dispatchStream(stream, peerAddr, loadFn)
 	}
 }
 
-func (s *Server) dispatchStream(stream net.Conn, loadFn func() int) {
+func (s *Server) dispatchStream(stream net.Conn, peerAddr net.Addr, loadFn func() int) {
 	var first [1]byte
 	if _, err := io.ReadFull(stream, first[:]); err != nil {
 		_ = stream.Close()
+		return
+	}
+	if first[0] == CtrlMagic {
+		s.handleCtrlStream(stream, peerAddr)
 		return
 	}
 	if first[0] == StripeMagic {
