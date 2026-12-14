@@ -20,10 +20,11 @@ CIPHER="aes-256-gcm"
 TLS_ENABLED="true"
 SNI="www.microsoft.com"
 FINGERPRINT="chrome"
-KCP_MODE="fast2"
+KCP_MODE="brutal"
 MTU="1350"
-WND="2048"
+WND="4096"
 FEC="10/3"
+BANDWIDTH_MBPS="250"
 VLESS_PORT="10811"
 VLESS_UUID=""
 SOCKS5_PORT=""
@@ -65,10 +66,11 @@ Common Options:
   --sni <domain>             Spoofed TLS 1.3 SNI (default: www.microsoft.com)
   --fingerprint <fp>         chrome (default) | firefox | safari
   --no-tls                   Disable TLS 1.3 camouflage (use compact native framing)
-  --kcp-mode <mode>          fast2 (default) | fast | fast3 | normal
+  --kcp-mode <mode>          brutal (default) | fast3 | fast2 | fast | normal
   --mtu <bytes>              KCP MTU (default: 1350)
-  --wnd <packets>            KCP SndWnd/RcvWnd (default: 2048)
+  --wnd <packets>            KCP SndWnd/RcvWnd (default: 4096)
   --fec <data/parity>        Reed-Solomon FEC shards, e.g. 10/3 (default) or 0/0 to disable
+  --bandwidth-mbps <mbps>    Brutal target goodput Mbps (default: 250; 0 to disable pacing)
   --fw-backend <backend>     auto (default) | nftables | iptables
   --binary <path>            Use a pre-built kcp-over-tcp binary instead of building from source
   --no-cgo                   Build pure-Go zero-CGO AF_PACKET binary instead of fastcgo+libpcap
@@ -257,6 +259,9 @@ kcp:
   rcvwnd: ${WND}
   data_shards: ${DATA_SHARDS}
   parity_shards: ${PARITY_SHARDS}
+  bandwidth_mbps: ${BANDWIDTH_MBPS}
+  brutal_max_loss: 0.50
+  brutal_burst_kb: 48
 EOF
     chmod 0600 "$CONFIG_DIR/server.yaml"
 
@@ -357,6 +362,9 @@ kcp:
   rcvwnd: ${WND}
   data_shards: ${DATA_SHARDS}
   parity_shards: ${PARITY_SHARDS}
+  bandwidth_mbps: ${BANDWIDTH_MBPS}
+  brutal_max_loss: 0.50
+  brutal_burst_kb: 48
 EOF
         if [ -n "$CLASH_PORT" ]; then
             cat <<EOF
@@ -483,6 +491,7 @@ while [ $# -gt 0 ]; do
         --mtu)            MTU="$2"; shift 2 ;;
         --wnd)            WND="$2"; shift 2 ;;
         --fec)            FEC="$2"; shift 2 ;;
+        --bandwidth-mbps) BANDWIDTH_MBPS="$2"; shift 2 ;;
         --name)           NODE_NAME="$2"; shift 2 ;;
         --vless-port)     VLESS_PORT="$2"; shift 2 ;;
         --uuid)           VLESS_UUID="$2"; shift 2 ;;

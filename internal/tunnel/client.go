@@ -113,7 +113,8 @@ func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isRecon
 		}
 
 		// Built-in kcp-go BlockCrypt is explicitly disabled (nil); AEAD runs inside faketcp.
-		kcpSess, err := kcp.NewConn2(fakeConn.RemoteAddr(), nil, p.cfg.KCP.DataShards, p.cfg.KCP.ParityShards, fakeConn)
+		pktConn := WrapBrutalPacketConn(fakeConn, p.cfg.KCP)
+		kcpSess, err := kcp.NewConn2(fakeConn.RemoteAddr(), nil, p.cfg.KCP.DataShards, p.cfg.KCP.ParityShards, pktConn)
 		if err != nil {
 			_ = fakeConn.Close()
 			lastErr = err

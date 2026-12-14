@@ -30,6 +30,7 @@ param(
     [string]$Name = "faketcp-vless",
     [int]$BasePort = 10811,
     [int]$ClashPort = 18080,
+    [int]$BandwidthMbps = 250,
     [string]$ConfigFile = "",
     [string]$BinaryPath = "",
     [string]$DownloadUrl = "",
@@ -331,12 +332,15 @@ function Write-ClientConfig {
     [void]$sb.AppendLine("  fingerprint: chrome")
     [void]$sb.AppendLine("")
     [void]$sb.AppendLine("kcp:")
-    [void]$sb.AppendLine("  mode: fast2")
+    [void]$sb.AppendLine("  mode: brutal")
     [void]$sb.AppendLine("  mtu: 1350")
-    [void]$sb.AppendLine("  sndwnd: 2048")
-    [void]$sb.AppendLine("  rcvwnd: 2048")
+    [void]$sb.AppendLine("  sndwnd: 4096")
+    [void]$sb.AppendLine("  rcvwnd: 4096")
     [void]$sb.AppendLine("  data_shards: 10")
     [void]$sb.AppendLine("  parity_shards: 3")
+    [void]$sb.AppendLine("  bandwidth_mbps: $BandwidthMbps")
+    [void]$sb.AppendLine("  brutal_max_loss: 0.50")
+    [void]$sb.AppendLine("  brutal_burst_kb: 48")
     [void]$sb.AppendLine("")
     [void]$sb.AppendLine("clash_provider:")
     [void]$sb.AppendLine("  listen: `"127.0.0.1:$ClashPort`"")

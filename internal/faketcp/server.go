@@ -88,7 +88,7 @@ func ListenServer(link rawlink.RawLink, cfg ServerConfig) (*ServerConn, error) {
 		pool:      packet.NewFramePool(),
 		pending:   make(map[PeerKey]*pendingEntry),
 		active:    make(map[PeerKey]*activePeer),
-		rxCh:      make(chan rxItem, 4096),
+		rxCh:      make(chan rxItem, 8192),
 		readDL:    newDeadlineSignal(),
 		doneCh:    make(chan struct{}),
 	}

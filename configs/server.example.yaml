@@ -28,10 +28,14 @@ tls:
     - "www.apple.com"
 
 kcp:
-  mode: fast2
+  mode: brutal
   mtu: 1350
-  sndwnd: 1024
-  rcvwnd: 1024
+  sndwnd: 4096
+  rcvwnd: 4096
   # Must match client FEC shard settings
-  data_shards: 0
-  parity_shards: 0
+  data_shards: 10
+  parity_shards: 3
+  # Optional Brutal target goodput in Mbps (0 disables wire pacing)
+  bandwidth_mbps: 250
+  brutal_max_loss: 0.50
+  brutal_burst_kb: 48
