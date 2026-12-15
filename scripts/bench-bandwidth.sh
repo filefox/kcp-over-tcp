@@ -353,30 +353,29 @@ cmd_server() {
     echo "  Suggested deploy command:"
     echo "    sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec ${ds}/${ps} --bandwidth ${safe_bw}"
   else
-    # Large-port VPS (> 350 Mbps): derive recommendation directly from measured steady-state
-    # port using the wire-overhead formula without artificial caps.
+    # Large-port VPS (> 350 Mbps): set recommended server ceiling to the sweep high value
+    # (~90% of measured steady-state port) so server headroom matches the top of the sweep
+    # ladder without requiring manual server edits before running client sweep.
     local rec_bw cons_bw
-    rec_bw=$(round_bw "$(awk -v p="$eff_port" -v f="$fec_factor" 'BEGIN { printf "%.1f", p / (f * 1.08) }')")
-    cons_bw=$(round_bw "$(awk -v b="$rec_bw" 'BEGIN { printf "%.1f", b * 0.70 }')")
+    rec_bw=$(round_bw "$(awk -v p="$eff_port" 'BEGIN { printf "%.1f", p * 0.90 }')")
+    cons_bw=$(round_bw "$(awk -v p="$eff_port" -v f="$fec_factor" 'BEGIN { printf "%.1f", p / (f * 1.08) }')")
 
     local s1 s2 s3 s4
-    s1=$(round_bw "$(awk -v b="$rec_bw" 'BEGIN { printf "%.1f", b * 0.50 }')")
-    s2=$(round_bw "$(awk -v b="$rec_bw" 'BEGIN { printf "%.1f", b * 0.75 }')")
-    s3="$rec_bw"
-    s4=$(round_bw "$(awk -v b="$rec_bw" 'BEGIN { printf "%.1f", b * 1.25 }')")
+    s1=$(round_bw "$(awk -v b="$rec_bw" 'BEGIN { printf "%.1f", b * 0.40 }')")
+    s2=$(round_bw "$(awk -v b="$rec_bw" 'BEGIN { printf "%.1f", b * 0.60 }')")
+    s3="$cons_bw"
+    s4="$rec_bw"
 
     ok "Detected large-port VPS (steady-state ${vps_up} Mbps). Derived from steady-state port:"
-    echo -e "  ${GREEN}Recommended (based on steady-state ${eff_port} Mbps with FEC ${ds}/${ps}):${NC}"
+    echo -e "  ${GREEN}Recommended (sweep high ceiling, ~90% of steady-state ${eff_port} Mbps):${NC}"
     echo -e "    bandwidth_mbps: ${BOLD}${rec_bw}${NC}   |   stripe_conns: ${BOLD}3${NC}   |   FEC: ${ds}/${ps}"
-    echo -e "  ${CYAN}Conservative alternative (heavy evening-peak cross-border congestion):${NC}"
+    echo -e "  ${CYAN}Conservative alternative (FEC ${ds}/${ps} wire-overhead safe baseline):${NC}"
     echo -e "    bandwidth_mbps: ${BOLD}${cons_bw}${NC}   |   stripe_conns: ${BOLD}3${NC}   |   FEC: ${ds}/${ps}"
     echo ""
     echo "  Suggested deploy command:"
     echo "    sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec ${ds}/${ps} --bandwidth ${rec_bw}"
-    echo "  Optional client inflection sweep (~16-24 MiB total, auto early-stop):"
-    echo "    1. Temporarily ensure server bandwidth_mbps >= ${s4}."
-    echo "    2. On your client machine, run:"
-    echo "       sudo ./scripts/bench-bandwidth.sh sweep --proxy socks5h://127.0.0.1:1080 --rates \"${s1},${s2},${s3},${s4}\" --size-mb 6"
+    echo "  Optional client inflection sweep (~16-24 MiB total, auto early-stop; no server edit needed):"
+    echo "    sudo ./scripts/bench-bandwidth.sh sweep --proxy socks5h://127.0.0.1:1080 --rates \"${s1},${s2},${s3},${s4}\" --size-mb 6"
   fi
 }
 
