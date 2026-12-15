@@ -122,8 +122,8 @@
 > **配置与省流提醒**：不确定服务端该填多少 `bandwidth_mbps`？项目内置了**低流量零依赖测速脚本** [scripts/bench-bandwidth.sh](scripts/bench-bandwidth.sh)，默认采用极小流量探针（**不主动跑消耗 200–400 MiB 的 Ookla speedtest**），对按流量计费机器与 20M 小带宽机器友好：
 
 ```bash
-# 1. 在 VPS 服务端运行（默认仅消耗 ~3 MiB；>120M 大口才追加一次 10 MiB 确认，最多 ~13 MiB）：
-#    实测 VPS 真实上行端口并直接输出推荐的 bandwidth_mbps、stripe_conns、burst 与部署命令
+# 1. 在 VPS 服务端运行（≤60M 小口仅消耗 ~3 MiB；>60M 大口自动消耗突发信用并测稳态，共 ~43 MiB，远小于 speedtest 的 300+ MiB）：
+#    实测 VPS 真实持续上行端口并直接输出推荐的 bandwidth_mbps、stripe_conns、burst 与部署命令
 ./scripts/bench-bandwidth.sh server --fec 10/3 --local-down 500
 
 # 2. 在客户端只读测速（默认仅 ~4 MiB，不修改配置）：实测链路 RTT/丢包 与 纯单线程（1-Stream）HTTPS 下载速度
