@@ -47,6 +47,13 @@ func NewServer(conn *faketcp.ServerConn, cfg *config.Config, handler func(stream
 	}, nil
 }
 
+// SetFECLogger attaches an optional logger for adaptive FEC state transitions.
+func (s *Server) SetFECLogger(fn func(string, ...any)) {
+	if s.paced != nil {
+		s.paced.SetLogf(fn)
+	}
+}
+
 func (s *Server) Serve(ctx context.Context) error {
 	go func() {
 		<-ctx.Done()
