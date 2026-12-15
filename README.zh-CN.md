@@ -117,6 +117,26 @@
 > **为什么 4.5 Gbps 上行口的 VPS 不能填 `4500`，而只建议配 `400`？**
 > 机房本地 Speedtest 测出的只是 `VPS上行端口`（到同城测速点的速率），并不代表跨国回到你本地运营商的 `跨境国际出口可用带宽`。如果跨境出口实际只能承载 ~300–500 Mbps 线速，填 `4500` 会让 KCP+Brutal 以数 Gbps 狂轰跨境边界路由器，瞬间触发 >90% 尾部丢包与严重 RTO 风暴，单线程速度反而**不升反降**（实测该节点 `300M / 500M` 均稳定在 ~14.2 MB/s，调到 `800M` 后反而掉至 13.4 MB/s，因此取平台中值 **`400`** 最优）。
 
+#### 一键带宽测速与推荐脚本（`scripts/bench-bandwidth.sh`）
+
+> **配置提醒**：不确定服务端该填多少 `bandwidth_mbps`？项目内置了零依赖测速脚本 [scripts/bench-bandwidth.sh](scripts/bench-bandwidth.sh)，部署前在 VPS 跑一次即可自动测出上行口并换算推荐值，大口子机器还可在客户端自动扫描跨境拐点：
+
+```bash
+# 1. 在 VPS 服务端运行（零依赖：优先调 Ookla speedtest，未安装自动回退 curl 测速）：
+#    实测 VPS 真实上行端口并直接输出推荐的 bandwidth_mbps、stripe_conns 与部署命令
+./scripts/bench-bandwidth.sh server --fec 10/3 --local-down 500
+
+# 2. 在客户端只读测速（不修改配置）：实测链路 RTT/丢包 与 纯单线程（1-Stream）HTTPS 下载速度
+./scripts/bench-bandwidth.sh probe --server-ip 203.0.113.10 --proxy socks5h://127.0.0.1:1080
+
+# 3. 在 Linux 客户端自动探测大口子 VPS 跨境拐点（自动备份配置，退出/Ctrl-C 自动还原；加 --apply 可直接应用）：
+#    注意：因 v1.2+ 会双向协商 min(服务端, 客户端)，测高速阶梯前请先将服务端临时调高（如 800）
+sudo ./scripts/bench-bandwidth.sh sweep \
+  --config /etc/kcp-over-tcp/client.yaml \
+  --proxy socks5h://127.0.0.1:1080 \
+  --rates "200,300,400,600,800"
+```
+
 #### 三步算出你的机器应该配多少
 
 1. **懒人免算（推荐默认）**：
@@ -148,6 +168,8 @@
 ## 快速开始（一键部署）
 
 ### 1. 部署 Linux 服务端
+
+> **提示**：不确定服务器应配置多大带宽时，可先在 VPS 上运行 `./scripts/bench-bandwidth.sh server` 自动测速并获取推荐的 `--bandwidth` 值（也可直接跳过使用内置 `250 Mbps` 自动协商默认值）。
 
 ```bash
 git clone <repo-url> kcp-over-tcp && cd kcp-over-tcp

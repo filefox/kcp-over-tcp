@@ -116,6 +116,26 @@ PathBottleneck = min(VPS_Upload_Port, Local_Broadband_Down, Cross_Border_ISP_Rou
 
 > **Why a 4.5 Gbps VPS should NOT use `bandwidth_mbps: 4500`**: A local Speedtest on the VPS only measures its datacenter NIC (`VPS_Upload_Port`). If the cross-border ISP exit (`Cross_Border_ISP_Route`) only passes ~300–500 Mbps of raw wire packets, setting `bandwidth_mbps: 4500` floods the border router at multi-gigabit line rate, causing >90% tail-drop and severe KCP RTO storms that **cut single-thread speed in half**.
 
+#### Automated Bandwidth Sizing Script (`scripts/bench-bandwidth.sh`)
+
+> **Tip**: Not sure what `bandwidth_mbps` to configure on your VPS? Run the built-in zero-dependency helper [scripts/bench-bandwidth.sh](scripts/bench-bandwidth.sh) before or after deployment — it measures your real VPS upload port, checks single-thread proxy speed, and automatically finds the cross-border inflection point:
+
+```bash
+# 1. On your VPS (zero dependencies — uses Ookla speedtest if installed, otherwise curl):
+#    Measures real VPS upload port & prints recommended bandwidth_mbps / stripe_conns
+./scripts/bench-bandwidth.sh server --fec 10/3 --local-down 500
+
+# 2. On your client (read-only): measure live ICMP RTT/loss + single-thread (1-stream) HTTPS speed
+./scripts/bench-bandwidth.sh probe --server-ip 203.0.113.10 --proxy socks5h://127.0.0.1:1080
+
+# 3. On your Linux client (1G/10G VPS): auto-sweep inflection point (backs up & restores config on exit)
+#    Note: temporarily set server bandwidth_mbps >= max rate in --rates (e.g. 800) so negotiation isn't capped
+sudo ./scripts/bench-bandwidth.sh sweep \
+  --config /etc/kcp-over-tcp/client.yaml \
+  --proxy socks5h://127.0.0.1:1080 \
+  --rates "200,300,400,600,800"
+```
+
 #### Step-by-Step Sizing Formula
 
 1. **Zero-Config Default (Recommended for Most Users)**:
@@ -146,6 +166,8 @@ PathBottleneck = min(VPS_Upload_Port, Local_Broadband_Down, Cross_Border_ISP_Rou
 ## Quick Start (One-Click Deployment)
 
 ### 1. Deploy Server (Linux)
+
+> **Optional**: Before deploying, you can run `./scripts/bench-bandwidth.sh server` on the VPS to measure its real upload port and get a recommended `--bandwidth` value (or skip it to use the built-in `250 Mbps` auto-negotiated default).
 
 ```bash
 git clone <repo-url> kcp-over-tcp && cd kcp-over-tcp
