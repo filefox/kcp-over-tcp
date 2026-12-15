@@ -121,8 +121,8 @@ PathBottleneck = min(VPS_Upload_Port, Local_Broadband_Down, Cross_Border_ISP_Rou
 > **Low-Traffic & Metered-VPS Friendly**: Not sure what `bandwidth_mbps` to configure? Run the built-in zero-dependency helper [scripts/bench-bandwidth.sh](scripts/bench-bandwidth.sh). All modes default to minimal transfer sizes (**never runs heavy 200–400 MiB Ookla speedtests unless explicitly requested**) so pay-per-GB and 20 Mbps VPSes waste almost zero traffic:
 
 ```bash
-# 1. On your VPS (~3 MiB on small VPSes; adds one 10 MiB confirm only if >120 Mbps, <=13 MiB total):
-#    Measures real VPS upload port & prints recommended bandwidth_mbps, stripe_conns, burst & deploy command
+# 1. On your VPS (~3 MiB on <=60M small VPSes; ~43 MiB burst-drain + steady-state on >60M VPSes vs 300+ MiB speedtest):
+#    Measures true sustained VPS upload port & prints recommended bandwidth_mbps, stripe_conns, burst & deploy command
 ./scripts/bench-bandwidth.sh server --fec 10/3 --local-down 500
 
 # 2. On your client (read-only, ~4 MiB default): measure live ICMP RTT/loss + single-thread HTTPS speed

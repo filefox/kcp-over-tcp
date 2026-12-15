@@ -39,10 +39,12 @@ and avoid saturating small-bandwidth (e.g. 20 Mbps) lossy links.
 Modes:
   server   Run on your VPS to measure real upload port capacity and compute recommended
            kcp.bandwidth_mbps, stripe_conns, burst & FEC settings.
-           Default uses an HTTP/1.1 upload (with Expect: disabled and DNS/TCP/TLS handshake
-           time subtracted): 3 MiB on small VPSes (~3 MiB total); adds one 12 MiB sustained
-           confirmation only if >100 Mbps (max ~15 MiB total). Never runs heavy 200+ MiB
-           Ookla speedtest unless explicitly requested via --method speedtest.
+           Default uses adaptive HTTP/1.1 sustained upload (Expect: disabled, DNS/TCP/TLS
+           handshake subtracted):
+             - Small VPS (<=60 Mbps, e.g. 20M): 1x 3 MiB only (~3 MiB total!)
+             - Medium/Large VPS (>60 Mbps): 3 MiB probe + 16 MiB burst-drain + 24 MiB
+               steady-state upload (~43 MiB total) to bypass cloud NIC burst buckets and
+               measure true sustained port speed without burning 300+ MiB on Ookla speedtest.
            Options:
              --fec <d/p>          FEC ratio used in kcp-over-tcp (default: 10/3; use 0/0 to save traffic)
              --local-down <Mbps>  Optional: your local broadband download speed in Mbps
@@ -112,12 +114,13 @@ round_bw() {
 # measure pure post-handshake upload rate (time_total - time_pretransfer).
 run_single_upload() {
   local mb="$1"
+  local max_sec="${2:-15}"
   local tmp_zero="/tmp/.kcp_bw_up_$$.bin"
   trap 'rm -f "$tmp_zero"' RETURN
   dd if=/dev/zero of="$tmp_zero" bs=1M count="$mb" status=none
 
   local raw sz tt tp
-  raw=$(curl -4 --http1.1 -H "Expect:" -s -o /dev/null --connect-timeout 6 --max-time 12 \
+  raw=$(curl -4 --http1.1 -H "Expect:" -s -o /dev/null --connect-timeout 6 --max-time "$max_sec" \
     -X POST --data-binary @"$tmp_zero" \
     -H "Content-Type: application/octet-stream" \
     -w '%{size_upload} %{time_total} %{time_pretransfer}' \
@@ -137,18 +140,31 @@ run_single_upload() {
 measure_upload_curl_light() {
   local init_mb="$1"
   local mbps used_mib tx
-  read -r mbps used_mib tx <<< "$(run_single_upload "$init_mb")"
-  info "  curl upload #1 (${used_mib} MiB HTTP/1.1 -> CF in ${tx}s pure tx): ${mbps} Mbps" >&2
+  read -r mbps used_mib tx <<< "$(run_single_upload "$init_mb" 10)"
+  info "  [1/3] quick probe  (${used_mib} MiB in ${tx}s pure tx): ${mbps} Mbps" >&2
 
-  # Only if initial probe shows >100 Mbps, do ONE 12 MiB sustained confirmation to drain
-  # short cloud NIC burst buckets while keeping small/metered VPSes at <=3 MiB total.
-  if awk -v m="$mbps" 'BEGIN { exit !(m > 100) }'; then
-    local mbps2 used2 tx2
-    read -r mbps2 used2 tx2 <<< "$(run_single_upload 12)"
-    info "  curl upload #2 confirm (${used2} MiB HTTP/1.1 -> CF in ${tx2}s pure tx): ${mbps2} Mbps" >&2
-    used_mib=$(awk -v a="$used_mib" -v b="$used2" 'BEGIN { printf "%.2f", a + b }')
-    if awk -v m="$mbps2" 'BEGIN { exit !(m > 1) }'; then
-      mbps="$mbps2"
+  # Small VPS (<= 60 Mbps, e.g. 20M-50M): 3 MiB already ran >0.4s past tiny bursts -> stop early!
+  if awk -v m="$mbps" 'BEGIN { exit !(m > 60) }'; then
+    # Stage 2a: drain cloud hypervisor NIC burst bucket (typically 10-15 MB)
+    local mbps_d used_d tx_d
+    read -r mbps_d used_d tx_d <<< "$(run_single_upload 16 15)"
+    info "  [2/3] burst drain  (${used_d} MiB in ${tx_d}s pure tx): ${mbps_d} Mbps" >&2
+    used_mib=$(awk -v a="$used_mib" -v b="$used_d" 'BEGIN { printf "%.2f", a + b }')
+
+    # Stage 2b: measure steady-state sustained port rate immediately after bucket drain
+    local steady_mb="24"
+    if awk -v m="$mbps_d" 'BEGIN { exit !(m <= 100) }'; then
+      steady_mb="10"
+    fi
+    local mbps_s used_s tx_s
+    read -r mbps_s used_s tx_s <<< "$(run_single_upload "$steady_mb" 15)"
+    info "  [3/3] steady-state (${used_s} MiB in ${tx_s}s pure tx): ${mbps_s} Mbps" >&2
+    used_mib=$(awk -v a="$used_mib" -v b="$used_s" 'BEGIN { printf "%.2f", a + b }')
+
+    if awk -v m="$mbps_s" 'BEGIN { exit !(m > 1) }'; then
+      mbps="$mbps_s"
+    elif awk -v m="$mbps_d" 'BEGIN { exit !(m > 1) }'; then
+      mbps="$mbps_d"
     fi
   fi
 
