@@ -171,12 +171,15 @@ sudo ./scripts/bench-bandwidth.sh sweep \
 
 ### 1. 部署 Linux 服务端
 
-> **提示**：不确定服务器应配置多大带宽时，可先在 VPS 上运行 `./scripts/bench-bandwidth.sh server` 自动测速并获取推荐的 `--bandwidth` 值（也可直接跳过使用内置 `250 Mbps` 自动协商默认值）。
+> **提示**：`deploy.sh` 已内置带宽测试集成。交互部署时默认回车跳过（零测试流量，直接用 `250 Mbps` 自动协商默认值），也可加 `--auto-bandwidth`（或 `--bandwidth auto`）在部署时自动测速并按稳态结果配好 `bandwidth_mbps`、`burst` 与推荐 `stripe`；随时也可单独运行 `./scripts/deploy.sh bench server`。
 
 ```bash
 git clone <repo-url> kcp-over-tcp && cd kcp-over-tcp
-# 默认已配置 brutal 250 Mbps 与 FEC 10/3（不强制选带宽，可按需追加 --bandwidth <Mbps>）
-sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec 10/3
+# 方式 A：自动轻量测速配参（≤60M 小口仅耗 ~3 MiB；>60M 大口 ~43 MiB；波动过大时支持 --bench-detailed）
+sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec 10/3 --auto-bandwidth
+
+# 方式 B：跳过测速（零测试流量），直接使用默认 250 Mbps 双向自动协商（或手动指定 --bandwidth <Mbps>）
+sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec 10/3 --no-bench
 ```
 
 若使用 Release 预编译安装包（无需安装 Go 环境）：

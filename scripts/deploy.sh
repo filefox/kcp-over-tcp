@@ -23,9 +23,16 @@ FINGERPRINT="chrome"
 KCP_MODE="brutal"
 MTU="1350"
 WND="4096"
+WND_SET="false"
 FEC="10/3"
 BANDWIDTH_MBPS="250"
 BANDWIDTH_SET="false"
+AUTO_BANDWIDTH="false"
+BENCH_DETAILED="false"
+SKIP_BENCH="false"
+BRUTAL_MAX_LOSS="0.50"
+BRUTAL_BURST_KB="48"
+RECOMMENDED_STRIPE="3"
 STRIPE_CONNS="3"
 STRIPE_SET="false"
 VLESS_PORT="10811"
@@ -55,11 +62,12 @@ usage() {
 KCP-over-FakeTCP One-Click Deployment Script (Linux)
 
 Usage:
-  sudo ./scripts/deploy.sh <server|client|status|uninstall> [options]
+  sudo ./scripts/deploy.sh <server|client|bench|status|uninstall> [options]
 
 Commands:
   server      Install & start KCP-over-FakeTCP systemd server
   client      Install & start KCP-over-FakeTCP systemd client (VLESS/SOCKS5 + OpenClash provider)
+  bench       Run integrated bandwidth sizing & single-thread speed test (delegates to bench-bandwidth.sh)
   status      Show running services, firewall table, and OpenClash provider preview
   uninstall   Stop services, clean firewall rules, and remove binaries/configs
 
@@ -73,7 +81,10 @@ Common Options:
   --mtu <bytes>              KCP MTU (default: 1350)
   --wnd <packets>            KCP SndWnd/RcvWnd (default: 4096)
   --fec <data/parity>        Reed-Solomon FEC shards, e.g. 10/3 (default) or 0/0 to disable
-  --bandwidth-mbps <mbps>    Brutal target bandwidth Mbps (alias: --bandwidth; default: 250, 0=off)
+  --bandwidth-mbps <mbps>    Brutal target bandwidth Mbps (alias: --bandwidth; default: 250, auto=test, 0=off)
+  --auto-bandwidth           Run lightweight upload test during server deploy to auto-size bandwidth_mbps
+  --bench-detailed           With --auto-bandwidth, run extended sustained/speedtest verification
+  --no-bench                 Skip interactive bandwidth test prompt (use default 250 Mbps, 0 test traffic)
   --stripe-conns <N>         Client single-stream multi-pipe count (alias: --stripe; default: 3, 1=off)
   --fw-backend <backend>     auto (default) | nftables | iptables
   --binary <path>            Use a pre-built kcp-over-tcp binary instead of building from source
@@ -94,13 +105,19 @@ Client Options:
   --public-host <ipv4>       LAN/host IP advertised in OpenClash YAML (auto-detected if omitted)
 
 Examples:
-  # 1. Deploy server (auto-generates PSK and detects IPv4 + nftables/iptables)
-  sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec 10/3
+  # 1. Deploy server with automatic lightweight bandwidth sizing (~3-43 MiB)
+  sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec 10/3 --auto-bandwidth
 
-  # 2. Deploy client / OpenClash gateway
+  # 2. Deploy server using safe 250 Mbps default (zero test traffic)
+  sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec 10/3 --no-bench
+
+  # 3. Run standalone bandwidth test (server / probe / sweep)
+  ./scripts/deploy.sh bench server --fec 10/3
+
+  # 4. Deploy client / OpenClash gateway
   sudo ./scripts/deploy.sh client --server 203.0.113.10:40443 --psk "<YOUR_PSK>" --vless-port 10811 --clash-port 18080
 
-  # 3. Uninstall cleanly
+  # 5. Uninstall cleanly
   sudo ./scripts/deploy.sh uninstall
 EOF
 }
@@ -222,9 +239,85 @@ parse_fec() {
     fi
 }
 
+find_bench_script() {
+    local script_dir
+    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    if [ -f "$script_dir/bench-bandwidth.sh" ]; then
+        echo "$script_dir/bench-bandwidth.sh"
+        return 0
+    fi
+    return 1
+}
+
+maybe_bench_server_bandwidth() {
+    local bench_script
+    if ! bench_script="$(find_bench_script)"; then
+        if [ "$AUTO_BANDWIDTH" = "true" ]; then
+            warn "bench-bandwidth.sh not found next to deploy.sh; falling back to default bandwidth_mbps=${BANDWIDTH_MBPS}."
+        fi
+        return 0
+    fi
+
+    local run_test="false"
+    if [ "$AUTO_BANDWIDTH" = "true" ]; then
+        run_test="true"
+    elif [ "$BANDWIDTH_SET" != "true" ] && [ "$SKIP_BENCH" != "true" ] && [ "$NON_INTERACTIVE" != "true" ] && [ -t 0 ]; then
+        echo ""
+        read -rp "Run lightweight upload bandwidth test (~3-43 MiB) to auto-configure bandwidth_mbps? [y/N] (Enter to skip, default ${BANDWIDTH_MBPS} Mbps): " ans
+        case "${ans:-N}" in
+            [yY]|[yY][eE][sS]) run_test="true" ;;
+            *) info "Skipped bandwidth test (using default bandwidth_mbps=${BANDWIDTH_MBPS})." ;;
+        esac
+    fi
+
+    if [ "$run_test" != "true" ]; then
+        return 0
+    fi
+
+    local tmp_env="/tmp/.kcp_deploy_bench_$$.env"
+    rm -f "$tmp_env"
+    local args=("server" "--fec" "${FEC}" "--out-env" "$tmp_env")
+    if [ "$BENCH_DETAILED" = "true" ]; then
+        args+=("--detailed")
+    fi
+
+    info "Running integrated bandwidth sizing test..."
+    if bash "$bench_script" "${args[@]}" && [ -f "$tmp_env" ]; then
+        # shellcheck disable=SC1090
+        source "$tmp_env"
+        if [ "${BENCH_LARGE_GAP:-0}" = "1" ] && [ "$BENCH_DETAILED" != "true" ] && [ "$NON_INTERACTIVE" != "true" ] && [ -t 0 ]; then
+            echo ""
+            read -rp "Large burst/steady variance detected. Run detailed verification (~90 MiB / speedtest)? [y/N]: " dans
+            case "${dans:-N}" in
+                [yY]|[yY][eE][sS])
+                    rm -f "$tmp_env"
+                    if bash "$bench_script" server --fec "${FEC}" --detailed --out-env "$tmp_env" && [ -f "$tmp_env" ]; then
+                        # shellcheck disable=SC1090
+                        source "$tmp_env"
+                    fi
+                    ;;
+            esac
+        fi
+        if [[ "${BENCH_REC_BW:-}" =~ ^[0-9]+$ ]]; then
+            BANDWIDTH_MBPS="${BENCH_REC_BW}"
+            RECOMMENDED_STRIPE="${BENCH_REC_STRIPE:-3}"
+            BRUTAL_MAX_LOSS="${BENCH_REC_MAX_LOSS:-0.50}"
+            BRUTAL_BURST_KB="${BENCH_REC_BURST_KB:-48}"
+            if [ "$WND_SET" != "true" ] && [[ "${BENCH_REC_WND:-}" =~ ^[0-9]+$ ]]; then
+                WND="${BENCH_REC_WND}"
+            fi
+            ok "Applied auto-detected parameters: bandwidth_mbps=${BANDWIDTH_MBPS}, wnd=${WND}, max_loss=${BRUTAL_MAX_LOSS}, burst=${BRUTAL_BURST_KB}KB (recommended client --stripe ${RECOMMENDED_STRIPE})"
+        fi
+    else
+        warn "Bandwidth test did not complete; keeping bandwidth_mbps=${BANDWIDTH_MBPS}."
+    fi
+    rm -f "$tmp_env"
+}
+
 deploy_server() {
     require_root
     parse_fec
+    maybe_bench_server_bandwidth
     install_binary
     local fw
     fw="$(detect_fw_backend)"
@@ -265,8 +358,8 @@ kcp:
   data_shards: ${DATA_SHARDS}
   parity_shards: ${PARITY_SHARDS}
   bandwidth_mbps: ${BANDWIDTH_MBPS}
-  brutal_max_loss: 0.50
-  brutal_burst_kb: 48
+  brutal_max_loss: ${BRUTAL_MAX_LOSS}
+  brutal_burst_kb: ${BRUTAL_BURST_KB}
 EOF
     chmod 0600 "$CONFIG_DIR/server.yaml"
 
@@ -307,7 +400,7 @@ EOF
     echo "  Config      : ${CONFIG_DIR}/server.yaml"
     echo "------------------------------------------------------------------"
     echo "Client deploy command:"
-    echo "  sudo ./scripts/deploy.sh client --server ${LISTEN_IP}:${PORT} --psk '${PSK}' --sni ${SNI} --fec ${DATA_SHARDS}/${PARITY_SHARDS} --bandwidth ${BANDWIDTH_MBPS} --stripe 3"
+    echo "  sudo ./scripts/deploy.sh client --server ${LISTEN_IP}:${PORT} --psk '${PSK}' --sni ${SNI} --fec ${DATA_SHARDS}/${PARITY_SHARDS} --bandwidth ${BANDWIDTH_MBPS} --stripe ${RECOMMENDED_STRIPE}"
 }
 
 deploy_client() {
@@ -391,8 +484,8 @@ kcp:
   data_shards: ${DATA_SHARDS}
   parity_shards: ${PARITY_SHARDS}
   bandwidth_mbps: ${BANDWIDTH_MBPS}
-  brutal_max_loss: 0.50
-  brutal_burst_kb: 48
+  brutal_max_loss: ${BRUTAL_MAX_LOSS}
+  brutal_burst_kb: ${BRUTAL_BURST_KB}
 EOF
         if [ -n "$CLASH_PORT" ]; then
             cat <<EOF
@@ -505,6 +598,11 @@ fi
 ACTION="$1"
 shift
 
+if [ "$ACTION" = "bench" ]; then
+    bench_script="$(find_bench_script)" || fatal "bench-bandwidth.sh not found next to deploy.sh"
+    exec bash "$bench_script" "$@"
+fi
+
 while [ $# -gt 0 ]; do
     case "$1" in
         --port)           PORT="$2"; shift 2 ;;
@@ -517,9 +615,19 @@ while [ $# -gt 0 ]; do
         --no-tls)         TLS_ENABLED="false"; shift ;;
         --kcp-mode)       KCP_MODE="$2"; shift 2 ;;
         --mtu)            MTU="$2"; shift 2 ;;
-        --wnd)            WND="$2"; shift 2 ;;
+        --wnd)            WND="$2"; WND_SET="true"; shift 2 ;;
         --fec)            FEC="$2"; shift 2 ;;
-        --bandwidth-mbps|--bandwidth) BANDWIDTH_MBPS="$2"; BANDWIDTH_SET="true"; shift 2 ;;
+        --bandwidth-mbps|--bandwidth)
+            if [ "$2" = "auto" ]; then
+                AUTO_BANDWIDTH="true"
+            else
+                BANDWIDTH_MBPS="$2"
+                BANDWIDTH_SET="true"
+            fi
+            shift 2 ;;
+        --auto-bandwidth|--bench-bandwidth) AUTO_BANDWIDTH="true"; shift ;;
+        --bench-detailed) BENCH_DETAILED="true"; shift ;;
+        --no-bench)       SKIP_BENCH="true"; shift ;;
         --stripe-conns|--stripe)      STRIPE_CONNS="$2"; STRIPE_SET="true"; shift 2 ;;
         --name)           NODE_NAME="$2"; shift 2 ;;
         --vless-port)     VLESS_PORT="$2"; shift 2 ;;
