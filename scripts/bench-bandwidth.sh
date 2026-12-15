@@ -39,9 +39,10 @@ and avoid saturating small-bandwidth (e.g. 20 Mbps) lossy links.
 Modes:
   server   Run on your VPS to measure real upload port capacity and compute recommended
            kcp.bandwidth_mbps, stripe_conns, burst & FEC settings.
-           Default uses a single 3 MiB curl upload (~3 MiB total on small VPSes; adds one
-           10 MiB confirmation only if >120 Mbps, max ~13 MiB total — never runs 200+ MiB
-           Ookla speedtest unless explicitly requested via --method speedtest).
+           Default uses an HTTP/1.1 upload (with Expect: disabled and DNS/TCP/TLS handshake
+           time subtracted): 3 MiB on small VPSes (~3 MiB total); adds one 12 MiB sustained
+           confirmation only if >100 Mbps (max ~15 MiB total). Never runs heavy 200+ MiB
+           Ookla speedtest unless explicitly requested via --method speedtest.
            Options:
              --fec <d/p>          FEC ratio used in kcp-over-tcp (default: 10/3; use 0/0 to save traffic)
              --local-down <Mbps>  Optional: your local broadband download speed in Mbps
@@ -107,38 +108,44 @@ round_bw() {
 # ==============================================================================
 # Mode 1: server (Low-traffic VPS upload port measurement + sizing advice)
 # ==============================================================================
+# Run a single HTTP/1.1 upload (with Expect: disabled to avoid 100-continue stalls) and
+# measure pure post-handshake upload rate (time_total - time_pretransfer).
+run_single_upload() {
+  local mb="$1"
+  local tmp_zero="/tmp/.kcp_bw_up_$$.bin"
+  trap 'rm -f "$tmp_zero"' RETURN
+  dd if=/dev/zero of="$tmp_zero" bs=1M count="$mb" status=none
+
+  local raw sz tt tp
+  raw=$(curl -4 --http1.1 -H "Expect:" -s -o /dev/null --connect-timeout 6 --max-time 12 \
+    -X POST --data-binary @"$tmp_zero" \
+    -H "Content-Type: application/octet-stream" \
+    -w '%{size_upload} %{time_total} %{time_pretransfer}' \
+    "https://speed.cloudflare.com/__up" 2>/dev/null || echo "0 0 0")
+  read -r sz tt tp <<< "$raw"
+
+  awk -v s="${sz:-0}" -v t="${tt:-0}" -v p="${tp:-0}" 'BEGIN {
+    tx = t - p
+    if (tx < 0.01) tx = (t > 0.01 ? t : 0.01)
+    mbps = (s > 0 ? (s * 8) / (tx * 1000000) : 0)
+    used_mib = s / 1048576
+    printf "%.1f %.2f %.3f", mbps, used_mib, tx
+  }'
+}
+
 # Outputs "<measured_mbps> <total_mib_used>" on stdout; progress goes to stderr.
 measure_upload_curl_light() {
   local init_mb="$1"
-  local tmp_zero="/tmp/.kcp_bw_up_$$.bin"
-  trap 'rm -f "$tmp_zero"' RETURN
+  local mbps used_mib tx
+  read -r mbps used_mib tx <<< "$(run_single_upload "$init_mb")"
+  info "  curl upload #1 (${used_mib} MiB HTTP/1.1 -> CF in ${tx}s pure tx): ${mbps} Mbps" >&2
 
-  dd if=/dev/zero of="$tmp_zero" bs=1M count="$init_mb" status=none
-  local res bps sz tm mbps used_mib
-  res=$(curl -4 -s -o /dev/null --connect-timeout 6 --max-time 8 \
-    -X POST --data-binary @"$tmp_zero" \
-    -H "Content-Type: application/octet-stream" \
-    -w '%{speed_upload} %{size_upload} %{time_total}' \
-    "https://speed.cloudflare.com/__up" 2>/dev/null || echo "0 0 0")
-  read -r bps sz tm <<< "$res"
-  mbps=$(awk -v b="${bps:-0}" 'BEGIN { printf "%.1f", (b * 8) / 1000000 }')
-  used_mib=$(awk -v s="${sz:-0}" 'BEGIN { printf "%.2f", s / 1048576 }')
-  info "  curl upload #1 (${used_mib} MiB in ${tm:-0}s -> Cloudflare): ${mbps} Mbps" >&2
-
-  # Only if the tiny 3 MiB test finished very fast (>120 Mbps, risk of TCP send-buffer burst),
-  # do ONE 10 MiB confirmation run so small/metered VPSes never waste extra traffic.
-  if awk -v m="$mbps" 'BEGIN { exit !(m > 120) }'; then
-    dd if=/dev/zero of="$tmp_zero" bs=1M count=10 status=none
-    local res2 bps2 sz2 tm2 mbps2 used2
-    res2=$(curl -4 -s -o /dev/null --connect-timeout 6 --max-time 8 \
-      -X POST --data-binary @"$tmp_zero" \
-      -H "Content-Type: application/octet-stream" \
-      -w '%{speed_upload} %{size_upload} %{time_total}' \
-      "https://speed.cloudflare.com/__up" 2>/dev/null || echo "0 0 0")
-    read -r bps2 sz2 tm2 <<< "$res2"
-    mbps2=$(awk -v b="${bps2:-0}" 'BEGIN { printf "%.1f", (b * 8) / 1000000 }')
-    used2=$(awk -v s="${sz2:-0}" 'BEGIN { printf "%.2f", s / 1048576 }')
-    info "  curl upload #2 confirm (${used2} MiB in ${tm2:-0}s -> Cloudflare): ${mbps2} Mbps" >&2
+  # Only if initial probe shows >100 Mbps, do ONE 12 MiB sustained confirmation to drain
+  # short cloud NIC burst buckets while keeping small/metered VPSes at <=3 MiB total.
+  if awk -v m="$mbps" 'BEGIN { exit !(m > 100) }'; then
+    local mbps2 used2 tx2
+    read -r mbps2 used2 tx2 <<< "$(run_single_upload 12)"
+    info "  curl upload #2 confirm (${used2} MiB HTTP/1.1 -> CF in ${tx2}s pure tx): ${mbps2} Mbps" >&2
     used_mib=$(awk -v a="$used_mib" -v b="$used2" 'BEGIN { printf "%.2f", a + b }')
     if awk -v m="$mbps2" 'BEGIN { exit !(m > 1) }'; then
       mbps="$mbps2"
@@ -306,10 +313,18 @@ run_single_download() {
   local proxy="$1"
   local url="$2"
   local max_time="$3"
-  local out
-  out=$(curl -x "$proxy" -s -o /dev/null --connect-timeout 6 --max-time "$max_time" \
-    -w '%{speed_download} %{size_download} %{time_total} %{http_code}' "$url" 2>/dev/null || echo "0 0 0 000")
-  echo "$out"
+  local raw sz tt ts code
+  raw=$(curl -x "$proxy" -s -o /dev/null --connect-timeout 6 --max-time "$max_time" \
+    -w '%{size_download} %{time_total} %{time_starttransfer} %{http_code}' "$url" 2>/dev/null || echo "0 0 0 000")
+  read -r sz tt ts code <<< "$raw"
+  # Compute pure body-transfer bytes/sec (excluding handshake/TTFB so 4 MiB downloads stay
+  # accurate even on 180ms RTT links).
+  awk -v s="${sz:-0}" -v t="${tt:-0}" -v f="${ts:-0}" -v c="${code:-000}" 'BEGIN {
+    tx = t - f
+    if (tx < 0.03) tx = (t > 0.03 ? t : 0.03)
+    bps = (s > 0 ? s / tx : 0)
+    printf "%.1f %s %.2f %s", bps, s, tx, c
+  }'
 }
 
 cmd_probe() {
