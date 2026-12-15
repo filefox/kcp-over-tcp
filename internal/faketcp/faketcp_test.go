@@ -500,18 +500,19 @@ func TestTLSCamouflageHandshakeDataAndSNIEnforcement(t *testing.T) {
 	}
 	defer srv.Close()
 
-	// Inspect every wire TCP payload leaving the client to assert valid TLS 1.3 record types.
-	var sawClientHello, sawAppData atomic.Int32
+	// Inspect wire TCP payloads leaving the client: expect ClientHello (0x16),
+	// client CCS+Finished (0x14), TLS AppData record heads (0x17), and virtual continuation segments.
+	var sawClientHello, sawCCS, sawAppData atomic.Int32
 	cliLink.SetOnWrite(func(raw []byte) {
 		var pf packet.ParsedFrame
 		if packet.ParseFrame(raw, false, &pf) == nil && len(pf.Payload) > 5 {
 			switch pf.Payload[0] {
 			case crypto.TLSRecordHandshake:
 				sawClientHello.Add(1)
+			case crypto.TLSRecordChangeCipherSpec:
+				sawCCS.Add(1)
 			case crypto.TLSRecordAppData:
 				sawAppData.Add(1)
-			default:
-				t.Errorf("unexpected non-TLS record type 0x%02x on wire", pf.Payload[0])
 			}
 		}
 	})
@@ -579,7 +580,243 @@ func TestTLSCamouflageHandshakeDataAndSNIEnforcement(t *testing.T) {
 		t.Fatalf("cli.ReadFrom mismatch: n=%d err=%v", n, err)
 	}
 
-	if sawClientHello.Load() == 0 || sawAppData.Load() == 0 {
-		t.Errorf("expected ClientHello (%d) and TLS AppData (%d) frames on wire", sawClientHello.Load(), sawAppData.Load())
+	if sawClientHello.Load() == 0 || sawCCS.Load() == 0 || sawAppData.Load() == 0 {
+		t.Errorf("expected ClientHello (%d), CCS+Finished (%d), and TLS AppData (%d) frames on wire",
+			sawClientHello.Load(), sawCCS.Load(), sawAppData.Load())
+	}
+}
+
+func TestActiveProbeREALITYFallback(t *testing.T) {
+	// Start a local fallback TCP server simulating a real HTTPS/HTTP origin.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	defer ln.Close()
+	const wantResp = "HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\nREAL-FALLBACK"
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		var req [256]byte
+		_, _ = conn.Read(req[:])
+		_, _ = conn.Write([]byte(wantResp))
+	}()
+
+	cliLink, srvLink := rawlink.NewMockPair()
+	defer cliLink.Close()
+	defer srvLink.Close()
+	cliEnv, srvEnv := testEnvs()
+
+	srv, err := ListenServer(srvLink, ServerConfig{
+		Env:        srvEnv,
+		ListenPort: 443,
+		PSK:        []byte("real-secret-psk"),
+		Cipher:     "aes-256-gcm",
+		TLS: crypto.TLSOptions{
+			Enabled:     true,
+			ServerNames: []string{"www.microsoft.com"},
+		},
+		FallbackAddr:   ln.Addr().String(),
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("ListenServer: %v", err)
+	}
+	defer srv.Close()
+
+	// Simulate an unauthenticated active prober performing TCP 3WHS + HTTP GET /.
+	proberPort := uint16(54321)
+	tpl := packet.NewHeaderTemplate(cliEnv.LocalMAC[:], srvEnv.LocalMAC[:], cliEnv.LocalIP, srvEnv.LocalIP, proberPort, 443)
+	var synBuf [packet.MaxFrameSize]byte
+	synN := tpl.BuildSYN(synBuf[:], 1000, 10)
+	if err := cliLink.WritePacketData(synBuf[:synN]); err != nil {
+		t.Fatalf("write SYN: %v", err)
+	}
+
+	// Read SYN-ACK
+	var parsed packet.ParsedFrame
+	var srvISN uint32
+	for {
+		raw, err := cliLink.ZeroCopyReadPacketData()
+		if err != nil {
+			t.Fatalf("read SYN-ACK: %v", err)
+		}
+		if packet.ParseFrame(raw, true, &parsed) == nil && (parsed.Flags&(packet.FlagSYN|packet.FlagACK)) == (packet.FlagSYN|packet.FlagACK) {
+			srvISN = parsed.Seq
+			break
+		}
+	}
+
+	// Send unauthenticated HTTP GET / probe
+	probeReq := []byte("GET / HTTP/1.1\r\nHost: www.microsoft.com\r\n\r\n")
+	var reqBuf [packet.MaxFrameSize]byte
+	copy(reqBuf[packet.FixedHeaderLen:], probeReq)
+	reqN, err := tpl.BuildDataFrame(reqBuf[:], len(probeReq), 1001, srvISN+1, 11)
+	if err != nil {
+		t.Fatalf("BuildDataFrame: %v", err)
+	}
+	if err := cliLink.WritePacketData(reqBuf[:reqN]); err != nil {
+		t.Fatalf("write probe: %v", err)
+	}
+
+	// Expect fallback response payload + graceful FIN|ACK from server!
+	var gotBody bytes.Buffer
+	gotFIN := false
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && (!gotFIN || gotBody.Len() < len(wantResp)) {
+		raw, err := cliLink.ZeroCopyReadPacketData()
+		if err != nil {
+			break
+		}
+		if packet.ParseFrame(raw, true, &parsed) != nil {
+			continue
+		}
+		if len(parsed.Payload) > 0 {
+			gotBody.Write(parsed.Payload)
+		}
+		if (parsed.Flags & packet.FlagFIN) != 0 {
+			gotFIN = true
+			break
+		}
+	}
+
+	if gotBody.String() != wantResp {
+		t.Fatalf("fallback response mismatch: got %q want %q", gotBody.String(), wantResp)
+	}
+	if !gotFIN {
+		t.Errorf("expected graceful FIN|ACK at end of fallback response")
+	}
+	if srv.ActiveCount() != 0 {
+		t.Errorf("prober must not be promoted to active peer (ActiveCount=%d)", srv.ActiveCount())
+	}
+}
+
+func TestActiveProbeOutOfOrderMultiSegment(t *testing.T) {
+	// Verify that a multi-segment probe (>1500B PQ ClientHello style) where segment 2
+	// arrives BEFORE segment 1 is reassembled in strict TCP sequence order before
+	// being forwarded to the real fallback origin.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	defer ln.Close()
+
+	fullProbe := "GET /pq-hello-" + string(bytes.Repeat([]byte("A"), 1480)) + " HTTP/1.1\r\nHost: www.microsoft.com\r\n\r\n"
+	const wantResp = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nIN-ORDER!!"
+	gotReqCh := make(chan string, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, len(fullProbe))
+		n := 0
+		for n < len(fullProbe) {
+			k, err := conn.Read(buf[n:])
+			if k > 0 {
+				n += k
+			}
+			if err != nil {
+				break
+			}
+		}
+		gotReqCh <- string(buf[:n])
+		_, _ = conn.Write([]byte(wantResp))
+	}()
+
+	cliLink, srvLink := rawlink.NewMockPair()
+	defer cliLink.Close()
+	defer srvLink.Close()
+	cliEnv, srvEnv := testEnvs()
+
+	srv, err := ListenServer(srvLink, ServerConfig{
+		Env:            srvEnv,
+		ListenPort:     443,
+		PSK:            []byte("real-secret-psk"),
+		Cipher:         "aes-256-gcm",
+		TLS:            crypto.TLSOptions{Enabled: true, ServerNames: []string{"www.microsoft.com"}},
+		FallbackAddr:   ln.Addr().String(),
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("ListenServer: %v", err)
+	}
+	defer srv.Close()
+
+	tpl := packet.NewHeaderTemplate(cliEnv.LocalMAC[:], srvEnv.LocalMAC[:], cliEnv.LocalIP, srvEnv.LocalIP, 54322, 443)
+	var buf [packet.MaxFrameSize]byte
+	synN := tpl.BuildSYN(buf[:], 5000, 1)
+	_ = cliLink.WritePacketData(buf[:synN])
+
+	var parsed packet.ParsedFrame
+	var srvISN uint32
+	for {
+		raw, err := cliLink.ZeroCopyReadPacketData()
+		if err != nil {
+			t.Fatalf("read SYN-ACK: %v", err)
+		}
+		if packet.ParseFrame(raw, true, &parsed) == nil && (parsed.Flags&(packet.FlagSYN|packet.FlagACK)) == (packet.FlagSYN|packet.FlagACK) {
+			srvISN = parsed.Seq
+			break
+		}
+	}
+
+	// Split probe into seg1 (1400B) and seg2 (remaining), send seg2 FIRST (out-of-order)!
+	seg1 := []byte(fullProbe[:1400])
+	seg2 := []byte(fullProbe[1400:])
+
+	copy(buf[packet.FixedHeaderLen:], seg2)
+	n2, err := tpl.BuildDataFrame(buf[:], len(seg2), 5001+uint32(len(seg1)), srvISN+1, 2)
+	if err != nil {
+		t.Fatalf("BuildDataFrame seg2: %v", err)
+	}
+	_ = cliLink.WritePacketData(buf[:n2])
+
+	time.Sleep(15 * time.Millisecond)
+
+	copy(buf[packet.FixedHeaderLen:], seg1)
+	n1, err := tpl.BuildDataFrame(buf[:], len(seg1), 5001, srvISN+1, 3)
+	if err != nil {
+		t.Fatalf("BuildDataFrame seg1: %v", err)
+	}
+	_ = cliLink.WritePacketData(buf[:n1])
+
+	var gotBody bytes.Buffer
+	gotFIN := false
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && (!gotFIN || gotBody.Len() < len(wantResp)) {
+		raw, err := cliLink.ZeroCopyReadPacketData()
+		if err != nil {
+			break
+		}
+		if packet.ParseFrame(raw, true, &parsed) != nil {
+			continue
+		}
+		if len(parsed.Payload) > 0 {
+			gotBody.Write(parsed.Payload)
+		}
+		if (parsed.Flags & packet.FlagFIN) != 0 {
+			gotFIN = true
+			break
+		}
+	}
+
+	if gotBody.String() != wantResp {
+		t.Fatalf("out-of-order fallback resp mismatch: got %q want %q", gotBody.String(), wantResp)
+	}
+	if !gotFIN {
+		t.Errorf("expected graceful FIN|ACK")
+	}
+	select {
+	case req := <-gotReqCh:
+		if req != fullProbe {
+			t.Fatalf("reassembled probe mismatch: got len=%d want len=%d", len(req), len(fullProbe))
+		}
+	case <-time.After(time.Second):
+		t.Fatal("fallback origin never received reassembled probe")
 	}
 }

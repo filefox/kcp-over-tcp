@@ -32,6 +32,7 @@ type SessionCipher struct {
 	txAAD     [13]byte
 	txMask    [16]byte
 	txCounter uint64
+	txVirtRem int // remaining bytes in active virtual multi-segment TLS record
 
 	rxMu     sync.Mutex
 	rxAEAD   cipher.AEAD
@@ -146,11 +147,7 @@ func (s *SessionCipher) SealInto(dst []byte, plaintext []byte) (int, error) {
 }
 
 func (s *SessionCipher) sealTLSInto(dst []byte, plaintext []byte) (int, error) {
-	recordPayloadLen := 8 + len(plaintext) + packet.AEADTagLen
-	needed := packet.TLSRecordHeaderLen + recordPayloadLen
-	if len(dst) < needed || recordPayloadLen > 0xFFFF {
-		return 0, ErrDstTooSmall
-	}
+	segLen := 8 + len(plaintext) + packet.AEADTagLen
 
 	s.txMu.Lock()
 	if s.txCounter == math.MaxUint64 {
@@ -160,11 +157,59 @@ func (s *SessionCipher) sealTLSInto(dst []byte, plaintext []byte) (int, error) {
 	s.txCounter++
 	counter := s.txCounter
 
+	// Continuation segment of an active virtual multi-segment TLS record:
+	// omits the 5B TLS record header so bulk flows look like realistic 5-10 KB TLS records
+	// spanning multiple TCP segments (not 100% 17 03 03 per packet), while remaining
+	// independently decryptable per packet with zero HoL blocking under packet loss.
+	if s.txVirtRem > 0 && segLen <= s.txVirtRem {
+		if len(dst) < segLen {
+			s.txCounter--
+			s.txMu.Unlock()
+			return 0, ErrDstTooSmall
+		}
+		s.txVirtRem -= segLen
+		s.txAAD[0] = 0
+		s.txAAD[1] = 0
+		s.txAAD[2] = 0
+		binary.BigEndian.PutUint16(s.txAAD[3:5], uint16(segLen))
+		binary.BigEndian.PutUint64(s.txAAD[5:13], counter)
+
+		fillNonce(&s.txNonce, &s.txIV, counter)
+		s.txAEAD.Seal(dst[8:8], s.txNonce[:], plaintext, s.txAAD[:])
+
+		s.txHP.Encrypt(s.txMask[:], dst[segLen-packet.AEADTagLen:segLen])
+		for i := 0; i < 8; i++ {
+			dst[i] = s.txAAD[5+i] ^ s.txMask[i]
+		}
+		s.txMu.Unlock()
+		return segLen, nil
+	}
+
+	needed := packet.TLSRecordHeaderLen + segLen
+	if len(dst) < needed || segLen > 0xFFFF {
+		s.txCounter--
+		s.txMu.Unlock()
+		return 0, ErrDstTooSmall
+	}
+
+	// Start a fresh TLS 1.3 Application Data record. For large full-MTU bursts, declare a
+	// realistic 4..7-segment virtual record length (5..10 KB) so subsequent packets omit 17 03 03.
+	s.txVirtRem = 0
+	declaredLen := segLen
+	if len(plaintext) >= 1000 {
+		segs := int(((counter * 2654435761) >> 28) & 3) // 0..3 -> 4..7 segments
+		cand := segLen * (4 + segs)
+		if cand <= 16000 {
+			declaredLen = cand
+			s.txVirtRem = declaredLen - segLen
+		}
+	}
+
 	// Write 5-byte TLS 1.3 Application Data record header.
 	dst[0] = TLSRecordAppData
 	dst[1] = 0x03
 	dst[2] = 0x03
-	binary.BigEndian.PutUint16(dst[3:5], uint16(recordPayloadLen))
+	binary.BigEndian.PutUint16(dst[3:5], uint16(declaredLen))
 
 	// AAD = 5B TLS record header || 8B unmasked counter.
 	copy(s.txAAD[0:5], dst[0:5])
@@ -214,37 +259,66 @@ func (s *SessionCipher) OpenInto(dst []byte, framePayload []byte) ([]byte, error
 }
 
 func (s *SessionCipher) openTLSInto(dst []byte, framePayload []byte) ([]byte, error) {
-	minLen := packet.TLSDataHeaderLen + packet.AEADTagLen // 29B
-	if len(framePayload) < minLen {
+	const minContLen = 8 + packet.AEADTagLen // 24B
+	const minHdrLen = packet.TLSDataHeaderLen + packet.AEADTagLen // 29B
+	if len(framePayload) < minContLen {
 		return nil, ErrInvalidDataFrame
-	}
-	if framePayload[0] != TLSRecordAppData || framePayload[1] != 0x03 || framePayload[2] != 0x03 {
-		return nil, ErrInvalidDataFrame
-	}
-	recLen := int(binary.BigEndian.Uint16(framePayload[3:5]))
-	if recLen != len(framePayload)-packet.TLSRecordHeaderLen {
-		return nil, ErrInvalidDataFrame
-	}
-	plainLen := len(framePayload) - minLen
-	if cap(dst) < plainLen {
-		return nil, ErrDstTooSmall
 	}
 
 	s.rxMu.Lock()
-	// Unmask counter using AES-256(rxHPKey, AEADTag).
+	// Derive 8B counter mask once from the trailing 16B AEAD tag (shared layout for both formats).
 	s.rxHP.Encrypt(s.rxMask[:], framePayload[len(framePayload)-packet.AEADTagLen:])
-	copy(s.rxAAD[0:5], framePayload[0:5])
+
+	// Fast path 1: Packet carries a 5-byte TLS 1.3 Application Data header (standalone or 1st virtual segment).
+	if len(framePayload) >= minHdrLen &&
+		framePayload[0] == TLSRecordAppData && framePayload[1] == 0x03 && framePayload[2] == 0x03 {
+		recLen := int(binary.BigEndian.Uint16(framePayload[3:5]))
+		if recLen >= len(framePayload)-packet.TLSRecordHeaderLen && recLen <= 16384 {
+			plainLen := len(framePayload) - minHdrLen
+			if cap(dst) < plainLen {
+				s.rxMu.Unlock()
+				return nil, ErrDstTooSmall
+			}
+			copy(s.rxAAD[0:5], framePayload[0:5])
+			for i := 0; i < 8; i++ {
+				s.rxAAD[5+i] = framePayload[5+i] ^ s.rxMask[i]
+			}
+			counter := binary.BigEndian.Uint64(s.rxAAD[5:13])
+			if s.rxWindow.Check(counter) {
+				fillNonce(&s.rxNonce, &s.rxIV, counter)
+				if plain, err := s.rxAEAD.Open(dst[:0], s.rxNonce[:], framePayload[13:], s.rxAAD[:]); err == nil {
+					s.rxWindow.Accept(counter)
+					s.rxMu.Unlock()
+					return plain, nil
+				}
+			} else if recLen == len(framePayload)-packet.TLSRecordHeaderLen {
+				// Exact standalone record with replayed counter.
+				s.rxMu.Unlock()
+				return nil, ErrReplay
+			}
+		}
+	}
+
+	// Fast path 2: Continuation segment of a virtual multi-segment TLS record (no 5B prefix).
+	plainLen := len(framePayload) - minContLen
+	if cap(dst) < plainLen {
+		s.rxMu.Unlock()
+		return nil, ErrDstTooSmall
+	}
+	s.rxAAD[0] = 0
+	s.rxAAD[1] = 0
+	s.rxAAD[2] = 0
+	binary.BigEndian.PutUint16(s.rxAAD[3:5], uint16(len(framePayload)))
 	for i := 0; i < 8; i++ {
-		s.rxAAD[5+i] = framePayload[5+i] ^ s.rxMask[i]
+		s.rxAAD[5+i] = framePayload[i] ^ s.rxMask[i]
 	}
 	counter := binary.BigEndian.Uint64(s.rxAAD[5:13])
-
 	if !s.rxWindow.Check(counter) {
 		s.rxMu.Unlock()
 		return nil, ErrReplay
 	}
 	fillNonce(&s.rxNonce, &s.rxIV, counter)
-	plain, err := s.rxAEAD.Open(dst[:0], s.rxNonce[:], framePayload[13:], s.rxAAD[:])
+	plain, err := s.rxAEAD.Open(dst[:0], s.rxNonce[:], framePayload[8:], s.rxAAD[:])
 	if err != nil {
 		s.rxMu.Unlock()
 		return nil, err

@@ -32,11 +32,15 @@ const (
 	tlsExtECPointFormats       uint16 = 0x000b
 	tlsExtSignatureAlgorithms  uint16 = 0x000d
 	tlsExtALPN                 uint16 = 0x0010
+	tlsExtSCT                  uint16 = 0x0012 // signed_certificate_timestamp
+	tlsExtPadding              uint16 = 0x0015 // RFC 7685 ClientHello padding
 	tlsExtExtendedMasterSecret uint16 = 0x0017
+	tlsExtCompressCertificate  uint16 = 0x001b // RFC 8879 Brotli cert compression
 	tlsExtSessionTicket        uint16 = 0x0023
 	tlsExtSupportedVersions    uint16 = 0x002b
 	tlsExtPSKKeyExchangeModes  uint16 = 0x002d
 	tlsExtKeyShare             uint16 = 0x0033
+	tlsExtALPS                 uint16 = 0x4469 // Chrome application_settings
 	tlsExtRenegotiationInfo    uint16 = 0xff01
 
 	tlsGroupX25519    uint16 = 0x001d
@@ -223,13 +227,18 @@ func buildClientHelloRecord(clientRandom [32]byte, sessionID [32]byte, clientPub
 		}
 	}
 
-	var exts []byte
-	if useGrease {
-		exts = appendTLSExt(exts, g1, nil)
+	type tlsExtItem struct {
+		typ  uint16
+		body []byte
 	}
-	exts = appendTLSExt(exts, tlsExtServerName, buildSNIExtBody(sni))
-	exts = appendTLSExt(exts, tlsExtExtendedMasterSecret, nil)
-	exts = appendTLSExt(exts, tlsExtRenegotiationInfo, []byte{0x00})
+	var midExts []tlsExtItem
+	addMid := func(t uint16, b []byte) {
+		midExts = append(midExts, tlsExtItem{typ: t, body: b})
+	}
+
+	addMid(tlsExtServerName, buildSNIExtBody(sni))
+	addMid(tlsExtExtendedMasterSecret, nil)
+	addMid(tlsExtRenegotiationInfo, []byte{0x00})
 
 	// supported_groups
 	var groups []uint16
@@ -243,18 +252,18 @@ func buildClientHelloRecord(clientRandom [32]byte, sessionID [32]byte, clientPub
 	for _, g := range groups {
 		grpBody = appendU16(grpBody, g)
 	}
-	exts = appendTLSExt(exts, tlsExtSupportedGroups, grpBody)
+	addMid(tlsExtSupportedGroups, grpBody)
 
 	// ec_point_formats
-	exts = appendTLSExt(exts, tlsExtECPointFormats, []byte{0x01, 0x00})
+	addMid(tlsExtECPointFormats, []byte{0x01, 0x00})
 	// session_ticket
-	exts = appendTLSExt(exts, tlsExtSessionTicket, nil)
+	addMid(tlsExtSessionTicket, nil)
 	// alpn
 	if alpnBody := buildALPNExtBody(alpn); len(alpnBody) > 2 {
-		exts = appendTLSExt(exts, tlsExtALPN, alpnBody)
+		addMid(tlsExtALPN, alpnBody)
 	}
 	// status_request (OCSP)
-	exts = appendTLSExt(exts, tlsExtStatusRequest, []byte{0x01, 0x00, 0x00, 0x00, 0x00})
+	addMid(tlsExtStatusRequest, []byte{0x01, 0x00, 0x00, 0x00, 0x00})
 	// signature_algorithms
 	sigAlgs := []uint16{0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601}
 	sigBody := make([]byte, 0, 2+len(sigAlgs)*2)
@@ -262,9 +271,15 @@ func buildClientHelloRecord(clientRandom [32]byte, sessionID [32]byte, clientPub
 	for _, sa := range sigAlgs {
 		sigBody = appendU16(sigBody, sa)
 	}
-	exts = appendTLSExt(exts, tlsExtSignatureAlgorithms, sigBody)
+	addMid(tlsExtSignatureAlgorithms, sigBody)
+	// Modern Chrome extensions: SCT, Brotli compress_certificate, ALPS (h2)
+	if fp == "chrome" {
+		addMid(tlsExtSCT, nil)
+		addMid(tlsExtCompressCertificate, []byte{0x02, 0x00, 0x02}) // brotli (2)
+		addMid(tlsExtALPS, []byte{0x00, 0x03, 0x02, 'h', '2'})
+	}
 	// psk_key_exchange_modes (psk_dhe_ke = 1)
-	exts = appendTLSExt(exts, tlsExtPSKKeyExchangeModes, []byte{0x01, 0x01})
+	addMid(tlsExtPSKKeyExchangeModes, []byte{0x01, 0x01})
 	// supported_versions (TLS 1.3 + TLS 1.2)
 	var svBody []byte
 	if fp == "chrome" {
@@ -272,7 +287,7 @@ func buildClientHelloRecord(clientRandom [32]byte, sessionID [32]byte, clientPub
 	} else {
 		svBody = []byte{0x04, 0x03, 0x04, 0x03, 0x03}
 	}
-	exts = appendTLSExt(exts, tlsExtSupportedVersions, svBody)
+	addMid(tlsExtSupportedVersions, svBody)
 
 	// key_share (embeds our real ephemeral X25519 public key!)
 	var ksEntries []byte
@@ -287,10 +302,38 @@ func buildClientHelloRecord(clientRandom [32]byte, sessionID [32]byte, clientPub
 	ksBody := make([]byte, 0, 2+len(ksEntries))
 	ksBody = appendU16(ksBody, uint16(len(ksEntries)))
 	ksBody = append(ksBody, ksEntries...)
-	exts = appendTLSExt(exts, tlsExtKeyShare, ksBody)
+	addMid(tlsExtKeyShare, ksBody)
 
+	// Chrome 106+ randomly permutes ClientHello extensions per handshake.
+	if fp == "chrome" && len(midExts) > 1 {
+		var rnd [32]byte
+		_, _ = rand.Read(rnd[:])
+		for i := len(midExts) - 1; i > 0; i-- {
+			j := int(rnd[i%len(rnd)]) % (i + 1)
+			midExts[i], midExts[j] = midExts[j], midExts[i]
+		}
+	}
+
+	var exts []byte
+	if useGrease {
+		exts = appendTLSExt(exts, g1, nil)
+	}
+	for _, it := range midExts {
+		exts = appendTLSExt(exts, it.typ, it.body)
+	}
 	if useGrease {
 		exts = appendTLSExt(exts, g2, []byte{0x00})
+	}
+
+	// RFC 7685 Chrome ClientHello padding to standard 512B handshake (517B TLS record).
+	if fp == "chrome" {
+		baseHandshakeLen := 4 + 2 + 32 + 1 + 32 + 2 + len(suites)*2 + 2 + 2 + len(exts)
+		if baseHandshakeLen < 512-4 {
+			padNeed := 512 - baseHandshakeLen - 4
+			if padNeed > 0 {
+				exts = appendTLSExt(exts, tlsExtPadding, make([]byte, padNeed))
+			}
+		}
 	}
 
 	// Build ClientHello handshake body
@@ -463,16 +506,29 @@ func buildServerHelloFlight(serverRandom [32]byte, echoedSessionID [32]byte, ser
 	shBody = appendU16(shBody, uint16(len(exts)))
 	shBody = append(shBody, exts...)
 
-	// Random high-entropy padding (32..95 bytes) mimicking TLS 1.3 encrypted handshake tail.
-	var padLenByte [1]byte
-	_, _ = rand.Read(padLenByte[:])
-	padLen := 32 + int(padLenByte[0]%64)
-	appPayload := make([]byte, AuthTagLen+padLen)
-	copy(appPayload[:AuthTagLen], serverTag[:])
-	_, _ = rand.Read(appPayload[AuthTagLen:])
+	// Build realistic TLS 1.3 multi-record ServerHello + EncryptedExtensions + Certificate +
+	// CertificateVerify + Finished flight (~2.9–4.1 KB across 3 standard TCP segments).
+	// Record 3 fits together with ServerHello + CCS inside Segment 1 (<=1360B) and carries
+	// serverTag so the client still completes 1-RTT authentication immediately on Segment 1
+	// with zero extra latency, even if trailing dummy cert records are delayed or dropped.
+	var rnd [4]byte
+	_, _ = rand.Read(rnd[:])
+	rec3Len := 900 + int(rnd[0]) // 900..1155B (Seg 1 total ~1040..1295B)
+	rec4Len := 1260 + int(rnd[1]%100)
+	rec5Len := 420 + int(binary.BigEndian.Uint16(rnd[2:4])%700) // 420..1119B
+
+	app3 := make([]byte, rec3Len)
+	copy(app3[:AuthTagLen], serverTag[:])
+	_, _ = rand.Read(app3[AuthTagLen:])
+
+	app4 := make([]byte, rec4Len)
+	_, _ = rand.Read(app4)
+
+	app5 := make([]byte, rec5Len)
+	_, _ = rand.Read(app5)
 
 	hsLen := 4 + len(shBody)
-	out := make([]byte, 0, 5+hsLen+6+5+len(appPayload))
+	out := make([]byte, 0, 5+hsLen+6+5+len(app3)+5+len(app4)+5+len(app5))
 
 	// Record 1: ServerHello
 	out = append(out, TLSRecordHandshake, 0x03, 0x03)
@@ -483,11 +539,72 @@ func buildServerHelloFlight(serverRandom [32]byte, echoedSessionID [32]byte, ser
 	// Record 2: ChangeCipherSpec (RFC 8446 middlebox compatibility)
 	out = append(out, TLSRecordChangeCipherSpec, 0x03, 0x03, 0x00, 0x01, 0x01)
 
-	// Record 3: ApplicationData carrying ServerTag + randomized padding
+	// Record 3: EncryptedExtensions + cert start (carries serverTag in first 32B)
 	out = append(out, TLSRecordAppData, 0x03, 0x03)
-	out = appendU16(out, uint16(len(appPayload)))
-	out = append(out, appPayload...)
+	out = appendU16(out, uint16(len(app3)))
+	out = append(out, app3...)
+
+	// Record 4: Simulated encrypted X.509 certificate chain body
+	out = append(out, TLSRecordAppData, 0x03, 0x03)
+	out = appendU16(out, uint16(len(app4)))
+	out = append(out, app4...)
+
+	// Record 5: Simulated encrypted CertificateVerify + Finished
+	out = append(out, TLSRecordAppData, 0x03, 0x03)
+	out = appendU16(out, uint16(len(app5)))
+	out = append(out, app5...)
 	return out
+}
+
+// BuildTLSClientFinishedFlight builds a realistic TLS 1.3 client ChangeCipherSpec (6B) +
+// encrypted Finished ApplicationData record (52..83B) sent once right after ServerHello.
+func BuildTLSClientFinishedFlight() []byte {
+	var b [1]byte
+	_, _ = rand.Read(b[:])
+	finLen := 52 + int(b[0]%32)
+	out := make([]byte, 6+5+finLen)
+	// Record 1: ChangeCipherSpec
+	out[0], out[1], out[2], out[3], out[4], out[5] = TLSRecordChangeCipherSpec, 0x03, 0x03, 0x00, 0x01, 0x01
+	// Record 2: Encrypted Finished
+	out[6], out[7], out[8] = TLSRecordAppData, 0x03, 0x03
+	binary.BigEndian.PutUint16(out[9:11], uint16(finLen))
+	_, _ = rand.Read(out[11:])
+	return out
+}
+
+// SplitTLSRecordsForTCP packs complete TLS records from flight into TCP-sized segments (<=maxSeg)
+// so Segment 1 contains complete ServerHello+CCS+AppData(serverTag) for instant 1-RTT auth.
+func SplitTLSRecordsForTCP(flight []byte, maxSeg int) [][]byte {
+	if maxSeg <= 0 || len(flight) <= maxSeg {
+		return [][]byte{flight}
+	}
+	var segs [][]byte
+	cur := flight
+	for len(cur) > 0 {
+		if len(cur) <= maxSeg {
+			segs = append(segs, cur)
+			break
+		}
+		// Accumulate whole TLS records that fit in maxSeg.
+		take := 0
+		for take+5 <= len(cur) {
+			recLen := int(binary.BigEndian.Uint16(cur[take+3 : take+5]))
+			next := take + 5 + recLen
+			if next > len(cur) {
+				break
+			}
+			if next > maxSeg {
+				break
+			}
+			take = next
+		}
+		if take == 0 {
+			take = maxSeg
+		}
+		segs = append(segs, cur[:take])
+		cur = cur[take:]
+	}
+	return segs
 }
 
 type parsedServerHelloFlight struct {
@@ -570,8 +687,11 @@ func parseServerHelloFlight(raw []byte) (*parsedServerHelloFlight, error) {
 			if len(payload) < AuthTagLen {
 				return nil, ErrInvalidTLSRecord
 			}
-			copy(out.serverTag[:], payload[:AuthTagLen])
-			gotApp = true
+			// First ApplicationData record carries serverTag; subsequent records mimic cert chain.
+			if !gotApp {
+				copy(out.serverTag[:], payload[:AuthTagLen])
+				gotApp = true
+			}
 		}
 	}
 

@@ -62,11 +62,12 @@ type Config struct {
 }
 
 type TLSConfig struct {
-	Enabled     bool     `yaml:"enabled"`
-	SNI         string   `yaml:"sni"`
-	ServerNames []string `yaml:"server_names"`
-	ALPN        []string `yaml:"alpn"`
-	Fingerprint string   `yaml:"fingerprint"`
+	Enabled      bool     `yaml:"enabled"`
+	SNI          string   `yaml:"sni"`
+	ServerNames  []string `yaml:"server_names"`
+	ALPN         []string `yaml:"alpn"`
+	Fingerprint  string   `yaml:"fingerprint"`
+	FallbackAddr string   `yaml:"fallback_addr,omitempty"`
 }
 
 type KCPConfig struct {

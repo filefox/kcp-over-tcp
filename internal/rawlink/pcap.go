@@ -37,7 +37,7 @@ func OpenPcap(ifaceName, bpfFilter string) (RawLink, error) {
 	}
 	defer inactive.CleanUp()
 
-	if err := inactive.SetSnapLen(1600); err != nil {
+	if err := inactive.SetSnapLen(8192); err != nil {
 		return nil, fmt.Errorf("SetSnapLen: %w", err)
 	}
 	if err := inactive.SetPromisc(false); err != nil {

@@ -26,6 +26,8 @@ tls:
   server_names:
     - "www.microsoft.com"
     - "www.apple.com"
+  # Active-probe REALITY fallback target (defaults to server_names[0]:443; set "none" to disable)
+  fallback_addr: ""
 
 kcp:
   mode: brutal
