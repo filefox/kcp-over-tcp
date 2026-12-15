@@ -77,6 +77,7 @@ type KCPConfig struct {
 	RcvWnd        int     `yaml:"rcvwnd"`
 	DataShards    int     `yaml:"data_shards"`
 	ParityShards  int     `yaml:"parity_shards"`
+	AutoFEC       *bool   `yaml:"auto_fec,omitempty"` // default true when FEC enabled: adaptively prune parity shards under low loss
 	Interval      int     `yaml:"interval,omitempty"`
 	Resend        *int    `yaml:"resend,omitempty"`
 	NoDelay       *int    `yaml:"nodelay,omitempty"`
@@ -85,6 +86,12 @@ type KCPConfig struct {
 	BandwidthMbps int     `yaml:"bandwidth_mbps,omitempty"`
 	BrutalMaxLoss float64 `yaml:"brutal_max_loss,omitempty"`
 	BrutalBurstKB int     `yaml:"brutal_burst_kb,omitempty"`
+}
+
+// AutoFECEnabled returns true when FEC is configured and adaptive parity pruning
+// is enabled (default true unless explicitly set to false).
+func (k KCPConfig) AutoFECEnabled() bool {
+	return k.DataShards > 0 && k.ParityShards > 0 && (k.AutoFEC == nil || *k.AutoFEC)
 }
 
 type SOCKS5Config struct {
@@ -290,6 +297,9 @@ func (c *Config) ResolvedEndpoints() []*Config {
 			}
 			if k.NC == nil {
 				k.NC = c.KCP.NC
+			}
+			if k.AutoFEC == nil {
+				k.AutoFEC = c.KCP.AutoFEC
 			}
 			if k.ACKNoDelay == nil {
 				k.ACKNoDelay = c.KCP.ACKNoDelay
