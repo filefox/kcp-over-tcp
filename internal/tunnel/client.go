@@ -59,6 +59,7 @@ type ClientPool struct {
 	dialFn      DialFakeTCPFunc
 	cfg         *config.Config
 	onReconnect func()
+	fecLogf     atomic.Pointer[func(string, ...any)]
 	slots       []*poolSlot
 	rr          atomic.Uint64
 
@@ -127,6 +128,9 @@ func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isRecon
 		}
 		ApplyKCPConfig(kcpSess, p.cfg.KCP)
 		if paced != nil {
+			if fnPtr := p.fecLogf.Load(); fnPtr != nil && *fnPtr != nil {
+				paced.SetLogf(*fnPtr)
+			}
 			paced.RegisterKCPSession(fakeConn.RemoteAddr(), kcpSess)
 		}
 
@@ -282,6 +286,22 @@ func (p *ClientPool) isClosed() bool {
 	c := p.closed
 	p.closeMu.Unlock()
 	return c
+}
+
+// SetFECLogger attaches an optional logger for adaptive FEC state transitions across all pool slots.
+func (p *ClientPool) SetFECLogger(fn func(string, ...any)) {
+	if fn == nil {
+		p.fecLogf.Store(nil)
+	} else {
+		p.fecLogf.Store(&fn)
+	}
+	for _, slot := range p.slots {
+		slot.mu.Lock()
+		if slot.paced != nil {
+			slot.paced.SetLogf(fn)
+		}
+		slot.mu.Unlock()
+	}
 }
 
 func (p *ClientPool) Close() error {

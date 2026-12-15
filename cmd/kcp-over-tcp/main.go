@@ -381,6 +381,10 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 			logger.Printf("[%s] init tunnel client pool failed: %v", ep.Name, err)
 			return 1
 		}
+		epName := ep.Name
+		pool.SetFECLogger(func(format string, args ...any) {
+			logger.Printf("[%s] "+format, append([]any{epName}, args...)...)
+		})
 		closers = append(closers, func() { _ = pool.Close() })
 
 		if ep.SOCKS5.Listen != "" {
@@ -550,6 +554,7 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 		logger.Printf("init tunnel server failed: %v", err)
 		return 1
 	}
+	tunSrv.SetFECLogger(logger.Printf)
 	defer tunSrv.Close()
 
 	logger.Printf("Fake-TCP KCP server ready on %s:%d (cipher=%s tls=%v kcp=%s mtu=%d fec=%d/%d)",

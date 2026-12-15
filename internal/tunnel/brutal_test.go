@@ -65,12 +65,12 @@ func TestBrutalPacerACKBypassAndFECLossCompensation(t *testing.T) {
 
 	// 1. Verify FEC data packet + ACK classification
 	ackPkt := makeKCPPkt(true, 82, 10, 0)
-	isACK, isPush, _, _, _ := pacer.inspectOutgoing(ackPkt)
+	isACK, isPush, _, _, _, _ := pacer.inspectOutgoing(ackPkt)
 	if !isACK || isPush {
 		t.Fatalf("expected ACK packet to bypass pacing: isACK=%v isPush=%v", isACK, isPush)
 	}
 	dataPkt := makeKCPPkt(true, kcpCmdPush, 42, 1200)
-	isACK, isPush, sn, _, _ := pacer.inspectOutgoing(dataPkt)
+	isACK, isPush, sn, _, _, _ := pacer.inspectOutgoing(dataPkt)
 	if isACK || !isPush || sn != 42 {
 		t.Fatalf("expected PUSH sn=42: isACK=%v isPush=%v sn=%d", isACK, isPush, sn)
 	}
@@ -308,20 +308,40 @@ func TestAutoFECParityPruningAndHysteresis(t *testing.T) {
 	}
 	pacer := WrapBrutalPacketConn(stub, cfg).(*PacedPacketConn)
 	defer pacer.Close()
-	pacer.fecDownHold = 1 // speed up deterministic unit test (1 window = 250ms per step-down)
+	pacer.fecDownWarmup = 30 * time.Millisecond
+	pacer.fecDownStep = 10 * time.Millisecond
 
 	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 10), Port: 40443}
 	ps := pacer.getPeer(peer)
 	hp := ps.host
 
-	// Starts at full FEC (3 parity shards).
-	if got := hp.activeParity.Load(); got != 3 {
-		t.Fatalf("initial activeParity=%d, want 3", got)
+	// 1. Starts at full configured FEC (30% for 10/3).
+	if got := hp.activeFECPct.Load(); got != 30 {
+		t.Fatalf("initial activeFECPct=%d, want 30", got)
 	}
 
-	// Simulate 3 consecutive 0%-loss windows (16 packets each) -> activeParity steps down 3 -> 2 -> 1 -> 0.
+	// 2. Verify fractional dithering accuracy across 100 FEC groups at 27% and 1% FEC.
+	emitted27, emitted1 := 0, 0
+	for g := uint32(0); g < 100; g++ {
+		for pIdx := 0; pIdx < 3; pIdx++ {
+			if pacer.shouldEmitParity(g, pIdx, 27) {
+				emitted27++
+			}
+			if pacer.shouldEmitParity(g, pIdx, 1) {
+				emitted1++
+			}
+		}
+	}
+	if emitted27 != 270 {
+		t.Fatalf("27%% FEC across 100 groups of 10 data shards emitted %d parity shards, want 270", emitted27)
+	}
+	if emitted1 != 10 {
+		t.Fatalf("1%% FEC across 100 groups of 10 data shards emitted %d parity shards, want 10", emitted1)
+	}
+
+	// 3. During warm-up hold, activeFECPct stays locked at 30%; after warm-up, steps down 1% per fecDownStep.
 	sn := uint32(1)
-	for step := 2; step >= 0; step-- {
+	sendCleanWindow := func() {
 		hp.mu.Lock()
 		hp.winStart = time.Now().Add(-300 * time.Millisecond)
 		hp.mu.Unlock()
@@ -329,12 +349,31 @@ func TestAutoFECParityPruningAndHysteresis(t *testing.T) {
 			_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn, 200), peer)
 			sn++
 		}
-		if got := int(hp.activeParity.Load()); got != step {
-			t.Fatalf("after clean window step=%d: activeParity=%d, want %d", step, got, step)
+	}
+	sendCleanWindow() // starts warm-up timer
+	sendCleanWindow() // still inside 30ms warm-up
+	if got := hp.activeFECPct.Load(); got != 30 {
+		t.Fatalf("should stay at 30%% during warm-up, got %d%%", got)
+	}
+	// Complete warm-up + step down all 30 percentage points -> 0%.
+	hp.mu.Lock()
+	hp.fecDownSince = time.Now().Add(-40 * time.Millisecond)
+	hp.mu.Unlock()
+	sendCleanWindow() // marks warmupDone=true
+	if got := hp.activeFECPct.Load(); got != 30 {
+		t.Fatalf("warmup boundary should stay 30%% before first step, got %d%%", got)
+	}
+	for expected := 29; expected >= 0; expected-- {
+		hp.mu.Lock()
+		hp.fecDownSince = time.Now().Add(-15 * time.Millisecond)
+		hp.mu.Unlock()
+		sendCleanWindow()
+		if got := int(hp.activeFECPct.Load()); got != expected {
+			t.Fatalf("step-down activeFECPct=%d%%, want %d%%", got, expected)
 		}
 	}
 
-	// With activeParity == 0, all 3 parity shards (seqid 10, 11, 12 in shardSize=13) must be pruned!
+	// 4. With activeFECPct == 0, all 3 parity shards (seqid 10, 11, 12 in shardSize=13) must be pruned!
 	beforeBytes := stub.written
 	for pIdx := uint32(0); pIdx < 3; pIdx++ {
 		_, err := pacer.WriteTo(makeFECParityPkt(10+pIdx, 1200), peer)
@@ -343,18 +382,18 @@ func TestAutoFECParityPruningAndHysteresis(t *testing.T) {
 		}
 	}
 	if stub.written != beforeBytes {
-		t.Fatalf("expected 0 parity bytes written when activeParity=0, wrote %d", stub.written-beforeBytes)
+		t.Fatalf("expected 0 parity bytes written when activeFECPct=0, wrote %d", stub.written-beforeBytes)
 	}
-	if st := pacer.Stats(); st.PrunedFECPackets != 3 || st.ActiveParityShards != 0 {
-		t.Fatalf("unexpected stats after pruning: pruned=%d activeParity=%d", st.PrunedFECPackets, st.ActiveParityShards)
+	if st := pacer.Stats(); st.PrunedFECPackets != 3 || st.ActiveFECPct != 0 || st.ActiveParityShards != 0 {
+		t.Fatalf("unexpected stats after pruning: pruned=%d activePct=%d activeParity=%d", st.PrunedFECPackets, st.ActiveFECPct, st.ActiveParityShards)
 	}
 
 	// Verify wire rate dropped to ~1.08x (fecFactor=1.00) instead of ~1.404x (fecFactor=1.30).
 	if wireMbps := pacer.Stats().WireMbps; wireMbps > 115.0 {
-		t.Fatalf("expected wireMbps ~108 Mbps at 0 parity shards, got %.1f Mbps", wireMbps)
+		t.Fatalf("expected wireMbps ~108 Mbps at 0%% FEC, got %.1f Mbps", wireMbps)
 	}
 
-	// Sudden heavy loss spike (>=14%): send 8 new + 8 retransmits (50% loss) -> must jump to activeParity=3 immediately!
+	// 5. Sudden heavy loss spike (>=14%): send 8 new + 8 retransmits (50% loss) -> instant jump to 30%!
 	hp.mu.Lock()
 	hp.winStart = time.Now().Add(-300 * time.Millisecond)
 	hp.mu.Unlock()
@@ -365,8 +404,8 @@ func TestAutoFECParityPruningAndHysteresis(t *testing.T) {
 	for i := 0; i < 8; i++ {
 		_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn-1, 200), peer) // retransmits -> 50% loss
 	}
-	if got := hp.activeParity.Load(); got != 3 {
-		t.Fatalf("expected instant scale-up to activeParity=3 on 40%% loss spike, got %d", got)
+	if got := hp.activeFECPct.Load(); got != 30 {
+		t.Fatalf("expected instant scale-up to activeFECPct=30%% on 50%% loss spike, got %d%%", got)
 	}
 	beforeBytes = stub.written
 	for pIdx := uint32(0); pIdx < 3; pIdx++ {
@@ -376,25 +415,27 @@ func TestAutoFECParityPruningAndHysteresis(t *testing.T) {
 		t.Fatalf("expected all 3 parity shards sent after scale-up, wrote %d bytes", stub.written-beforeBytes)
 	}
 
-	// Verify auto_fec: false disables pruning completely.
+	// 6. Verify auto_fec: false disables pruning completely.
 	disable := false
 	stub2 := &stubPacketConn{}
 	cfgStatic := cfg
 	cfgStatic.AutoFEC = &disable
 	pacerStatic := WrapBrutalPacketConn(stub2, cfgStatic).(*PacedPacketConn)
 	defer pacerStatic.Close()
-	pacerStatic.fecDownHold = 1
+	pacerStatic.fecDownWarmup = 0
+	pacerStatic.fecDownStep = time.Millisecond
 	hp2 := pacerStatic.getPeer(peer).host
 	for w := 0; w < 4; w++ {
 		hp2.mu.Lock()
 		hp2.winStart = time.Now().Add(-300 * time.Millisecond)
+		hp2.fecDownSince = time.Now().Add(-10 * time.Millisecond)
 		hp2.mu.Unlock()
 		for i := 0; i < 20; i++ {
 			_, _ = pacerStatic.WriteTo(makeKCPPkt(true, kcpCmdPush, uint32(w*20+i+1), 200), peer)
 		}
 	}
-	if got := hp2.activeParity.Load(); got != 3 {
-		t.Fatalf("auto_fec=false should keep activeParity=3, got %d", got)
+	if got := hp2.activeFECPct.Load(); got != 30 {
+		t.Fatalf("auto_fec=false should keep activeFECPct=30%%, got %d%%", got)
 	}
 	before2 := stub2.written
 	_, _ = pacerStatic.WriteTo(makeFECParityPkt(10, 1200), peer)
@@ -446,8 +487,9 @@ func TestAutoFECEndToEndKCPCompat(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
-	// Force server sender to 0 parity shards immediately to verify kcp-go FEC 10/3 decoder compatibility!
-	srv.paced.fecDownHold = 1
+	// Force server sender to 0% FEC immediately to verify kcp-go FEC 10/3 decoder compatibility!
+	srv.paced.fecDownWarmup = 0
+	srv.paced.fecDownStep = time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() { _ = srv.Serve(ctx) }()
@@ -497,7 +539,7 @@ func TestAutoFECEndToEndKCPCompat(t *testing.T) {
 		t.Fatalf("pong read: %v", err)
 	}
 
-	// Force server's activeParity to 0 (pruning 100% of parity shards while keeping FEC 10/3 framing)
+	// Force server's activeFECPct to 0 (pruning 100% of parity shards while keeping FEC 10/3 framing)
 	// and transfer 256 KiB round-trip to verify lossless decoding!
 	srv.paced.peersMu.RLock()
 	if len(srv.paced.hosts) == 0 {
@@ -505,7 +547,7 @@ func TestAutoFECEndToEndKCPCompat(t *testing.T) {
 		t.Fatal("expected server hostPacer to be registered after ping")
 	}
 	for _, hp := range srv.paced.hosts {
-		hp.activeParity.Store(0)
+		hp.activeFECPct.Store(0)
 	}
 	srv.paced.peersMu.RUnlock()
 
@@ -535,15 +577,16 @@ func TestAutoFECIdleRestoreAndSparseProtection(t *testing.T) {
 	}
 	pacer := WrapBrutalPacketConn(stub, cfg).(*PacedPacketConn)
 	defer pacer.Close()
-	pacer.fecDownHold = 1
+	pacer.fecDownWarmup = 0
+	pacer.fecDownStep = 5 * time.Millisecond
 	pacer.fecIdleReset = 120 * time.Millisecond
 
 	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 20), Port: 40443}
 	hp := pacer.getPeer(peer).host
 
-	// 1. Starts at configured 10/3.
-	if got := hp.activeParity.Load(); got != 3 {
-		t.Fatalf("initial activeParity=%d, want 3", got)
+	// 1. Starts at configured 10/3 (30%).
+	if got := hp.activeFECPct.Load(); got != 30 {
+		t.Fatalf("initial activeFECPct=%d, want 30", got)
 	}
 
 	sn := uint32(1)
@@ -551,16 +594,17 @@ func TestAutoFECIdleRestoreAndSparseProtection(t *testing.T) {
 	for w := 0; w < 3; w++ {
 		hp.mu.Lock()
 		hp.winStart = time.Now().Add(-1500 * time.Millisecond)
+		hp.fecDownSince = time.Now().Add(-50 * time.Millisecond)
 		hp.mu.Unlock()
 		for i := 0; i < 16; i++ {
 			_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn, 128), peer)
 			sn++
 		}
-		if got := hp.activeParity.Load(); got != 3 {
-			t.Fatalf("sparse window %d unexpectedly scaled down activeParity=%d, want 3", w, got)
+		if got := hp.activeFECPct.Load(); got != 30 {
+			t.Fatalf("sparse window %d unexpectedly scaled down activeFECPct=%d%%, want 30%%", w, got)
 		}
 	}
-	// Very sparse smux-like keepalives (<16 pkt/s) must also stay at 3.
+	// Very sparse smux-like keepalives (<16 pkt/s) must also stay at 30%.
 	for w := 0; w < 3; w++ {
 		hp.mu.Lock()
 		hp.winStart = time.Now().Add(-1500 * time.Millisecond)
@@ -569,12 +613,12 @@ func TestAutoFECIdleRestoreAndSparseProtection(t *testing.T) {
 			_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn, 16), peer)
 			sn++
 		}
-		if got := hp.activeParity.Load(); got != 3 {
-			t.Fatalf("keepalive-only window %d unexpectedly scaled down activeParity=%d, want 3", w, got)
+		if got := hp.activeFECPct.Load(); got != 30 {
+			t.Fatalf("keepalive-only window %d unexpectedly scaled down activeFECPct=%d%%, want 30%%", w, got)
 		}
 	}
 
-	// 3. Continuous traffic WITH mild loss (~6.25%, 1 retransmit in 16) must NOT scale down from 3.
+	// 3. Continuous traffic WITH mild loss (~6.25%, 1 retransmit in 16) must NOT scale down from 30%.
 	for w := 0; w < 3; w++ {
 		_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn, 200), peer)
 		sn++
@@ -585,66 +629,76 @@ func TestAutoFECIdleRestoreAndSparseProtection(t *testing.T) {
 		}
 		hp.mu.Lock()
 		hp.winStart = time.Now().Add(-300 * time.Millisecond)
+		hp.fecDownSince = time.Now().Add(-50 * time.Millisecond)
 		hp.mu.Unlock()
 		_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn, 200), peer)
 		sn++
-		if got := hp.activeParity.Load(); got != 3 {
-			t.Fatalf("mild loss window %d unexpectedly scaled down activeParity=%d, want 3", w, got)
+		if got := hp.activeFECPct.Load(); got != 30 {
+			t.Fatalf("mild loss window %d unexpectedly scaled down activeFECPct=%d%%, want 30%%", w, got)
 		}
 	}
 
-	// 4. Continuous clean traffic (0% loss, <=1s windows) smoothly steps down 3 -> 2 -> 1 -> 0.
-	// Flush EWMA below 1% first (starting from ~0.06, 0.7^6 ~= 0.007 < 0.01).
-	for w := 0; w < 10; w++ {
+	// 4. Continuous clean traffic (0% loss, <=1s windows) smoothly steps down 30% -> 0%.
+	for w := 0; w < 40; w++ {
 		hp.mu.Lock()
 		hp.winStart = time.Now().Add(-300 * time.Millisecond)
+		if !hp.fecDownSince.IsZero() {
+			hp.fecDownSince = time.Now().Add(-10 * time.Millisecond)
+		}
 		hp.mu.Unlock()
 		for i := 0; i < 16; i++ {
 			_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn, 200), peer)
 			sn++
 		}
 	}
-	if got := hp.activeParity.Load(); got != 0 {
-		t.Fatalf("expected continuous clean traffic to scale down to 0, got %d", got)
+	if got := hp.activeFECPct.Load(); got != 0 {
+		t.Fatalf("expected continuous clean traffic to scale down to 0%%, got %d%%", got)
 	}
 
-	// 5. Mild loss (~6.25%) from 0 must step UP gradually up to configured max (3), never exceeding 3.
-	for w := 0; w < 6; w++ {
-		hp.mu.Lock()
-		hp.winStart = time.Now().Add(-300 * time.Millisecond)
-		hp.mu.Unlock()
-		for i := 0; i < 15; i++ {
-			_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn, 200), peer)
-			sn++
-		}
+	// 5. Sustained mild loss (~6.25%) from 0% must scale UP quickly to configured max (30%), never exceeding 30%.
+	for w := 0; w < 8; w++ {
+		_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn, 200), peer)
+		sn++
 		_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn-1, 200), peer)
-	}
-	if got := hp.activeParity.Load(); got != 3 {
-		t.Fatalf("expected sustained mild loss to scale up to configured max 3, got %d", got)
-	}
-
-	// Scale back down to 0 via continuous clean traffic.
-	for w := 0; w < 12; w++ {
+		for i := 0; i < 13; i++ {
+			_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn, 200), peer)
+			sn++
+		}
 		hp.mu.Lock()
 		hp.winStart = time.Now().Add(-300 * time.Millisecond)
+		hp.mu.Unlock()
+		_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn, 200), peer)
+		sn++
+	}
+	if got := hp.activeFECPct.Load(); got != 30 {
+		t.Fatalf("expected sustained mild loss to scale up to configured max 30%%, got %d%%", got)
+	}
+
+	// Scale back down to 0% via continuous clean traffic.
+	for w := 0; w < 42; w++ {
+		hp.mu.Lock()
+		hp.winStart = time.Now().Add(-300 * time.Millisecond)
+		if !hp.fecDownSince.IsZero() {
+			hp.fecDownSince = time.Now().Add(-10 * time.Millisecond)
+		}
 		hp.mu.Unlock()
 		for i := 0; i < 16; i++ {
 			_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn, 200), peer)
 			sn++
 		}
 	}
-	if got := hp.activeParity.Load(); got != 0 {
-		t.Fatalf("expected activeParity=0 before idle test, got %d", got)
+	if got := hp.activeFECPct.Load(); got != 0 {
+		t.Fatalf("expected activeFECPct=0%% before idle test, got %d%%", got)
 	}
 
-	// 6. Idle period >= fecIdleReset (even with periodic smux keepalives) MUST restore activeParity
-	//    back to configured 3 on the very first outgoing parity or PUSH packet.
+	// 6. Idle period >= fecIdleReset (even with periodic smux keepalives) MUST restore activeFECPct
+	//    back to configured 30% on the very first outgoing parity or PUSH packet.
 	time.Sleep(50 * time.Millisecond)
 	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn, 16), peer) // simulated smux keepalive
 	sn++
 	time.Sleep(90 * time.Millisecond) // total ~140ms >= 120ms fecIdleReset without continuous flow
 
-	// Parity packet arriving right after idle must NOT be pruned and must restore full 10/3!
+	// Parity packet arriving right after idle must NOT be pruned and must restore full 10/3 (30%)!
 	beforeBytes := stub.written
 	for pIdx := uint32(0); pIdx < 3; pIdx++ {
 		_, err := pacer.WriteTo(makeFECParityPkt(36+pIdx, 1200), peer)
@@ -652,8 +706,8 @@ func TestAutoFECIdleRestoreAndSparseProtection(t *testing.T) {
 			t.Fatalf("WriteTo parity after idle: %v", err)
 		}
 	}
-	if got := hp.activeParity.Load(); got != 3 {
-		t.Fatalf("expected idle reset to restore activeParity=3, got %d", got)
+	if got := hp.activeFECPct.Load(); got != 30 {
+		t.Fatalf("expected idle reset to restore activeFECPct=30%%, got %d%%", got)
 	}
 	if stub.written-beforeBytes != 3*1200 {
 		t.Fatalf("expected all 3 parity shards sent after idle reset, wrote %d bytes", stub.written-beforeBytes)
