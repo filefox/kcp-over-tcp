@@ -21,8 +21,9 @@ const (
 	kcpMinHeader   = 24
 	ackBypassMaxSz = 160
 
-	overloadFloorMbps = 20.0
-	defaultFECDownHold = 16 // ~4s (16 x 250ms windows) of sustained low loss per 1-shard step-down
+	overloadFloorMbps  = 20.0
+	defaultFECDownHold = 16               // ~4s (16 x 250ms continuous windows) of sustained low loss per 1-shard step-down
+	defaultFECIdleReset = 10 * time.Second // restore full configured FEC after >=10s idle so next request's first packets are protected
 )
 
 type BrutalStats struct {
@@ -68,6 +69,8 @@ type hostPacer struct {
 	activeParity       atomic.Int32 // adaptive FEC parity shards currently emitted (0..maxParity)
 	fecUpStreak        int
 	fecDownStreak      int
+	lastFlowAt         time.Time
+	lastFlowNs         atomic.Int64
 	wireBps            float64
 	kcpBucket          *ratelimit.Bucket
 	kcpBucketBps       float64
@@ -94,6 +97,7 @@ type PacedPacketConn struct {
 	parityShards int
 	shardSize    int
 	fecDownHold  int
+	fecIdleReset time.Duration
 
 	peersMu sync.RWMutex
 	peers   map[string]*peerSession
@@ -151,6 +155,7 @@ func WrapBrutalPacketConn(base net.PacketConn, cfg config.KCPConfig) net.PacketC
 		parityShards: cfg.ParityShards,
 		shardSize:    shardSize,
 		fecDownHold:  defaultFECDownHold,
+		fecIdleReset: defaultFECIdleReset,
 		peers:        make(map[string]*peerSession),
 		hosts:        make(map[string]*hostPacer),
 		doneCh:       make(chan struct{}),
@@ -242,7 +247,7 @@ func (p *PacedPacketConn) desiredParityShards(loss float64) int {
 	}
 }
 
-func (p *PacedPacketConn) updateAutoFECLocked(hp *hostPacer, sampleLoss float64) {
+func (p *PacedPacketConn) updateAutoFECLocked(hp *hostPacer, sampleLoss float64, allowScaleDown bool) {
 	if !p.autoFEC {
 		return
 	}
@@ -251,10 +256,16 @@ func (p *PacedPacketConn) updateAutoFECLocked(hp *hostPacer, sampleLoss float64)
 	if sampleLoss > upLoss {
 		upLoss = sampleLoss
 	}
-	wantUp := p.desiredParityShards(upLoss)
-	wantDown := p.desiredParityShards(hp.lossEWMA)
 
-	if wantUp > cur {
+	// 1. Post-FEC KCP packet loss detected (>=1%): scale UP, capped at configured parityShards.
+	if upLoss >= 0.01 && cur < p.parityShards {
+		wantUp := p.desiredParityShards(upLoss)
+		if wantUp <= cur {
+			wantUp = cur + 1
+		}
+		if wantUp > p.parityShards {
+			wantUp = p.parityShards
+		}
 		hp.fecUpStreak++
 		hp.fecDownStreak = 0
 		// Fast scale-up: immediate on heavy loss spike (>=14%), or after 2 windows (~500ms).
@@ -262,22 +273,57 @@ func (p *PacedPacketConn) updateAutoFECLocked(hp *hostPacer, sampleLoss float64)
 			hp.activeParity.Store(int32(wantUp))
 			hp.fecUpStreak = 0
 		}
-	} else if wantDown < cur {
+		return
+	}
+
+	// 2. Sustained continuous traffic with no/negligible loss (<1%): step DOWN gradually to min 0 (10/0).
+	if allowScaleDown && sampleLoss < 0.01 && hp.lossEWMA < 0.01 && cur > 0 {
 		hp.fecDownStreak++
 		hp.fecUpStreak = 0
 		hold := p.fecDownHold
 		if hold <= 0 {
 			hold = defaultFECDownHold
 		}
-		// Slow gradual scale-down: step down 1 shard at a time after sustained low loss (~4s).
+		// Slow gradual scale-down: only during continuous stable traffic, 1 shard per ~4s.
 		if hp.fecDownStreak >= hold {
 			hp.activeParity.Store(int32(cur - 1))
 			hp.fecDownStreak = 0
 		}
-	} else {
-		hp.fecUpStreak = 0
-		hp.fecDownStreak = 0
+		return
 	}
+
+	// 3. Otherwise (sparse/intermittent traffic, loss at max, or already at min): reset streaks.
+	hp.fecUpStreak = 0
+	hp.fecDownStreak = 0
+}
+
+// resetIdleFECLocked restores full configured FEC parity shards once continuous traffic
+// has been absent for >= fecIdleReset (default 10s), even if background smux keepalives
+// or sparse pings occurred during that interval.
+func (p *PacedPacketConn) resetIdleFECLocked(hp *hostPacer, now time.Time) bool {
+	if !p.autoFEC || p.fecIdleReset <= 0 || hp.lastFlowAt.IsZero() {
+		return false
+	}
+	if now.Sub(hp.lastFlowAt) < p.fecIdleReset {
+		return false
+	}
+	hp.activeParity.Store(int32(p.parityShards))
+	hp.fecUpStreak = 0
+	hp.fecDownStreak = 0
+	hp.lastFlowAt = time.Time{}
+	hp.lastFlowNs.Store(0)
+	hp.winNew = 0
+	hp.winRetrans = 0
+	hp.winStart = now
+	if hp.ceilingTargetBps > 0 {
+		effLoss := hp.lossEWMA
+		if effLoss > p.maxLoss {
+			effLoss = p.maxLoss
+		}
+		fecFac := p.fecFactorFor(p.parityShards)
+		hp.wireBps = (hp.effectiveTargetBps * fecFac * 1.08) / (1.0 - effLoss)
+	}
+	return true
 }
 
 func (p *PacedPacketConn) newHostPacerLocked(now time.Time) *hostPacer {
@@ -521,7 +567,14 @@ func (p *PacedPacketConn) pace(ps *peerSession, pktLen int, isPush bool, sn uint
 	hp.lastActiveNs.Store(nowNs)
 
 	hp.mu.Lock()
-	// 2. Update host-level real-time loss estimator + overload self-protection.
+	// 2. Update host-level real-time loss estimator, adaptive FEC, and overload self-protection.
+	if isPush {
+		// If continuous traffic has been absent for >= fecIdleReset (default 10s) — including
+		// periods with only smux keepalives or sparse pings — immediately restore full configured
+		// FEC parity shards BEFORE classifying this burst so the first packets of a new request
+		// always enjoy full Reed-Solomon protection.
+		p.resetIdleFECLocked(hp, now)
+	}
 	if isNew {
 		hp.winNew++
 	} else if isRetrans {
@@ -544,9 +597,15 @@ func (p *PacedPacketConn) pace(ps *peerSession, pktLen int, isPush bool, sn uint
 				}
 			}
 
-			// Adaptive FEC parity pruning: dynamically scale parity shards down on clean
-			// links (saving up to 30% wire bandwidth/traffic) and quickly scale back up on loss.
-			p.updateAutoFECLocked(hp, sampleLoss)
+			// Adaptive FEC parity pruning: ONLY allow scaling down when traffic is continuous
+			// (window completed within <= 1s, i.e. >=16 PUSH pkt/s). Sparse/intermittent traffic
+			// resets the scale-down streak and never drops FEC below current level.
+			continuousFlow := elapsedWin <= time.Second
+			if continuousFlow {
+				hp.lastFlowAt = now
+				hp.lastFlowNs.Store(nowNs)
+			}
+			p.updateAutoFECLocked(hp, sampleLoss, continuousFlow)
 
 			// Overload self-protection (only active when Brutal pacing ceiling is configured):
 			// Distinguish hard-port policer collapse (>maxLoss+5% sustained with wire rate far
@@ -602,10 +661,12 @@ func (p *PacedPacketConn) pace(ps *peerSession, pktLen int, isPush bool, sn uint
 			hp.winRetrans = 0
 			hp.winStart = now
 		} else if elapsedWin >= time.Second {
-			// Idle decay toward zero loss and full ceiling when traffic pauses.
+			// Traffic paused or sparse (<16 PUSH/s): never scale FEC down during idle;
+			// reset scale-down streak and decay transient loss/overload backoff.
 			hp.lossEWMA *= 0.5
 			hp.overloadStreak = 0
 			hp.recoverStreak = 0
+			hp.fecDownStreak = 0
 			if hp.ceilingTargetBps > 0 {
 				if hp.effectiveTargetBps < hp.ceilingTargetBps {
 					hp.effectiveTargetBps = hp.ceilingTargetBps
@@ -671,6 +732,15 @@ func (p *PacedPacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 		isACK, isPush, sn, isParity, parityIdx := p.inspectOutgoing(b)
 		if isParity && p.autoFEC && parityIdx >= 0 {
 			ps := p.getPeer(addr)
+			// Never prune parity shards after a long idle pause (>= fecIdleReset without
+			// continuous flow); restore full configured FEC so first packets of new requests
+			// stay protected.
+			lastFlow := ps.host.lastFlowNs.Load()
+			if lastFlow > 0 && p.fecIdleReset > 0 && (time.Now().UnixNano()-lastFlow) >= p.fecIdleReset.Nanoseconds() {
+				ps.host.mu.Lock()
+				p.resetIdleFECLocked(ps.host, time.Now())
+				ps.host.mu.Unlock()
+			}
 			if parityIdx >= int(ps.host.activeParity.Load()) {
 				p.prunedFECPkts.Add(1)
 				return len(b), nil
@@ -777,10 +847,12 @@ func (p *PacedPacketConn) Stats() BrutalStats {
 		PrunedFECPackets:   p.prunedFECPkts.Load(),
 		ActiveParityShards: p.parityShards,
 	}
+	now := time.Now()
 	p.peersMu.RLock()
 	firstHost := true
 	for _, hp := range p.hosts {
 		hp.mu.Lock()
+		p.resetIdleFECLocked(hp, now)
 		if hp.effectiveTargetBps > s.EffectiveTargetMbps {
 			s.EffectiveTargetMbps = hp.effectiveTargetBps
 		}
