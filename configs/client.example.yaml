@@ -38,9 +38,10 @@ kcp:
   mtu: 1350
   sndwnd: 4096
   rcvwnd: 4096
-  # Reed-Solomon FEC (0/0 disables FEC; e.g. 10/3 for high-loss links)
+  # Reed-Solomon FEC (0/0 disables FEC; auto_fec defaults to true and prunes unused parity shards under low loss)
   data_shards: 10
   parity_shards: 3
+  auto_fec: true
   # Brutal target goodput in Mbps (shared per remote IP across striped pipes; 0 disables wire pacing)
   bandwidth_mbps: 250
   brutal_max_loss: 0.50

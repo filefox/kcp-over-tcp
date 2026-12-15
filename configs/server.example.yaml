@@ -34,9 +34,10 @@ kcp:
   mtu: 1350
   sndwnd: 4096
   rcvwnd: 4096
-  # Must match client FEC shard settings
+  # Must match client FEC shard settings; auto_fec (default true) dynamically prunes parity shards under low loss
   data_shards: 10
   parity_shards: 3
+  auto_fec: true
   # Optional Brutal target goodput in Mbps (0 disables wire pacing)
   bandwidth_mbps: 250
   brutal_max_loss: 0.50

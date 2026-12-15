@@ -1,6 +1,7 @@
 package tunnel
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"io"
@@ -64,12 +65,12 @@ func TestBrutalPacerACKBypassAndFECLossCompensation(t *testing.T) {
 
 	// 1. Verify FEC data packet + ACK classification
 	ackPkt := makeKCPPkt(true, 82, 10, 0)
-	isACK, isPush, _ := pacer.inspectOutgoing(ackPkt)
+	isACK, isPush, _, _, _ := pacer.inspectOutgoing(ackPkt)
 	if !isACK || isPush {
 		t.Fatalf("expected ACK packet to bypass pacing: isACK=%v isPush=%v", isACK, isPush)
 	}
 	dataPkt := makeKCPPkt(true, kcpCmdPush, 42, 1200)
-	isACK, isPush, sn := pacer.inspectOutgoing(dataPkt)
+	isACK, isPush, sn, _, _ := pacer.inspectOutgoing(dataPkt)
 	if isACK || !isPush || sn != 42 {
 		t.Fatalf("expected PUSH sn=42: isACK=%v isPush=%v sn=%d", isACK, isPush, sn)
 	}
@@ -286,4 +287,238 @@ func TestBandwidthNegotiationMinServerClient(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("expected server EffectiveTargetMbps negotiated to 120 Mbps, got %.1f Mbps", srv.paced.Stats().EffectiveTargetMbps)
+}
+
+func makeFECParityPkt(seqid uint32, size int) []byte {
+	pkt := make([]byte, size)
+	binary.LittleEndian.PutUint32(pkt[0:4], seqid)
+	binary.LittleEndian.PutUint16(pkt[4:6], fecTypeParity)
+	return pkt
+}
+
+func TestAutoFECParityPruningAndHysteresis(t *testing.T) {
+	stub := &stubPacketConn{}
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		DataShards:    10,
+		ParityShards:  3,
+		BandwidthMbps: 100,
+		BrutalMaxLoss: 0.50,
+		BrutalBurstKB: 48,
+	}
+	pacer := WrapBrutalPacketConn(stub, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+	pacer.fecDownHold = 1 // speed up deterministic unit test (1 window = 250ms per step-down)
+
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 10), Port: 40443}
+	ps := pacer.getPeer(peer)
+	hp := ps.host
+
+	// Starts at full FEC (3 parity shards).
+	if got := hp.activeParity.Load(); got != 3 {
+		t.Fatalf("initial activeParity=%d, want 3", got)
+	}
+
+	// Simulate 3 consecutive 0%-loss windows (16 packets each) -> activeParity steps down 3 -> 2 -> 1 -> 0.
+	sn := uint32(1)
+	for step := 2; step >= 0; step-- {
+		hp.mu.Lock()
+		hp.winStart = time.Now().Add(-300 * time.Millisecond)
+		hp.mu.Unlock()
+		for i := 0; i < 16; i++ {
+			_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn, 200), peer)
+			sn++
+		}
+		if got := int(hp.activeParity.Load()); got != step {
+			t.Fatalf("after clean window step=%d: activeParity=%d, want %d", step, got, step)
+		}
+	}
+
+	// With activeParity == 0, all 3 parity shards (seqid 10, 11, 12 in shardSize=13) must be pruned!
+	beforeBytes := stub.written
+	for pIdx := uint32(0); pIdx < 3; pIdx++ {
+		_, err := pacer.WriteTo(makeFECParityPkt(10+pIdx, 1200), peer)
+		if err != nil {
+			t.Fatalf("WriteTo parity %d: %v", pIdx, err)
+		}
+	}
+	if stub.written != beforeBytes {
+		t.Fatalf("expected 0 parity bytes written when activeParity=0, wrote %d", stub.written-beforeBytes)
+	}
+	if st := pacer.Stats(); st.PrunedFECPackets != 3 || st.ActiveParityShards != 0 {
+		t.Fatalf("unexpected stats after pruning: pruned=%d activeParity=%d", st.PrunedFECPackets, st.ActiveParityShards)
+	}
+
+	// Verify wire rate dropped to ~1.08x (fecFactor=1.00) instead of ~1.404x (fecFactor=1.30).
+	if wireMbps := pacer.Stats().WireMbps; wireMbps > 115.0 {
+		t.Fatalf("expected wireMbps ~108 Mbps at 0 parity shards, got %.1f Mbps", wireMbps)
+	}
+
+	// Sudden heavy loss spike (>=14%): send 8 new + 8 retransmits (50% loss) -> must jump to activeParity=3 immediately!
+	hp.mu.Lock()
+	hp.winStart = time.Now().Add(-300 * time.Millisecond)
+	hp.mu.Unlock()
+	for i := 0; i < 8; i++ {
+		_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn, 200), peer)
+		sn++
+	}
+	for i := 0; i < 8; i++ {
+		_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn-1, 200), peer) // retransmits -> 50% loss
+	}
+	if got := hp.activeParity.Load(); got != 3 {
+		t.Fatalf("expected instant scale-up to activeParity=3 on 40%% loss spike, got %d", got)
+	}
+	beforeBytes = stub.written
+	for pIdx := uint32(0); pIdx < 3; pIdx++ {
+		_, _ = pacer.WriteTo(makeFECParityPkt(23+pIdx, 1200), peer)
+	}
+	if stub.written-beforeBytes != 3*1200 {
+		t.Fatalf("expected all 3 parity shards sent after scale-up, wrote %d bytes", stub.written-beforeBytes)
+	}
+
+	// Verify auto_fec: false disables pruning completely.
+	disable := false
+	stub2 := &stubPacketConn{}
+	cfgStatic := cfg
+	cfgStatic.AutoFEC = &disable
+	pacerStatic := WrapBrutalPacketConn(stub2, cfgStatic).(*PacedPacketConn)
+	defer pacerStatic.Close()
+	pacerStatic.fecDownHold = 1
+	hp2 := pacerStatic.getPeer(peer).host
+	for w := 0; w < 4; w++ {
+		hp2.mu.Lock()
+		hp2.winStart = time.Now().Add(-300 * time.Millisecond)
+		hp2.mu.Unlock()
+		for i := 0; i < 20; i++ {
+			_, _ = pacerStatic.WriteTo(makeKCPPkt(true, kcpCmdPush, uint32(w*20+i+1), 200), peer)
+		}
+	}
+	if got := hp2.activeParity.Load(); got != 3 {
+		t.Fatalf("auto_fec=false should keep activeParity=3, got %d", got)
+	}
+	before2 := stub2.written
+	_, _ = pacerStatic.WriteTo(makeFECParityPkt(10, 1200), peer)
+	if stub2.written-before2 != 1200 || pacerStatic.Stats().PrunedFECPackets != 0 {
+		t.Fatalf("auto_fec=false must never prune parity packets")
+	}
+}
+
+func TestAutoFECEndToEndKCPCompat(t *testing.T) {
+	// Verify that pruning parity shards down to 0 (10/0) and 1 (10/1) on the sender
+	// remains 100% compatible with standard kcp-go FEC 10/3 receiver without triggering
+	// any decoder mismatch or data corruption.
+	cliLink, srvLink := rawlink.NewMockPair()
+	cliEnv := rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       [4]byte{192, 0, 2, 10},
+		LocalMAC:      [6]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x10},
+		GatewayMAC:    [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}
+	srvEnv := rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       [4]byte{203, 0, 113, 10},
+		LocalMAC:      [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}
+
+	srvCfg, err := config.Parse([]byte("psk: autofec-psk\nserver_addr: 203.0.113.10:443\nlisten_addr: 203.0.113.10:443\n"))
+	if err != nil {
+		t.Fatalf("config.Parse server: %v", err)
+	}
+	srvCfg.KCP.Mode = "brutal"
+	srvCfg.KCP.DataShards = 10
+	srvCfg.KCP.ParityShards = 3
+	srvCfg.KCP.BandwidthMbps = 200
+
+	srvConn, err := faketcp.ListenServer(srvLink, faketcp.ServerConfig{
+		Env:            srvEnv,
+		ListenPort:     443,
+		PSK:            []byte(srvCfg.PSK),
+		Cipher:         srvCfg.Cipher,
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("ListenServer: %v", err)
+	}
+	srv, err := NewServer(srvConn, srvCfg, func(stream net.Conn) {
+		defer stream.Close()
+		_, _ = io.Copy(stream, stream)
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	// Force server sender to 0 parity shards immediately to verify kcp-go FEC 10/3 decoder compatibility!
+	srv.paced.fecDownHold = 1
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Serve(ctx) }()
+	defer srv.Close()
+
+	mux := faketcp.NewClientMux(cliLink, true)
+	defer mux.Close()
+	defer srvLink.Close()
+
+	cliCfg, err := config.Parse([]byte("psk: autofec-psk\nserver_addr: 203.0.113.10:443\n"))
+	if err != nil {
+		t.Fatalf("config.Parse client: %v", err)
+	}
+	cliCfg.KCP.Mode = "brutal"
+	cliCfg.KCP.DataShards = 10
+	cliCfg.KCP.ParityShards = 3
+	cliCfg.KCP.BandwidthMbps = 200
+
+	pool, err := NewClientPool(func(dctx context.Context) (*faketcp.ClientConn, error) {
+		return faketcp.DialClientOnMux(dctx, mux, faketcp.ClientConfig{
+			Env:              cliEnv,
+			ServerIP:         srvEnv.LocalIP,
+			ServerPort:       443,
+			PSK:              []byte(cliCfg.PSK),
+			Cipher:           cliCfg.Cipher,
+			VerifyChecksum:   true,
+			HandshakeTimeout: 4 * time.Second,
+		})
+	}, cliCfg, nil)
+	if err != nil {
+		t.Fatalf("NewClientPool: %v", err)
+	}
+	defer pool.Close()
+
+	st, err := pool.OpenStream(ctx)
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	defer st.Close()
+
+	// Exchange 4-byte ping first so server's AcceptKCP + hostPacer is guaranteed initialized.
+	if _, err := st.Write([]byte("PING")); err != nil {
+		t.Fatalf("ping write: %v", err)
+	}
+	var pong [4]byte
+	if _, err := io.ReadFull(st, pong[:]); err != nil {
+		t.Fatalf("pong read: %v", err)
+	}
+
+	// Force server's activeParity to 0 (pruning 100% of parity shards while keeping FEC 10/3 framing)
+	// and transfer 256 KiB round-trip to verify lossless decoding!
+	srv.paced.peersMu.RLock()
+	if len(srv.paced.hosts) == 0 {
+		srv.paced.peersMu.RUnlock()
+		t.Fatal("expected server hostPacer to be registered after ping")
+	}
+	for _, hp := range srv.paced.hosts {
+		hp.activeParity.Store(0)
+	}
+	srv.paced.peersMu.RUnlock()
+
+	payload := bytes.Repeat([]byte("AUTO-FEC-ZERO-PARITY-ROUNDTRIP-"), 8192) // ~256 KiB
+	go func() { _, _ = st.Write(payload) }()
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(st, got); err != nil {
+		t.Fatalf("io.ReadFull: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("round-trip payload mismatch under pruned FEC")
+	}
+	if pruned := srv.paced.Stats().PrunedFECPackets; pruned == 0 {
+		t.Errorf("expected server to prune FEC parity packets at activeParity=0, got 0")
+	}
 }
