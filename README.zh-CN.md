@@ -26,7 +26,7 @@
   - **虚拟多段 TLS 1.3 Record + QUIC 风格头部保护**：大流量突发时每 4–7 个满包声明一个 5–10 KB 的 `17 03 03` TLS Application Data 记录头，后续包省略 5B 记录头（节省带宽且仍保持逐包独立解密、抗 50% 丢包零队头阻塞），搭配 `AES-256(hpKey, AEADTag)` 计数器掩码与 RFC 6479 8128 包防重放窗口。
 - **零内存分配热路径（`0 B/op, 0 allocs/op`）**：
   - 预留 54 字节 L2/L3/L4 头部空间的 `[1600]byte` 对象池，原地执行 AEAD 加密与 RFC 1071 增量校验和计算，完全绕开 `gopacket.SerializeLayers` / `gopacket.NewPacket` 开销。
-  - **`fastcgo` 汇编 Trampoline**（`linux/amd64`，零 `//go:linkname`）：将 CGO 调用耗时从 `23.05 ns/op` 降至 **`3.12 ns/op`（提速 7.4 倍）**，驱动 `libpcap` 高速发包与非阻塞收包（空闲自动 `unix.Poll` 休眠）。
+  - **`fastcgo` 汇编 Trampoline**（`linux/amd64`，零 `//go:linkname`）：将 CGO 调用耗时从 `23.85 ns/op` 降至 **`3.19 ns/op`（提速 7.5 倍）**，驱动 `libpcap` 高速发包与非阻塞收包（空闲自动 `unix.Poll` 休眠）。
   - **纯 Go 零 CGO Linux 后端**：内置原生 `AF_PACKET` + 内核 cBPF（`CGO_ENABLED=0`），零动态库/glibc 依赖，内存占用低约 25%~36%。
   - **零 CGO Windows Npcap 后端**：运行时动态加载 `C:\Windows\System32\Npcap\wpcap.dll`（无需 MinGW/Npcap SDK 编译），自动将物理网卡 IP 映射为 `\Device\NPF_{GUID}`，并主动跳过 Clash TUN/Wintun 虚拟网卡避免回环。
 - **Brutal 线速平滑、双向带宽协商与单流多管道条带化（`mode: brutal`、`stripe_conns`）**：
@@ -68,36 +68,36 @@
   (+ nftables / iptables / netsh 防 RST)                     (+ nftables / iptables)
 ```
 
-## 性能基准测试
+## 性能基准测试（`v1.2.1`）
 
 ### 微基准测试（1350B 载荷，`x86_64`）
 
 | 测试项 | 单次耗时 | 内存分配 |
 | :--- | :---: | :---: |
-| `BenchmarkBuildDataFrame`（Eth+IPv4+TCP 构包与校验和） | `346.3 ns/op` | `0 B/op`, `0 allocs/op` |
-| `BenchmarkParseFrame`（零拷贝原始解析 + VLAN） | `332.4 ns/op` | `0 B/op`, `0 allocs/op` |
-| `BenchmarkTLSSealOpenAESGCM`（TLS 1.3 记录 + AES-HP + AEAD） | `606.0 ns/op` | `0 B/op`, `0 allocs/op` |
-| `BenchmarkStandardCGO` 对比 **`BenchmarkFastCGO`** | `23.30 ns/op` → **`3.15 ns/op`** | `0 B/op`, `0 allocs/op`（**提速 7.4×**） |
+| `BenchmarkBuildDataFrame`（Eth+IPv4+TCP 构包与校验和） | `399.3 ns/op` | `0 B/op`, `0 allocs/op` |
+| `BenchmarkParseFrame`（零拷贝原始解析 + VLAN） | `346.6 ns/op` | `0 B/op`, `0 allocs/op` |
+| `BenchmarkTLSSealOpenAESGCM`（TLS 1.3 记录 + AES-HP + AEAD） | `608.3 ns/op` | `0 B/op`, `0 allocs/op` |
+| `BenchmarkStandardCGO` 对比 **`BenchmarkFastCGO`** | `23.85 ns/op` → **`3.19 ns/op`** | `0 B/op`, `0 allocs/op`（**提速 7.5×**） |
 
-### `fastcgo + libpcap` 对比 纯 Go `AF_PACKET`（新版 `mode: brutal`、`4096` 窗口、TLS 1.3 + `aes-256-gcm`，单线程）
+### `fastcgo + libpcap` 对比 纯 Go `AF_PACKET`（`mode: brutal`、`4096` 窗口、TLS 1.3 + `aes-256-gcm`，单线程）
 
 | 测试场景（`netns`，`x86_64`） | `fastcgo + libpcap` | 纯 Go `AF_PACKET` | 对比说明 |
 | :--- | :---: | :---: | :--- |
 | **极限吞吐**（0% 丢包，0ms RTT，无 FEC，256 MiB） | `178.58 MB/s`（内存 `40.0 MB`） | **`189.66 MB/s`**（内存 **`29.0 MB`**） | 纯 Go 内存省 **`27.5%`** |
-| **标准加密 + FEC 10/3**（0% 丢包，20ms RTT，128 MiB） | **`140.48 MB/s`**（峰值 **`153.93 MB/s`**，内存 `44.2 MB`） | `119.19 MB/s`（内存 **`35.0 MB`**） | `fastcgo` 领先纯 Go **`+17.9%`**（较旧版 `fast2` **`+41.5%`**） |
-| **高丢包单线程条带化**（双向 20% 丢包，150ms RTT，`stripe_conns: 3`，32 MiB） | **`10.35 MB/s`**（内存 `74.8 MB`） | `9.94 MB/s`（热态 **`11.52 MB/s`**，内存 **`59.8 MB`**） | 较单管道（`5.69 MB/s`）提升 **`+81.9%`**；纯 Go 内存省 **`20.1%`** |
+| **标准加密 + FEC 10/3**（0% 丢包，20ms RTT，128 MiB） | **`140.48 MB/s`**（峰值 **`153.93 MB/s`**，内存 `44.2 MB`） | `119.19 MB/s`（内存 **`35.0 MB`**） | `fastcgo` 吞吐领先 **`+17.9%`**；纯 Go 内存省 **`20.8%`** |
+| **高丢包单线程条带化**（双向 20% 丢包，150ms RTT，`stripe_conns: 3`，32 MiB） | **`10.35 MB/s`**（内存 `74.8 MB`） | `9.94 MB/s`（热态 **`11.52 MB/s`**，内存 **`59.8 MB`**） | 纯 Go 内存省 **`20.1%`** |
 
-### 真实高丢包跨国公网单线程（1-Stream）对比（旧版 `v1.0 fast2` 对比 新版 Brutal + 条带化）
+### 真实公网单线程（1-Stream）实测对比（`kcp-over-tcp v1.2.1` 对比 同节点直连 TCP+TLS BBR）
 
-以下公网实测均为**纯单线程（1-stream）**HTTPS 下载（`FEC 10/3`，TLS 1.3 Chrome，`4096` 窗口，按 IP 共享 Brutal 桶 + 带宽自动协商 + 过载自保护）：
+以下公网实测均在同一客户端容器内、紧邻时间窗口下针对**完全相同的 5 台 VPS（均开启 Linux BBR / BBRv3）**执行**纯单线程（1-stream）** 50 MiB HTTPS 下载对比（`v1.2.1` 开启 TLS 1.3 REALITY 风格伪装 + `FEC 10/3` + `4096` 窗口 + `mode: brutal` 按 IP 共享桶 + 带宽自动协商 + 过载自保护）：
 
-| 匿名测试节点（端口 / 链路环境） | 旧版 `v1.0`（`fast2`） | Brutal 单管道 | 新版 Brutal + `stripe_conns: 3` | 单线程综合提升 |
-| :--- | ---: | ---: | ---: | ---: |
-| **日本节点 A**（`1000M`，高丢包，~230ms RTT） | `4.99–7.73 MB/s` | `6.05–8.86 MB/s` | **`16.27–22.68 MB/s`**（HTTPS `21.15 MB/s`） | 较 `v1.0` **2.9×–4.5×** |
-| **日本节点 B**（`1000M`，晚高峰 25%–48% 丢包） | `5.03–7.16 MB/s` | `4.89–10.98 MB/s` | **`12.22–15.09 MB/s`** | 较 `v1.0` **2.4×–3.0×** |
-| **香港节点 A**（`312M` 上行，高丢包） | `3.52 MB/s` | `4.32–7.06 MB/s` | **`13.58–17.42 MB/s`**（HTTPS `16.19 MB/s`） | 较 `v1.0` **3.9×–4.9×** |
-| **香港节点 B**（`287M` 上行，高丢包） | — | `4.62 MB/s` | **`9.87–12.95 MB/s`**（HTTPS `11.91 MB/s`） | 较单管道 **2.1×–2.8×** |
-| **香港节点 C**（`200M`，低丢包，`stripe_conns: 1`） | `13.39 MB/s` | **`21.51 MB/s`** | **`14.12–21.51 MB/s`**（`stripe_conns: 1`） | 峰值 **`+60.6%`**（跑满 200M 端口 ~86%） |
+| 匿名测试节点（端口 / 链路环境） | RTT / 丢包 | 直连 TCP+TLS（BBR） | `kcp-over-tcp v1.2.1` | 单线程加速倍数 |
+| :--- | :---: | ---: | ---: | ---: |
+| **日本节点 A**（`1000M`，BBRv3，`stripe: 3`） | `~169ms` / `6.7%` | `4.49 MB/s`（峰值 `8.71 MB/s`） | **`15.93 MB/s`**（峰值 **`20.54 MB/s`**） | **`3.6×`** |
+| **日本节点 B**（`1000M`，BBRv3，`stripe: 3`） | `~74ms` / `6.7%` | `0.28 MB/s`（峰值 `0.35 MB/s`） | **`11.82 MB/s`**（峰值 **`13.20 MB/s`**） | **`41.9×`** |
+| **香港节点 A**（`312M` 上行，BBR，`stripe: 3`） | `~44ms` / TCP 限速 | `0.14 MB/s`（峰值 `0.15 MB/s`） | **`12.70 MB/s`**（峰值 **`13.45 MB/s`**） | **`91.0×`** |
+| **香港节点 B**（`287M` 上行，BBR，`stripe: 3`） | `~36ms` / TCP 限速 | `0.70 MB/s`（峰值 `0.98 MB/s`） | **`7.60 MB/s`**（峰值 **`7.94 MB/s`**） | **`10.8×`** |
+| **香港节点 C**（`200M`，BBR，`stripe: 1`） | `~34ms` / `13.3%` | `0.91 MB/s`（峰值 `1.20 MB/s`） | **`13.30 MB/s`**（峰值 **`14.62 MB/s`**） | **`14.6×`** |
 
 ### `kcp.bandwidth_mbps` 参数推荐算法与配置指南
 

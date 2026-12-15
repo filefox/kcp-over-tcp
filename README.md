@@ -26,7 +26,7 @@
   - **Virtual Multi-Segment TLS 1.3 Records + QUIC-Style Header Protection**: Bulk bursts emit realistic 5–10 KB multi-segment `17 03 03` TLS Application Data headers with subsequent packets omitting redundant 5B headers (saving bandwidth while remaining independently decryptable per packet with zero HoL under loss), plus `AES-256(hpKey, AEADTag)` counter masking and an RFC 6479 8128-packet anti-replay window.
 - **Zero-Allocation Hot Path (`0 B/op, 0 allocs/op`)**:
   - Pooled `[1600]byte` buffers with 54-byte L2/L3/L4 header templates seal AEAD ciphertext directly in-place and compute incremental RFC 1071 checksums without `gopacket.SerializeLayers` / `gopacket.NewPacket`.
-  - **Assembly `fastcgo` Trampolines** (`linux/amd64`, zero `//go:linkname`): Cuts C call overhead from `23.05 ns/op` down to **`3.12 ns/op` (7.4× faster)** for `libpcap` `pcap_sendpacket` and non-blocking `pcap_next_ex` (with `unix.Poll` backoff when idle).
+  - **Assembly `fastcgo` Trampolines** (`linux/amd64`, zero `//go:linkname`): Cuts C call overhead from `23.85 ns/op` down to **`3.19 ns/op` (7.5× faster)** for `libpcap` `pcap_sendpacket` and non-blocking `pcap_next_ex` (with `unix.Poll` backoff when idle).
   - **Pure-Go Zero-CGO Linux Backend**: Native `AF_PACKET` + kernel cBPF (`CGO_ENABLED=0`) with ~25–36% lower memory usage and zero `.so`/glibc dependencies.
   - **Zero-CGO Windows Npcap Backend**: Dynamically loads `C:\Windows\System32\Npcap\wpcap.dll` at runtime (`CGO_ENABLED=0`), automatically maps physical NIC IPv4 to `\Device\NPF_{GUID}`, and bypasses Clash TUN/Wintun virtual adapters.
 - **Brutal Wire Pacing, Auto-Negotiation & Single-Stream Multi-Pipe Striping (`mode: brutal`, `stripe_conns`)**:
@@ -68,36 +68,36 @@
   (+ nftables / iptables / netsh RST suppression)            (+ nftables / iptables)
 ```
 
-## Benchmarks
+## Benchmarks (`v1.2.1`)
 
 ### Micro-Benchmarks (1350B payload, `x86_64`)
 
 | Operation | Latency | Memory / Allocs |
 | :--- | :---: | :---: |
-| `BenchmarkBuildDataFrame` (Eth+IPv4+TCP + Checksums) | `346.3 ns/op` | `0 B/op`, `0 allocs/op` |
-| `BenchmarkParseFrame` (Zero-copy raw parser + VLAN) | `332.4 ns/op` | `0 B/op`, `0 allocs/op` |
-| `BenchmarkTLSSealOpenAESGCM` (TLS 1.3 Record + AES-HP + AEAD) | `606.0 ns/op` | `0 B/op`, `0 allocs/op` |
-| `BenchmarkStandardCGO` vs **`BenchmarkFastCGO`** | `23.30 ns/op` → **`3.15 ns/op`** | `0 B/op`, `0 allocs/op` (**7.4× faster**) |
+| `BenchmarkBuildDataFrame` (Eth+IPv4+TCP + Checksums) | `399.3 ns/op` | `0 B/op`, `0 allocs/op` |
+| `BenchmarkParseFrame` (Zero-copy raw parser + VLAN) | `346.6 ns/op` | `0 B/op`, `0 allocs/op` |
+| `BenchmarkTLSSealOpenAESGCM` (TLS 1.3 Record + AES-HP + AEAD) | `608.3 ns/op` | `0 B/op`, `0 allocs/op` |
+| `BenchmarkStandardCGO` vs **`BenchmarkFastCGO`** | `23.85 ns/op` → **`3.19 ns/op`** | `0 B/op`, `0 allocs/op` (**7.5× faster**) |
 
-### `fastcgo + libpcap` vs Pure-Go `AF_PACKET` (Latest `mode: brutal`, `4096` wnd, TLS 1.3 + `aes-256-gcm`, Single-Thread)
+### `fastcgo + libpcap` vs Pure-Go `AF_PACKET` (`mode: brutal`, `4096` wnd, TLS 1.3 + `aes-256-gcm`, Single-Thread)
 
 | Scenario (`netns`, `x86_64`) | `fastcgo + libpcap` | Pure-Go `AF_PACKET` | Notes |
 | :--- | :---: | :---: | :--- |
 | **Max Throughput** (0% loss, 0ms RTT, no FEC, 256 MiB) | `178.58 MB/s` (RSS `40.0 MB`) | **`189.66 MB/s`** (RSS **`29.0 MB`**) | Pure-Go **`-27.5%`** RAM |
-| **Encrypted + FEC 10/3** (0% loss, 20ms RTT, 128 MiB) | **`140.48 MB/s`** (peak **`153.93 MB/s`**, RSS `44.2 MB`) | `119.19 MB/s` (RSS **`35.0 MB`**) | `fastcgo` **`+17.9%`** vs Pure-Go (**`+41.5%`** vs legacy `fast2`) |
-| **High-Loss Single-Thread** (20% bidirectional loss, 150ms RTT, `stripe_conns: 3`, 32 MiB) | **`10.35 MB/s`** (RSS `74.8 MB`) | `9.94 MB/s` (warm **`11.52 MB/s`**, RSS **`59.8 MB`**) | **`+81.9%`** vs 1-pipe (`5.69 MB/s`); Pure-Go **`-20.1%`** RAM |
+| **Encrypted + FEC 10/3** (0% loss, 20ms RTT, 128 MiB) | **`140.48 MB/s`** (peak **`153.93 MB/s`**, RSS `44.2 MB`) | `119.19 MB/s` (RSS **`35.0 MB`**) | `fastcgo` **`+17.9%`** throughput; Pure-Go **`-20.8%`** RAM |
+| **High-Loss Single-Thread** (20% bidirectional loss, 150ms RTT, `stripe_conns: 3`, 32 MiB) | **`10.35 MB/s`** (RSS `74.8 MB`) | `9.94 MB/s` (warm **`11.52 MB/s`**, RSS **`59.8 MB`**) | Pure-Go **`-20.1%`** RAM |
 
-### Single-Thread (`1-Stream`) Real-World High-Loss WAN Benchmarks (Legacy `v1.0 fast2` vs Latest Brutal + Striping)
+### Single-Thread (`1-Stream`) Real-World WAN Benchmarks (`kcp-over-tcp v1.2.1` vs Direct TCP+TLS BBR)
 
-All WAN tests below measure **pure single-thread (`1-stream`)** HTTPS downloads (`FEC 10/3`, TLS 1.3 Chrome, `4096` wnd, shared per-IP Brutal bucket + bandwidth negotiation + overload self-protection):
+All WAN tests below were run back-to-back from the same client host across the exact same 5 VPSes (all with Linux BBR / BBRv3 enabled), measuring **pure single-thread (`1-stream`)** 50 MiB HTTPS downloads (`v1.2.1` with TLS 1.3 REALITY-style camouflage, `FEC 10/3`, `4096` window, `mode: brutal`, per-IP shared bucket + bandwidth negotiation + overload self-protection):
 
-| Anonymized Node (Port Cap / Condition) | Legacy `v1.0` (`fast2`) | Brutal 1-Pipe | Latest Brutal + `stripe_conns: 3` | Single-Thread Gain |
-| :--- | ---: | ---: | ---: | ---: |
-| **JP VPS A** (`1000M`, High Loss, ~230ms RTT) | `4.99–7.73 MB/s` | `6.05–8.86 MB/s` | **`16.27–22.68 MB/s`** (`21.15 MB/s` HTTPS) | **2.9×–4.5×** vs `v1.0` |
-| **JP VPS B** (`1000M`, 25%–48% Evening Loss) | `5.03–7.16 MB/s` | `4.89–10.98 MB/s` | **`12.22–15.09 MB/s`** | **2.4×–3.0×** vs `v1.0` |
-| **HK VPS A** (`312M` Up, High Loss) | `3.52 MB/s` | `4.32–7.06 MB/s` | **`13.58–17.42 MB/s`** (`16.19 MB/s` HTTPS) | **3.9×–4.9×** vs `v1.0` |
-| **HK VPS B** (`287M` Up, High Loss) | — | `4.62 MB/s` | **`9.87–12.95 MB/s`** (`11.91 MB/s` HTTPS) | **2.1×–2.8×** vs 1-pipe |
-| **HK VPS C** (`200M`, Low Loss, `stripe_conns: 1`) | `13.39 MB/s` | **`21.51 MB/s`** | **`14.12–21.51 MB/s`** (`stripe_conns: 1`) | **`+60.6%`** peak (~86% of 200M port) |
+| Anonymized Node (Port / Link) | RTT / Loss | Direct TCP+TLS (BBR) | `kcp-over-tcp v1.2.1` | Single-Thread Speedup |
+| :--- | :---: | ---: | ---: | ---: |
+| **JP VPS A** (`1000M`, BBRv3, `stripe: 3`) | `~169ms` / `6.7%` | `4.49 MB/s` (peak `8.71 MB/s`) | **`15.93 MB/s`** (peak **`20.54 MB/s`**) | **`3.6×`** |
+| **JP VPS B** (`1000M`, BBRv3, `stripe: 3`) | `~74ms` / `6.7%` | `0.28 MB/s` (peak `0.35 MB/s`) | **`11.82 MB/s`** (peak **`13.20 MB/s`**) | **`41.9×`** |
+| **HK VPS A** (`312M` Up, BBR, `stripe: 3`) | `~44ms` / TCP QoS | `0.14 MB/s` (peak `0.15 MB/s`) | **`12.70 MB/s`** (peak **`13.45 MB/s`**) | **`91.0×`** |
+| **HK VPS B** (`287M` Up, BBR, `stripe: 3`) | `~36ms` / TCP QoS | `0.70 MB/s` (peak `0.98 MB/s`) | **`7.60 MB/s`** (peak **`7.94 MB/s`**) | **`10.8×`** |
+| **HK VPS C** (`200M`, BBR, `stripe: 1`) | `~34ms` / `13.3%` | `0.91 MB/s` (peak `1.20 MB/s`) | **`13.30 MB/s`** (peak **`14.62 MB/s`**) | **`14.6×`** |
 
 ### How to Calculate `kcp.bandwidth_mbps` (Recommended Sizing Formula)
 
