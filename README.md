@@ -170,12 +170,15 @@ sudo ./scripts/bench-bandwidth.sh sweep \
 
 ### 1. Deploy Server (Linux)
 
-> **Optional**: Before deploying, you can run `./scripts/bench-bandwidth.sh server` on the VPS to measure its real upload port and get a recommended `--bandwidth` value (or skip it to use the built-in `250 Mbps` auto-negotiated default).
+> **Tip**: `deploy.sh` integrates the lightweight bandwidth sizing test directly. Interactive installs default to Enter-to-skip (0 test traffic, uses the `250 Mbps` auto-negotiated default), or pass `--auto-bandwidth` (`--bandwidth auto`) to measure steady-state upload speed and automatically tune `bandwidth_mbps`, `burst`, and recommended client `--stripe`. You can also invoke `./scripts/deploy.sh bench server` standalone at any time.
 
 ```bash
 git clone <repo-url> kcp-over-tcp && cd kcp-over-tcp
-# Uses safe defaults (brutal 250 Mbps, FEC 10/3); optional --bandwidth <mbps>
-sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec 10/3
+# Option A: auto-measure & configure (~3 MiB on <=60M VPSes, ~43 MiB on >60M; add --bench-detailed if needed)
+sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec 10/3 --auto-bandwidth
+
+# Option B: skip bandwidth test (0 test traffic) and use the safe 250 Mbps default (or --bandwidth <mbps>)
+sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec 10/3 --no-bench
 ```
 
 Using a prebuilt release binary (no Go toolchain required):

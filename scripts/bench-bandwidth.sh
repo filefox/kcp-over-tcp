@@ -52,6 +52,7 @@ Modes:
              --detailed           Detailed mode: uses Ookla speedtest if installed, else longer
                                   sustained curl upload (~90 MiB) for stricter port verification
              --upload-mb <N>      Initial curl upload payload MiB (default: 3)
+             --out-env <path>     Write machine-readable BENCH_* recommendations to a file
 
   probe    Run on your client (read-only, never edits config) to measure RTT/loss and pure
            single-thread (1-stream) HTTPS download speed (~4 MiB default).
@@ -138,7 +139,7 @@ run_single_upload() {
   }'
 }
 
-# Outputs "<measured_mbps> <total_mib_used> <peak_burst_mbps>" on stdout; progress goes to stderr.
+# Outputs "<measured_mbps> <total_mib_used> <min_mbps> <max_mbps>" on stdout; progress goes to stderr.
 measure_upload_curl_light() {
   local init_mb="$1"
   local detailed="${2:-0}"
@@ -150,9 +151,10 @@ measure_upload_curl_light() {
     steady_hi="48"
   fi
 
-  local mbps used_mib tx peak_mbps
+  local mbps used_mib tx min_mbps max_mbps
   read -r mbps used_mib tx <<< "$(run_single_upload "$init_mb" 12)"
-  peak_mbps="$mbps"
+  min_mbps="$mbps"
+  max_mbps="$mbps"
   info "  [1/3] quick probe  (${used_mib} MiB in ${tx}s pure tx): ${mbps} Mbps" >&2
 
   # Small VPS (<= 60 Mbps, e.g. 20M-50M): 3 MiB already ran >0.4s past tiny bursts -> stop early!
@@ -162,7 +164,10 @@ measure_upload_curl_light() {
     read -r mbps_d used_d tx_d <<< "$(run_single_upload "$drain_mb" 20)"
     info "  [2/3] burst drain  (${used_d} MiB in ${tx_d}s pure tx): ${mbps_d} Mbps" >&2
     used_mib=$(awk -v a="$used_mib" -v b="$used_d" 'BEGIN { printf "%.2f", a + b }')
-    peak_mbps=$(awk -v a="$peak_mbps" -v b="$mbps_d" 'BEGIN { printf "%.1f", (b > a ? b : a) }')
+    if awk -v m="$mbps_d" 'BEGIN { exit !(m > 0.5) }'; then
+      min_mbps=$(awk -v a="$min_mbps" -v b="$mbps_d" 'BEGIN { printf "%.1f", (b < a ? b : a) }')
+      max_mbps=$(awk -v a="$max_mbps" -v b="$mbps_d" 'BEGIN { printf "%.1f", (b > a ? b : a) }')
+    fi
 
     # Stage 2b: measure steady-state sustained port rate immediately after bucket drain
     local steady_mb="$steady_hi"
@@ -173,7 +178,10 @@ measure_upload_curl_light() {
     read -r mbps_s used_s tx_s <<< "$(run_single_upload "$steady_mb" 25)"
     info "  [3/3] steady-state (${used_s} MiB in ${tx_s}s pure tx): ${mbps_s} Mbps" >&2
     used_mib=$(awk -v a="$used_mib" -v b="$used_s" 'BEGIN { printf "%.2f", a + b }')
-    peak_mbps=$(awk -v a="$peak_mbps" -v b="$mbps_s" 'BEGIN { printf "%.1f", (b > a ? b : a) }')
+    if awk -v m="$mbps_s" 'BEGIN { exit !(m > 0.5) }'; then
+      min_mbps=$(awk -v a="$min_mbps" -v b="$mbps_s" 'BEGIN { printf "%.1f", (b < a ? b : a) }')
+      max_mbps=$(awk -v a="$max_mbps" -v b="$mbps_s" 'BEGIN { printf "%.1f", (b > a ? b : a) }')
+    fi
 
     if awk -v m="$mbps_s" 'BEGIN { exit !(m > 1) }'; then
       mbps="$mbps_s"
@@ -182,7 +190,7 @@ measure_upload_curl_light() {
     fi
   fi
 
-  echo "$mbps $used_mib $peak_mbps"
+  echo "$mbps $used_mib $min_mbps $max_mbps"
 }
 
 measure_upload_speedtest() {
@@ -228,6 +236,7 @@ cmd_server() {
   local method="curl"
   local detailed="0"
   local upload_mb="3"
+  local out_env=""
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -236,6 +245,7 @@ cmd_server() {
       --method)     method="$2"; shift 2 ;;
       --detailed)   detailed="1"; shift ;;
       --upload-mb)  upload_mb="$2"; shift 2 ;;
+      --out-env)    out_env="$2"; shift 2 ;;
       -h|--help)    usage; exit 0 ;;
       *)            err "Unknown option for server mode: $1"; exit 1 ;;
     esac
@@ -259,23 +269,23 @@ cmd_server() {
   echo -e "${BOLD}=== kcp-over-tcp Lightweight Server Bandwidth Sizing Tool ===${NC}"
   info "FEC=${ds}/${ps} (FEC factor=${fec_factor}x) | Method=${method}$( (( detailed )) && echo " (detailed)" ) | Local downlink=${local_down:-not specified}"
 
-  local res="" vps_up="" used_mib="" peak_burst=""
+  local res="" vps_up="" used_mib="" min_run="" max_run=""
   if [[ "$method" == "speedtest" ]]; then
     res=$(measure_upload_speedtest) || { err "speedtest CLI unavailable or failed; use default --method curl"; exit 1; }
     read -r vps_up used_mib <<< "$res"
-    peak_burst="$vps_up"
+    min_run="$vps_up"; max_run="$vps_up"
   elif [[ "$detailed" == "1" ]]; then
     if res=$(measure_upload_speedtest); then
       read -r vps_up used_mib <<< "$res"
-      peak_burst="$vps_up"
+      min_run="$vps_up"; max_run="$vps_up"
     else
       info "Ookla speedtest not found; running extended sustained curl test (~90 MiB)..."
       res=$(measure_upload_curl_light "$upload_mb" 1)
-      read -r vps_up used_mib peak_burst <<< "$res"
+      read -r vps_up used_mib min_run max_run <<< "$res"
     fi
   else
     res=$(measure_upload_curl_light "$upload_mb" 0)
-    read -r vps_up used_mib peak_burst <<< "$res"
+    read -r vps_up used_mib min_run max_run <<< "$res"
   fi
 
   if [[ -z "$vps_up" ]] || ! awk -v u="$vps_up" 'BEGIN{exit !(u > 0.5)}'; then
@@ -296,22 +306,23 @@ cmd_server() {
   fi
   echo -e "  Wire Overhead Formula    : WireRate = bandwidth_mbps * ${fec_factor} * 1.08 / (1 - loss)"
 
-  # Warn if burst vs steady-state diverged significantly (>= 2.0x), suggesting detailed verification.
-  if [[ "$detailed" == "0" && "$method" != "speedtest" && -n "$peak_burst" ]]; then
+  # Warn if burst vs steady-state diverged significantly in either direction (max/min >= 2.0x).
+  local large_gap="0"
+  if [[ "$detailed" == "0" && "$method" != "speedtest" && -n "$min_run" && -n "$max_run" ]]; then
     local gap_ratio
-    gap_ratio=$(awk -v p="$peak_burst" -v s="$vps_up" 'BEGIN {
-      if (s > 0.5 && p > 0.5) {
-        r = (p > s ? p / s : s / p)
-        printf "%.1f", r
+    gap_ratio=$(awk -v lo="$min_run" -v hi="$max_run" 'BEGIN {
+      if (lo > 0.5 && hi > 0.5) {
+        printf "%.1f", hi / lo
       } else {
         printf "1.0"
       }
     }')
     if awk -v r="$gap_ratio" 'BEGIN { exit !(r >= 2.0) }'; then
+      large_gap="1"
       echo ""
-      warn "Large gap detected between burst (${peak_burst} Mbps) and steady-state (${vps_up} Mbps) [${gap_ratio}x]!"
-      echo "  This usually means either a cloud NIC burst bucket (true sustained cap is much lower)"
-      echo "  or upstream CDN single-IP throttling. For higher accuracy, run a detailed check:"
+      warn "Large variance detected across stages (min ${min_run} Mbps vs max ${max_run} Mbps, steady ${vps_up} Mbps) [${gap_ratio}x]!"
+      echo "  This usually means either a cloud NIC burst bucket or upstream CDN single-IP throttling."
+      echo "  For higher accuracy, run a detailed check:"
       echo "    1) VPS detailed test (Ookla speedtest or ~90 MiB sustained curl; skip on strict metered plans):"
       echo "       ./scripts/bench-bandwidth.sh server --detailed --fec ${ds}/${ps}"
       echo "    2) Or run client-side inflection sweep directly over your real cross-border route:"
@@ -320,7 +331,7 @@ cmd_server() {
   fi
   echo ""
 
-  local tier
+  local tier final_bw final_stripe="3" final_wnd="4096" final_max_loss="0.50" final_burst_kb="48"
   tier=$(awk -v u="$eff_port" 'BEGIN { if (u <= 50) print "tiny"; else if (u <= 350) print "medium"; else print "large" }')
 
   if [[ "$tier" == "tiny" ]]; then
@@ -328,6 +339,11 @@ cmd_server() {
     local safe_bw nofec_bw
     safe_bw=$(round_bw "$(awk -v p="$eff_port" -v f="$fec_factor" 'BEGIN { printf "%.1f", p / (f * 1.08) }')")
     nofec_bw=$(round_bw "$(awk -v p="$eff_port" 'BEGIN { printf "%.1f", p * 0.85 }')")
+    final_bw="$safe_bw"
+    final_stripe="1"
+    final_wnd="1024"
+    final_max_loss="0.30"
+    final_burst_kb="16"
     ok "Detected small-bandwidth VPS (<= 50 Mbps). Using tight anti-policer tuning:"
     echo -e "  ${GREEN}Recommended (high-loss link with FEC ${ds}/${ps}, avoids 20M policer collapse):${NC}"
     echo -e "    bandwidth_mbps: ${BOLD}${safe_bw}${NC} | stripe_conns: ${BOLD}1${NC} | brutal_max_loss: ${BOLD}0.30${NC} | brutal_burst_kb: ${BOLD}16${NC}"
@@ -344,6 +360,8 @@ cmd_server() {
     local safe_bw clean_bw
     safe_bw=$(round_bw "$(awk -v p="$eff_port" -v f="$fec_factor" 'BEGIN { printf "%.1f", p / (f * 1.08) }')")
     clean_bw=$(round_bw "$(awk -v p="$eff_port" 'BEGIN { printf "%.1f", p * 0.90 }')")
+    final_bw="$safe_bw"
+    final_stripe="3"
     ok "Detected medium / hard-capped port VPS (50-350 Mbps)."
     echo -e "  ${GREEN}Recommended (high-loss / strict hard-cap port, prevents policer collapse):${NC}"
     echo -e "    bandwidth_mbps: ${BOLD}${safe_bw}${NC}   |   stripe_conns: ${BOLD}3${NC}   |   FEC: ${ds}/${ps}"
@@ -359,6 +377,8 @@ cmd_server() {
     local rec_bw cons_bw
     rec_bw=$(round_bw "$(awk -v p="$eff_port" 'BEGIN { printf "%.1f", p * 0.90 }')")
     cons_bw=$(round_bw "$(awk -v p="$eff_port" -v f="$fec_factor" 'BEGIN { printf "%.1f", p / (f * 1.08) }')")
+    final_bw="$rec_bw"
+    final_stripe="3"
 
     local s1 s2 s3 s4
     s1=$(round_bw "$(awk -v b="$rec_bw" 'BEGIN { printf "%.1f", b * 0.40 }')")
@@ -376,6 +396,19 @@ cmd_server() {
     echo "    sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec ${ds}/${ps} --bandwidth ${rec_bw}"
     echo "  Optional client inflection sweep (~16-24 MiB total, auto early-stop; no server edit needed):"
     echo "    sudo ./scripts/bench-bandwidth.sh sweep --proxy socks5h://127.0.0.1:1080 --rates \"${s1},${s2},${s3},${s4}\" --size-mb 6"
+  fi
+
+  if [[ -n "$out_env" ]]; then
+    cat > "$out_env" <<ENVEOF
+BENCH_STEADY_MBPS=${vps_up}
+BENCH_TIER=${tier}
+BENCH_REC_BW=${final_bw}
+BENCH_REC_STRIPE=${final_stripe}
+BENCH_REC_WND=${final_wnd}
+BENCH_REC_MAX_LOSS=${final_max_loss}
+BENCH_REC_BURST_KB=${final_burst_kb}
+BENCH_LARGE_GAP=${large_gap}
+ENVEOF
   fi
 }
 
