@@ -303,22 +303,39 @@ cmd_server() {
     echo "  Suggested deploy command:"
     echo "    sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec ${ds}/${ps} --bandwidth ${safe_bw}"
   else
-    local start_bw="350"
-    if [[ -n "$local_down" ]] && awk -v l="$local_down" 'BEGIN{exit !(l < 400)}'; then
-      start_bw=$(round_bw "$(awk -v l="$local_down" 'BEGIN { printf "%.1f", l * 0.85 }')")
+    # Large-port VPS (> 350 Mbps): derive recommendation from measured steady-state port
+    # using the same wire-overhead formula, capped at 700 Mbps to avoid flooding cross-border
+    # border routers on multi-gigabit (2.5G/10G) datacenter NICs.
+    local raw_bw rec_bw cons_bw capped_note=""
+    raw_bw=$(round_bw "$(awk -v p="$eff_port" -v f="$fec_factor" 'BEGIN { printf "%.1f", p / (f * 1.08) }')")
+    rec_bw="$raw_bw"
+    if (( rec_bw > 700 )); then
+      rec_bw="700"
+      capped_note=" (capped from ${raw_bw} Mbps for cross-border safety)"
     fi
-    warn "Detected large-port VPS (${vps_up} Mbps). DO NOT set bandwidth_mbps=${vps_up%.*}!"
-    echo "  Local datacenter speed only reflects the NIC port, NOT cross-border ISP capacity."
-    echo "  Setting bandwidth_mbps too high floods border routers and cuts single-thread speed."
+    cons_bw=$(round_bw "$(awk -v b="$rec_bw" 'BEGIN { v = b * 0.70; if (v > 450) v = 450; printf "%.1f", v }')")
+
+    local s1 s2 s3 s4
+    s1=$(round_bw "$(awk -v b="$rec_bw" 'BEGIN { printf "%.1f", b * 0.50 }')")
+    s2=$(round_bw "$(awk -v b="$rec_bw" 'BEGIN { printf "%.1f", b * 0.75 }')")
+    s3="$rec_bw"
+    s4=$(round_bw "$(awk -v b="$rec_bw" 'BEGIN { v = b * 1.25; if (v > 850) v = 850; printf "%.1f", v }')")
+
+    ok "Detected large-port VPS (steady-state ${vps_up} Mbps). Derived from steady-state port:"
+    if (( raw_bw > 700 )); then
+      warn "Multi-gigabit NIC detected — DO NOT set bandwidth_mbps=${vps_up%.*}! Capped at ${rec_bw} Mbps."
+    fi
+    echo -e "  ${GREEN}Recommended (based on steady-state ${eff_port} Mbps with FEC ${ds}/${ps}):${NC}"
+    echo -e "    bandwidth_mbps: ${BOLD}${rec_bw}${NC}${capped_note}   |   stripe_conns: ${BOLD}3${NC}   |   FEC: ${ds}/${ps}"
+    echo -e "  ${CYAN}Conservative alternative (heavy evening-peak cross-border congestion):${NC}"
+    echo -e "    bandwidth_mbps: ${BOLD}${cons_bw}${NC}   |   stripe_conns: ${BOLD}3${NC}   |   FEC: ${ds}/${ps}"
     echo ""
-    echo -e "  ${GREEN}Recommended safe starting config:${NC}"
-    echo -e "    bandwidth_mbps: ${BOLD}${start_bw} – 400${NC}   |   stripe_conns: ${BOLD}3${NC}   |   FEC: ${ds}/${ps}"
-    echo ""
-    echo "  To find your exact cross-border inflection point (~16-24 MiB total, auto early-stop):"
-    echo "    1. Temporarily set server bandwidth_mbps: 800 (so client negotiation isn't capped)."
+    echo "  Suggested deploy command:"
+    echo "    sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec ${ds}/${ps} --bandwidth ${rec_bw}"
+    echo "  Optional client inflection sweep (~16-24 MiB total, auto early-stop):"
+    echo "    1. Temporarily ensure server bandwidth_mbps >= ${s4}."
     echo "    2. On your client machine, run:"
-    echo "       sudo ./scripts/bench-bandwidth.sh sweep --proxy socks5h://127.0.0.1:1080 --preset large --size-mb 6"
-    echo "    3. Apply the winning inflection value to /etc/kcp-over-tcp/server.yaml."
+    echo "       sudo ./scripts/bench-bandwidth.sh sweep --proxy socks5h://127.0.0.1:1080 --rates \"${s1},${s2},${s3},${s4}\" --size-mb 6"
   fi
 }
 
