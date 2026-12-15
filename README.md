@@ -116,45 +116,48 @@ PathBottleneck = min(VPS_Upload_Port, Local_Broadband_Down, Cross_Border_ISP_Rou
 
 > **Why a 4.5 Gbps VPS should NOT use `bandwidth_mbps: 4500`**: A local Speedtest on the VPS only measures its datacenter NIC (`VPS_Upload_Port`). If the cross-border ISP exit (`Cross_Border_ISP_Route`) only passes ~300–500 Mbps of raw wire packets, setting `bandwidth_mbps: 4500` floods the border router at multi-gigabit line rate, causing >90% tail-drop and severe KCP RTO storms that **cut single-thread speed in half**.
 
-#### Automated Bandwidth Sizing Script (`scripts/bench-bandwidth.sh`)
+#### Lightweight Bandwidth Sizing Script (`scripts/bench-bandwidth.sh`)
 
-> **Tip**: Not sure what `bandwidth_mbps` to configure on your VPS? Run the built-in zero-dependency helper [scripts/bench-bandwidth.sh](scripts/bench-bandwidth.sh) before or after deployment — it measures your real VPS upload port, checks single-thread proxy speed, and automatically finds the cross-border inflection point:
+> **Low-Traffic & Metered-VPS Friendly**: Not sure what `bandwidth_mbps` to configure? Run the built-in zero-dependency helper [scripts/bench-bandwidth.sh](scripts/bench-bandwidth.sh). All modes default to minimal transfer sizes (**never runs heavy 200–400 MiB Ookla speedtests unless explicitly requested**) so pay-per-GB and 20 Mbps VPSes waste almost zero traffic:
 
 ```bash
-# 1. On your VPS (zero dependencies — uses Ookla speedtest if installed, otherwise curl):
-#    Measures real VPS upload port & prints recommended bandwidth_mbps / stripe_conns
+# 1. On your VPS (~3 MiB on small VPSes; adds one 10 MiB confirm only if >120 Mbps, <=13 MiB total):
+#    Measures real VPS upload port & prints recommended bandwidth_mbps, stripe_conns, burst & deploy command
 ./scripts/bench-bandwidth.sh server --fec 10/3 --local-down 500
 
-# 2. On your client (read-only): measure live ICMP RTT/loss + single-thread (1-stream) HTTPS speed
+# 2. On your client (read-only, ~4 MiB default): measure live ICMP RTT/loss + single-thread HTTPS speed
 ./scripts/bench-bandwidth.sh probe --server-ip 203.0.113.10 --proxy socks5h://127.0.0.1:1080
 
-# 3. On your Linux client (1G/10G VPS): auto-sweep inflection point (backs up & restores config on exit)
-#    Note: temporarily set server bandwidth_mbps >= max rate in --rates (e.g. 800) so negotiation isn't capped
+# 3. On your Linux client: low-traffic inflection sweep (~4 MiB/step, auto early-stops at plateau/drop,
+#    always restores config on exit/Ctrl-C; presets: small | medium | large):
+#    Note: temporarily set server bandwidth_mbps >= max tested rate because v1.2+ negotiates min(server, client)
 sudo ./scripts/bench-bandwidth.sh sweep \
   --config /etc/kcp-over-tcp/client.yaml \
   --proxy socks5h://127.0.0.1:1080 \
-  --rates "200,300,400,600,800"
+  --preset small   # 20M small VPS (~12-16 MiB total); for 1G VPS use --preset large --size-mb 6
 ```
 
 #### Step-by-Step Sizing Formula
 
 1. **Zero-Config Default (Recommended for Most Users)**:
    Leave `bandwidth_mbps` at the built-in default (**`250`**). Client and server automatically negotiate `min(server_mbps, client_mbps)` per client IP, and Brutal overload self-protection automatically backs off if a hard-capped port collapses.
-2. **Small / Hard-Capped Port VPS (`VPS_Upload_Port ≤ 350 Mbps`)**:
+2. **Small / Hard-Capped Port VPS (`VPS_Upload_Port ≤ 350 Mbps`, e.g. 20M / 200M / 300M)**:
+   Run `./scripts/bench-bandwidth.sh server` (~3 MiB) to confirm real upload speed, then apply:
    ```text
    Recommended bandwidth_mbps ≈ min(VPS_Upload_Port, Local_Broadband_Down) × K
    ```
-   - `K = 0.75 – 0.85` for high-loss links with `FEC 10/3` (leaves room for FEC + retransmits inside the hard port policer; e.g., `285M` port → **`220`**, `200M` port → **`160–200`**).
-   - `K = 0.85 – 0.95` for clean low-loss links or `FEC 0/0` (e.g., `200M` clean port → **`200`** with `stripe_conns: 1`; `312M` port → **`300`**).
+   - **20M–50M Small-Bandwidth / Lossy / Metered VPS**: Use `K = 0.65 – 0.75` (e.g., **20M port** with `FEC 10/3` → **`12–14`**), set **`stripe_conns: 1`** (prevents multi-pipe contention on narrow pipes), **`brutal_max_loss: 0.30`**, **`brutal_burst_kb: 16`**, and `sndwnd/rcvwnd: 1024`. On strict metered plans, switching to `FEC 10/2` or `FEC 0/0` saves 20%–30% overhead traffic.
+   - **200M–300M High-Loss with `FEC 10/3`**: `K = 0.70 – 0.80` (leaves room for FEC + retransmits inside hard policers; e.g., `200M` hard cap → **`140`**, `285M` port → **`220`**).
+   - **200M–300M Clean Low-Loss or `FEC 0/0`**: `K = 0.85 – 0.95` (e.g., `200M` clean port → **`200`** with `stripe_conns: 1`; `312M` port → **`300`**).
 3. **Large-Port VPS (`VPS_Upload_Port ≥ 1000 Mbps`, Cross-Border Route Limited)**:
-   Because `Cross_Border_ISP_Route` cannot be measured by a local VPS Speedtest, find the **inflection point** in 2 minutes:
-   - Start at `bandwidth_mbps: 300`, measure 1-thread speed.
-   - Step up (`300 → 500 → 700`), stopping as soon as 1-thread speed **stops increasing or starts dipping** (for example, if `300M` and `500M` plateau and `800M` drops, pick **`400`**; if speed climbs through `750M`, pick **`700`**).
+   Because `Cross_Border_ISP_Route` cannot be measured by a local VPS Speedtest, run `--preset large` sweep to locate the **inflection point** in ~1 minute:
+   - The script automatically early-stops as soon as 1-thread speed plateaus or dips (e.g., `300–500` plateau & `800` drops → pick **`400`**; climbs through `600` & `800` dips → pick **`600`**).
 
-| Typical Scenario | `VPS_Upload_Port` | Recommended `bandwidth_mbps` | Recommended `stripe_conns` |
-| :--- | :---: | :---: | :---: |
+| Typical Scenario | `VPS_Upload_Port` | Recommended `bandwidth_mbps` | Recommended `stripe_conns` / Notes |
+| :--- | :---: | :---: | :--- |
 | **Default / Unknown** | Any | **`250`** (default, auto-negotiated) | `3` |
-| **200M Hard-Capped Port (Low Loss)** | `200 Mbps` | **`160 – 200`** | `1` |
+| **20M–50M Small Port (Lossy / Metered)** | `20 – 50 Mbps` | **`12 – 35`** (20M → **`14`**) | **`1`** (`burst: 16`, `max_loss: 0.30`, optional `FEC 0/0` to save traffic) |
+| **200M Hard-Capped Port (Lossy / Clean)** | `200 Mbps` | **`140`** (lossy) / **`180–200`** (clean) | `3` (lossy) / `1` (clean) |
 | **300M Port (High Loss / Asymmetric)** | `280 – 312 Mbps` | **`220 – 300`** | `3` |
 | **1G / 10G Port (Severe Evening Loss)** | `≥ 1000 Mbps` | **`300 – 450`** | `3` |
 | **1G / 10G Port (Good Cross-Border Route)** | `≥ 1000 Mbps` | **`500 – 700`** | `3` |
