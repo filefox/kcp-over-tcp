@@ -208,6 +208,27 @@ install_binary() {
         return
     fi
 
+    # Auto-detect pre-built binaries inside an extracted GitHub Release archive.
+    if [ "$NO_CGO" = "true" ] && [ -f "$repo_dir/kcp-over-tcp-static" ]; then
+        install_pkg_deps "false"
+        install -m 0755 "$repo_dir/kcp-over-tcp-static" "$INSTALL_BIN"
+        ok "Installed bundled pure-Go static binary ($repo_dir/kcp-over-tcp-static) to $INSTALL_BIN"
+        return
+    fi
+    if [ "$NO_CGO" = "false" ] && [ -f "$repo_dir/kcp-over-tcp-fastcgo" ]; then
+        install_pkg_deps "false"
+        install -m 0755 "$repo_dir/kcp-over-tcp-fastcgo" "$INSTALL_BIN"
+        ok "Installed bundled fastcgo binary ($repo_dir/kcp-over-tcp-fastcgo) to $INSTALL_BIN"
+        return
+    fi
+    if [ -f "$repo_dir/kcp-over-tcp-static" ]; then
+        NO_CGO="true"
+        install_pkg_deps "false"
+        install -m 0755 "$repo_dir/kcp-over-tcp-static" "$INSTALL_BIN"
+        ok "Installed bundled pure-Go static binary ($repo_dir/kcp-over-tcp-static) to $INSTALL_BIN"
+        return
+    fi
+
     if [ -f "$repo_dir/go.mod" ] && command -v go >/dev/null 2>&1; then
         install_pkg_deps "true"
         info "Building kcp-over-tcp from source ($repo_dir)..."
