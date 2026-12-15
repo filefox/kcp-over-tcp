@@ -522,3 +522,140 @@ func TestAutoFECEndToEndKCPCompat(t *testing.T) {
 		t.Errorf("expected server to prune FEC parity packets at activeParity=0, got 0")
 	}
 }
+
+func TestAutoFECIdleRestoreAndSparseProtection(t *testing.T) {
+	stub := &stubPacketConn{}
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		DataShards:    10,
+		ParityShards:  3,
+		BandwidthMbps: 100,
+		BrutalMaxLoss: 0.50,
+		BrutalBurstKB: 48,
+	}
+	pacer := WrapBrutalPacketConn(stub, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+	pacer.fecDownHold = 1
+	pacer.fecIdleReset = 120 * time.Millisecond
+
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 20), Port: 40443}
+	hp := pacer.getPeer(peer).host
+
+	// 1. Starts at configured 10/3.
+	if got := hp.activeParity.Load(); got != 3 {
+		t.Fatalf("initial activeParity=%d, want 3", got)
+	}
+
+	sn := uint32(1)
+	// 2. Sparse traffic (>1s window with 16 packets, and <16 packets over >1s) must NEVER scale down.
+	for w := 0; w < 3; w++ {
+		hp.mu.Lock()
+		hp.winStart = time.Now().Add(-1500 * time.Millisecond)
+		hp.mu.Unlock()
+		for i := 0; i < 16; i++ {
+			_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn, 128), peer)
+			sn++
+		}
+		if got := hp.activeParity.Load(); got != 3 {
+			t.Fatalf("sparse window %d unexpectedly scaled down activeParity=%d, want 3", w, got)
+		}
+	}
+	// Very sparse smux-like keepalives (<16 pkt/s) must also stay at 3.
+	for w := 0; w < 3; w++ {
+		hp.mu.Lock()
+		hp.winStart = time.Now().Add(-1500 * time.Millisecond)
+		hp.mu.Unlock()
+		for i := 0; i < 4; i++ {
+			_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn, 16), peer)
+			sn++
+		}
+		if got := hp.activeParity.Load(); got != 3 {
+			t.Fatalf("keepalive-only window %d unexpectedly scaled down activeParity=%d, want 3", w, got)
+		}
+	}
+
+	// 3. Continuous traffic WITH mild loss (~6.25%, 1 retransmit in 16) must NOT scale down from 3.
+	for w := 0; w < 3; w++ {
+		_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn, 200), peer)
+		sn++
+		_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn-1, 200), peer) // 1 retransmit early in window
+		for i := 0; i < 13; i++ {
+			_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn, 200), peer)
+			sn++
+		}
+		hp.mu.Lock()
+		hp.winStart = time.Now().Add(-300 * time.Millisecond)
+		hp.mu.Unlock()
+		_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn, 200), peer)
+		sn++
+		if got := hp.activeParity.Load(); got != 3 {
+			t.Fatalf("mild loss window %d unexpectedly scaled down activeParity=%d, want 3", w, got)
+		}
+	}
+
+	// 4. Continuous clean traffic (0% loss, <=1s windows) smoothly steps down 3 -> 2 -> 1 -> 0.
+	// Flush EWMA below 1% first (starting from ~0.06, 0.7^6 ~= 0.007 < 0.01).
+	for w := 0; w < 10; w++ {
+		hp.mu.Lock()
+		hp.winStart = time.Now().Add(-300 * time.Millisecond)
+		hp.mu.Unlock()
+		for i := 0; i < 16; i++ {
+			_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn, 200), peer)
+			sn++
+		}
+	}
+	if got := hp.activeParity.Load(); got != 0 {
+		t.Fatalf("expected continuous clean traffic to scale down to 0, got %d", got)
+	}
+
+	// 5. Mild loss (~6.25%) from 0 must step UP gradually up to configured max (3), never exceeding 3.
+	for w := 0; w < 6; w++ {
+		hp.mu.Lock()
+		hp.winStart = time.Now().Add(-300 * time.Millisecond)
+		hp.mu.Unlock()
+		for i := 0; i < 15; i++ {
+			_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn, 200), peer)
+			sn++
+		}
+		_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn-1, 200), peer)
+	}
+	if got := hp.activeParity.Load(); got != 3 {
+		t.Fatalf("expected sustained mild loss to scale up to configured max 3, got %d", got)
+	}
+
+	// Scale back down to 0 via continuous clean traffic.
+	for w := 0; w < 12; w++ {
+		hp.mu.Lock()
+		hp.winStart = time.Now().Add(-300 * time.Millisecond)
+		hp.mu.Unlock()
+		for i := 0; i < 16; i++ {
+			_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn, 200), peer)
+			sn++
+		}
+	}
+	if got := hp.activeParity.Load(); got != 0 {
+		t.Fatalf("expected activeParity=0 before idle test, got %d", got)
+	}
+
+	// 6. Idle period >= fecIdleReset (even with periodic smux keepalives) MUST restore activeParity
+	//    back to configured 3 on the very first outgoing parity or PUSH packet.
+	time.Sleep(50 * time.Millisecond)
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn, 16), peer) // simulated smux keepalive
+	sn++
+	time.Sleep(90 * time.Millisecond) // total ~140ms >= 120ms fecIdleReset without continuous flow
+
+	// Parity packet arriving right after idle must NOT be pruned and must restore full 10/3!
+	beforeBytes := stub.written
+	for pIdx := uint32(0); pIdx < 3; pIdx++ {
+		_, err := pacer.WriteTo(makeFECParityPkt(36+pIdx, 1200), peer)
+		if err != nil {
+			t.Fatalf("WriteTo parity after idle: %v", err)
+		}
+	}
+	if got := hp.activeParity.Load(); got != 3 {
+		t.Fatalf("expected idle reset to restore activeParity=3, got %d", got)
+	}
+	if stub.written-beforeBytes != 3*1200 {
+		t.Fatalf("expected all 3 parity shards sent after idle reset, wrote %d bytes", stub.written-beforeBytes)
+	}
+}

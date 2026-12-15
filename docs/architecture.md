@@ -55,12 +55,11 @@
 - **Loss-Compensated Brutal Wire Pacer + Overload Self-Protection**: Inspects KCP/FEC headers in real time so pure ACK packets bypass pacing completely (zero added ACK latency), aggregates loss & token-bucket pacing per remote IP (`1.08 × target × fecFactor / (1 - loss)`), and gently backs off (`×0.85`) if sustained `>55%` loss with stalled ACKed delivery indicates a hard-port policer collapse (then recovers `×1.10` once loss drops below `32%`).
 - **Encrypted Bandwidth Auto-Negotiation (`CtrlMagic 0x03`)**: On connect, client and server automatically exchange target bandwidths inside the encrypted smux channel and apply `min(server_mbps, client_mbps)` per IP (100% backwards-compatible).
 - **Adaptive FEC Parity Pruning (`kcp.auto_fec`, enabled by default)**:
-  - Evaluates live per-host KCP loss and prunes redundant `typeParity (0x00F2)` shards on the lock-free TX hot path before AEAD encryption and Fake-TCP framing:
-    - `< 1%` loss → **`10/0`** (`0%` parity overhead — saves **30%** metered traffic, wire rate & CPU)
-    - `1% – 5%` loss → **`10/1`** (`10%` overhead)
-    - `5% – 14%` loss → **`10/2`** (`20%` overhead)
-    - `≥ 14%` loss → **`10/3`** (full Reed-Solomon recovery)
-  - Uses fast scale-up (250ms on heavy spike `≥14%`, ~500ms on mild loss) and slow gradual step-down (~4s per shard) while syncing Brutal's `fecFactor` (`1.30 → 1.00`). **100% backwards-compatible** with existing `v1.x` receivers; set `kcp.auto_fec: false` to lock static FEC.
+  - Starts at the **full configured FEC** (default `10/3`, never exceeding configured `parity_shards`) and evaluates live post-FEC KCP loss on the lock-free TX hot path before AEAD encryption and Fake-TCP framing:
+    - **Scale down (gradual, min `10/0`)**: Only when traffic is **continuous and lossless** (`≥16 PUSH/s` within `250ms–1s` windows and `< 1%` loss), stepping down 1 parity shard every ~4s (`10/3 → 10/2 → 10/1 → 10/0`), saving up to **30%** metered traffic, wire rate & CPU while syncing Brutal's `fecFactor` (`1.30 → 1.00`).
+    - **Scale up (fast, max configured `parity_shards`)**: Any post-FEC loss (`≥ 1%`) scales up within ~500ms (or **250ms instant jump to full `10/3`** on heavy spikes `≥ 14%`).
+    - **Idle / Sparse Protection (`≥ 10s`)**: Sparse/intermittent traffic never triggers scale-down, and after `≥ 10s` without continuous flow (even with background smux keepalives), FEC automatically restores to the **full configured `10/3`** so the first packets of the next new connection never suffer loss.
+  - **100% backwards-compatible** with existing `v1.x` receivers; set `kcp.auto_fec: false` to lock static FEC.
 - **In-Flight-Aware Multi-Pipe Striping (`stripe_conns: 2–8`)**: Transparently bonds `N` independent Fake-TCP + KCP tunnels into a single ordered TCP stream, steering 32 KiB chunks away from stalled pipes using real-time KCP in-flight backlog (`txMaxSN - rxUNA`).
 
 ### 4. Zero-Allocation Packet Pipeline & Backends

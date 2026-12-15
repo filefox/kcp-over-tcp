@@ -130,6 +130,7 @@ func TestStripedConnPartialPipeEOF(t *testing.T) {
 	// then delay 30ms before pushing seq 0 and FIN (seq 2) on pipe 0.
 	go func() {
 		f1 := getStripeFrame(5)
+		clear(f1[:8])
 		copy(f1[8:], "world")
 		f1[3] = 1
 		f1[7] = 5
@@ -138,12 +139,14 @@ func TestStripedConnPartialPipeEOF(t *testing.T) {
 
 		time.Sleep(30 * time.Millisecond)
 		f0 := getStripeFrame(6)
+		clear(f0[:8])
 		copy(f0[8:], "hello ")
 		f0[3] = 0
 		f0[7] = 6
 		_, _ = c1a.Write(f0)
 
 		fin := getStripeFrame(0)
+		clear(fin[:8])
 		fin[3] = 2
 		_, _ = c1a.Write(fin)
 		_ = c1a.Close()
