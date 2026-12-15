@@ -353,30 +353,21 @@ cmd_server() {
     echo "  Suggested deploy command:"
     echo "    sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec ${ds}/${ps} --bandwidth ${safe_bw}"
   else
-    # Large-port VPS (> 350 Mbps): derive recommendation from measured steady-state port
-    # using the same wire-overhead formula, capped at 700 Mbps to avoid flooding cross-border
-    # border routers on multi-gigabit (2.5G/10G) datacenter NICs.
-    local raw_bw rec_bw cons_bw capped_note=""
-    raw_bw=$(round_bw "$(awk -v p="$eff_port" -v f="$fec_factor" 'BEGIN { printf "%.1f", p / (f * 1.08) }')")
-    rec_bw="$raw_bw"
-    if (( rec_bw > 700 )); then
-      rec_bw="700"
-      capped_note=" (capped from ${raw_bw} Mbps for cross-border safety)"
-    fi
-    cons_bw=$(round_bw "$(awk -v b="$rec_bw" 'BEGIN { v = b * 0.70; if (v > 450) v = 450; printf "%.1f", v }')")
+    # Large-port VPS (> 350 Mbps): derive recommendation directly from measured steady-state
+    # port using the wire-overhead formula without artificial caps.
+    local rec_bw cons_bw
+    rec_bw=$(round_bw "$(awk -v p="$eff_port" -v f="$fec_factor" 'BEGIN { printf "%.1f", p / (f * 1.08) }')")
+    cons_bw=$(round_bw "$(awk -v b="$rec_bw" 'BEGIN { printf "%.1f", b * 0.70 }')")
 
     local s1 s2 s3 s4
     s1=$(round_bw "$(awk -v b="$rec_bw" 'BEGIN { printf "%.1f", b * 0.50 }')")
     s2=$(round_bw "$(awk -v b="$rec_bw" 'BEGIN { printf "%.1f", b * 0.75 }')")
     s3="$rec_bw"
-    s4=$(round_bw "$(awk -v b="$rec_bw" 'BEGIN { v = b * 1.25; if (v > 850) v = 850; printf "%.1f", v }')")
+    s4=$(round_bw "$(awk -v b="$rec_bw" 'BEGIN { printf "%.1f", b * 1.25 }')")
 
     ok "Detected large-port VPS (steady-state ${vps_up} Mbps). Derived from steady-state port:"
-    if (( raw_bw > 700 )); then
-      warn "Multi-gigabit NIC detected — DO NOT set bandwidth_mbps=${vps_up%.*}! Capped at ${rec_bw} Mbps."
-    fi
     echo -e "  ${GREEN}Recommended (based on steady-state ${eff_port} Mbps with FEC ${ds}/${ps}):${NC}"
-    echo -e "    bandwidth_mbps: ${BOLD}${rec_bw}${NC}${capped_note}   |   stripe_conns: ${BOLD}3${NC}   |   FEC: ${ds}/${ps}"
+    echo -e "    bandwidth_mbps: ${BOLD}${rec_bw}${NC}   |   stripe_conns: ${BOLD}3${NC}   |   FEC: ${ds}/${ps}"
     echo -e "  ${CYAN}Conservative alternative (heavy evening-peak cross-border congestion):${NC}"
     echo -e "    bandwidth_mbps: ${BOLD}${cons_bw}${NC}   |   stripe_conns: ${BOLD}3${NC}   |   FEC: ${ds}/${ps}"
     echo ""
