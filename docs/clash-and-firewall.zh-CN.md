@@ -1,0 +1,77 @@
+# Clash / OpenClash 集成与防火墙 `RST` 抑制
+
+[English](clash-and-firewall.md) | **简体中文** | [← 返回 README](../README.zh-CN.md)
+
+---
+
+## Windows 桌面端 Clash 订阅地址（Clash Verge Rev / Mihomo Party / FlClash）
+
+通过 `install-windows.ps1`（或 [configs/client.windows-clash.example.yaml](../configs/client.windows-clash.example.yaml)）启动 `kcp-over-tcp.exe` 后，本机会自动提供三个 Clash 订阅地址：
+
+| 本地地址 | 适用场景 |
+| :--- | :--- |
+| `http://127.0.0.1:18080/clash.yaml` | **独立完整订阅** — 直接粘贴到 Clash Verge Rev / Mihomo Party / FlClash 一键导入（已自动生成 `proxy-groups` 及所有服务端 IP 的防回环 `DIRECT` 规则，完全兼容 TUN 模式） |
+| `http://127.0.0.1:18080/merge.yaml` | **合并到现有订阅** — 粘贴到 Clash Verge Rev / Mihomo Party 的 Merge/全局覆写中，将 FakeTCP 节点和防回环规则安全并入已有订阅 |
+| `http://127.0.0.1:18080/proxies.yaml` | **纯 `proxy-providers` 节点源** — 供 OpenClash 或自定义 Mihomo 配置引用 |
+
+---
+
+## OpenClash / Mihomo 局域网网关集成
+
+多节点局域网网关完整示例见 [configs/client.clash-multi.example.yaml](../configs/client.clash-multi.example.yaml)。
+
+### 方式 A：`proxy-providers` 订阅集成（推荐）
+
+在 `client.yaml` 开启 `clash_provider` 后，在 OpenClash / Mihomo 中添加：
+
+```yaml
+proxy-providers:
+  kcp-faketcp:
+    type: http
+    url: "http://192.168.1.4:18080/proxies.yaml"
+    interval: 3600
+    path: ./proxy_providers/kcp-faketcp.yaml
+    health-check:
+      enable: true
+      url: http://www.gstatic.com/generate_204
+      interval: 300
+```
+
+### 方式 B：直连节点或 `dialer-proxy` 链式加速
+
+```yaml
+proxies:
+  - name: "kcp-faketcp-vless"
+    type: vless
+    server: 192.168.1.4
+    port: 10811
+    uuid: "11111111-2222-3333-4444-555555555555"
+    udp: true
+    tls: false
+    network: tcp
+
+  # 可选：通过 FakeTCP 隧道链式加速任意已有落地节点
+  - name: "landing-via-kcp"
+    type: vless
+    server: landing.example.com
+    port: 443
+    uuid: "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+    udp: true
+    dialer-proxy: "kcp-faketcp-vless"
+```
+
+---
+
+## 防火墙与内核 `RST` 抑制
+
+由于 `kcp-over-tcp` 在操作系统协议栈之下直接收发原始二层 TCP 帧，宿主机防火墙**必须**拦截入站 Fake-TCP 数据包，避免内核协议栈将其误判为未知连接并回发 `RST` 导致 NAT 状态中断。
+
+默认情况下程序**不会主动修改系统防火墙**，仅在显式传入 `--auto-firewall` 时于启动时自动下发精确规则并在退出时自动清理。也可手动打印各平台规则：
+
+```bash
+./kcp-over-tcp firewall-rules -c configs/server.example.yaml --os linux --backend nftables
+./kcp-over-tcp firewall-rules -c configs/server.example.yaml --os linux --backend iptables
+./kcp-over-tcp firewall-rules -c configs/client.example.yaml --os windows --backend netsh
+```
+
+> **Windows 客户端注意**：请确保已安装 **Npcap** 且 **Windows Defender 防火墙处于开启状态**，否则系统 `tcpip.sys` 会向远端回发 TCP `RST`。
