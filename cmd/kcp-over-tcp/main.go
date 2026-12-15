@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -495,6 +496,25 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 	}
 	defer link.Close()
 
+	fallbackAddr := ""
+	if cfg.TLS.Enabled {
+		fb := strings.TrimSpace(cfg.TLS.FallbackAddr)
+		switch strings.ToLower(fb) {
+		case "none", "off", "false":
+			fallbackAddr = ""
+		case "":
+			if len(cfg.TLS.ServerNames) > 0 && strings.TrimSpace(cfg.TLS.ServerNames[0]) != "" {
+				fallbackAddr = net.JoinHostPort(strings.TrimSpace(cfg.TLS.ServerNames[0]), "443")
+			}
+		default:
+			if _, _, err := net.SplitHostPort(fb); err == nil {
+				fallbackAddr = fb
+			} else {
+				fallbackAddr = net.JoinHostPort(fb, "443")
+			}
+		}
+	}
+
 	srvConn, err := faketcp.ListenServer(link, faketcp.ServerConfig{
 		Env:        *env,
 		ListenPort: listenPort,
@@ -504,6 +524,7 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 			Enabled:     cfg.TLS.Enabled,
 			ServerNames: cfg.TLS.ServerNames,
 		},
+		FallbackAddr:   fallbackAddr,
 		VerifyChecksum: cfg.VerifyChecksumEnabled(),
 		PendingLimit:   cfg.PendingLimit,
 		PendingTimeout: cfg.PendingTimeout,

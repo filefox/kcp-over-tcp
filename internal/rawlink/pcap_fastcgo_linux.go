@@ -92,7 +92,7 @@ func OpenPcap(ifaceName, bpfFilter string) (RawLink, error) {
 		}
 	}()
 
-	if C.pcap_set_snaplen(h, 1600) != 0 {
+	if C.pcap_set_snaplen(h, 8192) != 0 {
 		return nil, errors.New("pcap_set_snaplen failed")
 	}
 	if C.pcap_set_promisc(h, 0) != 0 {

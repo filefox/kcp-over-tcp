@@ -85,7 +85,7 @@ func buildAFPacketBPF(spec FilterSpec) []unix.SockFilter {
 	acceptIdx := len(f)
 	dropIdx := acceptIdx + 1
 	f = append(f,
-		unix.SockFilter{Code: unix.BPF_RET | unix.BPF_K, K: 1600},
+		unix.SockFilter{Code: unix.BPF_RET | unix.BPF_K, K: 8192},
 		unix.SockFilter{Code: unix.BPF_RET | unix.BPF_K, K: 0},
 	)
 
@@ -108,7 +108,7 @@ func buildAFPacketBPF(spec FilterSpec) []unix.SockFilter {
 type afPacketLink struct {
 	fd      int
 	ifindex int
-	rxBuf   [1600]byte
+	rxBuf   [8192]byte
 
 	closeMu sync.Mutex
 	closed  atomic.Bool

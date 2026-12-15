@@ -125,7 +125,7 @@ func NewHeaderTemplate(srcMAC, dstMAC net.HardwareAddr, srcIP, dstIP [4]byte, sr
 	return t
 }
 
-func (t *HeaderTemplate) finishHeader(buf []byte, ipTotalLen int, dataOffsetWords uint8, seq, ack uint32, flags uint8, ipID uint16) int {
+func (t *HeaderTemplate) finishHeader(buf []byte, ipTotalLen int, dataOffsetWords uint8, seq, ack uint32, flags uint8, window uint16, ipID uint16) int {
 	frameLen := EthHeaderLen + ipTotalLen
 	// IPv4 dynamic fields
 	binary.BigEndian.PutUint16(buf[16:18], uint16(ipTotalLen))
@@ -139,6 +139,7 @@ func (t *HeaderTemplate) finishHeader(buf []byte, ipTotalLen int, dataOffsetWord
 	binary.BigEndian.PutUint32(buf[42:46], ack)
 	buf[46] = dataOffsetWords << 4
 	buf[47] = flags
+	binary.BigEndian.PutUint16(buf[48:50], window)
 	buf[50] = 0
 	buf[51] = 0
 	binary.BigEndian.PutUint16(buf[50:52], TCPChecksum(t.pseudoSum, buf[34:frameLen]))
@@ -149,31 +150,48 @@ func (t *HeaderTemplate) finishHeader(buf []byte, ipTotalLen int, dataOffsetWord
 func (t *HeaderTemplate) BuildSYN(buf []byte, seq uint32, ipID uint16) int {
 	copy(buf[:FixedHeaderLen], t.hdr[:])
 	copy(buf[FixedHeaderLen:SYNFrameLen], synTCPOptions[:])
-	return t.finishHeader(buf, IPv4HeaderLen+TCPHeaderLen+SYNOptionsLen, 8, seq, 0, FlagSYN, ipID)
+	return t.finishHeader(buf, IPv4HeaderLen+TCPHeaderLen+SYNOptionsLen, 8, seq, 0, FlagSYN, DefaultWindow, ipID)
 }
 
 // BuildSYNACK writes a 66-byte Ethernet+IPv4+TCP SYN-ACK frame with 12B options into buf.
 func (t *HeaderTemplate) BuildSYNACK(buf []byte, seq, ack uint32, ipID uint16) int {
 	copy(buf[:FixedHeaderLen], t.hdr[:])
 	copy(buf[FixedHeaderLen:SYNFrameLen], synTCPOptions[:])
-	return t.finishHeader(buf, IPv4HeaderLen+TCPHeaderLen+SYNOptionsLen, 8, seq, ack, FlagSYN|FlagACK, ipID)
+	return t.finishHeader(buf, IPv4HeaderLen+TCPHeaderLen+SYNOptionsLen, 8, seq, ack, FlagSYN|FlagACK, DefaultWindow, ipID)
 }
 
 // BuildACK writes a 54-byte pure ACK frame into buf.
 func (t *HeaderTemplate) BuildACK(buf []byte, seq, ack uint32, ipID uint16) int {
 	copy(buf[:FixedHeaderLen], t.hdr[:])
-	return t.finishHeader(buf, IPv4HeaderLen+TCPHeaderLen, 5, seq, ack, FlagACK, ipID)
+	return t.finishHeader(buf, IPv4HeaderLen+TCPHeaderLen, 5, seq, ack, FlagACK, DefaultWindow, ipID)
+}
+
+// BuildACKWithWindow writes a 54-byte pure ACK frame with a custom TCP window into buf.
+func (t *HeaderTemplate) BuildACKWithWindow(buf []byte, seq, ack uint32, window uint16, ipID uint16) int {
+	copy(buf[:FixedHeaderLen], t.hdr[:])
+	return t.finishHeader(buf, IPv4HeaderLen+TCPHeaderLen, 5, seq, ack, FlagACK, window, ipID)
+}
+
+// BuildFINACK writes a 54-byte FIN|ACK frame for graceful TCP connection teardown.
+func (t *HeaderTemplate) BuildFINACK(buf []byte, seq, ack uint32, ipID uint16) int {
+	copy(buf[:FixedHeaderLen], t.hdr[:])
+	return t.finishHeader(buf, IPv4HeaderLen+TCPHeaderLen, 5, seq, ack, FlagFIN|FlagACK, DefaultWindow, ipID)
 }
 
 // BuildRST writes a 54-byte RST|ACK frame into buf.
 func (t *HeaderTemplate) BuildRST(buf []byte, seq, ack uint32, ipID uint16) int {
 	copy(buf[:FixedHeaderLen], t.hdr[:])
-	return t.finishHeader(buf, IPv4HeaderLen+TCPHeaderLen, 5, seq, ack, FlagRST|FlagACK, ipID)
+	return t.finishHeader(buf, IPv4HeaderLen+TCPHeaderLen, 5, seq, ack, FlagRST|FlagACK, DefaultWindow, ipID)
 }
 
 // BuildDataFrame patches the 54-byte L2/L3/L4 header in-place assuming TCP payload
 // of length payloadLen has already been written at buf[54 : 54+payloadLen].
 func (t *HeaderTemplate) BuildDataFrame(buf []byte, payloadLen int, seq, ack uint32, ipID uint16) (int, error) {
+	return t.BuildDataFrameWithOpts(buf, payloadLen, seq, ack, FlagPSH|FlagACK, DefaultWindow, ipID)
+}
+
+// BuildDataFrameWithOpts patches the 54-byte L2/L3/L4 header with explicit TCP flags and window.
+func (t *HeaderTemplate) BuildDataFrameWithOpts(buf []byte, payloadLen int, seq, ack uint32, flags uint8, window uint16, ipID uint16) (int, error) {
 	if payloadLen < 0 || payloadLen > MaxTCPPayload {
 		return 0, fmt.Errorf("%w: got %d", ErrPayloadTooLarge, payloadLen)
 	}
@@ -181,7 +199,7 @@ func (t *HeaderTemplate) BuildDataFrame(buf []byte, payloadLen int, seq, ack uin
 		return 0, ErrBufferTooSmall
 	}
 	copy(buf[:FixedHeaderLen], t.hdr[:])
-	return t.finishHeader(buf, IPv4HeaderLen+TCPHeaderLen+payloadLen, 5, seq, ack, FlagPSH|FlagACK, ipID), nil
+	return t.finishHeader(buf, IPv4HeaderLen+TCPHeaderLen+payloadLen, 5, seq, ack, flags, window, ipID), nil
 }
 
 type ParsedFrame struct {
@@ -249,7 +267,10 @@ func ParseFrame(raw []byte, verifyChecksum bool, out *ParsedFrame) error {
 	if dataOffset < TCPHeaderLen || dataOffset > len(tcpSeg) {
 		return ErrBadTCPHeader
 	}
-	if verifyChecksum {
+	// On Linux NICs with GRO enabled, multi-segment TCP frames (>1500B IP total length,
+	// e.g. post-quantum TLS ClientHello) are coalesced by the kernel after validating
+	// per-segment checksums and carry a partial pseudo-header checksum (CHECKSUM_PARTIAL).
+	if verifyChecksum && totalLen <= 1500 {
 		pseudoSum := PseudoHeaderSum(out.SrcIP, out.DstIP, ProtoTCP)
 		if TCPChecksum(pseudoSum, tcpSeg) != 0 {
 			return ErrBadTCPChecksum

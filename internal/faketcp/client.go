@@ -41,16 +41,18 @@ type ClientConn struct {
 	pool       *packet.FramePool
 	tpl        packet.HeaderTemplate
 
-	stateMu        sync.Mutex
-	phase          uint8 // 0=synSent, 1=authSent, 2=established
-	isnC           uint32
-	isnS           uint32
-	sndNxt         uint32
-	rcvNxt         uint32
-	authPayloadLen uint32
-	handshake      *crypto.ClientHandshake
-	tlsHandshake   *crypto.TLSClientHandshake
-	cipher         *crypto.SessionCipher
+	stateMu          sync.Mutex
+	phase            uint8 // 0=synSent, 1=authSent, 2=established
+	isnC             uint32
+	isnS             uint32
+	sndNxt           uint32
+	rcvNxt           uint32
+	authPayloadLen   uint32
+	serverAuthEndSeq uint32
+	establishedAt    time.Time
+	handshake        *crypto.ClientHandshake
+	tlsHandshake     *crypto.TLSClientHandshake
+	cipher           *crypto.SessionCipher
 
 	synAckCh     chan uint32
 	authDoneCh   chan struct{}
@@ -114,6 +116,7 @@ func dialClientInternal(ctx context.Context, link rawlink.RawLink, mux *ClientMu
 		readDL:     newDeadlineSignal(),
 		doneCh:     make(chan struct{}),
 	}
+	c.ipID.Store(cryptoRandUint32() & 0xFFFF)
 
 	if mux != nil {
 		port, err := mux.AllocatePort(c.handleFrame)
@@ -239,11 +242,20 @@ synDone:
 		select {
 		case <-c.authDoneCh:
 			timer.Stop()
-			// ACK ServerAuth to keep middleboxes in sync.
-			c.stateMu.Lock()
-			s, a := c.sndNxt, c.rcvNxt
-			c.stateMu.Unlock()
-			_ = c.sendACK(s, a)
+			// ACK ServerAuth and (in TLS mode) send realistic TLS 1.3 CCS + Finished flight.
+			if c.cfg.TLS.Enabled {
+				finFlight := crypto.BuildTLSClientFinishedFlight()
+				c.stateMu.Lock()
+				s, a := c.sndNxt, c.rcvNxt
+				c.sndNxt += uint32(len(finFlight))
+				c.stateMu.Unlock()
+				_ = c.sendRawPayload(finFlight, s, a)
+			} else {
+				c.stateMu.Lock()
+				s, a := c.sndNxt, c.rcvNxt
+				c.stateMu.Unlock()
+				_ = c.sendACK(s, a)
+			}
 			return nil
 		case <-c.doneCh:
 			timer.Stop()
@@ -274,15 +286,47 @@ func (c *ClientConn) sendSYN() error {
 	return err
 }
 
+func dynamicTCPWindow(rxLen, rxCap int, seq uint32) uint16 {
+	// Vary window naturally like a real OS socket receive buffer (never frozen at 65535).
+	base := uint32(packet.DefaultWindow)
+	if rxCap > 0 && rxLen > 0 {
+		used := (uint32(rxLen) * 16384) / uint32(rxCap)
+		if used < base-8192 {
+			base -= used
+		}
+	}
+	// Add gentle low-order jitter (~0..2048) tied to sequence progression.
+	jitter := ((seq >> 4) ^ (seq >> 12)) & 0x07FF
+	if base > 4096+jitter {
+		base -= jitter
+	}
+	return uint16(base)
+}
+
 func (c *ClientConn) sendACK(seq, ack uint32) error {
 	buf := c.pool.Get()
-	n := c.tpl.BuildACK(buf[:], seq, ack, c.nextIPID())
+	win := dynamicTCPWindow(len(c.rxCh), cap(c.rxCh), seq)
+	n := c.tpl.BuildACKWithWindow(buf[:], seq, ack, win, c.nextIPID())
 	err := c.writer(buf[:n])
 	c.pool.Put(buf)
 	if err == nil {
 		c.lastTxNano.Store(time.Now().UnixNano())
 	}
 	return err
+}
+
+func (c *ClientConn) sendFIN() {
+	c.stateMu.Lock()
+	s, a := c.sndNxt, c.rcvNxt
+	phase := c.phase
+	c.stateMu.Unlock()
+	if phase == clientPhaseSynSent {
+		return
+	}
+	buf := c.pool.Get()
+	n := c.tpl.BuildFINACK(buf[:], s, a, c.nextIPID())
+	_ = c.writer(buf[:n])
+	c.pool.Put(buf)
 }
 
 func (c *ClientConn) sendRawPayload(payload []byte, seq, ack uint32) error {
@@ -364,6 +408,8 @@ func (c *ClientConn) handleFrame(pkt *packet.ParsedFrame) {
 				if SeqAfter(endSeq, c.rcvNxt) {
 					c.rcvNxt = endSeq
 				}
+				c.serverAuthEndSeq = endSeq
+				c.establishedAt = time.Now()
 				c.phase = clientPhaseEstablished
 			}
 			c.stateMu.Unlock()
@@ -376,17 +422,23 @@ func (c *ClientConn) handleFrame(pkt *packet.ParsedFrame) {
 	if len(pkt.Payload) == 0 {
 		return
 	}
+	if cipher == nil {
+		if c.cfg.Hooks.OnAuthDrop != nil {
+			c.cfg.Hooks.OnAuthDrop()
+		}
+		return
+	}
 	if c.cfg.TLS.Enabled {
 		if pkt.Payload[0] == crypto.TLSRecordChangeCipherSpec {
-			return
-		}
-		if pkt.Payload[0] != crypto.TLSRecordAppData || cipher == nil {
-			if c.cfg.Hooks.OnAuthDrop != nil {
-				c.cfg.Hooks.OnAuthDrop()
+			endSeq := pkt.Seq + uint32(len(pkt.Payload))
+			c.stateMu.Lock()
+			if SeqAfter(endSeq, c.rcvNxt) {
+				c.rcvNxt = endSeq
 			}
+			c.stateMu.Unlock()
 			return
 		}
-	} else if pkt.Payload[0] != crypto.FrameData || cipher == nil {
+	} else if pkt.Payload[0] != crypto.FrameData {
 		if c.cfg.Hooks.OnAuthDrop != nil {
 			c.cfg.Hooks.OnAuthDrop()
 		}
@@ -397,6 +449,22 @@ func (c *ClientConn) handleFrame(pkt *packet.ParsedFrame) {
 	plain, err := cipher.OpenInto(plainBuf[:], pkt.Payload)
 	if err != nil {
 		c.pool.Put(plainBuf)
+		// In TLS mode, server sends 2-3 segments for realistic ~3.5 KB ServerHello+Cert flight;
+		// silently absorb trailing dummy cert-chain segments without counting them as auth drops.
+		if c.cfg.TLS.Enabled && pkt.Payload[0] == crypto.TLSRecordAppData {
+			endSeq := pkt.Seq + uint32(len(pkt.Payload))
+			c.stateMu.Lock()
+			isTrailingCert := !c.establishedAt.IsZero() && time.Since(c.establishedAt) < 3*time.Second &&
+				(pkt.Seq-c.serverAuthEndSeq) < 4096
+			if isTrailingCert {
+				if SeqAfter(endSeq, c.rcvNxt) {
+					c.rcvNxt = endSeq
+				}
+				c.stateMu.Unlock()
+				return
+			}
+			c.stateMu.Unlock()
+		}
 		if c.cfg.Hooks.OnAuthDrop != nil {
 			c.cfg.Hooks.OnAuthDrop()
 		}
@@ -422,20 +490,31 @@ func (c *ClientConn) handleFrame(pkt *packet.ParsedFrame) {
 }
 
 func (c *ClientConn) keepaliveLoop() {
-	ticker := time.NewTicker(c.cfg.KeepaliveInterval)
-	defer ticker.Stop()
+	base := c.cfg.KeepaliveInterval
+	nextWait := func() time.Duration {
+		// Randomize heartbeat interval in [0.75x, 1.50x] to eliminate fixed periodic spikes.
+		jitterPct := 75 + int(cryptoRandUint32()%76)
+		d := time.Duration(int64(base) * int64(jitterPct) / 100)
+		if d < time.Second {
+			d = time.Second
+		}
+		return d
+	}
+	timer := time.NewTimer(nextWait())
+	defer timer.Stop()
 	for {
 		select {
 		case <-c.doneCh:
 			return
-		case <-ticker.C:
+		case <-timer.C:
 			lastTx := time.Unix(0, c.lastTxNano.Load())
-			if time.Since(lastTx) >= c.cfg.KeepaliveInterval {
+			if time.Since(lastTx) >= base {
 				c.stateMu.Lock()
 				s, a := c.sndNxt, c.rcvNxt
 				c.stateMu.Unlock()
 				_ = c.sendACK(s, a)
 			}
+			timer.Reset(nextWait())
 		}
 	}
 }
@@ -530,7 +609,14 @@ func (c *ClientConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 	ack := c.rcvNxt
 	c.stateMu.Unlock()
 
-	frameLen, err := c.tpl.BuildDataFrame(frame[:], sealedLen, seq, ack, c.nextIPID())
+	nowNs := time.Now().UnixNano()
+	prevTx := c.lastTxNano.Load()
+	flags := packet.FlagACK
+	if sealedLen < 1200 || nowNs-prevTx > int64(2*time.Millisecond) {
+		flags = packet.FlagPSH | packet.FlagACK
+	}
+	win := dynamicTCPWindow(len(c.rxCh), cap(c.rxCh), seq)
+	frameLen, err := c.tpl.BuildDataFrameWithOpts(frame[:], sealedLen, seq, ack, flags, win, c.nextIPID())
 	if err != nil {
 		c.pool.Put(frame)
 		return 0, err
@@ -540,7 +626,7 @@ func (c *ClientConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	c.lastTxNano.Store(time.Now().UnixNano())
+	c.lastTxNano.Store(nowNs)
 	if c.cfg.Hooks.OnTx != nil {
 		c.cfg.Hooks.OnTx(len(p))
 	}
@@ -548,6 +634,7 @@ func (c *ClientConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 }
 
 func (c *ClientConn) Close() error {
+	c.sendFIN()
 	c.fail(ErrConnClosed)
 	// Drain any pooled buffers waiting in rxCh.
 	for {

@@ -18,6 +18,7 @@ type ServerConfig struct {
 	PSK            []byte
 	Cipher         string
 	TLS            crypto.TLSOptions
+	FallbackAddr   string // optional real HTTPS fallback target for unauthenticated active probes
 	VerifyChecksum bool
 	PendingLimit   int
 	PendingTimeout time.Duration
@@ -47,6 +48,7 @@ type activePeer struct {
 	authSeq          uint32
 	cachedServerAuth []byte
 	lastSeen         atomic.Int64
+	lastTxNano       atomic.Int64
 	ipID             atomic.Uint32
 }
 
@@ -56,9 +58,10 @@ type ServerConn struct {
 	localAddr *PeerAddr
 	pool      *packet.FramePool
 
-	mu      sync.RWMutex
-	pending map[PeerKey]*pendingEntry
-	active  map[PeerKey]*activePeer
+	mu        sync.RWMutex
+	pending   map[PeerKey]*pendingEntry
+	active    map[PeerKey]*activePeer
+	fallbacks map[PeerKey]*fallbackPeer
 
 	rxCh    chan rxItem
 	readDL  *deadlineSignal
@@ -88,6 +91,7 @@ func ListenServer(link rawlink.RawLink, cfg ServerConfig) (*ServerConn, error) {
 		pool:      packet.NewFramePool(),
 		pending:   make(map[PeerKey]*pendingEntry),
 		active:    make(map[PeerKey]*activePeer),
+		fallbacks: make(map[PeerKey]*fallbackPeer),
 		rxCh:      make(chan rxItem, 8192),
 		readDL:    newDeadlineSignal(),
 		doneCh:    make(chan struct{}),
@@ -152,6 +156,15 @@ func (s *ServerConn) handleFrame(pkt *packet.ParsedFrame) {
 		return
 	}
 
+	// Check active fallback probe relay before normal packet handling.
+	s.mu.RLock()
+	fp := s.fallbacks[key]
+	s.mu.RUnlock()
+	if fp != nil {
+		s.handleFallbackFrame(fp, pkt)
+		return
+	}
+
 	// Ignore RST/FIN on server without emitting anything.
 	if (pkt.Flags & packet.FlagRST) != 0 {
 		return
@@ -169,23 +182,36 @@ func (s *ServerConn) handleFrame(pkt *packet.ParsedFrame) {
 	}
 
 	if s.cfg.TLS.Enabled {
-		switch pkt.Payload[0] {
-		case crypto.TLSRecordHandshake:
-			s.handleClientAuth(key, pkt, now)
-		case crypto.TLSRecordAppData:
-			s.handleData(key, pkt, now)
-		case crypto.TLSRecordChangeCipherSpec:
-			s.mu.RLock()
-			ap := s.active[key]
-			s.mu.RUnlock()
-			if ap != nil {
+		// Check active authenticated peers first so virtual multi-segment TLS continuation
+		// packets (arbitrary high-entropy first byte) decrypt directly on the fast path.
+		s.mu.RLock()
+		ap := s.active[key]
+		s.mu.RUnlock()
+		if ap != nil {
+			if pkt.Payload[0] == crypto.TLSRecordChangeCipherSpec {
+				endSeq := pkt.Seq + uint32(len(pkt.Payload))
+				ap.mu.Lock()
+				if SeqAfter(endSeq, ap.rcvNxt) {
+					ap.rcvNxt = endSeq
+				}
+				ap.mu.Unlock()
 				ap.lastSeen.Store(now.UnixNano())
+				return
 			}
-		default:
-			if s.cfg.Hooks.OnAuthDrop != nil {
-				s.cfg.Hooks.OnAuthDrop()
+			if pkt.Payload[0] == crypto.TLSRecordHandshake {
+				ap.mu.Lock()
+				hasCached := len(ap.cachedServerAuth) > 0
+				ap.mu.Unlock()
+				if hasCached {
+					s.handleClientAuth(key, pkt, now)
+					return
+				}
 			}
+			s.handleData(key, pkt, now)
+			return
 		}
+		// Unauthenticated peer: attempt TLS ClientHello auth (or fallback in Step 4).
+		s.handleClientAuth(key, pkt, now)
 		return
 	}
 
@@ -254,7 +280,7 @@ func (s *ServerConn) handleSYN(key PeerKey, pkt *packet.ParsedFrame, now time.Ti
 	s.mu.Unlock()
 
 	buf := s.pool.Get()
-	n := tpl.BuildSYNACK(buf[:], isnS, ackNum, 1)
+	n := tpl.BuildSYNACK(buf[:], isnS, ackNum, uint16(cryptoRandUint32()))
 	_ = s.link.WritePacketData(buf[:n])
 	s.pool.Put(buf)
 }
@@ -273,7 +299,7 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 		ap.mu.Unlock()
 		if len(cached) > 0 {
 			ap.lastSeen.Store(now.UnixNano())
-			s.sendAuthFrame(&tpl, cached, authSeq, rcvNxt, uint16(ap.ipID.Add(1)))
+			s.sendAuthFlight(&tpl, cached, authSeq, rcvNxt, &ap.ipID)
 		} else if s.cfg.Hooks.OnAuthDrop != nil {
 			s.cfg.Hooks.OnAuthDrop()
 		}
@@ -302,6 +328,9 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 		if s.cfg.Hooks.OnAuthDrop != nil {
 			s.cfg.Hooks.OnAuthDrop()
 		}
+		if s.cfg.TLS.Enabled && s.cfg.FallbackAddr != "" {
+			s.startFallback(key, pe, pkt)
+		}
 		return
 	}
 
@@ -322,24 +351,35 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 		authSeq:          authSeq,
 		cachedServerAuth: serverAuth,
 	}
+	peer.ipID.Store(cryptoRandUint32() & 0xFFFF)
 	peer.lastSeen.Store(now.UnixNano())
+	peer.lastTxNano.Store(now.UnixNano())
 
 	s.mu.Lock()
 	delete(s.pending, key)
 	s.active[key] = peer
 	s.mu.Unlock()
 
-	s.sendAuthFrame(&peer.tpl, serverAuth, authSeq, rcvNxt, uint16(peer.ipID.Add(1)))
+	s.sendAuthFlight(&peer.tpl, serverAuth, authSeq, rcvNxt, &peer.ipID)
 }
 
-func (s *ServerConn) sendAuthFrame(tpl *packet.HeaderTemplate, payload []byte, seq, ack uint32, ipID uint16) {
-	buf := s.pool.Get()
-	copy(buf[packet.FixedHeaderLen:], payload)
-	n, err := tpl.BuildDataFrame(buf[:], len(payload), seq, ack, ipID)
-	if err == nil {
-		_ = s.link.WritePacketData(buf[:n])
+func (s *ServerConn) sendAuthFlight(tpl *packet.HeaderTemplate, payload []byte, seq, ack uint32, ipID *atomic.Uint32) {
+	segs := crypto.SplitTLSRecordsForTCP(payload, 1360)
+	curSeq := seq
+	for i, seg := range segs {
+		buf := s.pool.Get()
+		copy(buf[packet.FixedHeaderLen:], seg)
+		flags := packet.FlagACK
+		if i == len(segs)-1 {
+			flags = packet.FlagPSH | packet.FlagACK
+		}
+		n, err := tpl.BuildDataFrameWithOpts(buf[:], len(seg), curSeq, ack, flags, packet.DefaultWindow, uint16(ipID.Add(1)))
+		if err == nil {
+			_ = s.link.WritePacketData(buf[:n])
+		}
+		s.pool.Put(buf)
+		curSeq += uint32(len(seg))
 	}
-	s.pool.Put(buf)
 }
 
 func (s *ServerConn) handleData(key PeerKey, pkt *packet.ParsedFrame, now time.Time) {
@@ -481,7 +521,14 @@ func (s *ServerConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	ack := peer.rcvNxt
 	peer.mu.Unlock()
 
-	frameLen, err := peer.tpl.BuildDataFrame(frame[:], sealedLen, seq, ack, uint16(peer.ipID.Add(1)))
+	nowNs := time.Now().UnixNano()
+	prevTx := peer.lastTxNano.Load()
+	flags := packet.FlagACK
+	if sealedLen < 1200 || nowNs-prevTx > int64(2*time.Millisecond) {
+		flags = packet.FlagPSH | packet.FlagACK
+	}
+	win := dynamicTCPWindow(len(s.rxCh), cap(s.rxCh), seq)
+	frameLen, err := peer.tpl.BuildDataFrameWithOpts(frame[:], sealedLen, seq, ack, flags, win, uint16(peer.ipID.Add(1)))
 	if err != nil {
 		s.pool.Put(frame)
 		return 0, err
@@ -491,6 +538,7 @@ func (s *ServerConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	peer.lastTxNano.Store(nowNs)
 	if s.cfg.Hooks.OnTx != nil {
 		s.cfg.Hooks.OnTx(len(p))
 	}
@@ -502,6 +550,11 @@ func (s *ServerConn) Close() error {
 	if !s.closed {
 		s.closed = true
 		close(s.doneCh)
+		s.mu.Lock()
+		for _, fp := range s.fallbacks {
+			fp.close()
+		}
+		s.mu.Unlock()
 	}
 	s.closeMu.Unlock()
 	for {

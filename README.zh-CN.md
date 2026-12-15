@@ -19,11 +19,11 @@
 
 ## 核心特性
 
-- **有状态 Fake-TCP 与 NAT 穿透**：完整模拟标准 TCP 三次握手（`SYN` / `SYN-ACK` / `ACK`，携带 `MSS=1460`、`SACKPerm`、`Window Scale=7`），采用 RFC 1982 序列号回绕计算推进 `seq`/`ack`，支持 NAT 保活与窗口内合法 `RST` 校验，且不在 Fake-TCP 层引入冗余重传或队头阻塞。
-- **Xray 风格 TLS 1.3 伪装**：
-  - **1-RTT 认证握手**：构造可被 Go 标准库 `crypto/tls` 正常解析的 `chrome` / `firefox` / `safari` TLS 1.3 `ClientHello`，将临时 **X25519** 公钥嵌入 `key_share`、随机数嵌入 `Random`，并把绑定 `ISN_c || ISN_s || SNI` 的 PSK HMAC-SHA256 认证标签隐藏在 32 字节 `SessionID` 中。
-  - **服务端 SNI 白名单与静默丢弃**：支持 `server_names` 校验，未认证探测包、重放握手包与非法 SNI 一律静默丢弃，绝不回发 `RST`。
-  - **TLS 1.3 记录封装 + QUIC 风格头部保护**：数据帧统一封装为标准 `17 03 03 <len>` Application Data 记录，8 字节防重放计数器通过 `AES-256(hpKey, AEADTag)` 异或掩码，消除线路上的明文递增特征。
+- **有状态 Fake-TCP 与 L3/L4 协议头拟真**：完整模拟标准 TCP 三次握手（`SYN` / `SYN-ACK` / `ACK`，携带 `MSS=1460`、`SACKPerm`、`Window Scale=7`），采用 RFC 1982 序列号回绕推进 `seq`/`ack`，支持动态 `PSH` 标志（满载突发流仅打纯 `ACK`）、自然波动 TCP 接收窗口、随机化 `IP ID` 初值、随机抖动 NAT 保活（`0.75×–1.50×`）及优雅 `FIN|ACK` 挥手，且不在 Fake-TCP 层引入冗余重传或队头阻塞。
+- **Xray REALITY 风格 TLS 1.3 深度伪装**：
+  - **现代浏览器 1-RTT 握手与真实证书链体量**：构造可被 Go 标准库 `crypto/tls` 解析的现代 Chrome 125+ / Firefox / Safari `ClientHello`（含 `SCT`、Brotli `compress_certificate`、`ALPS`、Chrome 扩展随机乱序与 517B RFC 7685 `padding`），将临时 **X25519** 公钥嵌入 `key_share`、PSK HMAC-SHA256 认证标签隐藏于 `SessionID`；服务端回复多段 ~3–4 KB 真实体量 TLS 1.3 `ServerHello + CCS + 加密证书链`（客户端收到第 1 段即 1-RTT 完成鉴权，零额外延迟）并补发标准客户端 `CCS + Finished`。
+  - **主动探测真实站点回落（`tls.fallback_addr`）**：未通过 PSK 认证的主动扫描、非法 SNI 或直接 `curl`/`openssl` 探测会被透明中继至真实 HTTPS 目标站（默认自动使用 `server_names[0]:443`，如 `www.microsoft.com:443`），返回真实合法 X.509 证书链与响应并 `FIN` 优雅关闭，彻底消除黑洞特征（合法代理流量热路径 0 开销）。
+  - **虚拟多段 TLS 1.3 Record + QUIC 风格头部保护**：大流量突发时每 4–7 个满包声明一个 5–10 KB 的 `17 03 03` TLS Application Data 记录头，后续包省略 5B 记录头（节省带宽且仍保持逐包独立解密、抗 50% 丢包零队头阻塞），搭配 `AES-256(hpKey, AEADTag)` 计数器掩码与 RFC 6479 8128 包防重放窗口。
 - **零内存分配热路径（`0 B/op, 0 allocs/op`）**：
   - 预留 54 字节 L2/L3/L4 头部空间的 `[1600]byte` 对象池，原地执行 AEAD 加密与 RFC 1071 增量校验和计算，完全绕开 `gopacket.SerializeLayers` / `gopacket.NewPacket` 开销。
   - **`fastcgo` 汇编 Trampoline**（`linux/amd64`，零 `//go:linkname`）：将 CGO 调用耗时从 `23.05 ns/op` 降至 **`3.12 ns/op`（提速 7.4 倍）**，驱动 `libpcap` 高速发包与非阻塞收包（空闲自动 `unix.Poll` 休眠）。
