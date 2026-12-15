@@ -168,28 +168,30 @@ sudo ./scripts/bench-bandwidth.sh sweep \
 
 ## Quick Start (One-Click Deployment)
 
+> **Download Prebuilt Releases**: Download the release archive for your platform from **GitHub Releases** (no Go toolchain required — archives include prebuilt binaries, `scripts/deploy.sh`, and `scripts/bench-bandwidth.sh`. `git clone` contains source code only; see [Build From Source](#build-from-source) if you prefer compiling yourself).
+
 ### 1. Deploy Server (Linux)
 
-> **Tip**: `deploy.sh` integrates the lightweight bandwidth sizing test directly. Interactive installs default to Enter-to-skip (0 test traffic, uses the `250 Mbps` auto-negotiated default), or pass `--auto-bandwidth` (`--bandwidth auto`) to measure steady-state upload speed and automatically tune `bandwidth_mbps`, `burst`, and recommended client `--stripe`. You can also invoke `./scripts/deploy.sh bench server` standalone at any time.
+> **Tip**: `deploy.sh` auto-detects the bundled prebuilt binaries inside the extracted release archive and integrates the lightweight bandwidth sizing test. Interactive installs prompt whether to test bandwidth when `--bandwidth` is omitted (Enter skips with 0 test traffic and uses the `250 Mbps` default), or pass `--auto-bandwidth` to auto-measure and apply recommended settings immediately. You can also run `./scripts/deploy.sh bench server` standalone at any time.
 
 ```bash
-git clone <repo-url> kcp-over-tcp && cd kcp-over-tcp
-# Option A: auto-measure & configure (~3 MiB on <=60M VPSes, ~43 MiB on >60M; add --bench-detailed if needed)
+# 1) Download latest release archive (x86_64; for ARM64 use kcp-over-tcp-linux-arm64.tar.gz)
+curl -fLO https://github.com/filefox/kcp-over-tcp/releases/latest/download/kcp-over-tcp-linux-amd64.tar.gz
+tar -xzf kcp-over-tcp-linux-amd64.tar.gz && cd kcp-over-tcp-linux-amd64
+
+# 2) Deploy server (auto-selects bundled kcp-over-tcp-fastcgo; prompts [y/N] for bandwidth test)
+sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec 10/3
+
+# Optional: auto-measure bandwidth & configure (~3 MiB on <=60M VPSes, ~43 MiB on >60M; supports --bench-detailed)
 sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec 10/3 --auto-bandwidth
 
-# Option B: skip bandwidth test (0 test traffic) and use the safe 250 Mbps default (or --bandwidth <mbps>)
-sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec 10/3 --no-bench
-```
-
-Using a prebuilt release binary (no Go toolchain required):
-
-```bash
-sudo ./deploy.sh server --binary ./kcp-over-tcp-fastcgo --port 40443 --sni www.microsoft.com --fec 10/3
-# Or zero-dependency static binary:
-sudo ./deploy.sh server --binary ./kcp-over-tcp-static --no-cgo --port 40443 --sni www.microsoft.com --fec 10/3
+# Optional: zero-dependency static binary (for older glibc < 2.32 / Alpine / low RAM; auto-selects kcp-over-tcp-static)
+sudo ./scripts/deploy.sh server --no-cgo --port 40443 --sni www.microsoft.com --fec 10/3
 ```
 
 ### 2. Deploy Client / OpenClash Gateway (Linux)
+
+After downloading and extracting the matching Linux release archive on your client / soft-router host:
 
 ```bash
 # Uses defaults (--bandwidth 250 --stripe 3); both flags are optional
@@ -211,18 +213,18 @@ sudo ./scripts/deploy.sh uninstall
 
 ### 3. Deploy Client on Windows (No Linux / No Soft Router) + Clash
 
-Run PowerShell (standard or Administrator — the script auto-elevates via UAC while preserving all CLI parameters, supports `-Hosts` as an alias for `-ServerAddr`, and defaults to `mode: brutal` + `stripe_conns: 3`; or double-click `一键安装.bat` in the Windows release archive):
+Download and extract `kcp-over-tcp-windows-amd64.zip` from **GitHub Releases**, double-click **`一键安装.bat`** (interactive wizard), or run PowerShell inside the extracted directory (auto-elevates via UAC while preserving all CLI parameters, supports `-Hosts` as an alias for `-ServerAddr`, and defaults to `mode: brutal` + `stripe_conns: 3`):
 
 ```powershell
 # Interactive wizard (installs Npcap if missing, registers auto-start background task, launches Clash import)
-.\scripts\install-windows.ps1
+.\install-windows.ps1
 
 # Non-interactive multi-node install + one-click Clash Verge Rev / Mihomo Party import (single line)
-.\scripts\install-windows.ps1 -ServerAddr "jp=203.0.113.10:40443,hk=203.0.113.20:40443" -PSK "<PSK_FROM_SERVER>" -SNI "www.microsoft.com" -OpenClash
+.\install-windows.ps1 -ServerAddr "jp=203.0.113.10:40443,hk=203.0.113.20:40443" -PSK "<PSK_FROM_SERVER>" -SNI "www.microsoft.com" -OpenClash
 
 # Check running status / logs or uninstall cleanly
-.\scripts\install-windows.ps1 -Status
-.\scripts\install-windows.ps1 -Uninstall
+.\install-windows.ps1 -Status
+.\install-windows.ps1 -Uninstall
 ```
 
 Once started, `kcp-over-tcp.exe` dynamically loads Npcap (`wpcap.dll`, zero CGO build), automatically bypasses Clash TUN/Wintun virtual adapters to bind your physical Ethernet/Wi-Fi NIC, installs Windows Firewall RST-suppression rules (`--auto-firewall`), and serves three local Clash URLs:
@@ -238,6 +240,8 @@ Once started, `kcp-over-tcp.exe` dynamically loads Npcap (`wpcap.dll`, zero CGO 
 ## Build From Source
 
 ```bash
+git clone https://github.com/filefox/kcp-over-tcp.git && cd kcp-over-tcp
+
 # 1. Linux with fastcgo assembly + libpcap (recommended; requires libpcap-dev & gcc)
 CGO_ENABLED=1 go build -tags pcap -trimpath -ldflags="-s -w" -o kcp-over-tcp ./cmd/kcp-over-tcp
 

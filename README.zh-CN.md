@@ -169,28 +169,30 @@ sudo ./scripts/bench-bandwidth.sh sweep \
 
 ## 快速开始（一键部署）
 
+> **获取方式**：请从 **GitHub Releases** 页面下载对应平台的预编译发布包（无需安装 Go 编译环境，包内已包含预编译二进制、`scripts/deploy.sh` 与 `scripts/bench-bandwidth.sh`；`git clone` 仅包含源码，如需自行编译请看下方[从源码编译](#从源码编译)）。
+
 ### 1. 部署 Linux 服务端
 
-> **提示**：`deploy.sh` 已内置带宽测试集成。交互部署时默认回车跳过（零测试流量，直接用 `250 Mbps` 自动协商默认值），也可加 `--auto-bandwidth`（或 `--bandwidth auto`）在部署时自动测速并按稳态结果配好 `bandwidth_mbps`、`burst` 与推荐 `stripe`；随时也可单独运行 `./scripts/deploy.sh bench server`。
+> **提示**：`deploy.sh` 会自动识别解压目录中的预编译二进制并内置带宽测试集成。交互部署时未传 `--bandwidth` 会询问是否自动测速（默认回车跳过、零测试流量，直接用 `250 Mbps` 自动协商默认值），也可加 `--auto-bandwidth` 直接自动测速配参；随时也可单独运行 `./scripts/deploy.sh bench server`。
 
 ```bash
-git clone <repo-url> kcp-over-tcp && cd kcp-over-tcp
-# 方式 A：自动轻量测速配参（≤60M 小口仅耗 ~3 MiB；>60M 大口 ~43 MiB；波动过大时支持 --bench-detailed）
+# 1) 从 GitHub Releases 拉取最新版发布包（x86_64；ARM64 请替换为 kcp-over-tcp-linux-arm64.tar.gz）
+curl -fLO https://github.com/filefox/kcp-over-tcp/releases/latest/download/kcp-over-tcp-linux-amd64.tar.gz
+tar -xzf kcp-over-tcp-linux-amd64.tar.gz && cd kcp-over-tcp-linux-amd64
+
+# 2) 一键部署服务端（自动使用包内 kcp-over-tcp-fastcgo，交互提示是否测速，回车跳过）
+sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec 10/3
+
+# 可选：自动轻量测速配参（≤60M 小口仅耗 ~3 MiB；>60M 大口 ~43 MiB；支持 --bench-detailed）
 sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec 10/3 --auto-bandwidth
 
-# 方式 B：跳过测速（零测试流量），直接使用默认 250 Mbps 双向自动协商（或手动指定 --bandwidth <Mbps>）
-sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec 10/3 --no-bench
-```
-
-若使用 Release 预编译安装包（无需安装 Go 环境）：
-
-```bash
-sudo ./deploy.sh server --binary ./kcp-over-tcp-fastcgo --port 40443 --sni www.microsoft.com --fec 10/3
-# 或零依赖纯 Go 静态版（适合老系统/小内存/Alpine）：
-sudo ./deploy.sh server --binary ./kcp-over-tcp-static --no-cgo --port 40443 --sni www.microsoft.com --fec 10/3
+# 可选：老系统（glibc < 2.32）/ 小内存 / Alpine 使用零依赖纯 Go 静态版（自动选 kcp-over-tcp-static）
+sudo ./scripts/deploy.sh server --no-cgo --port 40443 --sni www.microsoft.com --fec 10/3
 ```
 
 ### 2. 部署 Linux 客户端 / OpenClash 局域网网关
+
+同样从 Releases 下载解压对应架构的 Linux 发布包后执行：
 
 ```bash
 # 默认内置 --bandwidth 250 与 --stripe 3（均非必填，服务端与客户端自动协商上限）
@@ -212,18 +214,18 @@ sudo ./scripts/deploy.sh uninstall
 
 ### 3. Windows 桌面端一键部署（无 Linux / 无软路由）+ Clash 接入
 
-下载 Release 中的 `kcp-over-tcp-windows-amd64.zip` 解压，直接双击 **`一键安装.bat`**（交互向导），或在普通/管理员 PowerShell 中直接执行单行命令（脚本自动 UAC 提权并完整保留全部参数，支持 `-Hosts` 别名，默认开启 `mode: brutal` + `stripe_conns: 3`）：
+从 **GitHub Releases** 下载 `kcp-over-tcp-windows-amd64.zip` 解压，直接双击 **`一键安装.bat`**（交互向导），或在解压目录中打开 PowerShell 直接执行单行命令（脚本自动 UAC 提权并完整保留全部参数，支持 `-Hosts` 别名，默认开启 `mode: brutal` + `stripe_conns: 3`）：
 
 ```powershell
 # 交互式安装向导（自动检查/引导安装 Npcap、注册开机后台任务、唤起 Clash 导入）
-.\scripts\install-windows.ps1
+.\install-windows.ps1
 
 # 非交互多节点一键安装 + 自动唤起 Clash Verge Rev / Mihomo Party 导入（单行可直接复制）
-.\scripts\install-windows.ps1 -ServerAddr "jp=203.0.113.10:40443,hk=203.0.113.20:40443" -PSK "<服务端PSK>" -SNI "www.microsoft.com" -OpenClash
+.\install-windows.ps1 -ServerAddr "jp=203.0.113.10:40443,hk=203.0.113.20:40443" -PSK "<服务端PSK>" -SNI "www.microsoft.com" -OpenClash
 
 # 查看运行状态/日志 或 彻底卸载并清理防火墙规则
-.\scripts\install-windows.ps1 -Status
-.\scripts\install-windows.ps1 -Uninstall
+.\install-windows.ps1 -Status
+.\install-windows.ps1 -Uninstall
 ```
 
 启动后，`kcp-over-tcp.exe` 会自动动态加载 Npcap（`wpcap.dll`）、跳过 Clash TUN/Wintun 虚拟网卡绑定物理以太网/Wi-Fi、自动下发 Windows 防火墙防 RST 规则，并在本机提供三个 Clash 订阅地址：
@@ -239,6 +241,8 @@ sudo ./scripts/deploy.sh uninstall
 ## 从源码编译
 
 ```bash
+git clone https://github.com/filefox/kcp-over-tcp.git && cd kcp-over-tcp
+
 # 1. Linux 高性能 fastcgo 汇编 + libpcap 版（推荐，需 libpcap-dev 与 gcc）
 CGO_ENABLED=1 go build -tags pcap -trimpath -ldflags="-s -w" -o kcp-over-tcp ./cmd/kcp-over-tcp
 
