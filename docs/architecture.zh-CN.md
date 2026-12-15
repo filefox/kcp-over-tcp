@@ -1,0 +1,90 @@
+# 系统架构、核心原理与源码编译
+
+[English](architecture.md) | **简体中文** | [← 返回 README](../README.zh-CN.md)
+
+---
+
+## 系统架构
+
+```text
+[本机应用 / Clash Verge / OpenClash]                       [目标互联网]
+        │ (VLESS TCP/UDP | SOCKS5 | Forward)                       ▲ (TCP / UDP)
+        ▼                                                          │
+  VLESS / SOCKS5 / Forward 入站                              目标地址拨号
+        │                                                          ▲
+        ▼                                                          │
+  StripedConn（在途包感知多管道条带化）        ◄── 0x02/0x01 ──► stripeHub / prefixConn
+        │                                                          ▲
+        ▼                                                          │
+  smux v2 连接池（16M/32M 高 BDP + 自动重连）   ◄── Streams ──► smux v2 服务端
+        │                                                          ▲
+        ▼                                                          │
+  kcp-go v5（brutal 模式 + FEC + 按 IP 共享桶） ◄── KCP ──────► kcp-go 监听端
+        │                                                          ▲
+        ▼                                                          │
+  Brutal 线速平滑 + 自适应 FEC 裁剪（按 IP 共享桶 + 纯 ACK 零延迟直通）
+        │                                                          ▲
+        ▼                                                          │
+  AEAD (AES-256-GCM / ChaCha20) + AES-HP + 8128 包防重放窗口 + TLS 1.3 伪装
+        │                                                          ▲
+        ▼                                                          │
+  有状态 Fake-TCP（54B 零拷贝帧池 + ClientMux / 四元组分流）
+        │ (Eth + IPv4 + TCP 二层帧)                                ▲
+        ▼                                                          │
+  fastcgo libpcap / Npcap / AF_PACKET ◄═══ 公网 (Fake-TCP) ══► fastcgo libpcap / AF_PACKET
+  (+ nftables / iptables / netsh 防 RST)                     (+ nftables / iptables)
+```
+
+---
+
+## 核心技术详解
+
+### 1. 有状态 Fake-TCP 与 L3/L4 协议头拟真
+- 完整模拟标准 TCP 三次握手（`SYN` / `SYN-ACK` / `ACK`，携带 `MSS=1460`、`SACKPerm`、`Window Scale=7`），采用 RFC 1982 序列号回绕推进 `seq`/`ack`，且不在 Fake-TCP 层引入冗余重传或队头阻塞。
+- **L3/L4 拟真加固**：
+  - 动态 `PSH` 标志：满 MTU 突发流仅打纯 `ACK`，小包或间隔 >2ms 才置 `PSH|ACK`；
+  - 自然波动 TCP 接收窗口（`62000–65535`）、随机化初始 `IP ID`（含 `SYN-ACK`）、随机抖动 NAT 保活（`0.75×–1.50×`）及退出时优雅 `FIN|ACK` 挥手。
+
+### 2. Xray REALITY 风格 TLS 1.3 深度伪装
+- **现代 Chrome 125+ `ClientHello` 指纹**：包含 `SCT (0x0012)`、Brotli `compress_certificate (0x001b)`、`ALPS (0x4469)`、Chrome 106+ 扩展随机乱序与 517B RFC 7685 `padding (0x0015)`（可通过 Go 标准库 `crypto/tls` 完整解析），将临时 **X25519** 公钥嵌入 `key_share`、PSK HMAC-SHA256 认证标签隐藏于 32 字节 `SessionID`。
+- **1-RTT 鉴权与真实多段证书体量**：服务端回复 ~2.9–4.1 KB 的 3 段 TLS 1.3 `ServerHello + CCS + 加密证书链`（首段自包含认证信息，**保持 1-RTT 零额外握手延迟**），客户端补发标准 `ChangeCipherSpec + Finished` 后进入数据传输。
+- **主动探测真实站点回落（`tls.fallback_addr`）**：未通过 PSK 认证的主动扫描、`openssl s_client`/`curl` 探测或非法 SNI 会被透明中继至真实 HTTPS 目标站（默认自动取 `tls.server_names[0]:443`，如 `www.microsoft.com:443`；设为 `"none"` 可关闭），返回真实合法 X.509 证书链与 HTTP/2 响应并优雅 `FIN|ACK` 关闭。内置严格 TCP 乱序重组缓冲与 `8192B` GRO 兼容抓包长度，完美支持现代 >1500B 后量子 ML-KEM768 多段 `ClientHello` 探测，且合法代理流量热路径 **0 开销**。
+- **虚拟多段 TLS 1.3 Record + 头部保护**：大包突发（`>=1000B`）时每 4–7 包声明一个 5–10 KB 的 `17 03 03` TLS Application Data 记录头，后续包省略 5B 记录头（省带宽且仍保持逐包独立 AEAD 解密、丢包零队头阻塞），搭配 `AES-256(hpKey, AEADTag)` 计数器掩码与 RFC 6479 **8128 包** O(1) 防重放环形窗口。
+
+### 3. Brutal 线速平滑、自适应 FEC 与多管道条带化
+- **丢包补偿 Brutal Pacer + 过载自保护**：实时解析 KCP/FEC 报文头，纯 ACK 帧零延迟直通，按客户端 IP 共享令牌桶与 KCP 准入桶（`1.08 × target × fecFactor / (1 - loss)`）；持续 `>55%` 丢包且实际 ACK 交付速率停滞（硬限速端口雪崩特征）时自动温和降速（`×0.85`），丢包回落至 `<32%` 后平滑恢复（`×1.10`）。
+- **加密通道自动协商带宽（`CtrlMagic 0x03`）**：建连后客户端与服务端自动协商 `min(服务端上限, 客户端带宽)`（100% 向后兼容旧版本）。
+- **自适应 FEC 校验包裁剪（`kcp.auto_fec`，默认开启）**：
+  - 在无锁热路径发包加密前，根据实时链路丢包率自动拦截多余的 `typeParity (0x00F2)` 校验包：
+    - `< 1%` 丢包 → **`10/0`**（**0%** 冗余，省满 **30%** 公网流量、线速与加密/发包 CPU）
+    - `1% – 5%` 丢包 → **`10/1`**（10% 冗余）
+    - `5% – 14%` 丢包 → **`10/2`**（20% 冗余）
+    - `≥ 14%` 丢包 → **`10/3`**（满额 Reed-Solomon 保护）
+  - **升档快、降档慢**：遇突发重丢包（`≥14%`）250ms 瞬时拉满，轻度丢包 ~500ms 升档；持续稳定低丢包 ~4s 才逐档降 1 个校验包，同时动态同步 Brutal 内部 `fecFactor`（`1.30 → 1.00`）。**100% 向后兼容旧版节点**（可设 `kcp.auto_fec: false` 关闭）。
+- **在途包感知多管道条带化（`stripe_conns: 2–8`）**：将单条 TCP 流透明拆分至 `N` 条独立 Fake-TCP + KCP 隧道并行传输，结合 KCP 实时在途包数（`txMaxSN - rxUNA`）自动避让丢包卡顿管道。
+
+### 4. 零内存分配管线与多平台后端
+- **零分配发包池**：预留 54 字节 L2/L3/L4 头部空间的 `[1600]byte` 对象池，原地执行 AEAD 加密与 RFC 1071 增量校验和（`0 B/op, 0 allocs/op`）。
+- **`fastcgo` 汇编 Trampoline（`linux/amd64`，零 `//go:linkname`）**：将 `libpcap` CGO 调用耗时从 `24.06 ns/op` 降至 **`3.16 ns/op`（提速 7.6 倍）**，空闲自动 `unix.Poll` 休眠。
+- **纯 Go 零 CGO Linux 后端（`CGO_ENABLED=0`）**：原生 `AF_PACKET` + 内核 cBPF，零 `.so`/glibc 依赖（完美兼容老旧 glibc `<2.32` / Alpine / 小内存 VPS，内存低约 20%–27%）。
+- **零 CGO 编译 Windows Npcap 后端**：编译期零 CGO（无需 MinGW/Npcap SDK），运行时通过 Win32 `syscall.NewLazyDLL` 动态加载 `C:\Windows\System32\Npcap\wpcap.dll`，自动跳过 Clash TUN/Wintun 虚拟网卡绑定物理网卡。
+
+---
+
+## 从源码编译
+
+```bash
+git clone https://github.com/filefox/kcp-over-tcp.git && cd kcp-over-tcp
+
+# 1. Linux 高性能 fastcgo 汇编 + libpcap 版（推荐，需 libpcap-dev 与 gcc）
+CGO_ENABLED=1 go build -tags pcap -trimpath -ldflags="-s -w" -o kcp-over-tcp ./cmd/kcp-over-tcp
+
+# 2. Linux 零 CGO 纯 Go 静态版（原生 AF_PACKET + 内核 cBPF，零外部依赖）
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o kcp-over-tcp ./cmd/kcp-over-tcp
+
+# 3. Windows amd64 单文件版（零 CGO 交叉编译，运行时动态加载 Npcap wpcap.dll）
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o kcp-over-tcp.exe ./cmd/kcp-over-tcp
+
+# 运行全量单元测试、加密、Fake-TCP、KCP/Brutal/AutoFEC、SOCKS5、VLESS 与 E2E 竞争检测
+go test -tags pcap ./... -race
+```
