@@ -52,3 +52,9 @@ socks5:
   # Optional RFC 1929 authentication (leave both empty for no-auth)
   username: ""
   password: ""
+
+# Optional local HTTP/HTTPS (CONNECT) proxy inbound
+# http:
+#   listen: "127.0.0.1:10821"
+#   username: ""
+#   password: ""

@@ -7,6 +7,9 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -16,6 +19,7 @@ import (
 	"kcp-over-tcp/internal/config"
 	"kcp-over-tcp/internal/crypto"
 	"kcp-over-tcp/internal/faketcp"
+	"kcp-over-tcp/internal/httpproxy"
 	"kcp-over-tcp/internal/rawlink"
 	"kcp-over-tcp/internal/socks5"
 	"kcp-over-tcp/internal/stats"
@@ -402,5 +406,141 @@ func TestEndToEndVLESSOverFakeTCPKCPTLS(t *testing.T) {
 	ugot := make([]byte, binary.BigEndian.Uint16(ulen[:]))
 	if _, err := io.ReadFull(uc, ugot); err != nil || !bytes.Equal(ugot, udpMsg) {
 		t.Fatalf("VLESS UDP e2e got (%q, %v)", ugot, err)
+	}
+}
+
+func TestEndToEndMultiNodeHTTPProxyOverFakeTCPKCP(t *testing.T) {
+	httpOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("plain-ok:" + r.URL.Path))
+	}))
+	defer httpOrigin.Close()
+
+	tlsOrigin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("tls-ok:" + r.URL.Path))
+	}))
+	defer tlsOrigin.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Spin up two independent FakeTCP+KCP server nodes, each exposed on its own local HTTP proxy port.
+	type nodeInfo struct {
+		name      string
+		proxyAddr string
+		streams   atomic.Int64
+	}
+	nodes := []*nodeInfo{
+		{name: "node-a"},
+		{name: "node-b"},
+	}
+
+	for idx, nd := range nodes {
+		nd := nd
+		cliLink, srvLink := rawlink.NewMockPair()
+		defer srvLink.Close()
+
+		srvIP := [4]byte{203, 0, 113, byte(10 + idx)}
+		cliEnv := rawlink.NetEnv{
+			InterfaceName: "eth0",
+			LocalIP:       [4]byte{192, 168, 100, byte(10 + idx)},
+			LocalMAC:      [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, byte(0x55 + idx)},
+			GatewayMAC:    [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, byte(0xee + idx)},
+		}
+		srvEnv := rawlink.NetEnv{
+			InterfaceName: "eth0",
+			LocalIP:       srvIP,
+			LocalMAC:      [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, byte(0xee + idx)},
+		}
+
+		cfg, err := config.Parse([]byte("psk: http-e2e-psk\nserver_addr: " + net.IP(srvIP[:]).String() + ":443\nlisten_addr: " + net.IP(srvIP[:]).String() + ":443\ntls:\n  enabled: true\n"))
+		if err != nil {
+			t.Fatalf("config.Parse: %v", err)
+		}
+		cfg.KCP.Mode = "fast3"
+
+		srvConn, err := faketcp.ListenServer(srvLink, faketcp.ServerConfig{
+			Env: srvEnv, ListenPort: 443, PSK: []byte(cfg.PSK), Cipher: cfg.Cipher, VerifyChecksum: true,
+			TLS: crypto.TLSOptions{Enabled: true, ServerNames: []string{"www.microsoft.com"}},
+		})
+		if err != nil {
+			t.Fatalf("[%s] ListenServer: %v", nd.name, err)
+		}
+		tunSrv, err := tunnel.NewServer(srvConn, cfg, func(stream net.Conn) {
+			nd.streams.Add(1)
+			socks5.HandleServerStream(ctx, stream, 5*time.Second)
+		})
+		if err != nil {
+			t.Fatalf("[%s] tunnel.NewServer: %v", nd.name, err)
+		}
+		go func() { _ = tunSrv.Serve(ctx) }()
+		defer tunSrv.Close()
+
+		mux := faketcp.NewClientMux(cliLink, true)
+		defer mux.Close()
+		pool, err := tunnel.NewClientPool(func(dctx context.Context) (*faketcp.ClientConn, error) {
+			return faketcp.DialClientOnMux(dctx, mux, faketcp.ClientConfig{
+				Env: cliEnv, ServerIP: srvIP, ServerPort: 443,
+				PSK: []byte(cfg.PSK), Cipher: cfg.Cipher, VerifyChecksum: true,
+				TLS: crypto.TLSOptions{Enabled: true, SNI: "www.microsoft.com", Fingerprint: "chrome"},
+			})
+		}, cfg, nil)
+		if err != nil {
+			t.Fatalf("[%s] NewClientPool: %v", nd.name, err)
+		}
+		defer pool.Close()
+
+		hp := httpproxy.NewServer("127.0.0.1:0", "", "", pool.OpenStream)
+		go func() { _ = hp.Serve(ctx) }()
+		defer hp.Close()
+		for i := 0; i < 100; i++ {
+			if a := hp.Addr(); a != nil {
+				nd.proxyAddr = a.String()
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if nd.proxyAddr == "" {
+			t.Fatalf("[%s] httpproxy did not start", nd.name)
+		}
+	}
+
+	if nodes[0].proxyAddr == nodes[1].proxyAddr {
+		t.Fatalf("expected distinct HTTP proxy ports per node, both got %s", nodes[0].proxyAddr)
+	}
+
+	// Verify each node's local HTTP proxy port routes plain HTTP and HTTPS CONNECT through its own tunnel.
+	for _, nd := range nodes {
+		pURL, err := url.Parse("http://" + nd.proxyAddr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cli := tlsOrigin.Client()
+		tr := cli.Transport.(*http.Transport).Clone()
+		tr.Proxy = http.ProxyURL(pURL)
+		cli.Transport = tr
+
+		resp, err := cli.Get(httpOrigin.URL + "/" + nd.name)
+		if err != nil {
+			t.Fatalf("[%s] plain HTTP via proxy: %v", nd.name, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || string(body) != "plain-ok:/"+nd.name {
+			t.Fatalf("[%s] plain HTTP got %d %q", nd.name, resp.StatusCode, body)
+		}
+
+		resp2, err := cli.Get(tlsOrigin.URL + "/" + nd.name)
+		if err != nil {
+			t.Fatalf("[%s] HTTPS CONNECT via proxy: %v", nd.name, err)
+		}
+		body2, _ := io.ReadAll(resp2.Body)
+		resp2.Body.Close()
+		if resp2.StatusCode != http.StatusOK || string(body2) != "tls-ok:/"+nd.name {
+			t.Fatalf("[%s] HTTPS CONNECT got %d %q", nd.name, resp2.StatusCode, body2)
+		}
+
+		if nd.streams.Load() < 2 {
+			t.Fatalf("[%s] expected traffic on its own server node (>=2 streams), got %d", nd.name, nd.streams.Load())
+		}
 	}
 }

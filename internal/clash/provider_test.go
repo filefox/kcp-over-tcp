@@ -98,3 +98,46 @@ endpoints:
 		}
 	}
 }
+
+func TestRenderProviderYAMLHTTPInboundBehavior(t *testing.T) {
+	raw := []byte(`
+psk: secret
+clash_provider:
+  public_host: 127.0.0.1
+endpoints:
+  - name: node-vless-and-http
+    server_addr: 203.0.113.10:40443
+    vless:
+      listen: 127.0.0.1:10811
+      uuid: 11111111-2222-3333-4444-555555555555
+    http:
+      listen: 127.0.0.1:10821
+  - name: node-http-only
+    server_addr: 203.0.113.20:40443
+    http:
+      listen: 127.0.0.1:10822
+      username: u1
+      password: p1
+`)
+	cfg, err := config.Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	yml, err := RenderProviderYAML(cfg, "")
+	if err != nil {
+		t.Fatalf("RenderProviderYAML: %v", err)
+	}
+	var doc ProviderDoc
+	if err := yaml.Unmarshal([]byte(yml), &doc); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, yml)
+	}
+	if len(doc.Proxies) != 2 {
+		t.Fatalf("got %d proxies, want 2 (vless+http should not duplicate):\n%s", len(doc.Proxies), yml)
+	}
+	if doc.Proxies[0].Name != "node-vless-and-http" || doc.Proxies[0].Type != "vless" || doc.Proxies[0].Port != 10811 {
+		t.Errorf("unexpected proxy[0]: %+v", doc.Proxies[0])
+	}
+	if doc.Proxies[1].Name != "node-http-only" || doc.Proxies[1].Type != "http" || doc.Proxies[1].Port != 10822 || doc.Proxies[1].Username != "u1" || doc.Proxies[1].Password != "p1" || doc.Proxies[1].UDP {
+		t.Errorf("unexpected proxy[1]: %+v", doc.Proxies[1])
+	}
+}

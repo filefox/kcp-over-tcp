@@ -62,6 +62,29 @@ proxies:
 
 ---
 
+## 多节点独立本地 HTTP/HTTPS 代理入站
+
+在 `endpoints` 中可为每个远端节点配置独立的本地 HTTP/HTTPS（支持 `CONNECT` 隧道与可选 Basic 认证）监听端口，供需要按节点区分代理出口的本地工具或插件直接使用：
+
+```yaml
+endpoints:
+  - name: "node-a"
+    server_addr: "203.0.113.10:40443"
+    http:
+      listen: "127.0.0.1:10821"
+  - name: "node-b"
+    server_addr: "203.0.113.11:40443"
+    http:
+      listen: "127.0.0.1:10822"
+```
+
+- 可与同一节点的 `vless`、`socks5`、`forward` 入站并存（不同入站使用不同端口，启动校验会自动拦截端口冲突）。
+- 在多节点配置中，若顶层配置了 `http.username` / `http.password`，各节点未单独指定认证时将自动继承。
+- `install-windows.ps1` 默认按 `-HTTPBasePort 10821` 递增为每个节点分配本地 HTTP 代理端口（传 `-HTTPBasePort 0` 可关闭）。
+- `deploy.sh client` 支持通过 `--http-port <port>` 开启 `127.0.0.1:<port>` 本地 HTTP 代理入站。
+
+---
+
 ## 防火墙与内核 `RST` 抑制
 
 由于 `kcp-over-tcp` 在操作系统协议栈之下直接收发原始二层 TCP 帧，宿主机防火墙**必须**拦截入站 Fake-TCP 数据包，避免内核协议栈将其误判为未知连接并回发 `RST` 导致 NAT 状态中断。

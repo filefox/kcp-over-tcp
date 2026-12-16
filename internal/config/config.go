@@ -55,6 +55,7 @@ type Config struct {
 	TLS               TLSConfig           `yaml:"tls"`
 	KCP               KCPConfig           `yaml:"kcp"`
 	SOCKS5            SOCKS5Config        `yaml:"socks5"`
+	HTTP              HTTPConfig          `yaml:"http"`
 	VLESS             VLESSConfig         `yaml:"vless"`
 	Forward           ForwardConfig       `yaml:"forward"`
 	ClashProvider     ClashProviderConfig `yaml:"clash_provider"`
@@ -100,6 +101,12 @@ type SOCKS5Config struct {
 	Password string `yaml:"password"`
 }
 
+type HTTPConfig struct {
+	Listen   string `yaml:"listen"`
+	Username string `yaml:"username"`
+	Password string `yaml:"password"`
+}
+
 type VLESSConfig struct {
 	Listen string `yaml:"listen"`
 	UUID   string `yaml:"uuid"`
@@ -125,6 +132,7 @@ type EndpointConfig struct {
 	TLS        *TLSConfig     `yaml:"tls"`
 	KCP        *KCPConfig     `yaml:"kcp"`
 	SOCKS5     *SOCKS5Config  `yaml:"socks5"`
+	HTTP       *HTTPConfig    `yaml:"http"`
 	VLESS      *VLESSConfig   `yaml:"vless"`
 	Forward    *ForwardConfig `yaml:"forward"`
 }
@@ -199,7 +207,7 @@ func (c *Config) applyDefaults() {
 		c.KCP.BrutalBurstKB = DefaultBrutalBurstKB
 	}
 	// Only default SOCKS5 listen in single-endpoint mode when no other inbound is specified.
-	if len(c.Endpoints) == 0 && c.SOCKS5.Listen == "" && c.VLESS.Listen == "" && c.Forward.Listen == "" {
+	if len(c.Endpoints) == 0 && c.SOCKS5.Listen == "" && c.HTTP.Listen == "" && c.VLESS.Listen == "" && c.Forward.Listen == "" {
 		c.SOCKS5.Listen = DefaultSOCKS5Listen
 	}
 	if c.TLS.SNI == "" {
@@ -237,6 +245,7 @@ func (c *Config) ResolvedEndpoints() []*Config {
 		ec := *c
 		ec.Endpoints = nil
 		ec.SOCKS5 = SOCKS5Config{}
+		ec.HTTP = HTTPConfig{}
 		ec.VLESS = VLESSConfig{}
 		ec.Forward = ForwardConfig{}
 		ec.Name = ep.Name
@@ -318,6 +327,14 @@ func (c *Config) ResolvedEndpoints() []*Config {
 		if ep.SOCKS5 != nil {
 			ec.SOCKS5 = *ep.SOCKS5
 		}
+		if ep.HTTP != nil {
+			h := *ep.HTTP
+			if h.Username == "" && h.Password == "" && c.HTTP.Username != "" {
+				h.Username = c.HTTP.Username
+				h.Password = c.HTTP.Password
+			}
+			ec.HTTP = h
+		}
 		if ep.VLESS != nil {
 			ec.VLESS = *ep.VLESS
 		}
@@ -343,11 +360,14 @@ func (c *Config) Validate(mode string) error {
 	}
 	if mode == "client" && len(c.Endpoints) > 0 {
 		seenListen := make(map[string]string)
+		if c.ClashProvider.Listen != "" {
+			seenListen[c.ClashProvider.Listen] = "clash_provider"
+		}
 		for _, ep := range c.ResolvedEndpoints() {
 			if err := ep.validateSingle("client"); err != nil {
 				return fmt.Errorf("endpoint %q: %w", ep.Name, err)
 			}
-			for _, addr := range []string{ep.SOCKS5.Listen, ep.VLESS.Listen, ep.Forward.Listen} {
+			for _, addr := range []string{ep.SOCKS5.Listen, ep.HTTP.Listen, ep.VLESS.Listen, ep.Forward.Listen} {
 				if addr == "" {
 					continue
 				}
@@ -450,17 +470,25 @@ func (c *Config) validateSingle(mode string) error {
 	if (c.SOCKS5.Username == "") != (c.SOCKS5.Password == "") {
 		return errors.New("socks5.username and socks5.password must both be set or both be empty")
 	}
+	if (c.HTTP.Username == "") != (c.HTTP.Password == "") {
+		return errors.New("http.username and http.password must both be set or both be empty")
+	}
 
 	if mode == "client" {
 		if _, _, err := ParseIPv4HostPort(c.ServerAddr); err != nil {
 			return fmt.Errorf("invalid server_addr: %w", err)
 		}
-		if c.SOCKS5.Listen == "" && c.VLESS.Listen == "" && c.Forward.Listen == "" {
-			return errors.New("at least one inbound (socks5.listen, vless.listen, or forward.listen) must be configured")
+		if c.SOCKS5.Listen == "" && c.HTTP.Listen == "" && c.VLESS.Listen == "" && c.Forward.Listen == "" {
+			return errors.New("at least one inbound (socks5.listen, http.listen, vless.listen, or forward.listen) must be configured")
 		}
 		if c.SOCKS5.Listen != "" {
 			if _, _, err := net.SplitHostPort(c.SOCKS5.Listen); err != nil {
 				return fmt.Errorf("invalid socks5.listen %q: %w", c.SOCKS5.Listen, err)
+			}
+		}
+		if c.HTTP.Listen != "" {
+			if _, _, err := net.SplitHostPort(c.HTTP.Listen); err != nil {
+				return fmt.Errorf("invalid http.listen %q: %w", c.HTTP.Listen, err)
 			}
 		}
 		if c.VLESS.Listen != "" {
@@ -478,6 +506,24 @@ func (c *Config) validateSingle(mode string) error {
 			if _, _, err := net.SplitHostPort(c.Forward.Target); err != nil {
 				return fmt.Errorf("invalid forward.target %q: %w", c.Forward.Target, err)
 			}
+		}
+		seenLocal := make(map[string]string)
+		for _, item := range []struct {
+			name string
+			addr string
+		}{
+			{"socks5.listen", c.SOCKS5.Listen},
+			{"http.listen", c.HTTP.Listen},
+			{"vless.listen", c.VLESS.Listen},
+			{"forward.listen", c.Forward.Listen},
+		} {
+			if item.addr == "" {
+				continue
+			}
+			if prev, dup := seenLocal[item.addr]; dup {
+				return fmt.Errorf("duplicate inbound listen address %q shared by %s and %s", item.addr, prev, item.name)
+			}
+			seenLocal[item.addr] = item.name
 		}
 	} else {
 		if _, _, err := ParseIPv4HostPort(c.ListenAddr); err != nil {
