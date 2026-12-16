@@ -7,7 +7,7 @@
 [![Go Version](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPLv3-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows-lightgrey)](#quick-start-one-click-deployment)
-[![Inbound](https://img.shields.io/badge/Inbound-VLESS%20%7C%20SOCKS5%20%7C%20Forward-success)](docs/clash-and-firewall.md)
+[![Inbound](https://img.shields.io/badge/Inbound-VLESS%20%7C%20HTTP%20%7C%20SOCKS5%20%7C%20Forward-success)](docs/clash-and-firewall.md)
 
 **English** | [简体中文](README.zh-CN.md)
 
@@ -23,7 +23,7 @@
 - **Xray REALITY-Style TLS 1.3 Camouflage & Active-Probe Fallback**: Chrome 125+ `ClientHello` fingerprint (1-RTT X25519 + PSK auth), realistic 3-segment ~3–4 KB `ServerHello` flight, virtual multi-segment `17 03 03` TLS record framing, 8128-packet anti-replay window, and transparent active-probe fallback (`tls.fallback_addr`, returning real X.509 cert chains & HTTP/2 responses to scanners with 0% hot-path overhead).
 - **Brutal Pacing, Adaptive FEC & Multi-Pipe Striping**: Per-IP shared Brutal wire pacer with zero-delay ACK bypass, encrypted client↔server bandwidth auto-negotiation, hard-policer overload self-protection, **Adaptive FEC Parity Pruning (`kcp.auto_fec`, default on — saves up to 30% traffic under low loss, 100% backwards-compatible)**, and in-flight-aware single-stream multi-pipe striping (`stripe_conns`).
 - **Zero-Allocation Hot Path (`0 B/op, 0 allocs/op`)**: Assembly `fastcgo` libpcap trampolines (`3.16 ns/op`, 7.6× faster than standard CGO), zero-CGO pure-Go Linux `AF_PACKET` static binary, and zero-CGO Windows single-file binary dynamically loading Npcap `wpcap.dll`.
-- **Native VLESS / SOCKS5 / Clash Integration**: Single-process multi-endpoint gateway exporting `/clash.yaml`, `/merge.yaml`, and `/proxies.yaml` for OpenClash, Clash Verge Rev, and Mihomo Party.
+- **Native VLESS / HTTP / SOCKS5 / Clash Integration**: Single-process multi-endpoint gateway supporting per-node VLESS, local HTTP/HTTPS (`CONNECT`), SOCKS5, and TCP forward inbounds, plus `/clash.yaml`, `/merge.yaml`, and `/proxies.yaml` for OpenClash, Clash Verge Rev, and Mihomo Party.
 
 ---
 

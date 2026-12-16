@@ -142,6 +142,40 @@ endpoints:
     vless: { listen: "0.0.0.0:10811", uuid: "11111111-2222-3333-4444-555555555555" }
 `,
 		},
+		{
+			name: "invalid http listen",
+			mode: "client",
+			yaml: "psk: s\nserver_addr: 203.0.113.10:443\nhttp:\n  listen: not-a-host-port\n",
+		},
+		{
+			name: "partial http auth",
+			mode: "client",
+			yaml: "psk: s\nserver_addr: 203.0.113.10:443\nhttp:\n  listen: 127.0.0.1:10821\n  username: only-user\n",
+		},
+		{
+			name: "duplicate http port across endpoints",
+			mode: "client",
+			yaml: `
+psk: shared-psk
+endpoints:
+  - name: a
+    server_addr: 203.0.113.10:443
+    http: { listen: "127.0.0.1:10821" }
+  - name: b
+    server_addr: 203.0.113.11:443
+    http: { listen: "127.0.0.1:10821" }
+`,
+		},
+		{
+			name: "duplicate http and socks5 port on single endpoint",
+			mode: "client",
+			yaml: `
+psk: s
+server_addr: 203.0.113.10:443
+socks5: { listen: "127.0.0.1:1080" }
+http: { listen: "127.0.0.1:1080" }
+`,
+		},
 	}
 
 	for _, tc := range cases {
@@ -203,5 +237,73 @@ endpoints:
 	}
 	if eps[0].SOCKS5.Listen != "" {
 		t.Errorf("endpoint 0 should not force default socks5 listen, got %q", eps[0].SOCKS5.Listen)
+	}
+}
+
+func TestHTTPInboundSingleAndMultiEndpoint(t *testing.T) {
+	singleRaw := []byte(`
+psk: secret-psk
+server_addr: 203.0.113.10:40443
+http:
+  listen: 127.0.0.1:10821
+`)
+	scfg, err := Parse(singleRaw)
+	if err != nil {
+		t.Fatalf("Parse single http: %v", err)
+	}
+	if err := scfg.Validate("client"); err != nil {
+		t.Fatalf("Validate single http: %v", err)
+	}
+	if scfg.SOCKS5.Listen != "" {
+		t.Errorf("single http-only config should not default socks5.listen, got %q", scfg.SOCKS5.Listen)
+	}
+	if scfg.HTTP.Listen != "127.0.0.1:10821" {
+		t.Errorf("HTTP.Listen = %q, want 127.0.0.1:10821", scfg.HTTP.Listen)
+	}
+
+	multiRaw := []byte(`
+psk: shared-psk
+http:
+  username: shared-user
+  password: shared-pass
+endpoints:
+  - name: node-a
+    server_addr: 203.0.113.10:40443
+    vless:
+      listen: 127.0.0.1:10811
+      uuid: 11111111-2222-3333-4444-555555555555
+    http:
+      listen: 127.0.0.1:10821
+  - name: node-b
+    server_addr: 203.0.113.20:40443
+    http:
+      listen: 127.0.0.1:10822
+      username: custom-user
+      password: custom-pass
+  - name: node-c
+    server_addr: 203.0.113.30:40443
+    vless:
+      listen: 127.0.0.1:10813
+      uuid: 11111111-2222-3333-4444-555555555555
+`)
+	mcfg, err := Parse(multiRaw)
+	if err != nil {
+		t.Fatalf("Parse multi http: %v", err)
+	}
+	if err := mcfg.Validate("client"); err != nil {
+		t.Fatalf("Validate multi http: %v", err)
+	}
+	eps := mcfg.ResolvedEndpoints()
+	if len(eps) != 3 {
+		t.Fatalf("len(eps) = %d, want 3", len(eps))
+	}
+	if eps[0].HTTP.Listen != "127.0.0.1:10821" || eps[0].HTTP.Username != "shared-user" || eps[0].HTTP.Password != "shared-pass" {
+		t.Errorf("node-a HTTP mismatch: %+v", eps[0].HTTP)
+	}
+	if eps[1].HTTP.Listen != "127.0.0.1:10822" || eps[1].HTTP.Username != "custom-user" || eps[1].HTTP.Password != "custom-pass" {
+		t.Errorf("node-b HTTP mismatch: %+v", eps[1].HTTP)
+	}
+	if eps[2].HTTP.Listen != "" {
+		t.Errorf("node-c should not enable http inbound, got %+v", eps[2].HTTP)
 	}
 }

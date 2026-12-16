@@ -30,6 +30,7 @@ param(
     [string]$SNI = "www.microsoft.com",
     [string]$Name = "faketcp-vless",
     [int]$BasePort = 10811,
+    [int]$HTTPBasePort = 10821,
     [int]$ClashPort = 18080,
     [Alias("Bandwidth")]
     [int]$BandwidthMbps = 250,
@@ -297,9 +298,10 @@ function Write-ClientConfig {
                 $epAddr = $e
             }
             $endpoints += [PSCustomObject]@{
-                Name = $epName
-                Addr = $epAddr
-                Port = $BasePort + $idx
+                Name     = $epName
+                Addr     = $epAddr
+                Port     = $BasePort + $idx
+                HTTPPort = if ($HTTPBasePort -gt 0) { $HTTPBasePort + $idx } else { 0 }
             }
             $idx++
         }
@@ -326,9 +328,10 @@ function Write-ClientConfig {
             $epName = Read-Host "Clash Node Name [default: $defName]"
             if ($epName -eq "") { $epName = $defName }
             $endpoints += [PSCustomObject]@{
-                Name = $epName
-                Addr = $addr.Trim()
-                Port = $BasePort + $idx
+                Name     = $epName
+                Addr     = $addr.Trim()
+                Port     = $BasePort + $idx
+                HTTPPort = if ($HTTPBasePort -gt 0) { $HTTPBasePort + $idx } else { 0 }
             }
             $idx++
             $more = Read-Host "Add another server endpoint? [y/N]"
@@ -382,9 +385,14 @@ function Write-ClientConfig {
         [void]$sb.AppendLine("    vless:")
         [void]$sb.AppendLine("      listen: `"127.0.0.1:$($ep.Port)`"")
         [void]$sb.AppendLine("      uuid: `"$UUID`"")
+        if ($ep.HTTPPort -gt 0) {
+            [void]$sb.AppendLine("    http:")
+            [void]$sb.AppendLine("      listen: `"127.0.0.1:$($ep.HTTPPort)`"")
+        }
         [void]$sb.AppendLine("")
     }
 
+    $script:GeneratedEndpoints = $endpoints
     [System.IO.File]::WriteAllText($CfgDst, $sb.ToString(), (New-Object System.Text.UTF8Encoding($false)))
     Write-Ok "Generated $CfgDst ($($endpoints.Count) endpoint(s))."
 }
@@ -463,6 +471,14 @@ Write-Host "  2) Merge into Existing Subscription (Clash Verge Merge / Override)
 Write-Host "     $mergeUrl" -ForegroundColor Yellow
 Write-Host "  3) Pure Proxy-Provider URL:"
 Write-Host "     $providerUrl" -ForegroundColor Yellow
+if ($script:GeneratedEndpoints -and ($script:GeneratedEndpoints | Where-Object { $_.HTTPPort -gt 0 })) {
+    Write-Host "  4) Per-Node Local HTTP Proxies:"
+    foreach ($ep in $script:GeneratedEndpoints) {
+        if ($ep.HTTPPort -gt 0) {
+            Write-Host ("     {0,-24} -> http://127.0.0.1:{1}" -f $ep.Name, $ep.HTTPPort) -ForegroundColor Yellow
+        }
+    }
+}
 Write-Host ""
 Write-Host "  Config : $CfgDst"
 Write-Host "  Log    : $LogFile"

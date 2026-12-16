@@ -38,6 +38,7 @@ STRIPE_SET="false"
 VLESS_PORT="10811"
 VLESS_UUID=""
 SOCKS5_PORT=""
+HTTP_PORT=""
 CLASH_PORT="18080"
 PUBLIC_HOST=""
 FW_BACKEND="auto"
@@ -101,6 +102,7 @@ Client Options:
   --vless-port <port>        VLESS inbound listen port (default: 10811; set "" to disable)
   --uuid <uuid>              VLESS UUID (auto-generated if omitted)
   --socks5-port <port>       Optional SOCKS5 inbound listen port (e.g. 1080)
+  --http-port <port>         Optional local HTTP/HTTPS proxy inbound listen port (e.g. 10821)
   --clash-port <port>        OpenClash proxy-provider HTTP port (default: 18080; "" to disable)
   --public-host <ipv4>       LAN/host IP advertised in OpenClash YAML (auto-detected if omitted)
 
@@ -535,6 +537,12 @@ EOF
       listen: "0.0.0.0:${SOCKS5_PORT}"
 EOF
         fi
+        if [ -n "$HTTP_PORT" ]; then
+            cat <<EOF
+    http:
+      listen: "127.0.0.1:${HTTP_PORT}"
+EOF
+        fi
     } > "$CONFIG_DIR/client.yaml"
     chmod 0600 "$CONFIG_DIR/client.yaml"
 
@@ -569,6 +577,7 @@ EOF
     echo "  Remote Server : ${SERVER_ADDR}"
     [ -n "$VLESS_PORT" ]  && echo "  VLESS Inbound : ${PUBLIC_HOST}:${VLESS_PORT} (UUID: ${VLESS_UUID})"
     [ -n "$SOCKS5_PORT" ] && echo "  SOCKS5 Inbound: ${PUBLIC_HOST}:${SOCKS5_PORT}"
+    [ -n "$HTTP_PORT" ]   && echo "  HTTP Inbound  : http://127.0.0.1:${HTTP_PORT}"
     [ -n "$CLASH_PORT" ]  && echo "  OpenClash URL : http://${PUBLIC_HOST}:${CLASH_PORT}/proxies.yaml"
     echo "  Config        : ${CONFIG_DIR}/client.yaml"
     echo "------------------------------------------------------------------"
@@ -654,6 +663,7 @@ while [ $# -gt 0 ]; do
         --vless-port)     VLESS_PORT="$2"; shift 2 ;;
         --uuid)           VLESS_UUID="$2"; shift 2 ;;
         --socks5-port)    SOCKS5_PORT="$2"; shift 2 ;;
+        --http-port)      HTTP_PORT="$2"; shift 2 ;;
         --clash-port)     CLASH_PORT="$2"; shift 2 ;;
         --public-host)    PUBLIC_HOST="$2"; shift 2 ;;
         --fw-backend)     FW_BACKEND="$2"; shift 2 ;;

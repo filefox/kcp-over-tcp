@@ -126,6 +126,21 @@ func buildProxiesAndServerIPs(cfg *config.Config, publicHost string) ([]ProxyEnt
 				Password: ep.SOCKS5.Password,
 			})
 		}
+		if ep.HTTP.Listen != "" && ep.VLESS.Listen == "" && ep.SOCKS5.Listen == "" {
+			h, p, err := resolveHostAndPort(ep.HTTP.Listen, publicHost)
+			if err != nil {
+				return nil, nil, fmt.Errorf("endpoint %q http.listen: %w", ep.Name, err)
+			}
+			proxies = append(proxies, ProxyEntry{
+				Name:     ep.Name,
+				Type:     "http",
+				Server:   h,
+				Port:     p,
+				UDP:      false,
+				Username: ep.HTTP.Username,
+				Password: ep.HTTP.Password,
+			})
+		}
 	}
 	return proxies, serverIPs, nil
 }

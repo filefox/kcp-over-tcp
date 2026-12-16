@@ -20,6 +20,7 @@ import (
 	"kcp-over-tcp/internal/crypto"
 	"kcp-over-tcp/internal/faketcp"
 	"kcp-over-tcp/internal/firewall"
+	"kcp-over-tcp/internal/httpproxy"
 	"kcp-over-tcp/internal/rawlink"
 	"kcp-over-tcp/internal/socks5"
 	"kcp-over-tcp/internal/stats"
@@ -34,7 +35,7 @@ func main() {
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage: kcp-over-tcp <client|server|firewall-rules|clash-provider> [flags]")
 	fmt.Fprintln(w, "Subcommands:")
-	fmt.Fprintln(w, "  client          Run SOCKS5/VLESS/Forward client over KCP-over-FakeTCP")
+	fmt.Fprintln(w, "  client          Run SOCKS5/HTTP/VLESS/Forward client over KCP-over-FakeTCP")
 	fmt.Fprintln(w, "  server          Run KCP-over-FakeTCP proxy server")
 	fmt.Fprintln(w, "  firewall-rules  Print exact OS firewall rules to suppress kernel RST packets")
 	fmt.Fprintln(w, "  clash-provider  Print OpenClash/Mihomo proxy-providers YAML for configured endpoints")
@@ -307,7 +308,7 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 	}
 
 	var wg sync.WaitGroup
-	errCh := make(chan error, len(endpoints)*3)
+	errCh := make(chan error, len(endpoints)*4)
 	var closers []func()
 	defer func() {
 		for _, fn := range closers {
@@ -402,6 +403,25 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 				defer wg.Done()
 				if err := s5.Serve(ctx); err != nil {
 					errCh <- fmt.Errorf("[%s] socks5: %w", ep.Name, err)
+				}
+			}()
+		}
+
+		if ep.HTTP.Listen != "" {
+			hp := httpproxy.NewServer(ep.HTTP.Listen, ep.HTTP.Username, ep.HTTP.Password, pool.OpenStream, httpproxy.Callbacks{
+				OnStreamOpen:  counters.IncStream,
+				OnStreamClose: counters.DecStream,
+				OnError: func(dir string, err error) {
+					logger.Printf("[%s][http] relay error (%s): %v", ep.Name, dir, err)
+				},
+			})
+			logger.Printf("[%s] HTTP proxy listening on %s (cipher=%s tls=%v sni=%s fp=%s kcp=%s mtu=%d fec=%d/%d conns=%d)",
+				ep.Name, ep.HTTP.Listen, ep.Cipher, ep.TLS.Enabled, ep.TLS.SNI, ep.TLS.Fingerprint, ep.KCP.Mode, ep.KCP.MTU, ep.KCP.DataShards, ep.KCP.ParityShards, ep.ConnNum)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := hp.Serve(ctx); err != nil {
+					errCh <- fmt.Errorf("[%s] http: %w", ep.Name, err)
 				}
 			}()
 		}

@@ -62,6 +62,28 @@ proxies:
 
 ---
 
+## Per-Node Local HTTP/HTTPS Proxy Inbound
+
+Each endpoint in `endpoints` can expose an independent local HTTP/HTTPS (`CONNECT`) proxy port (optionally with Basic Auth via `username`/`password`), suitable for tools or plugins that require a dedicated HTTP proxy URL per node:
+
+```yaml
+endpoints:
+  - name: "node-a"
+    server_addr: "203.0.113.10:40443"
+    http:
+      listen: "127.0.0.1:10821"
+  - name: "node-b"
+    server_addr: "203.0.113.11:40443"
+    http:
+      listen: "127.0.0.1:10822"
+```
+
+- Can coexist with `vless`, `socks5`, and `forward` on the same endpoint (each inbound uses its own port; duplicate ports are rejected at config validation).
+- `install-windows.ps1` assigns per-node HTTP proxy ports automatically starting at `-HTTPBasePort 10821` (pass `-HTTPBasePort 0` to disable).
+- `deploy.sh client` accepts `--http-port <port>` to enable a local HTTP proxy inbound on `127.0.0.1:<port>`.
+
+---
+
 ## Firewall & Kernel `RST` Suppression
 
 Because `kcp-over-tcp` injects raw TCP frames below the OS network stack, the host OS firewall **must** drop incoming Fake-TCP packets before the kernel stack sees them (otherwise the kernel emits `RST` and tears down NAT state).
