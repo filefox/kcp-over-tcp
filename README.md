@@ -21,8 +21,8 @@
 
 - **Stateful Fake-TCP + L3/L4 Camouflage**: Full 3-way TCP handshake (`SYN`/`SYN-ACK`/`ACK`), RFC 1982 wrap-around `seq`/`ack`, dynamic `PSH` flags & receive window, randomized IP ID, jittered NAT keepalive, and graceful `FIN|ACK` teardown — bypasses ISP UDP QoS without Fake-TCP retransmission or HoL blocking.
 - **Xray REALITY-Style TLS 1.3 Camouflage & Active-Probe Fallback**: Chrome 125+ `ClientHello` fingerprint (1-RTT X25519 + PSK auth), realistic 3-segment ~3–4 KB `ServerHello` flight, virtual multi-segment `17 03 03` TLS record framing, 8128-packet anti-replay window, and transparent active-probe fallback (`tls.fallback_addr`, returning real X.509 cert chains & HTTP/2 responses to scanners with 0% hot-path overhead).
-- **Brutal Pacing, Adaptive FEC & Multi-Pipe Striping**: Per-IP shared Brutal wire pacer with zero-delay ACK bypass, encrypted client↔server bandwidth auto-negotiation, hard-policer overload self-protection, **Adaptive FEC Parity Pruning (`kcp.auto_fec`, default on — saves up to 30% traffic under low loss, 100% backwards-compatible)**, and in-flight-aware single-stream multi-pipe striping (`stripe_conns`).
-- **Zero-Allocation Hot Path (`0 B/op, 0 allocs/op`)**: Assembly `fastcgo` libpcap trampolines (`3.16 ns/op`, 7.6× faster than standard CGO), zero-CGO pure-Go Linux `AF_PACKET` static binary, and zero-CGO Windows single-file binary dynamically loading Npcap `wpcap.dll`.
+- **Brutal Pacing, Adaptive FEC & Multi-Pipe Striping**: Shared host-level Brutal wire pacer across all client stripe slots with zero-delay ACK bypass, delivery-rate-aware overload self-protection, encrypted bandwidth auto-negotiation, **Adaptive FEC Parity Pruning (`kcp.auto_fec`, default on — saves up to 30% traffic under low loss, 100% backwards-compatible)**, `64 KiB`-aligned multi-pipe striping (`stripe_conns`), and **MPTCP-style opportunistic head-of-line reinjection (`ctrlOpCaps`)**.
+- **Zero-Allocation Multi-Core Hot Path (`0 B/op, 0 allocs/op`)**: Assembly `fastcgo` libpcap trampolines (`3.22 ns/op`, 7.3× faster than standard CGO) with lock-free concurrent TX, pure-Go Linux `TPACKET_V3` zero-copy mmap RX static binary, multi-core sharded AEAD decryption, fast authenticated frame parsing, and zero-CGO Windows single-file binary dynamically loading Npcap `wpcap.dll`.
 - **Native VLESS / HTTP / SOCKS5 / Clash Integration**: Single-process multi-endpoint gateway supporting per-node VLESS, local HTTP/HTTPS (`CONNECT`), SOCKS5, and TCP forward inbounds, plus `/clash.yaml`, `/merge.yaml`, and `/proxies.yaml` for OpenClash, Clash Verge Rev, and Mihomo Party.
 
 ---
@@ -90,11 +90,28 @@ Local Clash URLs exposed automatically: `http://127.0.0.1:18080/clash.yaml` (sta
 
 ---
 
+## Single-Thread Performance (`v1.3.0` vs `v1.2.3` vs Direct TCP+TLS)
+
+Pure **`1-stream`** 50 MiB HTTPS downloads from the same isolated client host across 6 evening-peak WAN VPSes (BBR/BBRv3 enabled, `FEC 10/3` + `auto_fec: true`, TLS 1.3 REALITY camouflage):
+
+| Anonymized Node | RTT / Loss | Direct TCP+TLS | `kcp-over-tcp v1.2.3` | `kcp-over-tcp v1.3.0` | `v1.3.0` vs Direct / `v1.2.3` |
+| :--- | :---: | ---: | ---: | ---: | :---: |
+| **US VPS A** (`1000M`, `stripe: 3`) | `~180ms` / `0%` | `9.79 MB/s` | `25.65 MB/s` (peak `27.53`) | **`23.17 MB/s`** (peak `24.53`) | **`2.4×`** Direct |
+| **JP VPS A** (`1000M`, `stripe: 3`) | `~162–197ms` / `13–40%` | `0.17 MB/s` | `11.62 MB/s` (peak `13.87`) | **`13.29 MB/s`** (peak **`14.60`**) | **`79.3×`** Direct / **`+14.4%`** |
+| **JP VPS B** (`1000M`, `stripe: 3`) | `~80–83ms` / `20%` | `0.23 MB/s` | `10.67 MB/s` (peak `10.94`) | **`10.45 MB/s`** (peak `10.65`) | **`45.9×`** Direct |
+| **HK VPS A** (`312M` Up, `stripe: 3`) | `~36–41ms` / TCP QoS | `0.06 MB/s` | `5.62 MB/s` (peak `8.01`) | **`12.53 MB/s`** (peak **`12.64`**) | **`203.8×`** Direct / **`+123.0%`** |
+| **HK VPS B** (`287M` Up, `stripe: 3`) | `~24–33ms` / TCP QoS | `0.19 MB/s` | `9.48 MB/s` (peak `9.61`) | **`6.87 MB/s`** (peak `7.25`) | **`36.8×`** Direct |
+| **HK VPS C** (`200M`, `stripe: 1`) | `~39–48ms` / `7–27%` | `0.37 MB/s` | `12.12 MB/s` (peak `12.83`) | **`13.80 MB/s`** (peak **`14.27`**) | **`36.9×`** Direct / **`+13.9%`** |
+
+In controlled same-host `netns` A/B tests (`stripe: 3`, `FEC 10/3`, TLS 1.3 + `aes-256-gcm`), **`v1.3.0`** improves `fastcgo` single-thread throughput by **`+28.0%`** at `80ms RTT / 15% bidirectional loss` (`27.09 → 34.68 MB/s`, peak `38.38 MB/s`) and improves both `static TPACKET_V3` (`+14.4%`) and `fastcgo` (`+8.5%`) at `160ms RTT / 15% bidirectional loss` (`600M`, `8192` window). Full tables and micro-benchmarks: **[docs/benchmarks.md](docs/benchmarks.md)**.
+
+---
+
 ## Documentation
 
 | Document | Contents |
 | :--- | :--- |
-| **[Benchmarks (`v1.2.3`)](docs/benchmarks.md)** | Single-thread (`1-stream`) real-world WAN comparison vs Direct TCP+TLS BBR, Adaptive FEC traffic savings, `fastcgo` vs Pure-Go `AF_PACKET`, and micro-benchmarks |
+| **[Benchmarks (`v1.3.0` vs `v1.2.3`)](docs/benchmarks.md)** | Single-thread (`1-stream`) WAN & controlled `netns` A/B comparison (`v1.3.0` vs `v1.2.3` vs Direct TCP+TLS), Adaptive FEC savings, and micro-benchmarks |
 | **[Architecture & Build Guide](docs/architecture.md)** | System architecture diagram, Fake-TCP / REALITY TLS 1.3 / Brutal / Adaptive FEC protocol deep-dive, and source compilation instructions |
 | **[Bandwidth Sizing & Tuning](docs/bandwidth-tuning.md)** | `kcp.bandwidth_mbps` sizing formula, `scripts/bench-bandwidth.sh` (`server` / `probe` / `sweep`), and 20M–50M metered/lossy VPS tuning |
 | **[Clash Integration & Firewall](docs/clash-and-firewall.md)** | OpenClash / Mihomo `proxy-providers` & `dialer-proxy` setup, Windows Clash URLs, and Linux/Windows `RST` suppression firewall rules |
