@@ -21,8 +21,8 @@
 
 - **有状态 Fake-TCP 与 L3/L4 协议头拟真**：完整模拟 TCP 三次握手（`SYN`/`SYN-ACK`/`ACK`）、RFC 1982 序列号推进、动态 `PSH` 与接收窗口、随机化 `IP ID`、抖动 NAT 保活及优雅 `FIN|ACK` 挥手，穿透运营商 UDP QoS 且无 Fake-TCP 层重传与队头阻塞。
 - **Xray REALITY 风格 TLS 1.3 深度伪装与主动探测回落**：Chrome 125+ `ClientHello` 指纹（1-RTT X25519 + PSK 鉴权）、~3–4 KB 多段真实体量 `ServerHello`、虚拟多段 `17 03 03` 分帧、8128 包防重放窗口，以及主动探测真实站点透明回落（`tls.fallback_addr`，对外返回真站 X.509 证书链与 HTTP/2，合法流量 0 开销）。
-- **Brutal 线速平滑、自适应 FEC 与单流多管道条带化**：按 IP 共享 Brutal 令牌桶 + 纯 ACK 零延迟直通、加密通道双向带宽自动协商、硬限速过载自保护、**自适应 FEC 校验包裁剪（`kcp.auto_fec` 默认开启，低丢包自动降档省满 30% 流量，100% 向后兼容旧版）**，以及在途包感知多管道条带化（`stripe_conns`）。
-- **零内存分配热路径（`0 B/op, 0 allocs/op`）**：`fastcgo` 汇编 `libpcap` 调用（`3.16 ns/op`，较标准 CGO 提速 7.6×）、零 CGO 纯 Go Linux `AF_PACKET` 静态版、以及零 CGO 编译运行时动态加载 Npcap `wpcap.dll` 的 Windows 单文件版。
+- **Brutal 线速平滑、自适应 FEC 与单流多管道条带化**：客户端全槽位共享按 IP 聚合 Brutal 令牌桶 + 纯 ACK 零延迟直通、交付率感知过载自保护、加密通道双向带宽自动协商、**自适应 FEC 校验包裁剪（`kcp.auto_fec` 默认开启，低丢包自动降档省满 30% 流量，100% 向后兼容旧版）**、`64 KiB` 对齐多管道条带化（`stripe_conns`），以及 **MPTCP 风格慢管道队头重投（`ctrlOpCaps`）**。
+- **零内存分配多核热路径（`0 B/op, 0 allocs/op`）**：`fastcgo` 汇编 `libpcap` 调用（`3.22 ns/op`，较标准 CGO 提速 7.3×）配合无锁并发发包、纯 Go Linux `TPACKET_V3` 零拷贝接收环静态版、多核分片并行 AEAD 解密、已认证数据包快速解析，以及零 CGO 编译运行时动态加载 Npcap `wpcap.dll` 的 Windows 单文件版。
 - **原生 VLESS / HTTP / SOCKS5 / Clash 生态集成**：单进程多节点汇聚，支持为每个节点独立暴露 VLESS、本地 HTTP/HTTPS（`CONNECT`）、SOCKS5 与 TCP 转发端口，并内置 `/clash.yaml`、`/merge.yaml`、`/proxies.yaml` 订阅接口，无缝对接 OpenClash、Clash Verge Rev 与 Mihomo Party。
 
 ---
@@ -90,11 +90,28 @@ sudo ./scripts/deploy.sh uninstall
 
 ---
 
+## 单线程性能对比（`v1.3.0` 对比 `v1.2.3` 与直连 TCP+TLS）
+
+在同一隔离客户端容器内针对完全相同的 6 台公网 VPS（均开启 Linux BBR / BBRv3，`FEC 10/3` + `auto_fec: true`，TLS 1.3 REALITY 伪装）执行晚高峰**纯单线程（`1-stream`）** 50 MiB HTTPS 下载实测：
+
+| 匿名测试节点 | RTT / 丢包 | 直连 TCP+TLS | `kcp-over-tcp v1.2.3` | `kcp-over-tcp v1.3.0` | `v1.3.0` 对比直连 / `v1.2.3` |
+| :--- | :---: | ---: | ---: | ---: | :---: |
+| **美国节点 A**（`1000M`，`stripe: 3`） | `~180ms` / `0%` | `9.79 MB/s` | `25.65 MB/s`（峰值 `27.53`） | **`23.17 MB/s`**（峰值 `24.53`） | **`2.4×`** 直连 |
+| **日本节点 A**（`1000M`，`stripe: 3`） | `~162–197ms` / `13–40%` | `0.17 MB/s` | `11.62 MB/s`（峰值 `13.87`） | **`13.29 MB/s`**（峰值 **`14.60`**） | **`79.3×`** 直连 / **`+14.4%`** |
+| **日本节点 B**（`1000M`，`stripe: 3`） | `~80–83ms` / `20%` | `0.23 MB/s` | `10.67 MB/s`（峰值 `10.94`） | **`10.45 MB/s`**（峰值 `10.65`） | **`45.9×`** 直连 |
+| **香港节点 A**（`312M` 上行，`stripe: 3`） | `~36–41ms` / TCP 限速 | `0.06 MB/s` | `5.62 MB/s`（峰值 `8.01`） | **`12.53 MB/s`**（峰值 **`12.64`**） | **`203.8×`** 直连 / **`+123.0%`** |
+| **香港节点 B**（`287M` 上行，`stripe: 3`） | `~24–33ms` / TCP 限速 | `0.19 MB/s` | `9.48 MB/s`（峰值 `9.61`） | **`6.87 MB/s`**（峰值 `7.25`） | **`36.8×`** 直连 |
+| **香港节点 C**（`200M`，`stripe: 1`） | `~39–48ms` / `7–27%` | `0.37 MB/s` | `12.12 MB/s`（峰值 `12.83`） | **`13.80 MB/s`**（峰值 **`14.27`**） | **`36.9×`** 直连 / **`+13.9%`** |
+
+在同机同条件 `netns` 受控 A/B 对比中（`stripe: 3`、`FEC 10/3`、TLS 1.3 + `aes-256-gcm`），**`v1.3.0`** 在 `80ms RTT / 双向 15% 丢包` 下将 `fastcgo` 单线程均速提升 **`+28.0%`**（`27.09 → 34.68 MB/s`，峰值 `38.38 MB/s`）；在 `160ms RTT / 双向 15% 丢包`（`600M`，`8192` 窗口）下，`static TPACKET_V3` 与 `fastcgo` 分别提升 **`+14.4%`** 与 **`+8.5%`**。完整实测与微基准数据见 **[docs/benchmarks.zh-CN.md](docs/benchmarks.zh-CN.md)**。
+
+---
+
 ## 详细文档导航
 
 | 文档 | 内容说明 |
 | :--- | :--- |
-| **[性能基准测试（`v1.2.3`）](docs/benchmarks.zh-CN.md)** | 真实公网单线程（1-Stream）对比同节点直连 TCP+TLS BBR、自适应 FEC 省流实测、`fastcgo` 对比纯 Go `AF_PACKET` 及微基准数据 |
+| **[性能基准测试（`v1.3.0` 对比 `v1.2.3`）](docs/benchmarks.zh-CN.md)** | 公网晚高峰与受控 `netns` 单线程（1-Stream）`v1.3.0` vs `v1.2.3` vs 直连对比、自适应 FEC 省流与微基准数据 |
 | **[系统架构、协议原理与源码编译](docs/architecture.zh-CN.md)** | 架构图、Fake-TCP / REALITY TLS 1.3 / Brutal / 自适应 FEC 技术细节及各平台从源码编译命令 |
 | **[带宽参数推荐算法与调优指南](docs/bandwidth-tuning.zh-CN.md)** | `kcp.bandwidth_mbps` 换算公式、`scripts/bench-bandwidth.sh`（`server` / `probe` / `sweep`）用法及 20M 小带宽/按流量计费机器调优 |
 | **[Clash / OpenClash 集成与防火墙](docs/clash-and-firewall.zh-CN.md)** | OpenClash / Mihomo 订阅与链式加速配置、Windows Clash 接入地址、以及 Linux/Windows 防内核 `RST` 规则 |
