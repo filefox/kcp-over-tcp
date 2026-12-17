@@ -218,6 +218,18 @@ type ParsedFrame struct {
 
 // ParseFrame parses an Ethernet (with optional 802.1Q VLAN tag) + IPv4 + TCP frame in-place.
 func ParseFrame(raw []byte, verifyChecksum bool, out *ParsedFrame) error {
+	return parseFrameInternal(raw, verifyChecksum, verifyChecksum, out)
+}
+
+// ParseFrameDataFast parses an Ethernet + IPv4 + TCP frame in-place like ParseFrame,
+// verifying the 20-byte IPv4 header checksum on every packet and the TCP checksum on
+// control frames (SYN, RST, empty ACKs), while skipping the redundant software TCP
+// payload checksum on data-carrying packets immediately verified by 128-bit AEAD.
+func ParseFrameDataFast(raw []byte, verifyChecksum bool, out *ParsedFrame) error {
+	return parseFrameInternal(raw, verifyChecksum, false, out)
+}
+
+func parseFrameInternal(raw []byte, verifyIPv4Checksum bool, forceTCPChecksum bool, out *ParsedFrame) error {
 	if len(raw) < EthHeaderLen {
 		return ErrFrameTruncated
 	}
@@ -252,7 +264,7 @@ func ParseFrame(raw []byte, verifyChecksum bool, out *ParsedFrame) error {
 	if ipHdr[9] != ProtoTCP {
 		return ErrNotTCP
 	}
-	if verifyChecksum && IPv4Checksum(ipHdr[:ihl]) != 0 {
+	if verifyIPv4Checksum && IPv4Checksum(ipHdr[:ihl]) != 0 {
 		return ErrBadIPv4Checksum
 	}
 
@@ -267,16 +279,6 @@ func ParseFrame(raw []byte, verifyChecksum bool, out *ParsedFrame) error {
 	if dataOffset < TCPHeaderLen || dataOffset > len(tcpSeg) {
 		return ErrBadTCPHeader
 	}
-	// On Linux NICs with GRO enabled, multi-segment TCP frames (>1500B IP total length,
-	// e.g. post-quantum TLS ClientHello) are coalesced by the kernel after validating
-	// per-segment checksums and carry a partial pseudo-header checksum (CHECKSUM_PARTIAL).
-	if verifyChecksum && totalLen <= 1500 {
-		pseudoSum := PseudoHeaderSum(out.SrcIP, out.DstIP, ProtoTCP)
-		if TCPChecksum(pseudoSum, tcpSeg) != 0 {
-			return ErrBadTCPChecksum
-		}
-	}
-
 	out.SrcPort = binary.BigEndian.Uint16(tcpSeg[0:2])
 	out.DstPort = binary.BigEndian.Uint16(tcpSeg[2:4])
 	out.Seq = binary.BigEndian.Uint32(tcpSeg[4:8])
@@ -284,5 +286,16 @@ func ParseFrame(raw []byte, verifyChecksum bool, out *ParsedFrame) error {
 	out.Flags = tcpSeg[13]
 	out.Window = binary.BigEndian.Uint16(tcpSeg[14:16])
 	out.Payload = tcpSeg[dataOffset:]
+
+	// On Linux NICs with GRO enabled, multi-segment TCP frames (>1500B IP total length,
+	// e.g. post-quantum TLS ClientHello) are coalesced by the kernel after validating
+	// per-segment checksums and carry a partial pseudo-header checksum (CHECKSUM_PARTIAL).
+	needTCPChecksum := forceTCPChecksum || (verifyIPv4Checksum && (len(out.Payload) == 0 || (out.Flags&(FlagSYN|FlagRST)) != 0))
+	if needTCPChecksum && totalLen <= 1500 {
+		pseudoSum := PseudoHeaderSum(out.SrcIP, out.DstIP, ProtoTCP)
+		if TCPChecksum(pseudoSum, tcpSeg) != 0 {
+			return ErrBadTCPChecksum
+		}
+	}
 	return nil
 }

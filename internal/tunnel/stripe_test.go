@@ -297,3 +297,66 @@ func TestStripedTunnelE2EAndBackwardsCompat(t *testing.T) {
 		t.Fatalf("legacy payload mismatch: got %q want %q", gotLegacy, legacyMsg)
 	}
 }
+
+func TestStripedConnOpportunisticReinjectAndStaleDuplicateDiscard(t *testing.T) {
+	// Pipe 0 simulates a stalled KCP pipe (high inFlight + delayed delivery),
+	// Pipe 1 is a clean fast sibling pipe.
+	a0, b0 := net.Pipe()
+	a1, b1 := net.Pipe()
+	p0Delay := &delayedWriteConn{Conn: a0, delay: 220 * time.Millisecond}
+	p1Fast := &delayedWriteConn{Conn: a1, delay: 1 * time.Millisecond}
+
+	inFlight0 := 0
+	inFlight1 := 0
+	var loadMu sync.Mutex
+	loadFns := []func() int{
+		func() int { loadMu.Lock(); defer loadMu.Unlock(); return inFlight0 },
+		func() int { loadMu.Lock(); defer loadMu.Unlock(); return inFlight1 },
+	}
+
+	scSend := NewStripedConnWithLoad([]net.Conn{p0Delay, p1Fast}, loadFns)
+	scSend.SetReinject(true)
+	scRecv := NewStripedConn([]net.Conn{b0, b1})
+	defer scSend.Close()
+	defer scRecv.Close()
+
+	// Write chunk 0 -> lands on pipe 0 (delayed 220ms).
+	chunk0 := bytes.Repeat([]byte("CHUNK-ZERO-STALLED-"), 1024)
+	if _, err := scSend.Write(chunk0); err != nil {
+		t.Fatalf("write chunk0: %v", err)
+	}
+
+	// Simulate pipe 0 stalling (inFlight spikes to 500) after >120ms while pipe 1 is healthy (0).
+	time.Sleep(140 * time.Millisecond)
+	loadMu.Lock()
+	inFlight0 = 500
+	loadMu.Unlock()
+
+	// Write chunk 1 -> triggers pickLeastLoadedPipe + opportunistic reinject of chunk 0 onto pipe 1!
+	chunk1 := bytes.Repeat([]byte("CHUNK-ONE-HEALTHY--"), 1024)
+	if _, err := scSend.Write(chunk1); err != nil {
+		t.Fatalf("write chunk1: %v", err)
+	}
+	go func() { _ = scSend.CloseWrite() }()
+
+	got, err := io.ReadAll(scRecv)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	want := append(append([]byte(nil), chunk0...), chunk1...)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("payload mismatch: got %d bytes, want %d bytes", len(got), len(want))
+	}
+	if scSend.ReinjectCount() == 0 {
+		t.Fatalf("expected opportunistic reinject to fire on stalled pipe, got ReinjectCount=0")
+	}
+
+	// Allow late duplicate from pipe 0 to arrive and verify rxBuffered stays 0 (no stale-seq leak).
+	time.Sleep(150 * time.Millisecond)
+	scRecv.rxMu.Lock()
+	leaked := scRecv.rxBuffered
+	scRecv.rxMu.Unlock()
+	if leaked != 0 {
+		t.Fatalf("stale duplicate chunk leaked %d bytes in rxBuffered, want 0", leaked)
+	}
+}

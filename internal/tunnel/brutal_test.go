@@ -713,3 +713,32 @@ func TestAutoFECIdleRestoreAndSparseProtection(t *testing.T) {
 		t.Fatalf("expected all 3 parity shards sent after idle reset, wrote %d bytes", stub.written-beforeBytes)
 	}
 }
+
+func TestClientPoolSharedHostPacer(t *testing.T) {
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		DataShards:    10,
+		ParityShards:  3,
+		BandwidthMbps: 300,
+		BrutalMaxLoss: 0.50,
+		BrutalBurstKB: 48,
+	}
+	shared := NewHostPacerTable()
+	p1 := WrapBrutalPacketConnShared(&stubPacketConn{}, cfg, shared).(*PacedPacketConn)
+	p2 := WrapBrutalPacketConnShared(&stubPacketConn{}, cfg, shared).(*PacedPacketConn)
+	defer p1.Close()
+	defer p2.Close()
+
+	srv := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 50), Port: 40443}
+	if p1.getPeer(srv).host != p2.getPeer(srv).host {
+		t.Fatalf("expected sibling client slots bound to same HostPacerTable to share hostPacer")
+	}
+	if p1.KCPBucket(srv) != p2.KCPBucket(srv) {
+		t.Fatalf("expected sibling client slots bound to same HostPacerTable to share KCPBucket")
+	}
+	// Updating negotiated bandwidth on slot 1 must immediately reflect on slot 2.
+	p1.SetHostTargetMbps(srv, 180)
+	if got := p2.Stats().EffectiveTargetMbps; got < 179.0 || got > 181.0 {
+		t.Fatalf("expected shared negotiated target 180 Mbps on slot 2, got %.1f", got)
+	}
+}

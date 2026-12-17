@@ -3,6 +3,7 @@ package faketcp
 import (
 	"errors"
 	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -52,6 +53,14 @@ type activePeer struct {
 	ipID             atomic.Uint32
 }
 
+type rxDecryptJob struct {
+	peer  *activePeer
+	seq   uint32
+	buf   *[packet.MaxFrameSize]byte
+	n     int
+	nowNs int64
+}
+
 type ServerConn struct {
 	cfg       ServerConfig
 	link      rawlink.RawLink
@@ -63,11 +72,12 @@ type ServerConn struct {
 	active    map[PeerKey]*activePeer
 	fallbacks map[PeerKey]*fallbackPeer
 
-	rxCh    chan rxItem
-	readDL  *deadlineSignal
-	closeMu sync.Mutex
-	closed  bool
-	doneCh  chan struct{}
+	rxWorkers []chan rxDecryptJob
+	rxCh      chan rxItem
+	readDL    *deadlineSignal
+	closeMu   sync.Mutex
+	closed    bool
+	doneCh    chan struct{}
 }
 
 func ListenServer(link rawlink.RawLink, cfg ServerConfig) (*ServerConn, error) {
@@ -84,6 +94,20 @@ func ListenServer(link rawlink.RawLink, cfg ServerConfig) (*ServerConn, error) {
 		cfg.SessionTimeout = 90 * time.Second
 	}
 
+	nWorkers := runtime.NumCPU()
+	if nWorkers < 2 {
+		nWorkers = 0
+	} else if nWorkers > 4 {
+		nWorkers = 4
+	}
+	var workers []chan rxDecryptJob
+	if nWorkers > 0 {
+		workers = make([]chan rxDecryptJob, nWorkers)
+		for i := range workers {
+			workers[i] = make(chan rxDecryptJob, 2048)
+		}
+	}
+
 	s := &ServerConn{
 		cfg:       cfg,
 		link:      link,
@@ -92,9 +116,13 @@ func ListenServer(link rawlink.RawLink, cfg ServerConfig) (*ServerConn, error) {
 		pending:   make(map[PeerKey]*pendingEntry),
 		active:    make(map[PeerKey]*activePeer),
 		fallbacks: make(map[PeerKey]*fallbackPeer),
+		rxWorkers: workers,
 		rxCh:      make(chan rxItem, 8192),
 		readDL:    newDeadlineSignal(),
 		doneCh:    make(chan struct{}),
+	}
+	for _, ch := range s.rxWorkers {
+		go s.rxWorkerLoop(ch)
 	}
 	go s.readLoop()
 	go s.gcLoop()
@@ -133,7 +161,7 @@ func (s *ServerConn) readLoop() {
 			_ = s.Close()
 			return
 		}
-		if err := packet.ParseFrame(raw, s.cfg.VerifyChecksum, &parsed); err != nil {
+		if err := packet.ParseFrameDataFast(raw, s.cfg.VerifyChecksum, &parsed); err != nil {
 			continue
 		}
 		if parsed.DstPort != s.cfg.ListenPort {
@@ -382,6 +410,59 @@ func (s *ServerConn) sendAuthFlight(tpl *packet.HeaderTemplate, payload []byte, 
 	}
 }
 
+func (s *ServerConn) rxWorkerLoop(ch chan rxDecryptJob) {
+	for {
+		select {
+		case <-s.doneCh:
+			for {
+				select {
+				case job := <-ch:
+					s.pool.Put(job.buf)
+				default:
+					return
+				}
+			}
+		case job := <-ch:
+			s.decryptAndDeliver(job.peer, job.seq, job.buf[:job.n], job.nowNs)
+			s.pool.Put(job.buf)
+		}
+	}
+}
+
+func (s *ServerConn) decryptAndDeliver(peer *activePeer, seq uint32, payload []byte, nowNs int64) {
+	plainBuf := s.pool.Get()
+	plain, err := peer.cipher.OpenInto(plainBuf[:], payload)
+	if err != nil {
+		s.pool.Put(plainBuf)
+		if s.cfg.Hooks.OnAuthDrop != nil {
+			s.cfg.Hooks.OnAuthDrop()
+		}
+		return
+	}
+
+	endSeq := seq + uint32(len(payload))
+	peer.mu.Lock()
+	if SeqAfter(endSeq, peer.rcvNxt) {
+		peer.rcvNxt = endSeq
+	}
+	// Once encrypted data arrives, client clearly received ServerAuth; drop cached copy.
+	if peer.cachedServerAuth != nil {
+		peer.cachedServerAuth = nil
+	}
+	peer.mu.Unlock()
+	peer.lastSeen.Store(nowNs)
+
+	if s.cfg.Hooks.OnRx != nil {
+		s.cfg.Hooks.OnRx(len(plain))
+	}
+
+	select {
+	case s.rxCh <- rxItem{buf: plainBuf, n: len(plain), addr: peer.addr}:
+	default:
+		s.pool.Put(plainBuf)
+	}
+}
+
 func (s *ServerConn) handleData(key PeerKey, pkt *packet.ParsedFrame, now time.Time) {
 	s.mu.RLock()
 	peer := s.active[key]
@@ -393,37 +474,29 @@ func (s *ServerConn) handleData(key PeerKey, pkt *packet.ParsedFrame, now time.T
 		return
 	}
 
-	plainBuf := s.pool.Get()
-	plain, err := peer.cipher.OpenInto(plainBuf[:], pkt.Payload)
-	if err != nil {
-		s.pool.Put(plainBuf)
-		if s.cfg.Hooks.OnAuthDrop != nil {
-			s.cfg.Hooks.OnAuthDrop()
+	nowNs := now.UnixNano()
+	// Dispatch bulk data packets (>=512B) to per-session sharded multi-core AEAD decrypt
+	// workers on >=2 CPUs, while keeping small KCP ACK frames (<512B) strictly inline for
+	// zero extra scheduling latency.
+	if nWorkers := len(s.rxWorkers); nWorkers > 0 && len(pkt.Payload) >= 512 && len(pkt.Payload) <= packet.MaxFrameSize {
+		cipherBuf := s.pool.Get()
+		copy(cipherBuf[:], pkt.Payload)
+		shard := (uint32(key.Port) ^ uint32(key.IP[3])) % uint32(nWorkers)
+		select {
+		case s.rxWorkers[shard] <- rxDecryptJob{
+			peer:  peer,
+			seq:   pkt.Seq,
+			buf:   cipherBuf,
+			n:     len(pkt.Payload),
+			nowNs: nowNs,
+		}:
+		default:
+			s.pool.Put(cipherBuf)
 		}
 		return
 	}
 
-	endSeq := pkt.Seq + uint32(len(pkt.Payload))
-	peer.mu.Lock()
-	if SeqAfter(endSeq, peer.rcvNxt) {
-		peer.rcvNxt = endSeq
-	}
-	// Once encrypted data arrives, client clearly received ServerAuth; drop cached copy.
-	if peer.cachedServerAuth != nil {
-		peer.cachedServerAuth = nil
-	}
-	peer.mu.Unlock()
-	peer.lastSeen.Store(now.UnixNano())
-
-	if s.cfg.Hooks.OnRx != nil {
-		s.cfg.Hooks.OnRx(len(plain))
-	}
-
-	select {
-	case s.rxCh <- rxItem{buf: plainBuf, n: len(plain), addr: peer.addr}:
-	default:
-		s.pool.Put(plainBuf)
-	}
+	s.decryptAndDeliver(peer, pkt.Seq, pkt.Payload, nowNs)
 }
 
 func (s *ServerConn) gcLoop() {

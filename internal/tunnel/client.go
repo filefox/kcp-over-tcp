@@ -56,12 +56,14 @@ func (s *poolSlot) closeLocked() {
 }
 
 type ClientPool struct {
-	dialFn      DialFakeTCPFunc
-	cfg         *config.Config
-	onReconnect func()
-	fecLogf     atomic.Pointer[func(string, ...any)]
-	slots       []*poolSlot
-	rr          atomic.Uint64
+	dialFn         DialFakeTCPFunc
+	cfg            *config.Config
+	onReconnect    func()
+	fecLogf        atomic.Pointer[func(string, ...any)]
+	hostPacers     *HostPacerTable
+	stripeReinject atomic.Bool
+	slots          []*poolSlot
+	rr             atomic.Uint64
 
 	closeMu sync.Mutex
 	closed  bool
@@ -87,6 +89,7 @@ func NewClientPool(dialFn DialFakeTCPFunc, cfg *config.Config, onReconnect func(
 		dialFn:      dialFn,
 		cfg:         cfg,
 		onReconnect: onReconnect,
+		hostPacers:  NewHostPacerTable(),
 		slots:       slots,
 		doneCh:      make(chan struct{}),
 	}, nil
@@ -118,7 +121,8 @@ func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isRecon
 		}
 
 		// Built-in kcp-go BlockCrypt is explicitly disabled (nil); AEAD runs inside faketcp.
-		pktConn := WrapBrutalPacketConn(fakeConn, p.cfg.KCP)
+		// Share a single per-host Brutal token bucket & Auto-FEC state across all slots in this pool.
+		pktConn := WrapBrutalPacketConnShared(fakeConn, p.cfg.KCP, p.hostPacers)
 		paced, _ := pktConn.(*PacedPacketConn)
 		kcpSess, err := kcp.NewConn2(fakeConn.RemoteAddr(), nil, p.cfg.KCP.DataShards, p.cfg.KCP.ParityShards, pktConn)
 		if err != nil {
@@ -155,6 +159,13 @@ func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isRecon
 			go negotiateClientBandwidth(smuxSess, p.cfg.KCP.BandwidthMbps, func(_ int, effUpMbps int) {
 				if paced != nil && effUpMbps > 0 {
 					paced.SetHostTargetMbps(fakeConn.RemoteAddr(), effUpMbps)
+				}
+			})
+		}
+		if p.cfg.StripeConns > 1 {
+			go negotiateClientCapabilities(smuxSess, capStripeReinject, func(agreed byte) {
+				if agreed&capStripeReinject != 0 {
+					p.stripeReinject.Store(true)
 				}
 			})
 		}
@@ -278,7 +289,11 @@ func (p *ClientPool) OpenStream(ctx context.Context) (net.Conn, error) {
 			return nil, err
 		}
 	}
-	return NewStripedConnWithLoad(pipes, loadFns), nil
+	sc := NewStripedConnWithLoad(pipes, loadFns)
+	if p.stripeReinject.Load() {
+		sc.SetReinject(true)
+	}
+	return sc, nil
 }
 
 func (p *ClientPool) isClosed() bool {

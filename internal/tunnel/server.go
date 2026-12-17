@@ -22,6 +22,9 @@ type Server struct {
 	paced    *PacedPacketConn
 	stripes  *stripeHub
 
+	capsMu       sync.RWMutex
+	hostReinject map[string]bool
+
 	closeMu sync.Mutex
 	closed  bool
 }
@@ -38,13 +41,32 @@ func NewServer(conn *faketcp.ServerConn, cfg *config.Config, handler func(stream
 		return nil, err
 	}
 	return &Server{
-		conn:     conn,
-		cfg:      cfg,
-		handler:  handler,
-		listener: lis,
-		paced:    paced,
-		stripes:  newStripeHub(),
+		conn:         conn,
+		cfg:          cfg,
+		handler:      handler,
+		listener:     lis,
+		paced:        paced,
+		stripes:      newStripeHub(),
+		hostReinject: make(map[string]bool),
 	}, nil
+}
+
+func (s *Server) setHostReinject(addr net.Addr, enable bool) {
+	hk := hostKey(addr)
+	s.capsMu.Lock()
+	s.hostReinject[hk] = enable
+	s.capsMu.Unlock()
+}
+
+func (s *Server) hostReinjectEnabled(addr net.Addr) bool {
+	if addr == nil {
+		return false
+	}
+	hk := hostKey(addr)
+	s.capsMu.RLock()
+	ok := s.hostReinject[hk]
+	s.capsMu.RUnlock()
+	return ok
 }
 
 // SetFECLogger attaches an optional logger for adaptive FEC state transitions.
@@ -129,6 +151,9 @@ func (s *Server) dispatchStream(stream net.Conn, peerAddr net.Addr, loadFn func(
 			return
 		}
 		if bonded := s.stripes.addPipe(flowID, count, idx, stream, loadFn); bonded != nil {
+			if s.hostReinjectEnabled(peerAddr) {
+				bonded.SetReinject(true)
+			}
 			s.handler(bonded)
 		}
 		return

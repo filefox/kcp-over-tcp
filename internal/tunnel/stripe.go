@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -18,13 +19,16 @@ const (
 
 	stripeHeaderLen    = 11 // 1B magic + 8B flowID + 1B count + 1B pipeIdx
 	stripeChunkHdrLen  = 8  // 4B seq + 4B payload len (0 = FIN)
-	stripeChunkSize    = 32 * 1024
+	stripeChunkSize    = 64 * 1024 // 1:1 aligned with socks5/vless 64 KiB relay buffer
 	stripeFrameBufSize = stripeChunkHdrLen + stripeChunkSize
 	stripeMaxChunkSize = 256 * 1024
-	stripePipeQueueLen = 32               // 32 * 32 KiB = 1 MiB queued per pipe
+	stripePipeQueueLen = 16               // 16 * 64 KiB = 1 MiB queued per pipe
 	stripeMaxReorderB  = 32 * 1024 * 1024 // 32 MiB out-of-order reassembly cap
 	stripeMaxPipes     = 8
 	stripeOrphanTTL    = 10 * time.Second
+
+	stripeReinjectMinInFlight = 256
+	stripeReinjectStallAge    = 120 * time.Millisecond
 )
 
 var (
@@ -33,8 +37,33 @@ var (
 )
 
 type stripeChunk struct {
-	frame []byte // [4B seq][4B len][payload...]; len==0 means FIN
-	fin   bool
+	frame      []byte // [4B seq][4B len][payload...]; len==0 means FIN
+	fin        bool
+	reinjected bool
+	ref        *stripeFrameRef
+}
+
+type stripeFrameRef struct {
+	frame      []byte
+	sentAtNs   int64
+	reinjected atomic.Bool
+	refs       atomic.Int32
+}
+
+func newStripeFrameRef(frame []byte) *stripeFrameRef {
+	r := &stripeFrameRef{frame: frame}
+	r.refs.Store(1)
+	return r
+}
+
+func (r *stripeFrameRef) retain() {
+	r.refs.Add(1)
+}
+
+func (r *stripeFrameRef) release() {
+	if r != nil && r.refs.Add(-1) == 0 {
+		putStripeFrame(r.frame)
+	}
 }
 
 var stripeFramePool = sync.Pool{
@@ -117,10 +146,16 @@ func randomFlowID() uint64 {
 // This multiplies single-thread TCP throughput on high-loss links by eliminating
 // single-KCP-session Head-of-Line stalls.
 type StripedConn struct {
-	pipes   []net.Conn
-	loadFns []func() int
-	txChs   []chan stripeChunk
-	txReady chan struct{}
+	pipes    []net.Conn
+	loadFns  []func() int
+	txChs    []chan stripeChunk
+	txReady  chan struct{}
+	reinject atomic.Bool
+
+	headMu     sync.Mutex
+	pipeHeads  []*stripeFrameRef // latest non-FIN chunk dispatched on each pipe (for MPTCP-style stall reinject)
+	lastChkNs  atomic.Int64
+	reinjCount atomic.Uint64
 
 	writeMu   sync.Mutex
 	txSeq     uint32
@@ -161,6 +196,7 @@ func NewStripedConnWithLoad(pipes []net.Conn, loadFns []func() int) *StripedConn
 		loadFns:       loadFns,
 		txChs:         make([]chan stripeChunk, n),
 		txReady:       make(chan struct{}, n),
+		pipeHeads:     make([]*stripeFrameRef, n),
 		rxMap:         make(map[uint32][]byte, 64),
 		activeReaders: n,
 		doneCh:        make(chan struct{}),
@@ -170,10 +206,22 @@ func NewStripedConnWithLoad(pipes []net.Conn, loadFns []func() int) *StripedConn
 
 	for i := 0; i < n; i++ {
 		sc.txChs[i] = make(chan stripeChunk, stripePipeQueueLen)
-		go sc.writePipeLoop(pipes[i], sc.txChs[i])
+		go sc.writePipeLoop(i, pipes[i], sc.txChs[i])
 		go sc.readPipeLoop(pipes[i])
 	}
 	return sc
+}
+
+// SetReinject enables or disables MPTCP-style opportunistic head-of-line chunk
+// reinjection across healthy sibling pipes when one pipe stalls under burst loss.
+// Only enable when the remote peer supports stale-duplicate seq discard.
+func (sc *StripedConn) SetReinject(enable bool) {
+	sc.reinject.Store(enable)
+}
+
+// ReinjectCount returns how many stalled chunks were opportunistically reinjected.
+func (sc *StripedConn) ReinjectCount() uint64 {
+	return sc.reinjCount.Load()
 }
 
 func (sc *StripedConn) decTxPending() {
@@ -185,7 +233,7 @@ func (sc *StripedConn) decTxPending() {
 	sc.txFlushMu.Unlock()
 }
 
-func (sc *StripedConn) writePipeLoop(pipe net.Conn, ch chan stripeChunk) {
+func (sc *StripedConn) writePipeLoop(pipeIdx int, pipe net.Conn, ch chan stripeChunk) {
 	for {
 		select {
 		case <-sc.doneCh:
@@ -199,8 +247,22 @@ func (sc *StripedConn) writePipeLoop(pipe net.Conn, ch chan stripeChunk) {
 			case sc.txReady <- struct{}{}:
 			default:
 			}
+			// Track latest non-FIN chunk on this pipe for zero-copy stall reinjection.
+			if !chunk.fin && !chunk.reinjected && chunk.ref != nil && sc.reinject.Load() {
+				chunk.ref.sentAtNs = time.Now().UnixNano()
+				chunk.ref.retain()
+				sc.headMu.Lock()
+				old := sc.pipeHeads[pipeIdx]
+				sc.pipeHeads[pipeIdx] = chunk.ref
+				sc.headMu.Unlock()
+				old.release()
+			}
 			_, err := pipe.Write(chunk.frame)
-			putStripeFrame(chunk.frame)
+			if chunk.ref != nil {
+				chunk.ref.release()
+			} else {
+				putStripeFrame(chunk.frame)
+			}
 			sc.decTxPending()
 			if err != nil {
 				sc.fail(err)
@@ -251,7 +313,10 @@ func (sc *StripedConn) readPipeLoop(pipe net.Conn) {
 			putStripeRxBuf(buf)
 			return
 		}
-		if _, dup := sc.rxMap[seq]; !dup {
+		if int32(seq-sc.rxNext) < 0 {
+			// Stale duplicate already delivered via a faster sibling pipe (opportunistic reinject).
+			putStripeRxBuf(buf)
+		} else if _, dup := sc.rxMap[seq]; !dup {
 			sc.rxMap[seq] = buf
 			sc.rxBuffered += len(buf)
 		} else {
@@ -262,9 +327,66 @@ func (sc *StripedConn) readPipeLoop(pipe net.Conn) {
 	}
 }
 
+func (sc *StripedConn) maybeReinjectStalledPipe(bestIdx int, bestInFlight int) {
+	if !sc.reinject.Load() || sc.loadFns == nil || len(sc.pipes) < 2 {
+		return
+	}
+	if len(sc.txChs[bestIdx]) >= stripePipeQueueLen/2 {
+		return
+	}
+	nowNs := time.Now().UnixNano()
+	prevChk := sc.lastChkNs.Load()
+	if nowNs-prevChk < int64(40*time.Millisecond) {
+		return
+	}
+	if !sc.lastChkNs.CompareAndSwap(prevChk, nowNs) {
+		return
+	}
+
+	// Find any sibling pipe whose KCP in-flight backlog has spiked sharply above the
+	// healthiest pipe while its head chunk has remained un-advanced for >= 120ms.
+	for i := range sc.pipes {
+		if i == bestIdx || i >= len(sc.loadFns) || sc.loadFns[i] == nil {
+			continue
+		}
+		inFlight := sc.loadFns[i]()
+		if inFlight < stripeReinjectMinInFlight || inFlight < bestInFlight*3+128 {
+			continue
+		}
+		sc.headMu.Lock()
+		ref := sc.pipeHeads[i]
+		if ref != nil && !ref.reinjected.Load() && (nowNs-ref.sentAtNs) >= int64(stripeReinjectStallAge) {
+			if ref.reinjected.CompareAndSwap(false, true) {
+				// Transfer pipeHeads[i]'s ownership reference directly to txChs[bestIdx].
+				sc.pipeHeads[i] = nil
+				sc.headMu.Unlock()
+				// Hand off a duplicate onto the healthiest sibling pipe (non-blocking).
+				sc.txFlushMu.Lock()
+				if sc.txAborted {
+					sc.txFlushMu.Unlock()
+					ref.release()
+					return
+				}
+				sc.txPending++
+				sc.txFlushMu.Unlock()
+				select {
+				case sc.txChs[bestIdx] <- stripeChunk{frame: ref.frame, reinjected: true, ref: ref}:
+					sc.reinjCount.Add(1)
+				default:
+					ref.release()
+					sc.decTxPending()
+				}
+				return
+			}
+		}
+		sc.headMu.Unlock()
+	}
+}
+
 func (sc *StripedConn) pickLeastLoadedPipe() int {
 	bestIdx := -1
 	bestScore := int(^uint(0) >> 1)
+	bestInFlight := 0
 	n := len(sc.txChs)
 	for step := 0; step < n; step++ {
 		i := (sc.rrCursor + step) % n
@@ -272,14 +394,16 @@ func (sc *StripedConn) pickLeastLoadedPipe() int {
 		if l >= stripePipeQueueLen {
 			continue
 		}
-		// Weight each queued 32 KiB chunk as ~24 KCP segments plus real-time KCP in-flight packets.
-		score := l * 24
+		// Weight each queued 64 KiB chunk as ~48 KCP segments plus real-time KCP in-flight packets.
+		inFlight := 0
 		if sc.loadFns != nil && i < len(sc.loadFns) && sc.loadFns[i] != nil {
-			score += sc.loadFns[i]()
+			inFlight = sc.loadFns[i]()
 		}
+		score := l*48 + inFlight
 		if score < bestScore {
 			bestScore = score
 			bestIdx = i
+			bestInFlight = inFlight
 			if score == 0 {
 				break
 			}
@@ -287,15 +411,24 @@ func (sc *StripedConn) pickLeastLoadedPipe() int {
 	}
 	if bestIdx >= 0 {
 		sc.rrCursor = (bestIdx + 1) % n
+		sc.maybeReinjectStalledPipe(bestIdx, bestInFlight)
 	}
 	return bestIdx
+}
+
+func (sc *StripedConn) releaseChunk(chunk stripeChunk) {
+	if chunk.ref != nil {
+		chunk.ref.release()
+	} else {
+		putStripeFrame(chunk.frame)
+	}
 }
 
 func (sc *StripedConn) enqueueChunk(chunk stripeChunk) error {
 	sc.txFlushMu.Lock()
 	if sc.txAborted {
 		sc.txFlushMu.Unlock()
-		putStripeFrame(chunk.frame)
+		sc.releaseChunk(chunk)
 		return errStripeClosed
 	}
 	sc.txPending++
@@ -304,7 +437,7 @@ func (sc *StripedConn) enqueueChunk(chunk stripeChunk) error {
 	for {
 		select {
 		case <-sc.doneCh:
-			putStripeFrame(chunk.frame)
+			sc.releaseChunk(chunk)
 			sc.decTxPending()
 			return errStripeClosed
 		default:
@@ -315,7 +448,7 @@ func (sc *StripedConn) enqueueChunk(chunk stripeChunk) error {
 			case sc.txChs[idx] <- chunk:
 				return nil
 			case <-sc.doneCh:
-				putStripeFrame(chunk.frame)
+				sc.releaseChunk(chunk)
 				sc.decTxPending()
 				return errStripeClosed
 			default:
@@ -324,7 +457,7 @@ func (sc *StripedConn) enqueueChunk(chunk stripeChunk) error {
 		select {
 		case <-sc.txReady:
 		case <-sc.doneCh:
-			putStripeFrame(chunk.frame)
+			sc.releaseChunk(chunk)
 			sc.decTxPending()
 			return errStripeClosed
 		}
@@ -349,7 +482,11 @@ func (sc *StripedConn) Write(p []byte) (int, error) {
 		binary.BigEndian.PutUint32(frame[0:4], seq)
 		binary.BigEndian.PutUint32(frame[4:8], uint32(n))
 		copy(frame[stripeChunkHdrLen:], p[:n])
-		if err := sc.enqueueChunk(stripeChunk{frame: frame}); err != nil {
+		var ref *stripeFrameRef
+		if sc.reinject.Load() && sc.loadFns != nil && len(sc.pipes) >= 2 {
+			ref = newStripeFrameRef(frame)
+		}
+		if err := sc.enqueueChunk(stripeChunk{frame: frame, ref: ref}); err != nil {
 			return written, err
 		}
 		written += n
@@ -478,6 +615,14 @@ func (sc *StripedConn) Close() error {
 		for _, p := range sc.pipes {
 			_ = p.Close()
 		}
+		sc.headMu.Lock()
+		for i, ref := range sc.pipeHeads {
+			if ref != nil {
+				ref.release()
+				sc.pipeHeads[i] = nil
+			}
+		}
+		sc.headMu.Unlock()
 		sc.rxMu.Lock()
 		sc.rxClosed = true
 		for k, b := range sc.rxMap {

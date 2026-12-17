@@ -168,7 +168,7 @@ func (c *ClientConn) directReadLoop() {
 			c.fail(err)
 			return
 		}
-		if err := packet.ParseFrame(raw, c.cfg.VerifyChecksum, &parsed); err != nil {
+		if err := packet.ParseFrameDataFast(raw, c.cfg.VerifyChecksum, &parsed); err != nil {
 			continue
 		}
 		c.handleFrame(&parsed)

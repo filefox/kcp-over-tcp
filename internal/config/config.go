@@ -188,14 +188,22 @@ func (c *Config) applyDefaults() {
 	}
 	if c.KCP.SndWnd == 0 {
 		if c.KCP.Mode == "brutal" {
-			c.KCP.SndWnd = 4096
+			if c.KCP.BandwidthMbps >= 600 {
+				c.KCP.SndWnd = 8192
+			} else {
+				c.KCP.SndWnd = 4096
+			}
 		} else {
 			c.KCP.SndWnd = DefaultSndWnd
 		}
 	}
 	if c.KCP.RcvWnd == 0 {
 		if c.KCP.Mode == "brutal" {
-			c.KCP.RcvWnd = 4096
+			if c.KCP.BandwidthMbps >= 600 {
+				c.KCP.RcvWnd = 8192
+			} else {
+				c.KCP.RcvWnd = 4096
+			}
 		} else {
 			c.KCP.RcvWnd = DefaultRcvWnd
 		}
