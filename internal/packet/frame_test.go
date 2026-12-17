@@ -177,6 +177,21 @@ func TestParseFrameMalformedAndVLAN(t *testing.T) {
 	if err := ParseFrame(badTCPCS, true, &parsed); err == nil {
 		t.Errorf("expected error for bad TCP checksum")
 	}
+
+	// 11. ParseFrameDataFast skips redundant software TCP checksum on data packets
+	//     (protected by 128-bit AEAD), while still enforcing IPv4 checksum and control-frame TCP checksum.
+	if err := ParseFrameDataFast(badTCPCS, true, &parsed); err != nil {
+		t.Errorf("ParseFrameDataFast should defer payload checksum to AEAD: %v", err)
+	}
+	if err := ParseFrameDataFast(badIPCS, true, &parsed); err == nil {
+		t.Errorf("ParseFrameDataFast must still reject bad IPv4 header checksum")
+	}
+	var synBuf [MaxFrameSize]byte
+	synLen := tpl.BuildSYN(synBuf[:], 1000, 1)
+	synBuf[synLen-1] ^= 0x01
+	if err := ParseFrameDataFast(synBuf[:synLen], true, &parsed); err == nil {
+		t.Errorf("ParseFrameDataFast must still verify TCP checksum on SYN control frames")
+	}
 }
 
 func TestSealDataFrameRejectsOversizedPayload(t *testing.T) {

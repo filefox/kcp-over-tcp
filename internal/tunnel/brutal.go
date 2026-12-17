@@ -106,9 +106,10 @@ type PacedPacketConn struct {
 	fecIdleReset  time.Duration
 	logf          atomic.Pointer[func(string, ...any)]
 
-	peersMu sync.RWMutex
-	peers   map[string]*peerSession
-	hosts   map[string]*hostPacer
+	peersMu     sync.RWMutex
+	peers       map[string]*peerSession
+	hosts       map[string]*hostPacer
+	sharedHosts *HostPacerTable
 
 	pacedPkts     atomic.Uint64
 	bypassedACKs  atomic.Uint64
@@ -117,10 +118,58 @@ type PacedPacketConn struct {
 	doneCh        chan struct{}
 }
 
+// HostPacerTable allows multiple PacedPacketConn instances (e.g. all striped ClientPool
+// slots dialing the same remote server IP) to share a single per-host Brutal token bucket,
+// KCP admission bucket, delivery estimator, and adaptive FEC state so striped connections
+// never multiply aggregate upstream bandwidth by stripe_conns.
+type HostPacerTable struct {
+	mu    sync.RWMutex
+	hosts map[string]*hostPacer
+}
+
+func NewHostPacerTable() *HostPacerTable {
+	return &HostPacerTable{hosts: make(map[string]*hostPacer)}
+}
+
+var paceTimerPool = sync.Pool{
+	New: func() any {
+		t := time.NewTimer(time.Hour)
+		if !t.Stop() {
+			select {
+			case <-t.C:
+			default:
+			}
+		}
+		return t
+	},
+}
+
+func waitPacingTimer(d time.Duration, doneCh <-chan struct{}) {
+	t := paceTimerPool.Get().(*time.Timer)
+	t.Reset(d)
+	select {
+	case <-t.C:
+	case <-doneCh:
+		if !t.Stop() {
+			select {
+			case <-t.C:
+			default:
+			}
+		}
+	}
+	paceTimerPool.Put(t)
+}
+
 // WrapBrutalPacketConn wraps base with a Brutal wire pacer and/or adaptive FEC parity pruner
 // when cfg.BandwidthMbps > 0 or cfg.AutoFECEnabled() is true.
 // When neither is active, base is returned untouched with zero overhead.
 func WrapBrutalPacketConn(base net.PacketConn, cfg config.KCPConfig) net.PacketConn {
+	return WrapBrutalPacketConnShared(base, cfg, nil)
+}
+
+// WrapBrutalPacketConnShared wraps base like WrapBrutalPacketConn, sharing per-host pacing
+// and adaptive FEC state across all PacedPacketConn instances bound to the same shared table.
+func WrapBrutalPacketConnShared(base net.PacketConn, cfg config.KCPConfig, shared *HostPacerTable) net.PacketConn {
 	autoFEC := cfg.AutoFECEnabled()
 	if cfg.BandwidthMbps <= 0 && !autoFEC {
 		return base
@@ -168,8 +217,9 @@ func WrapBrutalPacketConn(base net.PacketConn, cfg config.KCPConfig) net.PacketC
 		fecDownStep:   defaultFECDownStep,
 		fecIdleReset:  defaultFECIdleReset,
 		peers:         make(map[string]*peerSession),
-		hosts:        make(map[string]*hostPacer),
-		doneCh:       make(chan struct{}),
+		hosts:         make(map[string]*hostPacer),
+		sharedHosts:   shared,
+		doneCh:        make(chan struct{}),
 	}
 	go p.gcLoop()
 	return p
@@ -471,6 +521,17 @@ func (p *PacedPacketConn) getHostLocked(addr net.Addr, now time.Time) *hostPacer
 	if hp, ok := p.hosts[hk]; ok {
 		return hp
 	}
+	if p.sharedHosts != nil {
+		p.sharedHosts.mu.Lock()
+		hp, ok := p.sharedHosts.hosts[hk]
+		if !ok {
+			hp = p.newHostPacerLocked(hk, now)
+			p.sharedHosts.hosts[hk] = hp
+		}
+		p.sharedHosts.mu.Unlock()
+		p.hosts[hk] = hp
+		return hp
+	}
 	hp := p.newHostPacerLocked(hk, now)
 	p.hosts[hk] = hp
 	return hp
@@ -701,8 +762,9 @@ func (p *PacedPacketConn) pace(ps *peerSession, pktLen int, isPush bool, sn uint
 		total := hp.winNew + hp.winRetrans
 		elapsedWin := now.Sub(hp.winStart)
 		if elapsedWin >= 250*time.Millisecond && total >= 16 {
-			sampleLoss := float64(hp.winRetrans) / float64(total)
-			hp.lossEWMA = 0.7*hp.lossEWMA + 0.3*sampleLoss
+			retransLoss := float64(hp.winRetrans) / float64(total)
+			sampleLoss := retransLoss
+			overloadSampleLoss := retransLoss
 
 			ackedSegs := hp.winAckedSegs.Swap(0)
 			if ackedSegs > 0 && elapsedWin.Seconds() > 0 {
@@ -712,7 +774,20 @@ func (p *PacedPacketConn) pace(ps *peerSession, pktLen int, isPush bool, sn uint
 				} else {
 					hp.deliveryEWMA = 0.7*hp.deliveryEWMA + 0.3*deliveredBps
 				}
+				// Delivery-backed sanity check for overload self-protection:
+				// If ACKed forward progress is healthy despite KCP duplicate retransmits,
+				// prevent false overload backoff while keeping full Brutal loss compensation.
+				if ackedSegs >= hp.winNew/2 && total > 0 {
+					delivRatio := float64(ackedSegs) / float64(total)
+					if delivRatio > 1.0 {
+						delivRatio = 1.0
+					}
+					if delivLoss := 1.0 - delivRatio; delivLoss < overloadSampleLoss {
+						overloadSampleLoss = 0.6*delivLoss + 0.4*retransLoss
+					}
+				}
 			}
+			hp.lossEWMA = 0.7*hp.lossEWMA + 0.3*sampleLoss
 
 			// Adaptive FEC parity pruning: ONLY allow scaling down when traffic is continuous
 			// (window completed within <= 1s, i.e. >=16 PUSH pkt/s). Sparse/intermittent traffic
@@ -727,11 +802,11 @@ func (p *PacedPacketConn) pace(ps *peerSession, pktLen int, isPush bool, sn uint
 			}
 
 			// Overload self-protection (only active when Brutal pacing ceiling is configured):
-			// Distinguish hard-port policer collapse (>maxLoss+5% sustained with wire rate far
-			// above actual ACKed delivery) from normal evening-peak ISP loss (<=maxLoss).
+			// Distinguish sustained hard-port policer collapse (>maxLoss+5% for >=3 windows with
+			// actual ACKed delivery far below wire rate) from startup bursts or normal ISP loss.
 			if hp.ceilingTargetBps > 0 {
 				overloadLoss := p.maxLoss + 0.05
-				if sampleLoss > overloadLoss && hp.deliveryEWMA > 0 && hp.wireBps > hp.deliveryEWMA*1.40 {
+				if overloadSampleLoss > overloadLoss && hp.deliveryEWMA > 0 && hp.wireBps > hp.deliveryEWMA*1.40 {
 					hp.overloadStreak++
 					hp.recoverStreak = 0
 					if hp.overloadStreak >= 3 {
@@ -740,7 +815,7 @@ func (p *PacedPacketConn) pace(ps *peerSession, pktLen int, isPush bool, sn uint
 						if hp.ceilingTargetBps < floorBps {
 							floorBps = hp.ceilingTargetBps
 						}
-						if delivFloor := hp.deliveryEWMA * 1.15; delivFloor > floorBps {
+						if delivFloor := hp.deliveryEWMA * 1.25; delivFloor > floorBps {
 							floorBps = delivFloor
 						}
 						if newEff < floorBps {
@@ -755,8 +830,8 @@ func (p *PacedPacketConn) pace(ps *peerSession, pktLen int, isPush bool, sn uint
 				} else if sampleLoss < 0.32 && hp.effectiveTargetBps < hp.ceilingTargetBps {
 					hp.recoverStreak++
 					hp.overloadStreak = 0
-					if hp.recoverStreak >= 4 {
-						newEff := hp.effectiveTargetBps * 1.10
+					if hp.recoverStreak >= 3 {
+						newEff := hp.effectiveTargetBps * 1.15
 						if newEff > hp.ceilingTargetBps {
 							newEff = hp.ceilingTargetBps
 						}
@@ -842,12 +917,7 @@ func (p *PacedPacketConn) pace(ps *peerSession, pktLen int, isPush bool, sn uint
 	p.logFECTransition(hk, fecChg.oldPct, fecChg.newPct, fecChg.reason, fecChg.loss)
 
 	if waitDur > 0 {
-		timer := time.NewTimer(waitDur)
-		select {
-		case <-timer.C:
-		case <-p.doneCh:
-			timer.Stop()
-		}
+		waitPacingTimer(waitDur, p.doneCh)
 	}
 }
 

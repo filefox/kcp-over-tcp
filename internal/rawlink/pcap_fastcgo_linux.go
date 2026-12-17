@@ -64,8 +64,7 @@ type fastPcapLink struct {
 	rxLen uint32
 
 	readMu  sync.Mutex
-	writeMu sync.Mutex
-	closeMu sync.Mutex
+	closeMu sync.RWMutex
 	closed  atomic.Bool
 }
 
@@ -200,23 +199,34 @@ func (p *fastPcapLink) WritePacketData(data []byte) error {
 	if len(data) == 0 {
 		return nil
 	}
-	p.writeMu.Lock()
-	defer p.writeMu.Unlock()
-	if p.closed.Load() {
+	// Hold RLock so multiple striped KCP TX workers inject packets concurrently
+	// directly onto libpcap's bound AF_PACKET fd without serializing on a mutex,
+	// while Close() takes the exclusive Lock before calling pcap_close().
+	p.closeMu.RLock()
+	if p.closed.Load() || p.handle == nil {
+		p.closeMu.RUnlock()
 		return ErrLinkClosed
 	}
 
 	dataPtr := uintptr(unsafe.Pointer(&data[0]))
 	dataLen := uintptr(len(data))
-	hPtr := uintptr(unsafe.Pointer(p.handle))
+	fd := uintptr(p.pollFD)
 
 	for attempt := 0; attempt < 4; attempt++ {
-		rc := int(int32(fastcgo.UnsafeCall3(fnPcapSend, hPtr, dataPtr, dataLen)))
+		_, _, errno := syscall.Syscall6(
+			unix.SYS_SENDTO,
+			fd,
+			dataPtr,
+			dataLen,
+			uintptr(unix.MSG_DONTWAIT),
+			0,
+			0,
+		)
 		runtime.KeepAlive(data)
-		if rc == 0 {
+		if errno == 0 {
+			p.closeMu.RUnlock()
 			return nil
 		}
-		errno := syscall.Errno(-rc)
 		if errno == syscall.EAGAIN || errno == syscall.EWOULDBLOCK || errno == syscall.ENOBUFS {
 			if attempt == 0 {
 				runtime.Gosched()
@@ -228,8 +238,10 @@ func (p *fastPcapLink) WritePacketData(data []byte) error {
 		if errno == syscall.EINTR {
 			continue
 		}
-		return fmt.Errorf("pcap_sendpacket failed: %v", errno)
+		p.closeMu.RUnlock()
+		return fmt.Errorf("pcap sendto failed: %v", errno)
 	}
+	p.closeMu.RUnlock()
 	// Best-effort L2 tail drop under extreme TX ring saturation; KCP ARQ recovers cleanly.
 	return nil
 }
@@ -241,12 +253,10 @@ func (p *fastPcapLink) Close() error {
 		return nil
 	}
 	p.readMu.Lock()
-	p.writeMu.Lock()
 	if p.handle != nil {
 		C.pcap_close(p.handle)
 		p.handle = nil
 	}
-	p.writeMu.Unlock()
 	p.readMu.Unlock()
 	return nil
 }
