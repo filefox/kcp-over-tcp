@@ -47,6 +47,7 @@ type afPacketLink struct {
 
 	// Optional TPACKET_V3 zero-copy mmap RX ring (nil if kernel fell back to recvfrom).
 	ring        []byte
+	blockNr     int
 	curBlock    int
 	blockActive bool
 	curPktIdx   uint32
@@ -94,6 +95,7 @@ func OpenLive(ifaceName string, spec FilterSpec) (RawLink, error) {
 	}
 
 	// Best-effort TPACKET_V3 zero-copy mmap RX ring (16 MiB primary, 4 MiB fallback).
+	var ringBlockNr int
 	if err := unix.SetsockoptInt(fd, unix.SOL_PACKET, unix.PACKET_VERSION, unix.TPACKET_V3); err == nil {
 		for _, nr := range []int{tpacketBlockNr, tpacketFallbackBlockNr} {
 			req := unix.TpacketReq3{
@@ -106,17 +108,14 @@ func OpenLive(ifaceName string, spec FilterSpec) (RawLink, error) {
 			if err := unix.SetsockoptTpacketReq3(fd, unix.SOL_PACKET, unix.PACKET_RX_RING, &req); err == nil {
 				if mapped, err := unix.Mmap(fd, 0, tpacketBlockSize*nr, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED); err == nil {
 					ring = mapped
+					ringBlockNr = nr
 					break
 				}
 			}
 		}
 	}
 
-	// Best-effort large kernel TX/RX buffers to sustain high PPS bursts without drops.
-	for _, sz := range []int{8 * 1024 * 1024, 16 * 1024 * 1024} {
-		_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUF, sz)
-		_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUFFORCE, sz)
-	}
+	configurePacketTXSocket(fd)
 	if ring == nil {
 		for _, sz := range []int{8 * 1024 * 1024, 16 * 1024 * 1024} {
 			_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, sz)
@@ -142,6 +141,7 @@ func OpenLive(ifaceName string, spec FilterSpec) (RawLink, error) {
 		fd:      fd,
 		ifindex: iface.Index,
 		ring:    ring,
+		blockNr: ringBlockNr,
 	}, nil
 }
 
@@ -163,7 +163,7 @@ func (a *afPacketLink) readTpacketV3() ([]byte, error) {
 			blkOff := a.curBlock * tpacketBlockSize
 			statusPtr := (*uint32)(unsafe.Pointer(&a.ring[blkOff+8]))
 			atomic.StoreUint32(statusPtr, unix.TP_STATUS_KERNEL)
-			a.curBlock = (a.curBlock + 1) % tpacketBlockNr
+			a.curBlock = (a.curBlock + 1) % a.blockNr
 			a.blockActive = false
 		}
 
@@ -186,7 +186,7 @@ func (a *afPacketLink) readTpacketV3() ([]byte, error) {
 			firstOff := binary.LittleEndian.Uint32(a.ring[blkOff+16 : blkOff+20])
 			if numPkts == 0 || firstOff >= tpacketBlockSize {
 				atomic.StoreUint32(statusPtr, unix.TP_STATUS_KERNEL)
-				a.curBlock = (a.curBlock + 1) % tpacketBlockNr
+				a.curBlock = (a.curBlock + 1) % a.blockNr
 				a.readMu.Unlock()
 				continue
 			}
@@ -307,6 +307,17 @@ func (a *afPacketLink) WritePacketData(data []byte) error {
 	}
 	// Best-effort L2 tail drop under extreme TX saturation; KCP ARQ recovers cleanly.
 	return nil
+}
+
+func (a *afPacketLink) WritePacketBatch(frames [][]byte) (int, error) {
+	if a.closed.Load() {
+		return 0, ErrLinkClosed
+	}
+	rsa := unix.RawSockaddrLinklayer{
+		Family:  unix.AF_PACKET,
+		Ifindex: int32(a.ifindex),
+	}
+	return sendPacketBatch(uintptr(a.fd), &rsa, frames, a.closed.Load)
 }
 
 func (a *afPacketLink) Close() error {

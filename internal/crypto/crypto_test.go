@@ -8,7 +8,7 @@ import (
 
 func TestHandshakeAndBidirectionalCipher(t *testing.T) {
 	psk := []byte("super-secret-psk")
-	for _, cipherName := range []string{"aes-256-gcm", "chacha20-poly1305"} {
+	for _, cipherName := range []string{"aes-128-gcm", "aes-256-gcm", "chacha20-poly1305"} {
 		t.Run(cipherName, func(t *testing.T) {
 			isnC, isnS := uint32(0x11223344), uint32(0xAABBCCDD)
 			ch, clientAuth, err := NewClientHandshake(psk, isnC, isnS)
@@ -219,5 +219,109 @@ func BenchmarkSealOpenAESGCM(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		n, _ := tx.SealInto(wire[:], input)
 		_, _ = rx.OpenInto(plain[:], wire[:n])
+	}
+}
+
+func TestSealBatchAndOpenInPlace(t *testing.T) {
+	var k [32]byte
+	var iv [12]byte
+	var hp [32]byte
+	for i := range k {
+		k[i] = byte(i + 1)
+		hp[i] = byte(255 - i)
+	}
+	for i := range iv {
+		iv[i] = byte(i + 17)
+	}
+
+	for _, cipherName := range []string{"aes-128-gcm", "aes-256-gcm", "chacha20-poly1305"} {
+		for _, tlsMode := range []bool{false, true} {
+			modeName := "native"
+			if tlsMode {
+				modeName = "tls"
+			}
+			t.Run(cipherName+"/"+modeName, func(t *testing.T) {
+				var tx, rx *SessionCipher
+				var err error
+				if tlsMode {
+					tx, err = NewTLSSessionCipher(cipherName, k, iv, hp, k, iv, hp)
+					if err != nil {
+						t.Fatalf("NewTLSSessionCipher tx: %v", err)
+					}
+					rx, err = NewTLSSessionCipher(cipherName, k, iv, hp, k, iv, hp)
+					if err != nil {
+						t.Fatalf("NewTLSSessionCipher rx: %v", err)
+					}
+				} else {
+					tx, err = NewSessionCipher(cipherName, k, iv, k, iv)
+					if err != nil {
+						t.Fatalf("NewSessionCipher tx: %v", err)
+					}
+					rx, err = NewSessionCipher(cipherName, k, iv, k, iv)
+					if err != nil {
+						t.Fatalf("NewSessionCipher rx: %v", err)
+					}
+				}
+
+				const batchN = 20
+				dsts := make([][]byte, batchN)
+				plains := make([][]byte, batchN)
+				outLens := make([]int, batchN)
+				for i := 0; i < batchN; i++ {
+					dsts[i] = make([]byte, 1600)
+					// Mix full-MTU (>=1000B, triggers multi-segment virtual TLS records) and small payloads.
+					sz := 1280
+					if i%4 == 0 {
+						sz = 64 + i
+					}
+					p := make([]byte, sz)
+					for j := range p {
+						p[j] = byte((i*31 + j) & 0xFF)
+					}
+					plains[i] = p
+				}
+
+				sealed, err := tx.SealBatchInto(dsts, plains, outLens)
+				if err != nil || sealed != batchN {
+					t.Fatalf("SealBatchInto: sealed=%d err=%v", sealed, err)
+				}
+
+				for i := 0; i < batchN; i++ {
+					wire := append([]byte(nil), dsts[i][:outLens[i]]...)
+					// Verify OpenInPlace decrypts accurately and leaves exact plaintext at wire[off:off+n].
+					off, n, err := rx.OpenInPlace(wire)
+					if err != nil {
+						t.Fatalf("pkt %d OpenInPlace failed: %v", i, err)
+					}
+					if !bytes.Equal(wire[off:off+n], plains[i]) {
+						t.Fatalf("pkt %d plaintext mismatch (got len=%d want len=%d)", i, n, len(plains[i]))
+					}
+					// Replay of original ciphertext must be rejected.
+					replayCopy := append([]byte(nil), dsts[i][:outLens[i]]...)
+					if _, _, err := rx.OpenInPlace(replayCopy); err == nil {
+						t.Fatalf("pkt %d replay unexpectedly succeeded", i)
+					}
+				}
+			})
+		}
+	}
+}
+
+func BenchmarkTLSSessionAES256vsAES128(b *testing.B) {
+	var k, hp [32]byte
+	var iv [12]byte
+	input := make([]byte, 1320)
+	for _, cname := range []string{"aes-256-gcm", "aes-128-gcm"} {
+		b.Run(cname, func(b *testing.B) {
+			tx, _ := NewTLSSessionCipher(cname, k, iv, hp, k, iv, hp)
+			rx, _ := NewTLSSessionCipher(cname, k, iv, hp, k, iv, hp)
+			var wire [1600]byte
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				n, _ := tx.SealInto(wire[:], input)
+				_, _, _ = rx.OpenInPlace(wire[:n])
+			}
+		})
 	}
 }

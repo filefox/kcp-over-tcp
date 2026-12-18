@@ -561,3 +561,179 @@ func TestEndToEndMultiNodeHTTPProxyOverFakeTCPKCP(t *testing.T) {
 		}
 	}
 }
+
+func TestMemLimitParsers(t *testing.T) {
+	if got := parseProcMemTotalBytes("MemTotal:        1048576 kB\nMemFree: 500 kB\n"); got != 1024*1024*1024 {
+		t.Fatalf("parseProcMemTotalBytes = %d, want 1 GiB", got)
+	}
+	if got := parseCgroupLimitBytes("max\n"); got != 0 {
+		t.Fatalf("parseCgroupLimitBytes(max) = %d, want 0", got)
+	}
+	if got := parseCgroupLimitBytes("1073741824\n"); got != 1024*1024*1024 {
+		t.Fatalf("parseCgroupLimitBytes(1GiB) = %d, want 1 GiB", got)
+	}
+}
+
+type sharedRouteLink struct {
+	rxCh   chan []byte
+	txFn   func([]byte) error
+	closed atomic.Bool
+}
+
+func (l *sharedRouteLink) ZeroCopyReadPacketData() ([]byte, error) {
+	if l.closed.Load() {
+		return nil, io.EOF
+	}
+	pkt, ok := <-l.rxCh
+	if !ok {
+		return nil, io.EOF
+	}
+	return pkt, nil
+}
+
+func (l *sharedRouteLink) WritePacketData(data []byte) error {
+	if l.closed.Load() {
+		return rawlink.ErrLinkClosed
+	}
+	cp := append([]byte(nil), data...)
+	return l.txFn(cp)
+}
+
+func (l *sharedRouteLink) Close() error {
+	if l.closed.Swap(true) {
+		return nil
+	}
+	close(l.rxCh)
+	return nil
+}
+
+func TestSharedClientMuxMultipleServers(t *testing.T) {
+	httpOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("shared-mux:" + r.URL.Path))
+	}))
+	defer httpOrigin.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cliEnv := rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       [4]byte{192, 168, 100, 10},
+		LocalMAC:      [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x55},
+		GatewayMAC:    [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}
+
+	srvIPs := [2][4]byte{{203, 0, 113, 10}, {203, 0, 113, 11}}
+	srvLinks := make([]*sharedRouteLink, 2)
+	var cliLink *sharedRouteLink
+	cliLink = &sharedRouteLink{
+		rxCh: make(chan []byte, 4096),
+		txFn: func(pkt []byte) error {
+			if len(pkt) < 34 {
+				return nil
+			}
+			var dst [4]byte
+			copy(dst[:], pkt[30:34])
+			for i, ip := range srvIPs {
+				if dst == ip && !srvLinks[i].closed.Load() {
+					select {
+					case srvLinks[i].rxCh <- pkt:
+					default:
+					}
+					return nil
+				}
+			}
+			return nil
+		},
+	}
+	for i := range srvLinks {
+		srvLinks[i] = &sharedRouteLink{
+			rxCh: make(chan []byte, 4096),
+			txFn: func(pkt []byte) error {
+				if cliLink.closed.Load() {
+					return nil
+				}
+				select {
+				case cliLink.rxCh <- pkt:
+				default:
+				}
+				return nil
+			},
+		}
+		defer srvLinks[i].Close()
+	}
+
+	mux := faketcp.NewClientMux(cliLink, true)
+	defer mux.Close()
+
+	var proxyAddrs [2]string
+	var srvStreams [2]atomic.Int64
+	for i := 0; i < 2; i++ {
+		i := i
+		srvIP := srvIPs[i]
+		srvEnv := rawlink.NetEnv{
+			InterfaceName: "eth0",
+			LocalIP:       srvIP,
+			LocalMAC:      [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, byte(0xee + i)},
+		}
+		cfg, err := config.Parse([]byte("psk: shared-mux-psk\nserver_addr: " + net.IP(srvIP[:]).String() + ":40443\nlisten_addr: " + net.IP(srvIP[:]).String() + ":40443\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.KCP.Mode = "fast3"
+		srvConn, err := faketcp.ListenServer(srvLinks[i], faketcp.ServerConfig{
+			Env: srvEnv, ListenPort: 40443, PSK: []byte(cfg.PSK), Cipher: cfg.Cipher, VerifyChecksum: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tunSrv, err := tunnel.NewServer(srvConn, cfg, func(stream net.Conn) {
+			srvStreams[i].Add(1)
+			socks5.HandleServerStream(ctx, stream, 5*time.Second)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() { _ = tunSrv.Serve(ctx) }()
+		defer tunSrv.Close()
+
+		pool, err := tunnel.NewClientPool(func(dctx context.Context) (*faketcp.ClientConn, error) {
+			return faketcp.DialClientOnMux(dctx, mux, faketcp.ClientConfig{
+				Env: cliEnv, ServerIP: srvIP, ServerPort: 40443,
+				PSK: []byte(cfg.PSK), Cipher: cfg.Cipher, VerifyChecksum: true,
+			})
+		}, cfg, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pool.Close()
+
+		hp := httpproxy.NewServer("127.0.0.1:0", "", "", pool.OpenStream)
+		go func() { _ = hp.Serve(ctx) }()
+		defer hp.Close()
+		for w := 0; w < 100; w++ {
+			if a := hp.Addr(); a != nil {
+				proxyAddrs[i] = a.String()
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	for i := 0; i < 2; i++ {
+		pURL, _ := url.Parse("http://" + proxyAddrs[i])
+		cli := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(pURL)}}
+		resp, err := cli.Get(httpOrigin.URL + "/ep" + strconv.Itoa(i))
+		if err != nil {
+			t.Fatalf("ep%d HTTP get: %v", i, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if string(body) != "shared-mux:/ep"+strconv.Itoa(i) {
+			t.Fatalf("ep%d got %q", i, body)
+		}
+		if srvStreams[i].Load() < 1 {
+			t.Fatalf("ep%d expected stream on server %d", i, i)
+		}
+	}
+}

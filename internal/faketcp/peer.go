@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"kcp-over-tcp/internal/packet"
@@ -91,8 +92,21 @@ func randomEphemeralPort() uint16 {
 
 type rxItem struct {
 	buf  *[packet.MaxFrameSize]byte
+	off  int
 	n    int
 	addr net.Addr
+}
+
+func advanceSeqAtomic(dst *atomic.Uint32, endSeq uint32) {
+	for {
+		cur := dst.Load()
+		if !SeqAfter(endSeq, cur) {
+			return
+		}
+		if dst.CompareAndSwap(cur, endSeq) {
+			return
+		}
+	}
 }
 
 type deadlineSignal struct {

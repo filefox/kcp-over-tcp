@@ -3,11 +3,14 @@ package faketcp
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/net/ipv4"
 
 	"kcp-over-tcp/internal/crypto"
 	"kcp-over-tcp/internal/packet"
@@ -341,9 +344,7 @@ func TestSeqWrapAroundAndRSTValidation(t *testing.T) {
 	}
 
 	// 2. Inject out-of-window RST -> must be ignored
-	cli.stateMu.Lock()
-	curRcvNxt := cli.rcvNxt
-	cli.stateMu.Unlock()
+	curRcvNxt := cli.rcvNxtAtomic.Load()
 
 	srvTpl := packet.NewHeaderTemplate(net.HardwareAddr(srvEnv.LocalMAC[:]), net.HardwareAddr(cliEnv.LocalMAC[:]), srvEnv.LocalIP, cliEnv.LocalIP, 443, cli.localPort)
 	var rstFrame [packet.MaxFrameSize]byte
@@ -818,5 +819,110 @@ func TestActiveProbeOutOfOrderMultiSegment(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("fallback origin never received reassembled probe")
+	}
+}
+
+func TestFakeTCPReadWriteBatch(t *testing.T) {
+	cliLink, srvLink := rawlink.NewMockPair()
+	defer cliLink.Close()
+	defer srvLink.Close()
+	cliEnv, srvEnv := testEnvs()
+
+	srv, err := ListenServer(srvLink, ServerConfig{
+		Env:            srvEnv,
+		ListenPort:     443,
+		PSK:            []byte("batch-secret-psk"),
+		Cipher:         "aes-256-gcm",
+		TLS:            crypto.TLSOptions{Enabled: true, ServerNames: []string{"www.microsoft.com"}},
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("ListenServer: %v", err)
+	}
+	defer srv.Close()
+
+	mux := NewClientMux(cliLink, true)
+	defer mux.Close()
+	cli, err := DialClientOnMux(context.Background(), mux, ClientConfig{
+		Env:            cliEnv,
+		ServerIP:       srvEnv.LocalIP,
+		ServerPort:     443,
+		PSK:            []byte("batch-secret-psk"),
+		Cipher:         "aes-256-gcm",
+		TLS:            crypto.TLSOptions{Enabled: true, SNI: "www.microsoft.com", Fingerprint: "chrome"},
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("DialClientOnMux: %v", err)
+	}
+	defer cli.Close()
+
+	const batchN = 20
+	txMsgs := make([]ipv4.Message, batchN)
+	for i := 0; i < batchN; i++ {
+		if i%2 == 0 {
+			txMsgs[i].Buffers = [][]byte{[]byte(fmt.Sprintf("c2s-single-%02d", i))}
+		} else {
+			txMsgs[i].Buffers = [][]byte{[]byte("c2s-"), []byte(fmt.Sprintf("sg-%02d", i))}
+		}
+	}
+	if n, err := cli.WriteBatch(txMsgs, 0); err != nil || n != batchN {
+		t.Fatalf("cli.WriteBatch = (%d, %v), want (%d, nil)", n, err, batchN)
+	}
+
+	rxMsgs := make([]ipv4.Message, batchN)
+	for i := range rxMsgs {
+		rxMsgs[i].Buffers = [][]byte{make([]byte, 1600)}
+	}
+	var peerAddr net.Addr
+	received := 0
+	_ = srv.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for received < batchN {
+		n, err := srv.ReadBatch(rxMsgs[received:], 0)
+		if err != nil {
+			t.Fatalf("srv.ReadBatch: %v", err)
+		}
+		for i := 0; i < n; i++ {
+			idx := received + i
+			if peerAddr == nil {
+				peerAddr = rxMsgs[idx].Addr
+			}
+			got := string(rxMsgs[idx].Buffers[0][:rxMsgs[idx].N])
+			want := fmt.Sprintf("c2s-single-%02d", idx)
+			if idx%2 == 1 {
+				want = fmt.Sprintf("c2s-sg-%02d", idx)
+			}
+			if got != want {
+				t.Fatalf("c2s[%d] = %q, want %q", idx, got, want)
+			}
+		}
+		received += n
+	}
+
+	// Now test ServerConn.WriteBatch -> ClientConn.ReadBatch
+	s2cMsgs := make([]ipv4.Message, batchN)
+	for i := 0; i < batchN; i++ {
+		s2cMsgs[i].Addr = peerAddr
+		s2cMsgs[i].Buffers = [][]byte{[]byte(fmt.Sprintf("s2c-pkt-%02d", i))}
+	}
+	if n, err := srv.WriteBatch(s2cMsgs, 0); err != nil || n != batchN {
+		t.Fatalf("srv.WriteBatch = (%d, %v), want (%d, nil)", n, err, batchN)
+	}
+	received = 0
+	_ = cli.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for received < batchN {
+		n, err := cli.ReadBatch(rxMsgs[received:], 0)
+		if err != nil {
+			t.Fatalf("cli.ReadBatch: %v", err)
+		}
+		for i := 0; i < n; i++ {
+			idx := received + i
+			got := string(rxMsgs[idx].Buffers[0][:rxMsgs[idx].N])
+			want := fmt.Sprintf("s2c-pkt-%02d", idx)
+			if got != want {
+				t.Fatalf("s2c[%d] = %q, want %q", idx, got, want)
+			}
+		}
+		received += n
 	}
 }

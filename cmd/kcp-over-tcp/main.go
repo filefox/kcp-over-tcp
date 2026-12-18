@@ -29,6 +29,7 @@ import (
 )
 
 func main() {
+	applyDefaultMemoryLimit()
 	os.Exit(runCLI(os.Args[1:], os.Stdout, os.Stderr))
 }
 
@@ -186,6 +187,7 @@ func runProxy(mode string, args []string, stdout, stderr io.Writer) int {
 	autoFW := fs.Bool("auto-firewall", false, "install firewall rules on startup and clean up on exit")
 	fwBackend := fs.String("firewall-backend", "", "firewall backend for --auto-firewall (iptables|nftables|netsh|pf)")
 	statsInterval := fs.Duration("stats-interval", 30*time.Second, "periodic stats logging interval (0 to disable)")
+	pprofAddr := registerPprofFlag(fs)
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -211,6 +213,12 @@ func runProxy(mode string, args []string, stdout, stderr io.Writer) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	stopPprof, ok := startPprofServer(*pprofAddr, logger)
+	if !ok {
+		return 1
+	}
+	defer stopPprof()
 
 	counters := &stats.Counters{}
 	counters.StartReporter(ctx, *statsInterval, logger.Printf)
@@ -316,36 +324,104 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 		}
 	}()
 
+	type resolvedClientEndpoint struct {
+		ep         *config.Config
+		env        *rawlink.NetEnv
+		serverIP   [4]byte
+		serverPort uint16
+	}
+	type muxGroupKey struct {
+		iface          string
+		localIP        [4]byte
+		verifyChecksum bool
+		bucket         int
+	}
+	type sharedMuxGroup struct {
+		env            *rawlink.NetEnv
+		verifyChecksum bool
+		peers          []rawlink.RemotePeer
+		endpoints      []string
+		mux            *faketcp.ClientMux
+	}
+
+	resolved := make([]resolvedClientEndpoint, 0, len(endpoints))
+	muxGroups := make(map[muxGroupKey]*sharedMuxGroup)
+	const maxPeersPerMux = 40
+
 	for _, ep := range endpoints {
-		ep := ep
 		serverIP, serverPort, err := config.ParseIPv4HostPort(ep.ServerAddr)
 		if err != nil {
 			logger.Printf("[%s] invalid server_addr: %v", ep.Name, err)
 			return 1
 		}
-
 		env, err := rawlink.DiscoverNetEnv(serverIP, ep.Interface, ep.LocalIP, ep.GatewayMAC)
 		if err != nil {
 			logger.Printf("[%s] network environment discovery failed: %v", ep.Name, err)
 			return 1
 		}
+		resolved = append(resolved, resolvedClientEndpoint{
+			ep:         ep,
+			env:        env,
+			serverIP:   serverIP,
+			serverPort: serverPort,
+		})
+
+		vchk := ep.VerifyChecksumEnabled()
+		bucket := 0
+		var grp *sharedMuxGroup
+		for {
+			key := muxGroupKey{iface: env.InterfaceName, localIP: env.LocalIP, verifyChecksum: vchk, bucket: bucket}
+			cand := muxGroups[key]
+			if cand == nil {
+				cand = &sharedMuxGroup{env: env, verifyChecksum: vchk}
+				muxGroups[key] = cand
+				grp = cand
+				break
+			}
+			if len(cand.peers) < maxPeersPerMux {
+				grp = cand
+				break
+			}
+			bucket++
+		}
+		grp.peers = append(grp.peers, rawlink.RemotePeer{RemoteIP: serverIP, Port: serverPort})
+		grp.endpoints = append(grp.endpoints, ep.Name)
+	}
+
+	epMux := make(map[string]*faketcp.ClientMux, len(endpoints))
+	for key, grp := range muxGroups {
 		spec := rawlink.FilterSpec{
 			IsServer: false,
-			LocalIP:  env.LocalIP,
-			RemoteIP: serverIP,
-			Port:     serverPort,
+			LocalIP:  grp.env.LocalIP,
+			RemoteIP: grp.peers[0].RemoteIP,
+			Port:     grp.peers[0].Port,
+			Peers:    grp.peers,
 		}
-		logger.Printf("[%s] client iface=%s local=%s (%s) gw_mac=%s server=%s:%d bpf=%q",
-			ep.Name, env.InterfaceName, net.IP(env.LocalIP[:]), net.HardwareAddr(env.LocalMAC[:]),
-			net.HardwareAddr(env.GatewayMAC[:]), net.IP(serverIP[:]), serverPort, spec.BPFString())
-
-		link, err := rawlink.OpenLive(env.InterfaceName, spec)
+		link, err := rawlink.OpenLive(key.iface, spec)
 		if err != nil {
-			logger.Printf("[%s] open rawlink failed: %v", ep.Name, err)
+			logger.Printf("open rawlink(%s) failed: %v", key.iface, err)
 			return 1
 		}
-		mux := faketcp.NewClientMux(link, ep.VerifyChecksumEnabled())
+		mux := faketcp.NewClientMux(link, grp.verifyChecksum)
+		grp.mux = mux
 		closers = append(closers, func() { _ = mux.Close() })
+		logger.Printf("shared rawlink iface=%s local=%s endpoints=%d (%v) bpf=%q",
+			key.iface, net.IP(grp.env.LocalIP[:]), len(grp.endpoints), grp.endpoints, spec.BPFString())
+		for _, epName := range grp.endpoints {
+			epMux[epName] = mux
+		}
+	}
+
+	for _, item := range resolved {
+		ep := item.ep
+		env := item.env
+		serverIP := item.serverIP
+		serverPort := item.serverPort
+		mux := epMux[ep.Name]
+
+		logger.Printf("[%s] client iface=%s local=%s (%s) gw_mac=%s server=%s:%d",
+			ep.Name, env.InterfaceName, net.IP(env.LocalIP[:]), net.HardwareAddr(env.LocalMAC[:]),
+			net.HardwareAddr(env.GatewayMAC[:]), net.IP(serverIP[:]), serverPort)
 
 		hooks := faketcp.Hooks{
 			OnTx:       counters.AddTx,
