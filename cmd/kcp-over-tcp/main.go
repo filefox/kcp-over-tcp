@@ -113,8 +113,8 @@ func runFirewallRules(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	cfgPath := fs.String("c", "", "path to YAML config file")
 	mode := fs.String("mode", "", "mode override: client or server")
-	osName := fs.String("os", runtime.GOOS, "target OS: linux or windows")
-	backend := fs.String("backend", "", "firewall backend: iptables, nftables, or netsh")
+	osName := fs.String("os", runtime.GOOS, "target OS: linux, windows, or darwin (macOS, demo)")
+	backend := fs.String("backend", "", "firewall backend: iptables, nftables, netsh, or pf (macOS)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -143,20 +143,22 @@ func runFirewallRules(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if resolvedMode == "client" {
+		var targets []firewall.Target
 		for _, ep := range cfg.ResolvedEndpoints() {
 			ip4, p, err := config.ParseIPv4HostPort(ep.ServerAddr)
 			if err != nil {
 				fmt.Fprintf(stderr, "error: %v\n", err)
 				return 1
 			}
-			rules, err := firewall.RenderRules(*osName, "client", net.IP(ip4[:]).String(), p, *backend)
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 1
-			}
-			for _, r := range rules {
-				fmt.Fprintln(stdout, r)
-			}
+			targets = append(targets, firewall.Target{IP: net.IP(ip4[:]).String(), Port: p})
+		}
+		rules, err := firewall.RenderMultiClientRules(*osName, targets, *backend)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		for _, r := range rules {
+			fmt.Fprintln(stdout, r)
 		}
 		return 0
 	}
@@ -182,7 +184,7 @@ func runProxy(mode string, args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	cfgPath := fs.String("c", "", "path to YAML config file")
 	autoFW := fs.Bool("auto-firewall", false, "install firewall rules on startup and clean up on exit")
-	fwBackend := fs.String("firewall-backend", "", "firewall backend for --auto-firewall (iptables|nftables|netsh)")
+	fwBackend := fs.String("firewall-backend", "", "firewall backend for --auto-firewall (iptables|nftables|netsh|pf)")
 	statsInterval := fs.Duration("stats-interval", 30*time.Second, "periodic stats logging interval (0 to disable)")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -253,12 +255,10 @@ func setupServerFirewall(port uint16, autoFW bool, backend string, logger *log.L
 
 func setupClientFirewall(targets []firewall.Target, autoFW bool, backend string, logger *log.Logger) func() {
 	if !autoFW {
-		logger.Println("NOTE: host firewall was NOT modified. Ensure RST-suppression rules are active for all endpoints.")
-		for _, t := range targets {
-			if rules, err := firewall.RenderRules(runtime.GOOS, "client", t.IP, t.Port, backend); err == nil {
-				for _, r := range rules {
-					logger.Printf("  %s", r)
-				}
+		logger.Println("NOTE: host firewall was NOT modified. Ensure RST-suppression rules are active for all endpoints:")
+		if rules, err := firewall.RenderMultiClientRules(runtime.GOOS, targets, backend); err == nil {
+			for _, r := range rules {
+				logger.Printf("  %s", r)
 			}
 		}
 		return func() {}
@@ -484,6 +484,10 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 }
 
 func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend string, counters *stats.Counters, logger *log.Logger) int {
+	if runtime.GOOS == "darwin" {
+		logger.Println("server mode is not supported on macOS (darwin demo build is client-only); run the server on Linux")
+		return 1
+	}
 	listenIP, listenPort, err := config.ParseIPv4HostPort(cfg.ListenAddr)
 	if err != nil {
 		logger.Printf("invalid listen_addr: %v", err)

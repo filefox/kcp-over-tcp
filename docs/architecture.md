@@ -31,8 +31,8 @@
   Stateful Fake-TCP (Zero-Copy 54B Headroom Frame Pool + ClientMux / 4-Tuple Demux)
         │ (Eth + IPv4 + TCP L2 Frames)                             ▲
         ▼                                                          │
-  fastcgo libpcap / Npcap / AF_PACKET ◄═══ Internet (Fake-TCP) ══► fastcgo libpcap / AF_PACKET
-  (+ nftables / iptables / netsh RST suppression)            (+ nftables / iptables)
+  fastcgo libpcap / Npcap / AF_PACKET / bpf(4) ◄═ Internet (Fake-TCP) ═► fastcgo libpcap / AF_PACKET
+  (+ nftables / iptables / netsh / pf RST suppression)                     (+ nftables / iptables)
 ```
 
 ---
@@ -67,6 +67,7 @@
 - **`fastcgo` Assembly Trampolines (`linux/amd64`, zero `//go:linkname`)**: Cuts libpcap C call overhead from `24.06 ns/op` down to **`3.16 ns/op` (7.6× faster)** with non-blocking `pcap_next_ex` and `unix.Poll` idle sleep.
 - **Pure-Go Zero-CGO Linux Backend (`CGO_ENABLED=0`)**: Native `AF_PACKET` + kernel cBPF with zero `.so`/glibc dependencies (ideal for older glibc `<2.32` / Alpine / low-RAM VPSes, ~20–27% lower RSS).
 - **Zero-CGO Windows Npcap Backend**: Built with `CGO_ENABLED=0` (no MinGW/Npcap SDK needed); dynamically loads `C:\Windows\System32\Npcap\wpcap.dll` via Win32 `syscall.NewLazyDLL` at runtime, maps physical NIC IPv4 to `\Device\NPF_{GUID}`, and skips Clash TUN/Wintun virtual adapters.
+- **Pure-Go macOS `bpf(4)` + `pf` Backend (Demo — Untested on Real Mac)**: Built with `CGO_ENABLED=0` for `darwin/arm64` and `darwin/amd64` (no Xcode/osxcross needed); opens `/dev/bpfN` directly with an in-kernel classic BPF filter and `BIOCSHDRCMPLT`, resolves physical `en*` routes past `utun` interfaces, and suppresses kernel `RST`s under a scoped `com.apple/kcp-over-tcp` `pf` anchor. Client mode only; requires root (`sudo`).
 
 ---
 
@@ -83,6 +84,10 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o kcp-over-tcp ./cmd/kcp-over
 
 # 3. Windows amd64 single-file binary (zero CGO build; dynamically loads Npcap wpcap.dll at runtime)
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o kcp-over-tcp.exe ./cmd/kcp-over-tcp
+
+# 4. macOS Apple Silicon & Intel client binaries (Demo, zero CGO; /dev/bpf + pf)
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o kcp-over-tcp-darwin-arm64 ./cmd/kcp-over-tcp
+CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o kcp-over-tcp-darwin-amd64 ./cmd/kcp-over-tcp
 
 # Run full unit, crypto, Fake-TCP, KCP/Brutal/AutoFEC, SOCKS5, VLESS & E2E race test suite
 go test -tags pcap ./... -race

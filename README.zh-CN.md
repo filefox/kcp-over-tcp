@@ -6,7 +6,7 @@
 
 [![Go Version](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPLv3-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows-lightgrey)](#快速开始一键部署)
+[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows%20%7C%20macOS%20(Demo)-lightgrey)](#快速开始一键部署)
 [![Inbound](https://img.shields.io/badge/Inbound-VLESS%20%7C%20HTTP%20%7C%20SOCKS5%20%7C%20Forward-success)](docs/clash-and-firewall.zh-CN.md)
 
 [English](README.md) | **简体中文**
@@ -22,7 +22,7 @@
 - **有状态 Fake-TCP 与 L3/L4 协议头拟真**：完整模拟 TCP 三次握手（`SYN`/`SYN-ACK`/`ACK`）、RFC 1982 序列号推进、动态 `PSH` 与接收窗口、随机化 `IP ID`、抖动 NAT 保活及优雅 `FIN|ACK` 挥手，穿透运营商 UDP QoS 且无 Fake-TCP 层重传与队头阻塞。
 - **Xray REALITY 风格 TLS 1.3 深度伪装与主动探测回落**：Chrome 125+ `ClientHello` 指纹（1-RTT X25519 + PSK 鉴权）、~3–4 KB 多段真实体量 `ServerHello`、虚拟多段 `17 03 03` 分帧、8128 包防重放窗口，以及主动探测真实站点透明回落（`tls.fallback_addr`，对外返回真站 X.509 证书链与 HTTP/2，合法流量 0 开销）。
 - **Brutal 线速平滑、自适应 FEC 与单流多管道条带化**：客户端全槽位共享按 IP 聚合 Brutal 令牌桶 + 纯 ACK 零延迟直通、交付率感知过载自保护、加密通道双向带宽自动协商、**自适应 FEC 校验包裁剪（`kcp.auto_fec` 默认开启，低丢包自动降档省满 30% 流量，100% 向后兼容旧版）**、`64 KiB` 对齐多管道条带化（`stripe_conns`），以及 **MPTCP 风格慢管道队头重投（`ctrlOpCaps`）**。
-- **零内存分配多核热路径（`0 B/op, 0 allocs/op`）**：`fastcgo` 汇编 `libpcap` 调用（`3.22 ns/op`，较标准 CGO 提速 7.3×）配合无锁并发发包、纯 Go Linux `TPACKET_V3` 零拷贝接收环静态版、多核分片并行 AEAD 解密、已认证数据包快速解析，以及零 CGO 编译运行时动态加载 Npcap `wpcap.dll` 的 Windows 单文件版。
+- **零内存分配多核热路径（`0 B/op, 0 allocs/op`）**：`fastcgo` 汇编 `libpcap` 调用（`3.22 ns/op`，较标准 CGO 提速 7.3×）配合无锁并发发包、纯 Go Linux `TPACKET_V3` 零拷贝接收环静态版、多核分片并行 AEAD 解密、已认证数据包快速解析、零 CGO 动态加载 Npcap `wpcap.dll` 的 Windows 单文件版，以及纯 Go macOS `/dev/bpf` + `pf` **Demo** 客户端（`CGO_ENABLED=0`，支持 Apple Silicon 与 Intel）。
 - **原生 VLESS / HTTP / SOCKS5 / Clash 生态集成**：单进程多节点汇聚，支持为每个节点独立暴露 VLESS、本地 HTTP/HTTPS（`CONNECT`）、SOCKS5 与 TCP 转发端口，并内置 `/clash.yaml`、`/merge.yaml`、`/proxies.yaml` 订阅接口，无缝对接 OpenClash、Clash Verge Rev 与 Mihomo Party。
 
 ---
@@ -88,6 +88,21 @@ sudo ./scripts/deploy.sh uninstall
 
 启动后自动提供本机订阅地址：`http://127.0.0.1:18080/clash.yaml`（独立订阅）、`/merge.yaml`（合并覆写）、`/proxies.yaml`（节点源）。
 
+### 4. macOS 桌面端一键部署（Demo 版 — 尚未经真机实测）
+
+> **Demo 说明**：macOS（`darwin/arm64` Apple Silicon 与 `darwin/amd64` Intel）当前为纯 Go 交叉编译 **Demo 版**（`CGO_ENABLED=0`，直连 `/dev/bpfN` + `pf` anchor），**尚未在物理 Mac 真机上完成联调验证**；仅支持客户端模式，需使用 `sudo` 获取 `/dev/bpf*` 与 `pfctl` 权限。
+
+从 **GitHub Releases** 下载 `kcp-over-tcp-darwin-arm64-demo.tar.gz`（M 系列芯片）或 `kcp-over-tcp-darwin-amd64-demo.tar.gz`（Intel 芯片）并解压后运行：
+
+```bash
+# 一键注册 LaunchDaemon 开机自启 + 唤起 Clash Verge Rev / Mihomo Party 导入
+sudo ./install-macos.sh --hosts "jp=203.0.113.10:40443,hk=203.0.113.20:40443" --psk "<服务端PSK>" --open-clash
+
+# 查看状态与日志 / 彻底卸载并清理 com.apple/kcp-over-tcp pf 防火墙规则
+sudo ./install-macos.sh status
+sudo ./install-macos.sh uninstall
+```
+
 ---
 
 ## 单线程性能对比（`v1.3.0` 对比 `v1.2.3` 与直连 TCP+TLS）
@@ -122,6 +137,7 @@ sudo ./scripts/deploy.sh uninstall
 - [configs/client.example.yaml](configs/client.example.yaml) — 单节点 SOCKS5 客户端配置
 - [configs/client.clash-multi.example.yaml](configs/client.clash-multi.example.yaml) — 多节点 VLESS 网关 + OpenClash `proxy-providers`
 - [configs/client.windows-clash.example.yaml](configs/client.windows-clash.example.yaml) — Windows 桌面端多节点 VLESS + Clash Verge Rev / Mihomo Party
+- [configs/client.macos-clash.example.yaml](configs/client.macos-clash.example.yaml) — macOS 桌面端（**Demo 版**，未在真机验证）多节点 VLESS + Clash Verge Rev / Mihomo Party
 
 ## 开源许可
 

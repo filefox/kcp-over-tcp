@@ -1,4 +1,4 @@
-//go:build !linux && !windows && (!pcap || !cgo)
+//go:build !linux && !windows && !darwin && (!pcap || !cgo)
 
 package rawlink
 

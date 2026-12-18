@@ -4,9 +4,9 @@
 
 ---
 
-## Windows 桌面端 Clash 订阅地址（Clash Verge Rev / Mihomo Party / FlClash）
+## Windows 与 macOS（Demo）桌面端 Clash 订阅地址（Clash Verge Rev / Mihomo Party / FlClash）
 
-通过 `install-windows.ps1`（或 [configs/client.windows-clash.example.yaml](../configs/client.windows-clash.example.yaml)）启动 `kcp-over-tcp.exe` 后，本机会自动提供三个 Clash 订阅地址：
+通过 `install-windows.ps1`（或 [configs/client.windows-clash.example.yaml](../configs/client.windows-clash.example.yaml)）以及 macOS 版 `sudo ./install-macos.sh`（**Demo 版**，未在真实 Mac 硬件实测；见 [configs/client.macos-clash.example.yaml](../configs/client.macos-clash.example.yaml)）启动后，本机会自动提供三个 Clash 订阅地址：
 
 | 本地地址 | 适用场景 |
 | :--- | :--- |
@@ -95,6 +95,9 @@ endpoints:
 ./kcp-over-tcp firewall-rules -c configs/server.example.yaml --os linux --backend nftables
 ./kcp-over-tcp firewall-rules -c configs/server.example.yaml --os linux --backend iptables
 ./kcp-over-tcp firewall-rules -c configs/client.example.yaml --os windows --backend netsh
+./kcp-over-tcp firewall-rules -c configs/client.macos-clash.example.yaml --os darwin --backend pf
 ```
 
 > **Windows 客户端注意**：请确保已安装 **Npcap** 且 **Windows Defender 防火墙处于开启状态**，否则系统 `tcpip.sys` 会向远端回发 TCP `RST`。
+>
+> **macOS 客户端（Demo）注意**：请使用 `--auto-firewall --firewall-backend pf`（`install-macos.sh` 已默认启用），规则挂载于独立 `com.apple/kcp-over-tcp` `pf` anchor，不修改 `/etc/pf.conf` 原有规则，退出时自动清理；尚未经真实 Mac 设备实测。

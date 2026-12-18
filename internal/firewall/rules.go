@@ -12,7 +12,45 @@ const (
 	winRuleInName  = "kcp-over-tcp-in"
 	winRuleOutName = "kcp-over-tcp-out"
 	nftTableName   = "kcp_over_tcp"
+	// pfAnchor lives under the stock macOS `anchor "com.apple/*"` hook in
+	// /etc/pf.conf, so loading it never touches the user's main ruleset.
+	pfAnchor = "com.apple/kcp-over-tcp"
 )
+
+// DefaultBackend returns the default firewall backend for an OS.
+func DefaultBackend(osName string) string {
+	switch strings.ToLower(osName) {
+	case "windows":
+		return "netsh"
+	case "darwin":
+		return "pf"
+	default:
+		return "iptables"
+	}
+}
+
+// renderPFRules returns commands that (re)load the kcp-over-tcp pf anchor with
+// RST-suppression rules for all targets and make sure pf is enabled.
+// BPF taps frames before pf, and BPF-injected frames bypass pf, so blocking the
+// flow at pf only hides it from the macOS TCP stack (no kernel RSTs).
+func renderPFRules(targets []Target) []string {
+	var lines []string
+	for _, t := range targets {
+		lines = append(lines,
+			fmt.Sprintf("'block drop in quick proto tcp from %s port %d to any'", t.IP, t.Port),
+			fmt.Sprintf("'block drop out quick proto tcp from any to %s port %d'", t.IP, t.Port),
+		)
+	}
+	return []string{
+		fmt.Sprintf("printf '%%s\\n' %s | pfctl -a %s -f -", strings.Join(lines, " "), pfAnchor),
+		`pfctl -s rules 2>/dev/null | grep -q 'anchor "com.apple/\*"' || pfctl -f /etc/pf.conf`,
+		`pfctl -s info 2>/dev/null | grep -q 'Status: Enabled' || pfctl -e`,
+	}
+}
+
+func pfCleanupRules() []string {
+	return []string{fmt.Sprintf("pfctl -a %s -F all", pfAnchor)}
+}
 
 // RenderRules returns shell commands to install RST-suppression firewall rules.
 func RenderRules(osName, mode, serverIP string, serverPort uint16, backend string) ([]string, error) {
@@ -32,11 +70,7 @@ func RenderRules(osName, mode, serverIP string, serverPort uint16, backend strin
 	osName = strings.ToLower(osName)
 	backend = strings.ToLower(backend)
 	if backend == "" {
-		if osName == "windows" {
-			backend = "netsh"
-		} else {
-			backend = "iptables"
-		}
+		backend = DefaultBackend(osName)
 	}
 
 	switch osName {
@@ -53,6 +87,14 @@ func RenderRules(osName, mode, serverIP string, serverPort uint16, backend strin
 			fmt.Sprintf(`netsh advfirewall firewall add rule name="%s" dir=in action=block protocol=TCP remoteip=%s remoteport=%d`, winRuleInName, serverIP, serverPort),
 			fmt.Sprintf(`netsh advfirewall firewall add rule name="%s" dir=out action=block protocol=TCP remoteip=%s remoteport=%d`, winRuleOutName, serverIP, serverPort),
 		}, nil
+	case "darwin":
+		if mode != "client" {
+			return nil, errors.New("macOS (darwin) firewall rules are only supported for client mode")
+		}
+		if backend != "pf" {
+			return nil, fmt.Errorf("unsupported darwin backend %q (expected pf)", backend)
+		}
+		return renderPFRules([]Target{{IP: serverIP, Port: serverPort}}), nil
 	default:
 		return nil, fmt.Errorf("unsupported os %q", osName)
 	}
@@ -112,11 +154,7 @@ func RenderCleanupRules(osName, mode, serverIP string, serverPort uint16, backen
 	osName = strings.ToLower(osName)
 	backend = strings.ToLower(backend)
 	if backend == "" {
-		if osName == "windows" {
-			backend = "netsh"
-		} else {
-			backend = "iptables"
-		}
+		backend = DefaultBackend(osName)
 	}
 
 	rules, err := RenderRules(osName, mode, serverIP, serverPort, backend)
@@ -135,6 +173,8 @@ func RenderCleanupRules(osName, mode, serverIP string, serverPort uint16, backen
 		return []string{
 			fmt.Sprintf("nft delete table inet %s", nftTableName),
 		}, nil
+	case "pf":
+		return pfCleanupRules(), nil
 	case "netsh":
 		return []string{
 			fmt.Sprintf(`netsh advfirewall firewall delete rule name="%s"`, winRuleInName),
@@ -163,11 +203,7 @@ func NewManager(osName, mode, serverIP string, serverPort uint16, backend string
 		return nil, err
 	}
 	if backend == "" {
-		if strings.EqualFold(osName, "windows") {
-			backend = "netsh"
-		} else {
-			backend = "iptables"
-		}
+		backend = DefaultBackend(osName)
 	}
 	if execFn == nil {
 		execFn = defaultExec(osName)
@@ -186,6 +222,16 @@ type Target struct {
 	Port uint16
 }
 
+// RenderMultiClientRules returns shell commands to install RST-suppression rules
+// covering one or more client endpoints without clobbering shared tables/anchors.
+func RenderMultiClientRules(osName string, targets []Target, backend string) ([]string, error) {
+	mgr, err := NewMultiClientManager(osName, targets, backend, nil)
+	if err != nil {
+		return nil, err
+	}
+	return append([]string(nil), mgr.applyRules...), nil
+}
+
 // NewMultiClientManager creates a firewall Manager covering one or more client server endpoints
 // without clobbering shared nftables tables across endpoints.
 func NewMultiClientManager(osName string, targets []Target, backend string, execFn func(cmd string) error) (*Manager, error) {
@@ -199,11 +245,7 @@ func NewMultiClientManager(osName string, targets []Target, backend string, exec
 	osNameLower := strings.ToLower(osName)
 	backendLower := strings.ToLower(backend)
 	if backendLower == "" {
-		if osNameLower == "windows" {
-			backendLower = "netsh"
-		} else {
-			backendLower = "iptables"
-		}
+		backendLower = DefaultBackend(osNameLower)
 	}
 	if execFn == nil {
 		execFn = defaultExec(osNameLower)
@@ -211,6 +253,19 @@ func NewMultiClientManager(osName string, targets []Target, backend string, exec
 
 	var applyRules, cleanupRules []string
 	switch backendLower {
+	case "pf":
+		if osNameLower != "darwin" {
+			return nil, fmt.Errorf("pf backend is only supported on darwin, got %q", osNameLower)
+		}
+		for _, t := range targets {
+			ip := net.ParseIP(t.IP)
+			if ip == nil || ip.To4() == nil || t.Port == 0 {
+				return nil, fmt.Errorf("invalid pf target %s:%d", t.IP, t.Port)
+			}
+		}
+		// A single anchor load must carry every endpoint (each -f replaces the anchor).
+		applyRules = renderPFRules(targets)
+		cleanupRules = pfCleanupRules()
 	case "nftables":
 		applyRules = append(applyRules,
 			fmt.Sprintf("nft add table inet %s", nftTableName),

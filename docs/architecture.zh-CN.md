@@ -31,8 +31,8 @@
   有状态 Fake-TCP（54B 零拷贝帧池 + ClientMux / 四元组分流）
         │ (Eth + IPv4 + TCP 二层帧)                                ▲
         ▼                                                          │
-  fastcgo libpcap / Npcap / AF_PACKET ◄═══ 公网 (Fake-TCP) ══► fastcgo libpcap / AF_PACKET
-  (+ nftables / iptables / netsh 防 RST)                     (+ nftables / iptables)
+  fastcgo libpcap / Npcap / AF_PACKET / bpf(4) ◄══ 公网 (Fake-TCP) ══► fastcgo libpcap / AF_PACKET
+  (+ nftables / iptables / netsh / pf 防 RST)                                (+ nftables / iptables)
 ```
 
 ---
@@ -67,6 +67,7 @@
 - **`fastcgo` 汇编 Trampoline（`linux/amd64`，零 `//go:linkname`）**：将 `libpcap` CGO 调用耗时从 `24.06 ns/op` 降至 **`3.16 ns/op`（提速 7.6 倍）**，空闲自动 `unix.Poll` 休眠。
 - **纯 Go 零 CGO Linux 后端（`CGO_ENABLED=0`）**：原生 `AF_PACKET` + 内核 cBPF，零 `.so`/glibc 依赖（完美兼容老旧 glibc `<2.32` / Alpine / 小内存 VPS，内存低约 20%–27%）。
 - **零 CGO 编译 Windows Npcap 后端**：编译期零 CGO（无需 MinGW/Npcap SDK），运行时通过 Win32 `syscall.NewLazyDLL` 动态加载 `C:\Windows\System32\Npcap\wpcap.dll`，自动跳过 Clash TUN/Wintun 虚拟网卡绑定物理网卡。
+- **纯 Go macOS `bpf(4)` + `pf` 后端（Demo 版 — 未经真机实测）**：支持 `darwin/arm64` 与 `darwin/amd64` 零 CGO 交叉编译（无需 Xcode/osxcross），直接打开 `/dev/bpfN` 并注入内核经典 BPF 过滤与 `BIOCSHDRCMPLT`，自动绕过 `utun` 识别物理 `en*` 出口网卡，并通过独立的 `com.apple/kcp-over-tcp` `pf` anchor 抑制内核 `RST`（仅限客户端模式，需 `sudo` 权限）。
 
 ---
 
@@ -83,6 +84,10 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o kcp-over-tcp ./cmd/kcp-over
 
 # 3. Windows amd64 单文件版（零 CGO 交叉编译，运行时动态加载 Npcap wpcap.dll）
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o kcp-over-tcp.exe ./cmd/kcp-over-tcp
+
+# 4. macOS Apple Silicon 与 Intel 客户端（Demo 版，零 CGO；/dev/bpf + pf）
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o kcp-over-tcp-darwin-arm64 ./cmd/kcp-over-tcp
+CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o kcp-over-tcp-darwin-amd64 ./cmd/kcp-over-tcp
 
 # 运行全量单元测试、加密、Fake-TCP、KCP/Brutal/AutoFEC、SOCKS5、VLESS 与 E2E 竞争检测
 go test -tags pcap ./... -race
