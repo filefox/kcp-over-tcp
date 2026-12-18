@@ -136,6 +136,7 @@ func OpenPcap(ifaceName, bpfFilter string) (RawLink, error) {
 	if fd < 0 {
 		return nil, errors.New("pcap_get_selectable_fd returned invalid fd")
 	}
+	configurePacketTXSocket(fd)
 
 	// Warm up PLT bindings for pcap_next_ex on the standard cgo stack before entering fastcgo hot path.
 	var warmData *C.uchar
@@ -244,6 +245,23 @@ func (p *fastPcapLink) WritePacketData(data []byte) error {
 	p.closeMu.RUnlock()
 	// Best-effort L2 tail drop under extreme TX ring saturation; KCP ARQ recovers cleanly.
 	return nil
+}
+
+func (p *fastPcapLink) WritePacketBatch(frames [][]byte) (int, error) {
+	if len(frames) == 0 {
+		return 0, nil
+	}
+	p.closeMu.RLock()
+	if p.closed.Load() || p.handle == nil {
+		p.closeMu.RUnlock()
+		return 0, ErrLinkClosed
+	}
+	n, err := sendPacketBatch(uintptr(p.pollFD), nil, frames, p.closed.Load)
+	p.closeMu.RUnlock()
+	if err != nil {
+		return n, fmt.Errorf("pcap sendmmsg failed: %w", err)
+	}
+	return n, nil
 }
 
 func (p *fastPcapLink) Close() error {

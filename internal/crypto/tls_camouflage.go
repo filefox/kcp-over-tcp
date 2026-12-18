@@ -484,7 +484,10 @@ func parseClientHelloRecord(raw []byte) (*parsedClientHello, error) {
 
 func buildServerHelloFlight(serverRandom [32]byte, echoedSessionID [32]byte, serverPub [32]byte, serverTag [32]byte, cipherName string) []byte {
 	selectedCipher := tlsCipherAES256GCM
-	if cipherName == "chacha20-poly1305" {
+	switch cipherName {
+	case "aes-128-gcm":
+		selectedCipher = tlsCipherAES128GCM
+	case "chacha20-poly1305":
 		selectedCipher = tlsCipherChaCha20Poly1305
 	}
 

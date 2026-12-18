@@ -30,9 +30,10 @@ type ClientConfig struct {
 }
 
 type ClientConn struct {
-	cfg        ClientConfig
-	writer     func([]byte) error
-	ownsLink   bool
+	cfg         ClientConfig
+	writer      func([]byte) error
+	batchWriter func([][]byte) (int, error)
+	ownsLink    bool
 	link       rawlink.RawLink
 	mux        *ClientMux
 	localPort  uint16
@@ -43,16 +44,18 @@ type ClientConn struct {
 
 	stateMu          sync.Mutex
 	phase            uint8 // 0=synSent, 1=authSent, 2=established
+	phaseAtomic      atomic.Uint32
 	isnC             uint32
 	isnS             uint32
 	sndNxt           uint32
-	rcvNxt           uint32
+	rcvNxtAtomic     atomic.Uint32
 	authPayloadLen   uint32
 	serverAuthEndSeq uint32
 	establishedAt    time.Time
 	handshake        *crypto.ClientHandshake
 	tlsHandshake     *crypto.TLSClientHandshake
 	cipher           *crypto.SessionCipher
+	cipherAtomic     atomic.Pointer[crypto.SessionCipher]
 
 	synAckCh     chan uint32
 	authDoneCh   chan struct{}
@@ -103,32 +106,41 @@ func dialClientInternal(ctx context.Context, link rawlink.RawLink, mux *ClientMu
 		isnC = *cfg.InitialSeq
 	}
 
+	pool := packet.NewFramePool()
+	if mux != nil && mux.pool != nil {
+		pool = mux.pool
+	}
+
 	c := &ClientConn{
 		cfg:        cfg,
 		link:       link,
 		mux:        mux,
 		remoteAddr: NewPeerAddr(cfg.ServerIP, cfg.ServerPort),
-		pool:       packet.NewFramePool(),
+		pool:       pool,
 		isnC:       isnC,
 		synAckCh:   make(chan uint32, 1),
 		authDoneCh: make(chan struct{}),
-		rxCh:       make(chan rxItem, 16384),
+		rxCh:       make(chan rxItem, 4096),
 		readDL:     newDeadlineSignal(),
 		doneCh:     make(chan struct{}),
 	}
 	c.ipID.Store(cryptoRandUint32() & 0xFFFF)
 
 	if mux != nil {
-		port, err := mux.AllocatePort(c.handleFrame)
+		port, err := mux.allocatePortOwned(c.handleFrame, c.handleFrameOwned)
 		if err != nil {
 			return nil, err
 		}
 		c.localPort = port
 		c.writer = mux.WritePacketData
+		c.batchWriter = mux.WritePacketBatch
 	} else {
 		c.localPort = randomEphemeralPort()
 		c.ownsLink = false
 		c.writer = link.WritePacketData
+		if bw, ok := link.(rawlink.BatchWriter); ok {
+			c.batchWriter = bw.WritePacketBatch
+		}
 	}
 
 	c.localAddr = NewPeerAddr(cfg.Env.LocalIP, c.localPort)
@@ -218,13 +230,14 @@ synDone:
 	c.stateMu.Lock()
 	c.isnS = isnS
 	c.sndNxt = c.isnC + 1
-	c.rcvNxt = isnS + 1
+	c.rcvNxtAtomic.Store(isnS + 1)
 	c.authPayloadLen = uint32(len(clientAuth))
 	c.handshake = ch
 	c.tlsHandshake = tlsCH
 	c.phase = clientPhaseAuthSent
+	c.phaseAtomic.Store(clientPhaseAuthSent)
 	authSeq := c.sndNxt
-	ackNum := c.rcvNxt
+	ackNum := c.rcvNxtAtomic.Load()
 	c.stateMu.Unlock()
 
 	// Complete TCP 3WHS with ACK
@@ -246,15 +259,15 @@ synDone:
 			if c.cfg.TLS.Enabled {
 				finFlight := crypto.BuildTLSClientFinishedFlight()
 				c.stateMu.Lock()
-				s, a := c.sndNxt, c.rcvNxt
+				s := c.sndNxt
 				c.sndNxt += uint32(len(finFlight))
 				c.stateMu.Unlock()
-				_ = c.sendRawPayload(finFlight, s, a)
+				_ = c.sendRawPayload(finFlight, s, c.rcvNxtAtomic.Load())
 			} else {
 				c.stateMu.Lock()
-				s, a := c.sndNxt, c.rcvNxt
+				s := c.sndNxt
 				c.stateMu.Unlock()
-				_ = c.sendACK(s, a)
+				_ = c.sendACK(s, c.rcvNxtAtomic.Load())
 			}
 			return nil
 		case <-c.doneCh:
@@ -317,14 +330,14 @@ func (c *ClientConn) sendACK(seq, ack uint32) error {
 
 func (c *ClientConn) sendFIN() {
 	c.stateMu.Lock()
-	s, a := c.sndNxt, c.rcvNxt
+	s := c.sndNxt
 	phase := c.phase
 	c.stateMu.Unlock()
 	if phase == clientPhaseSynSent {
 		return
 	}
 	buf := c.pool.Get()
-	n := c.tpl.BuildFINACK(buf[:], s, a, c.nextIPID())
+	n := c.tpl.BuildFINACK(buf[:], s, c.rcvNxtAtomic.Load(), c.nextIPID())
 	_ = c.writer(buf[:n])
 	c.pool.Put(buf)
 }
@@ -346,14 +359,107 @@ func (c *ClientConn) sendRawPayload(payload []byte, seq, ack uint32) error {
 }
 
 func (c *ClientConn) handleFrame(pkt *packet.ParsedFrame) {
+	c.handleFrameInternal(pkt, nil)
+}
+
+func (c *ClientConn) handleFrameOwned(pkt *packet.ParsedFrame, ownedBuf *[packet.MaxFrameSize]byte) {
+	c.handleFrameInternal(pkt, ownedBuf)
+}
+
+func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[packet.MaxFrameSize]byte) {
 	if pkt.SrcIP != c.cfg.ServerIP || pkt.SrcPort != c.cfg.ServerPort || pkt.DstPort != c.localPort {
+		if ownedBuf != nil {
+			c.pool.Put(ownedBuf)
+		}
 		return
+	}
+
+	// Lock-free hot path for established data frames (no stateMu, in-place AEAD decrypt when ownedBuf != nil).
+	if c.phaseAtomic.Load() == clientPhaseEstablished && (pkt.Flags&packet.FlagRST) == 0 {
+		if len(pkt.Payload) == 0 {
+			if ownedBuf != nil {
+				c.pool.Put(ownedBuf)
+			}
+			return
+		}
+		cipher := c.cipherAtomic.Load()
+		if cipher == nil {
+			if ownedBuf != nil {
+				c.pool.Put(ownedBuf)
+			}
+			if c.cfg.Hooks.OnAuthDrop != nil {
+				c.cfg.Hooks.OnAuthDrop()
+			}
+			return
+		}
+		if c.cfg.TLS.Enabled {
+			if pkt.Payload[0] == crypto.TLSRecordChangeCipherSpec {
+				advanceSeqAtomic(&c.rcvNxtAtomic, pkt.Seq+uint32(len(pkt.Payload)))
+				if ownedBuf != nil {
+					c.pool.Put(ownedBuf)
+				}
+				return
+			}
+		} else if pkt.Payload[0] != crypto.FrameData {
+			if ownedBuf != nil {
+				c.pool.Put(ownedBuf)
+			}
+			if c.cfg.Hooks.OnAuthDrop != nil {
+				c.cfg.Hooks.OnAuthDrop()
+			}
+			return
+		}
+
+		var outBuf *[packet.MaxFrameSize]byte
+		var outOff, outLen int
+		var err error
+		if ownedBuf != nil {
+			outOff, outLen, err = cipher.OpenInPlace(pkt.Payload)
+			outBuf = ownedBuf
+		} else {
+			outBuf = c.pool.Get()
+			var plain []byte
+			plain, err = cipher.OpenInto(outBuf[:], pkt.Payload)
+			outLen = len(plain)
+		}
+		if err != nil {
+			c.pool.Put(outBuf)
+			if c.cfg.TLS.Enabled && pkt.Payload[0] == crypto.TLSRecordAppData {
+				endSeq := pkt.Seq + uint32(len(pkt.Payload))
+				c.stateMu.Lock()
+				isTrailingCert := !c.establishedAt.IsZero() && time.Since(c.establishedAt) < 3*time.Second &&
+					(pkt.Seq-c.serverAuthEndSeq) < 4096
+				c.stateMu.Unlock()
+				if isTrailingCert {
+					advanceSeqAtomic(&c.rcvNxtAtomic, endSeq)
+					return
+				}
+			}
+			if c.cfg.Hooks.OnAuthDrop != nil {
+				c.cfg.Hooks.OnAuthDrop()
+			}
+			return
+		}
+
+		advanceSeqAtomic(&c.rcvNxtAtomic, pkt.Seq+uint32(len(pkt.Payload)))
+		if c.cfg.Hooks.OnRx != nil {
+			c.cfg.Hooks.OnRx(outLen)
+		}
+		select {
+		case c.rxCh <- rxItem{buf: outBuf, off: outOff, n: outLen, addr: c.remoteAddr}:
+		default:
+			c.pool.Put(outBuf)
+		}
+		return
+	}
+
+	if ownedBuf != nil {
+		defer c.pool.Put(ownedBuf)
 	}
 
 	c.stateMu.Lock()
 	phase := c.phase
-	rcvNxt := c.rcvNxt
-	cipher := c.cipher
+	rcvNxt := c.rcvNxtAtomic.Load()
 	hs := c.handshake
 	tlsHS := c.tlsHandshake
 	c.stateMu.Unlock()
@@ -401,91 +507,21 @@ func (c *ClientConn) handleFrame(pkt *packet.ParsedFrame) {
 			c.stateMu.Lock()
 			if c.phase == clientPhaseAuthSent {
 				c.cipher = sessCipher
+				c.cipherAtomic.Store(sessCipher)
 				c.handshake = nil
 				c.tlsHandshake = nil
 				c.sndNxt = c.isnC + 1 + c.authPayloadLen
 				endSeq := pkt.Seq + uint32(len(pkt.Payload))
-				if SeqAfter(endSeq, c.rcvNxt) {
-					c.rcvNxt = endSeq
-				}
+				advanceSeqAtomic(&c.rcvNxtAtomic, endSeq)
 				c.serverAuthEndSeq = endSeq
 				c.establishedAt = time.Now()
 				c.phase = clientPhaseEstablished
+				c.phaseAtomic.Store(clientPhaseEstablished)
 			}
 			c.stateMu.Unlock()
 			c.authDoneOnce.Do(func() { close(c.authDoneCh) })
 		}
 		return
-	}
-
-	// Established data phase
-	if len(pkt.Payload) == 0 {
-		return
-	}
-	if cipher == nil {
-		if c.cfg.Hooks.OnAuthDrop != nil {
-			c.cfg.Hooks.OnAuthDrop()
-		}
-		return
-	}
-	if c.cfg.TLS.Enabled {
-		if pkt.Payload[0] == crypto.TLSRecordChangeCipherSpec {
-			endSeq := pkt.Seq + uint32(len(pkt.Payload))
-			c.stateMu.Lock()
-			if SeqAfter(endSeq, c.rcvNxt) {
-				c.rcvNxt = endSeq
-			}
-			c.stateMu.Unlock()
-			return
-		}
-	} else if pkt.Payload[0] != crypto.FrameData {
-		if c.cfg.Hooks.OnAuthDrop != nil {
-			c.cfg.Hooks.OnAuthDrop()
-		}
-		return
-	}
-
-	plainBuf := c.pool.Get()
-	plain, err := cipher.OpenInto(plainBuf[:], pkt.Payload)
-	if err != nil {
-		c.pool.Put(plainBuf)
-		// In TLS mode, server sends 2-3 segments for realistic ~3.5 KB ServerHello+Cert flight;
-		// silently absorb trailing dummy cert-chain segments without counting them as auth drops.
-		if c.cfg.TLS.Enabled && pkt.Payload[0] == crypto.TLSRecordAppData {
-			endSeq := pkt.Seq + uint32(len(pkt.Payload))
-			c.stateMu.Lock()
-			isTrailingCert := !c.establishedAt.IsZero() && time.Since(c.establishedAt) < 3*time.Second &&
-				(pkt.Seq-c.serverAuthEndSeq) < 4096
-			if isTrailingCert {
-				if SeqAfter(endSeq, c.rcvNxt) {
-					c.rcvNxt = endSeq
-				}
-				c.stateMu.Unlock()
-				return
-			}
-			c.stateMu.Unlock()
-		}
-		if c.cfg.Hooks.OnAuthDrop != nil {
-			c.cfg.Hooks.OnAuthDrop()
-		}
-		return
-	}
-
-	endSeq := pkt.Seq + uint32(len(pkt.Payload))
-	c.stateMu.Lock()
-	if SeqAfter(endSeq, c.rcvNxt) {
-		c.rcvNxt = endSeq
-	}
-	c.stateMu.Unlock()
-	c.lastRxNano.Store(time.Now().UnixNano())
-	if c.cfg.Hooks.OnRx != nil {
-		c.cfg.Hooks.OnRx(len(plain))
-	}
-
-	select {
-	case c.rxCh <- rxItem{buf: plainBuf, n: len(plain), addr: c.remoteAddr}:
-	default:
-		c.pool.Put(plainBuf)
 	}
 }
 
@@ -510,9 +546,9 @@ func (c *ClientConn) keepaliveLoop() {
 			lastTx := time.Unix(0, c.lastTxNano.Load())
 			if time.Since(lastTx) >= base {
 				c.stateMu.Lock()
-				s, a := c.sndNxt, c.rcvNxt
+				s := c.sndNxt
 				c.stateMu.Unlock()
-				_ = c.sendACK(s, a)
+				_ = c.sendACK(s, c.rcvNxtAtomic.Load())
 			}
 			timer.Reset(nextWait())
 		}
@@ -547,14 +583,14 @@ func (c *ClientConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	}
 	select {
 	case item := <-c.rxCh:
-		n := copy(p, item.buf[:item.n])
+		n := copy(p, item.buf[item.off:item.off+item.n])
 		c.pool.Put(item.buf)
 		return n, item.addr, nil
 	default:
 	}
 	select {
 	case item := <-c.rxCh:
-		n := copy(p, item.buf[:item.n])
+		n := copy(p, item.buf[item.off:item.off+item.n])
 		c.pool.Put(item.buf)
 		return n, item.addr, nil
 	case <-c.readDL.Chan():
@@ -583,9 +619,7 @@ func (c *ClientConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 	default:
 	}
 
-	c.stateMu.Lock()
-	cipher := c.cipher
-	c.stateMu.Unlock()
+	cipher := c.cipherAtomic.Load()
 	if cipher == nil {
 		return 0, ErrConnClosed
 	}
@@ -606,8 +640,8 @@ func (c *ClientConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 	c.stateMu.Lock()
 	seq := c.sndNxt
 	c.sndNxt += uint32(sealedLen)
-	ack := c.rcvNxt
 	c.stateMu.Unlock()
+	ack := c.rcvNxtAtomic.Load()
 
 	nowNs := time.Now().UnixNano()
 	prevTx := c.lastTxNano.Load()

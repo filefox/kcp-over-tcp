@@ -425,9 +425,9 @@ func (c *Config) validateSingle(mode string) error {
 		return errors.New("psk is required")
 	}
 	switch c.Cipher {
-	case "aes-256-gcm", "chacha20-poly1305":
+	case "aes-128-gcm", "aes-256-gcm", "chacha20-poly1305":
 	default:
-		return fmt.Errorf("unsupported cipher %q: must be aes-256-gcm or chacha20-poly1305", c.Cipher)
+		return fmt.Errorf("unsupported cipher %q: must be aes-128-gcm, aes-256-gcm, or chacha20-poly1305", c.Cipher)
 	}
 	switch c.KCP.Mode {
 	case "fast", "fast2", "fast3", "normal", "brutal":

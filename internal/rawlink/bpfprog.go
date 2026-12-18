@@ -59,35 +59,66 @@ func buildFlowBPF(spec FilterSpec) []bpfInsn {
 				bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: jmpDrop, K: dstIP},
 			)
 		}
+		// Non-fragmented IPv4 check (Flags/FragOffset at 14+6=20, mask 0x1fff == 0)
+		f = append(f,
+			bpfInsn{Code: bpfLD | bpfH | bpfABS, K: 20},
+			bpfInsn{Code: bpfJMP | bpfJSET | bpfK, Jt: jmpDrop, Jf: 0, K: 0x1fff},
+		)
+		// X = 4 * (byte[14] & 0x0f) = IPv4 header length
+		f = append(f, bpfInsn{Code: bpfLDX | bpfB | bpfMSH, K: 14})
+		// TCP dst port [X+16]
+		f = append(f,
+			bpfInsn{Code: bpfLD | bpfH | bpfIND, K: 16},
+			bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: jmpAccept, Jf: jmpDrop, K: uint32(spec.Port)},
+		)
 	} else {
-		srcIP := binary.BigEndian.Uint32(spec.RemoteIP[:])
 		dstIP := binary.BigEndian.Uint32(spec.LocalIP[:])
 		f = append(f,
-			bpfInsn{Code: bpfLD | bpfW | bpfABS, K: 26},
-			bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: jmpDrop, K: srcIP},
 			bpfInsn{Code: bpfLD | bpfW | bpfABS, K: 30},
 			bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: jmpDrop, K: dstIP},
+			// Non-fragmented IPv4 check (Flags/FragOffset at 14+6=20, mask 0x1fff == 0)
+			bpfInsn{Code: bpfLD | bpfH | bpfABS, K: 20},
+			bpfInsn{Code: bpfJMP | bpfJSET | bpfK, Jt: jmpDrop, Jf: 0, K: 0x1fff},
+			// X = 4 * (byte[14] & 0x0f) = IPv4 header length
+			bpfInsn{Code: bpfLDX | bpfB | bpfMSH, K: 14},
 		)
+
+		peers := spec.clientPeers()
+		// Keep cBPF jump offsets strictly within uint8 bounds (<254 insns); >50 peers fall back to localIP+TCP match.
+		if len(peers) == 0 || len(peers) > 50 {
+			f[len(f)-1] = bpfInsn{Code: bpfRET | bpfK, K: bpfSnapLen}
+			_ = jmpAccept
+			// Rewrite prior jmpDrop placeholders directly to dropIdx.
+			dropIdx := len(f)
+			f = append(f, bpfInsn{Code: bpfRET | bpfK, K: 0})
+			for i := 0; i < dropIdx-1; i++ {
+				if f[i].Jt == jmpDrop {
+					f[i].Jt = uint8(dropIdx - (i + 1))
+				}
+				if f[i].Jf == jmpDrop {
+					f[i].Jf = uint8(dropIdx - (i + 1))
+				}
+			}
+			return f
+		}
+
+		for idx, p := range peers {
+			srcIP := binary.BigEndian.Uint32(p.RemoteIP[:])
+			isLast := idx == len(peers)-1
+			jfSrc := uint8(2)
+			jfPort := uint8(0)
+			if isLast {
+				jfSrc = jmpDrop
+				jfPort = jmpDrop
+			}
+			f = append(f,
+				bpfInsn{Code: bpfLD | bpfW | bpfABS, K: 26},
+				bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: jfSrc, K: srcIP},
+				bpfInsn{Code: bpfLD | bpfH | bpfIND, K: 14},
+				bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: jmpAccept, Jf: jfPort, K: uint32(p.Port)},
+			)
+		}
 	}
-
-	// Non-fragmented IPv4 check (Flags/FragOffset at 14+6=20, mask 0x1fff == 0)
-	f = append(f,
-		bpfInsn{Code: bpfLD | bpfH | bpfABS, K: 20},
-		bpfInsn{Code: bpfJMP | bpfJSET | bpfK, Jt: jmpDrop, Jf: 0, K: 0x1fff},
-	)
-
-	// X = 4 * (byte[14] & 0x0f) = IPv4 header length
-	f = append(f, bpfInsn{Code: bpfLDX | bpfB | bpfMSH, K: 14})
-
-	// TCP port match: server checks dst port [X+16], client checks src port [X+14]
-	portOff := uint32(14)
-	if spec.IsServer {
-		portOff = 16
-	}
-	f = append(f,
-		bpfInsn{Code: bpfLD | bpfH | bpfIND, K: portOff},
-		bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: jmpAccept, Jf: jmpDrop, K: uint32(spec.Port)},
-	)
 
 	acceptIdx := len(f)
 	dropIdx := acceptIdx + 1

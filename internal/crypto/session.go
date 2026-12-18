@@ -46,6 +46,12 @@ type SessionCipher struct {
 
 func makeAEAD(cipherName string, key [32]byte) (cipher.AEAD, error) {
 	switch cipherName {
+	case "aes-128-gcm":
+		blk, err := aes.NewCipher(key[:16])
+		if err != nil {
+			return nil, err
+		}
+		return cipher.NewGCM(blk)
 	case "aes-256-gcm":
 		blk, err := aes.NewCipher(key[:])
 		if err != nil {
@@ -84,11 +90,15 @@ func NewTLSSessionCipher(cipherName string, txKey [32]byte, txIV [12]byte, txHPK
 	if err != nil {
 		return nil, err
 	}
-	txHP, err := aes.NewCipher(txHPKey[:])
+	hpKeyLen := 32
+	if cipherName == "aes-128-gcm" {
+		hpKeyLen = 16
+	}
+	txHP, err := aes.NewCipher(txHPKey[:hpKeyLen])
 	if err != nil {
 		return nil, err
 	}
-	rxHP, err := aes.NewCipher(rxHPKey[:])
+	rxHP, err := aes.NewCipher(rxHPKey[:hpKeyLen])
 	if err != nil {
 		return nil, err
 	}
@@ -227,6 +237,109 @@ func (s *SessionCipher) sealTLSInto(dst []byte, plaintext []byte) (int, error) {
 	return needed, nil
 }
 
+// SealBatchInto encrypts len(plaintexts) payloads into dsts[i] under a single txMu lock,
+// writing each resulting wire length into outLens[i].
+func (s *SessionCipher) SealBatchInto(dsts [][]byte, plaintexts [][]byte, outLens []int) (int, error) {
+	k := len(plaintexts)
+	if k == 0 {
+		return 0, nil
+	}
+	s.txMu.Lock()
+	if s.txCounter > math.MaxUint64-uint64(k) {
+		s.txMu.Unlock()
+		return 0, ErrCounterExhausted
+	}
+	if !s.tlsMode {
+		for i := 0; i < k; i++ {
+			pt := plaintexts[i]
+			dst := dsts[i]
+			needed := packet.AEADHeaderLen + len(pt) + packet.AEADTagLen
+			if len(dst) < needed {
+				s.txMu.Unlock()
+				return i, ErrDstTooSmall
+			}
+			s.txCounter++
+			counter := s.txCounter
+			dst[0] = FrameData
+			binary.BigEndian.PutUint64(dst[1:9], counter)
+			fillNonce(&s.txNonce, &s.txIV, counter)
+			s.txAEAD.Seal(dst[9:9], s.txNonce[:], pt, dst[:9])
+			outLens[i] = needed
+		}
+		s.txMu.Unlock()
+		return k, nil
+	}
+
+	for i := 0; i < k; i++ {
+		pt := plaintexts[i]
+		dst := dsts[i]
+		segLen := 8 + len(pt) + packet.AEADTagLen
+		s.txCounter++
+		counter := s.txCounter
+
+		if s.txVirtRem > 0 && segLen <= s.txVirtRem {
+			if len(dst) < segLen {
+				s.txCounter--
+				s.txMu.Unlock()
+				return i, ErrDstTooSmall
+			}
+			s.txVirtRem -= segLen
+			s.txAAD[0] = 0
+			s.txAAD[1] = 0
+			s.txAAD[2] = 0
+			binary.BigEndian.PutUint16(s.txAAD[3:5], uint16(segLen))
+			binary.BigEndian.PutUint64(s.txAAD[5:13], counter)
+
+			fillNonce(&s.txNonce, &s.txIV, counter)
+			s.txAEAD.Seal(dst[8:8], s.txNonce[:], pt, s.txAAD[:])
+
+			s.txHP.Encrypt(s.txMask[:], dst[segLen-packet.AEADTagLen:segLen])
+			for j := 0; j < 8; j++ {
+				dst[j] = s.txAAD[5+j] ^ s.txMask[j]
+			}
+			outLens[i] = segLen
+			continue
+		}
+
+		needed := packet.TLSRecordHeaderLen + segLen
+		if len(dst) < needed || segLen > 0xFFFF {
+			s.txCounter--
+			s.txMu.Unlock()
+			return i, ErrDstTooSmall
+		}
+
+		s.txVirtRem = 0
+		declaredLen := segLen
+		if len(pt) >= 1000 {
+			segs := int(((counter * 2654435761) >> 28) & 3)
+			cand := segLen * (4 + segs)
+			if cand <= 16000 {
+				declaredLen = cand
+				s.txVirtRem = declaredLen - segLen
+			}
+		}
+
+		dst[0] = TLSRecordAppData
+		dst[1] = 0x03
+		dst[2] = 0x03
+		binary.BigEndian.PutUint16(dst[3:5], uint16(declaredLen))
+
+		copy(s.txAAD[0:5], dst[0:5])
+		binary.BigEndian.PutUint64(s.txAAD[5:13], counter)
+
+		fillNonce(&s.txNonce, &s.txIV, counter)
+		s.txAEAD.Seal(dst[13:13], s.txNonce[:], pt, s.txAAD[:])
+
+		s.txHP.Encrypt(s.txMask[:], dst[needed-packet.AEADTagLen:needed])
+		for j := 0; j < 8; j++ {
+			dst[5+j] = s.txAAD[5+j] ^ s.txMask[j]
+		}
+		outLens[i] = needed
+	}
+	s.txMu.Unlock()
+	return k, nil
+}
+
 // OpenInto checks anti-replay, verifies AEAD, decrypts directly into dst, and
 // commits the counter to the replay window only on authentication success.
 func (s *SessionCipher) OpenInto(dst []byte, framePayload []byte) ([]byte, error) {
@@ -326,4 +439,93 @@ func (s *SessionCipher) openTLSInto(dst []byte, framePayload []byte) ([]byte, er
 	s.rxWindow.Accept(counter)
 	s.rxMu.Unlock()
 	return plain, nil
+}
+
+// OpenInPlace verifies anti-replay and AEAD, decrypting ciphertext in-place inside
+// framePayload and returning the plaintext slice offset and length within framePayload.
+// Callers retain ownership of framePayload's backing buffer with zero extra pool allocation.
+func (s *SessionCipher) OpenInPlace(framePayload []byte) (int, int, error) {
+	if s.tlsMode {
+		return s.openTLSInPlace(framePayload)
+	}
+	if len(framePayload) < packet.AEADHeaderLen+packet.AEADTagLen || framePayload[0] != FrameData {
+		return 0, 0, ErrInvalidDataFrame
+	}
+	counter := binary.BigEndian.Uint64(framePayload[1:9])
+	s.rxMu.Lock()
+	if !s.rxWindow.Check(counter) {
+		s.rxMu.Unlock()
+		return 0, 0, ErrReplay
+	}
+	fillNonce(&s.rxNonce, &s.rxIV, counter)
+	plain, err := s.rxAEAD.Open(framePayload[9:9], s.rxNonce[:], framePayload[9:], framePayload[:9])
+	if err != nil {
+		s.rxMu.Unlock()
+		return 0, 0, err
+	}
+	s.rxWindow.Accept(counter)
+	s.rxMu.Unlock()
+	return 9, len(plain), nil
+}
+
+func (s *SessionCipher) openTLSInPlace(framePayload []byte) (int, int, error) {
+	const minContLen = 8 + packet.AEADTagLen // 24B
+	const minHdrLen = packet.TLSDataHeaderLen + packet.AEADTagLen // 29B
+	if len(framePayload) < minContLen {
+		return 0, 0, ErrInvalidDataFrame
+	}
+
+	s.rxMu.Lock()
+	s.rxHP.Encrypt(s.rxMask[:], framePayload[len(framePayload)-packet.AEADTagLen:])
+
+	// Fast path 1: 5B TLS 1.3 Application Data header + 8B masked counter.
+	// Only invoke in-place Open after rxWindow.Check(counter) passes so a random
+	// continuation segment whose first 3 bytes happen to be 17 03 03 leaves framePayload intact.
+	if len(framePayload) >= minHdrLen &&
+		framePayload[0] == TLSRecordAppData && framePayload[1] == 0x03 && framePayload[2] == 0x03 {
+		recLen := int(binary.BigEndian.Uint16(framePayload[3:5]))
+		if recLen >= len(framePayload)-packet.TLSRecordHeaderLen && recLen <= 16384 {
+			copy(s.rxAAD[0:5], framePayload[0:5])
+			for i := 0; i < 8; i++ {
+				s.rxAAD[5+i] = framePayload[5+i] ^ s.rxMask[i]
+			}
+			counter := binary.BigEndian.Uint64(s.rxAAD[5:13])
+			if s.rxWindow.Check(counter) {
+				fillNonce(&s.rxNonce, &s.rxIV, counter)
+				if plain, err := s.rxAEAD.Open(framePayload[13:13], s.rxNonce[:], framePayload[13:], s.rxAAD[:]); err == nil {
+					s.rxWindow.Accept(counter)
+					s.rxMu.Unlock()
+					return 13, len(plain), nil
+				}
+				s.rxMu.Unlock()
+				return 0, 0, ErrInvalidDataFrame
+			} else if recLen == len(framePayload)-packet.TLSRecordHeaderLen {
+				s.rxMu.Unlock()
+				return 0, 0, ErrReplay
+			}
+		}
+	}
+
+	// Fast path 2: Continuation segment of a virtual multi-segment TLS record (no 5B prefix).
+	s.rxAAD[0] = 0
+	s.rxAAD[1] = 0
+	s.rxAAD[2] = 0
+	binary.BigEndian.PutUint16(s.rxAAD[3:5], uint16(len(framePayload)))
+	for i := 0; i < 8; i++ {
+		s.rxAAD[5+i] = framePayload[i] ^ s.rxMask[i]
+	}
+	counter := binary.BigEndian.Uint64(s.rxAAD[5:13])
+	if !s.rxWindow.Check(counter) {
+		s.rxMu.Unlock()
+		return 0, 0, ErrReplay
+	}
+	fillNonce(&s.rxNonce, &s.rxIV, counter)
+	plain, err := s.rxAEAD.Open(framePayload[8:8], s.rxNonce[:], framePayload[8:], s.rxAAD[:])
+	if err != nil {
+		s.rxMu.Unlock()
+		return 0, 0, err
+	}
+	s.rxWindow.Accept(counter)
+	s.rxMu.Unlock()
+	return 8, len(plain), nil
 }

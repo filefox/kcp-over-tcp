@@ -249,3 +249,67 @@ func BenchmarkParseFrame(b *testing.B) {
 		_ = ParseFrame(buf[:n], true, &parsed)
 	}
 }
+
+func refSumBytes(b []byte) uint32 {
+	var sum uint32
+	n := len(b)
+	i := 0
+	for ; i+1 < n; i += 2 {
+		sum += uint32(b[i])<<8 | uint32(b[i+1])
+	}
+	if i < n {
+		sum += uint32(b[i]) << 8
+	}
+	return sum
+}
+
+func TestChecksumEquivalenceAllLengths(t *testing.T) {
+	pseudo := PseudoHeaderSum([4]byte{192, 168, 1, 4}, [4]byte{45, 129, 9, 105}, ProtoTCP)
+	buf := make([]byte, 1520)
+	for length := 0; length <= len(buf); length++ {
+		seg := buf[:length]
+		for j := range seg {
+			seg[j] = byte((j*131 + length*17) & 0xFF)
+		}
+		got := TCPChecksum(pseudo, seg)
+		want := foldChecksum(pseudo + uint32(len(seg)) + refSumBytes(seg))
+		if got != want {
+			t.Fatalf("length=%d: got=%#04x want=%#04x", length, got, want)
+		}
+		// All-0xFF stress test for carry saturation
+		for j := range seg {
+			seg[j] = 0xFF
+		}
+		gotFF := TCPChecksum(pseudo, seg)
+		wantFF := foldChecksum(pseudo + uint32(len(seg)) + refSumBytes(seg))
+		if gotFF != wantFF {
+			t.Fatalf("all-FF length=%d: got=%#04x want=%#04x", length, gotFF, wantFF)
+		}
+	}
+}
+
+func BenchmarkTCPChecksumRef(b *testing.B) {
+	pseudo := PseudoHeaderSum([4]byte{192, 168, 1, 4}, [4]byte{45, 129, 9, 105}, ProtoTCP)
+	seg := make([]byte, 1460)
+	for i := range seg {
+		seg[i] = byte(i)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = foldChecksum(pseudo + uint32(len(seg)) + refSumBytes(seg))
+	}
+}
+
+func BenchmarkTCPChecksum64(b *testing.B) {
+	pseudo := PseudoHeaderSum([4]byte{192, 168, 1, 4}, [4]byte{45, 129, 9, 105}, ProtoTCP)
+	seg := make([]byte, 1460)
+	for i := range seg {
+		seg[i] = byte(i)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = TCPChecksum(pseudo, seg)
+	}
+}

@@ -23,3 +23,5 @@ require (
 	github.com/puzpuzpuz/xsync/v4 v4.5.1 // indirect
 	github.com/xtaci/xlib-go v1.0.6 // indirect
 )
+
+replace github.com/xtaci/kcp-go/v5 => ./third_party/kcp-go

@@ -2,7 +2,7 @@
 mode: client
 psk: "change-this-to-a-strong-random-pre-shared-key"
 
-# AEAD cipher: "aes-256-gcm" (default, hardware AES-NI) or "chacha20-poly1305"
+# AEAD cipher: "aes-128-gcm" (fastest on AES-NI CPUs), "aes-256-gcm" (default), or "chacha20-poly1305"
 cipher: aes-256-gcm
 
 # Server IPv4 address and Fake-TCP port

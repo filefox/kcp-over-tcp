@@ -45,9 +45,10 @@ type activePeer struct {
 	tpl              packet.HeaderTemplate
 	cipher           *crypto.SessionCipher
 	sndNxt           uint32
-	rcvNxt           uint32
+	rcvNxtAtomic     atomic.Uint32
 	authSeq          uint32
 	cachedServerAuth []byte
+	hasCachedAuth    atomic.Bool
 	lastSeen         atomic.Int64
 	lastTxNano       atomic.Int64
 	ipID             atomic.Uint32
@@ -64,13 +65,17 @@ type rxDecryptJob struct {
 type ServerConn struct {
 	cfg       ServerConfig
 	link      rawlink.RawLink
+	linkBatch rawlink.BatchWriter
 	localAddr *PeerAddr
 	pool      *packet.FramePool
 
-	mu        sync.RWMutex
-	pending   map[PeerKey]*pendingEntry
-	active    map[PeerKey]*activePeer
-	fallbacks map[PeerKey]*fallbackPeer
+	mu            sync.RWMutex
+	pending       map[PeerKey]*pendingEntry
+	active        map[PeerKey]*activePeer
+	activeSnap    atomic.Pointer[map[PeerKey]*activePeer]
+	fallbacks     map[PeerKey]*fallbackPeer
+	fallbackCount atomic.Int32
+	coarseNowNs   atomic.Int64
 
 	rxWorkers []chan rxDecryptJob
 	rxCh      chan rxItem
@@ -104,23 +109,28 @@ func ListenServer(link rawlink.RawLink, cfg ServerConfig) (*ServerConn, error) {
 	if nWorkers > 0 {
 		workers = make([]chan rxDecryptJob, nWorkers)
 		for i := range workers {
-			workers[i] = make(chan rxDecryptJob, 8192)
+			workers[i] = make(chan rxDecryptJob, 4096)
 		}
 	}
 
+	bw, _ := link.(rawlink.BatchWriter)
+	initActive := make(map[PeerKey]*activePeer)
 	s := &ServerConn{
 		cfg:       cfg,
 		link:      link,
+		linkBatch: bw,
 		localAddr: NewPeerAddr(cfg.Env.LocalIP, cfg.ListenPort),
 		pool:      packet.NewFramePool(),
 		pending:   make(map[PeerKey]*pendingEntry),
 		active:    make(map[PeerKey]*activePeer),
 		fallbacks: make(map[PeerKey]*fallbackPeer),
 		rxWorkers: workers,
-		rxCh:      make(chan rxItem, 16384),
+		rxCh:      make(chan rxItem, 8192),
 		readDL:    newDeadlineSignal(),
 		doneCh:    make(chan struct{}),
 	}
+	s.activeSnap.Store(&initActive)
+	s.coarseNowNs.Store(time.Now().UnixNano())
 	for _, ch := range s.rxWorkers {
 		go s.rxWorkerLoop(ch)
 	}
@@ -153,8 +163,24 @@ func (s *ServerConn) PeerMAC(key PeerKey) ([6]byte, bool) {
 	return p.srcMAC, true
 }
 
+func (s *ServerConn) publishActiveLocked() {
+	snap := make(map[PeerKey]*activePeer, len(s.active))
+	for k, v := range s.active {
+		snap[k] = v
+	}
+	s.activeSnap.Store(&snap)
+}
+
+func (s *ServerConn) lookupActive(key PeerKey) *activePeer {
+	snap := s.activeSnap.Load()
+	return (*snap)[key]
+}
+
 func (s *ServerConn) readLoop() {
 	var parsed packet.ParsedFrame
+	var pktCount uint32
+	nowNs := time.Now().UnixNano()
+	s.coarseNowNs.Store(nowNs)
 	for {
 		raw, err := s.link.ZeroCopyReadPacketData()
 		if err != nil {
@@ -170,27 +196,33 @@ func (s *ServerConn) readLoop() {
 		if s.cfg.Env.LocalIP != ([4]byte{}) && parsed.DstIP != s.cfg.Env.LocalIP {
 			continue
 		}
-		s.handleFrame(&parsed)
+		pktCount++
+		if (pktCount & 63) == 0 {
+			nowNs = time.Now().UnixNano()
+			s.coarseNowNs.Store(nowNs)
+		}
+		s.handleFrame(&parsed, nowNs)
 	}
 }
 
-func (s *ServerConn) handleFrame(pkt *packet.ParsedFrame) {
+func (s *ServerConn) handleFrame(pkt *packet.ParsedFrame, nowNs int64) {
 	key := PeerKey{IP: pkt.SrcIP, Port: pkt.SrcPort}
-	now := time.Now()
 
 	// 1. SYN (without ACK): register in bounded Pending Table and reply SYN-ACK.
 	if (pkt.Flags&packet.FlagSYN) != 0 && (pkt.Flags&packet.FlagACK) == 0 {
-		s.handleSYN(key, pkt, now)
+		s.handleSYN(key, pkt, time.Now())
 		return
 	}
 
-	// Check active fallback probe relay before normal packet handling.
-	s.mu.RLock()
-	fp := s.fallbacks[key]
-	s.mu.RUnlock()
-	if fp != nil {
-		s.handleFallbackFrame(fp, pkt)
-		return
+	// Check active fallback probe relay before normal packet handling (lock-free skip when empty).
+	if s.fallbackCount.Load() > 0 {
+		s.mu.RLock()
+		fp := s.fallbacks[key]
+		s.mu.RUnlock()
+		if fp != nil {
+			s.handleFallbackFrame(fp, pkt)
+			return
+		}
 	}
 
 	// Ignore RST/FIN on server without emitting anything.
@@ -199,55 +231,43 @@ func (s *ServerConn) handleFrame(pkt *packet.ParsedFrame) {
 	}
 
 	if len(pkt.Payload) == 0 {
-		// Pure ACK: refresh active peer rcvNxt/lastSeen if known.
-		s.mu.RLock()
-		ap := s.active[key]
-		s.mu.RUnlock()
-		if ap != nil {
-			ap.lastSeen.Store(now.UnixNano())
+		// Pure ACK: refresh active peer lastSeen if known.
+		if ap := s.lookupActive(key); ap != nil {
+			ap.lastSeen.Store(nowNs)
 		}
 		return
 	}
 
 	if s.cfg.TLS.Enabled {
-		// Check active authenticated peers first so virtual multi-segment TLS continuation
+		// Lock-free active peer lookup so virtual multi-segment TLS continuation
 		// packets (arbitrary high-entropy first byte) decrypt directly on the fast path.
-		s.mu.RLock()
-		ap := s.active[key]
-		s.mu.RUnlock()
-		if ap != nil {
+		if ap := s.lookupActive(key); ap != nil {
 			if pkt.Payload[0] == crypto.TLSRecordChangeCipherSpec {
-				endSeq := pkt.Seq + uint32(len(pkt.Payload))
-				ap.mu.Lock()
-				if SeqAfter(endSeq, ap.rcvNxt) {
-					ap.rcvNxt = endSeq
-				}
-				ap.mu.Unlock()
-				ap.lastSeen.Store(now.UnixNano())
+				advanceSeqAtomic(&ap.rcvNxtAtomic, pkt.Seq+uint32(len(pkt.Payload)))
+				ap.lastSeen.Store(nowNs)
 				return
 			}
-			if pkt.Payload[0] == crypto.TLSRecordHandshake {
-				ap.mu.Lock()
-				hasCached := len(ap.cachedServerAuth) > 0
-				ap.mu.Unlock()
-				if hasCached {
-					s.handleClientAuth(key, pkt, now)
-					return
-				}
+			if pkt.Payload[0] == crypto.TLSRecordHandshake && ap.hasCachedAuth.Load() {
+				s.handleClientAuth(key, pkt, time.Now())
+				return
 			}
-			s.handleData(key, pkt, now)
+			s.handleDataPeer(key, ap, pkt, nowNs)
 			return
 		}
 		// Unauthenticated peer: attempt TLS ClientHello auth (or fallback in Step 4).
-		s.handleClientAuth(key, pkt, now)
+		s.handleClientAuth(key, pkt, time.Now())
 		return
 	}
 
 	switch pkt.Payload[0] {
 	case crypto.FrameClientAuth:
-		s.handleClientAuth(key, pkt, now)
+		s.handleClientAuth(key, pkt, time.Now())
 	case crypto.FrameData:
-		s.handleData(key, pkt, now)
+		if ap := s.lookupActive(key); ap != nil {
+			s.handleDataPeer(key, ap, pkt, nowNs)
+		} else if s.cfg.Hooks.OnAuthDrop != nil {
+			s.cfg.Hooks.OnAuthDrop()
+		}
 	default:
 		if s.cfg.Hooks.OnAuthDrop != nil {
 			s.cfg.Hooks.OnAuthDrop()
@@ -322,7 +342,7 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 		ap.mu.Lock()
 		cached := ap.cachedServerAuth
 		authSeq := ap.authSeq
-		rcvNxt := ap.rcvNxt
+		rcvNxt := ap.rcvNxtAtomic.Load()
 		tpl := ap.tpl
 		ap.mu.Unlock()
 		if len(cached) > 0 {
@@ -375,10 +395,11 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 		tpl:              pe.tpl,
 		cipher:           sessCipher,
 		sndNxt:           authSeq + uint32(len(serverAuth)),
-		rcvNxt:           rcvNxt,
 		authSeq:          authSeq,
 		cachedServerAuth: serverAuth,
 	}
+	peer.rcvNxtAtomic.Store(rcvNxt)
+	peer.hasCachedAuth.Store(len(serverAuth) > 0)
 	peer.ipID.Store(cryptoRandUint32() & 0xFFFF)
 	peer.lastSeen.Store(now.UnixNano())
 	peer.lastTxNano.Store(now.UnixNano())
@@ -386,6 +407,7 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 	s.mu.Lock()
 	delete(s.pending, key)
 	s.active[key] = peer
+	s.publishActiveLocked()
 	s.mu.Unlock()
 
 	s.sendAuthFlight(&peer.tpl, serverAuth, authSeq, rcvNxt, &peer.ipID)
@@ -423,10 +445,42 @@ func (s *ServerConn) rxWorkerLoop(ch chan rxDecryptJob) {
 				}
 			}
 		case job := <-ch:
-			s.decryptAndDeliver(job.peer, job.seq, job.buf[:job.n], job.nowNs)
-			s.pool.Put(job.buf)
+			s.decryptAndDeliverOwned(job.peer, job.seq, job.buf, job.n, job.nowNs)
 		}
 	}
+}
+
+func (s *ServerConn) finishDeliver(peer *activePeer, endSeq uint32, outBuf *[packet.MaxFrameSize]byte, outOff, outLen int, nowNs int64) {
+	advanceSeqAtomic(&peer.rcvNxtAtomic, endSeq)
+	if peer.hasCachedAuth.Load() {
+		peer.mu.Lock()
+		peer.cachedServerAuth = nil
+		peer.hasCachedAuth.Store(false)
+		peer.mu.Unlock()
+	}
+	peer.lastSeen.Store(nowNs)
+
+	if s.cfg.Hooks.OnRx != nil {
+		s.cfg.Hooks.OnRx(outLen)
+	}
+
+	select {
+	case s.rxCh <- rxItem{buf: outBuf, off: outOff, n: outLen, addr: peer.addr}:
+	default:
+		s.pool.Put(outBuf)
+	}
+}
+
+func (s *ServerConn) decryptAndDeliverOwned(peer *activePeer, seq uint32, cipherBuf *[packet.MaxFrameSize]byte, payloadLen int, nowNs int64) {
+	off, n, err := peer.cipher.OpenInPlace(cipherBuf[:payloadLen])
+	if err != nil {
+		s.pool.Put(cipherBuf)
+		if s.cfg.Hooks.OnAuthDrop != nil {
+			s.cfg.Hooks.OnAuthDrop()
+		}
+		return
+	}
+	s.finishDeliver(peer, seq+uint32(payloadLen), cipherBuf, off, n, nowNs)
 }
 
 func (s *ServerConn) decryptAndDeliver(peer *activePeer, seq uint32, payload []byte, nowNs int64) {
@@ -439,51 +493,25 @@ func (s *ServerConn) decryptAndDeliver(peer *activePeer, seq uint32, payload []b
 		}
 		return
 	}
-
-	endSeq := seq + uint32(len(payload))
-	peer.mu.Lock()
-	if SeqAfter(endSeq, peer.rcvNxt) {
-		peer.rcvNxt = endSeq
-	}
-	// Once encrypted data arrives, client clearly received ServerAuth; drop cached copy.
-	if peer.cachedServerAuth != nil {
-		peer.cachedServerAuth = nil
-	}
-	peer.mu.Unlock()
-	peer.lastSeen.Store(nowNs)
-
-	if s.cfg.Hooks.OnRx != nil {
-		s.cfg.Hooks.OnRx(len(plain))
-	}
-
-	select {
-	case s.rxCh <- rxItem{buf: plainBuf, n: len(plain), addr: peer.addr}:
-	default:
-		s.pool.Put(plainBuf)
-	}
+	s.finishDeliver(peer, seq+uint32(len(payload)), plainBuf, 0, len(plain), nowNs)
 }
 
-func (s *ServerConn) handleData(key PeerKey, pkt *packet.ParsedFrame, now time.Time) {
-	s.mu.RLock()
-	peer := s.active[key]
-	s.mu.RUnlock()
-	if peer == nil {
-		if s.cfg.Hooks.OnAuthDrop != nil {
-			s.cfg.Hooks.OnAuthDrop()
-		}
-		return
-	}
-
-	nowNs := now.UnixNano()
-	// Dispatch all non-empty data frames from authenticated peers to per-session sharded
-	// multi-core AEAD decrypt workers on >=2 CPUs, preserving strict FIFO order across all
-	// packet sizes (including <512B tail segments) while avoiding worker wakeups on pure ACKs.
+func (s *ServerConn) handleDataPeer(key PeerKey, peer *activePeer, pkt *packet.ParsedFrame, nowNs int64) {
+	// Dispatch non-empty data frames from authenticated peers to per-session sharded
+	// multi-core AEAD decrypt workers on >=2 CPUs, preserving strict FIFO order per flow.
+	// When the shard queue is empty, small packets (<=256B, e.g. KCP ACKs on download
+	// servers) decrypt inline to avoid unnecessary copy + channel futex wakeups.
 	if nWorkers := len(s.rxWorkers); nWorkers > 0 && len(pkt.Payload) > 0 && len(pkt.Payload) <= packet.MaxFrameSize {
+		shard := (uint32(key.Port) ^ uint32(key.IP[3])) % uint32(nWorkers)
+		ch := s.rxWorkers[shard]
+		if len(pkt.Payload) <= rxInlineFastPathMaxBytes && len(ch) == 0 {
+			s.decryptAndDeliver(peer, pkt.Seq, pkt.Payload, nowNs)
+			return
+		}
 		cipherBuf := s.pool.Get()
 		copy(cipherBuf[:], pkt.Payload)
-		shard := (uint32(key.Port) ^ uint32(key.IP[3])) % uint32(nWorkers)
 		select {
-		case s.rxWorkers[shard] <- rxDecryptJob{
+		case ch <- rxDecryptJob{
 			peer:  peer,
 			seq:   pkt.Seq,
 			buf:   cipherBuf,
@@ -515,17 +543,23 @@ func (s *ServerConn) gcLoop() {
 		case <-s.doneCh:
 			return
 		case now := <-ticker.C:
+			s.coarseNowNs.Store(now.UnixNano())
 			s.mu.Lock()
 			for k, pe := range s.pending {
 				if now.Sub(pe.createdAt) >= s.cfg.PendingTimeout {
 					delete(s.pending, k)
 				}
 			}
+			activeChanged := false
 			for k, ap := range s.active {
 				last := time.Unix(0, ap.lastSeen.Load())
 				if now.Sub(last) >= s.cfg.SessionTimeout {
 					delete(s.active, k)
+					activeChanged = true
 				}
+			}
+			if activeChanged {
+				s.publishActiveLocked()
 			}
 			s.mu.Unlock()
 		}
@@ -538,14 +572,14 @@ func (s *ServerConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	}
 	select {
 	case item := <-s.rxCh:
-		n := copy(p, item.buf[:item.n])
+		n := copy(p, item.buf[item.off:item.off+item.n])
 		s.pool.Put(item.buf)
 		return n, item.addr, nil
 	default:
 	}
 	select {
 	case item := <-s.rxCh:
-		n := copy(p, item.buf[:item.n])
+		n := copy(p, item.buf[item.off:item.off+item.n])
 		s.pool.Put(item.buf)
 		return n, item.addr, nil
 	case <-s.readDL.Chan():
@@ -566,9 +600,7 @@ func (s *ServerConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		return 0, ErrUnknownPeer
 	}
 
-	s.mu.RLock()
-	peer := s.active[pa.Key()]
-	s.mu.RUnlock()
+	peer := s.lookupActive(pa.Key())
 	if peer == nil {
 		return 0, ErrUnknownPeer
 	}
@@ -583,6 +615,7 @@ func (s *ServerConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		if errors.Is(err, crypto.ErrCounterExhausted) {
 			s.mu.Lock()
 			delete(s.active, pa.Key())
+			s.publishActiveLocked()
 			s.mu.Unlock()
 		}
 		return 0, err
@@ -591,8 +624,8 @@ func (s *ServerConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	peer.mu.Lock()
 	seq := peer.sndNxt
 	peer.sndNxt += uint32(sealedLen)
-	ack := peer.rcvNxt
 	peer.mu.Unlock()
+	ack := peer.rcvNxtAtomic.Load()
 
 	nowNs := time.Now().UnixNano()
 	prevTx := peer.lastTxNano.Load()

@@ -119,6 +119,7 @@ func (s *ServerConn) startFallback(key PeerKey, pe *pendingEntry, pkt *packet.Pa
 	fp.ipID.Store(cryptoRandUint32() & 0xFFFF)
 	ready, fireFIN := fp.ingestLocked(pkt.Seq, pkt.Payload, (pkt.Flags&packet.FlagFIN) != 0)
 	s.fallbacks[key] = fp
+	s.fallbackCount.Store(int32(len(s.fallbacks)))
 	s.mu.Unlock()
 
 	// Immediately ACK prober's current contiguous rcvNxt (or dup-ACK if seg 2 arrived before seg 1).
@@ -217,6 +218,7 @@ func (s *ServerConn) runFallback(fp *fallbackPeer) {
 		fp.close()
 		s.mu.Lock()
 		delete(s.fallbacks, fp.key)
+		s.fallbackCount.Store(int32(len(s.fallbacks)))
 		s.mu.Unlock()
 	}()
 

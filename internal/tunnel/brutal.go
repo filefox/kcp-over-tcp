@@ -9,9 +9,15 @@ import (
 
 	"github.com/juju/ratelimit"
 	kcp "github.com/xtaci/kcp-go/v5"
+	"golang.org/x/net/ipv4"
 
 	"kcp-over-tcp/internal/config"
 )
+
+type packetBatchConn interface {
+	ReadBatch(ms []ipv4.Message, flags int) (int, error)
+	WriteBatch(ms []ipv4.Message, flags int) (int, error)
+}
 
 const (
 	fecHeaderLen   = 6 // kcp-go FEC header: seqid(4B) + type(2B); followed by 2B payload len
@@ -122,6 +128,7 @@ type hostPacer struct {
 //     smoothly recovers once loss drops below 32%.
 type PacedPacketConn struct {
 	net.PacketConn
+	batchConn       packetBatchConn
 	targetBps       float64
 	probeMaxBps     float64
 	explicitMaxMbps int
@@ -277,8 +284,10 @@ func WrapBrutalPacketConnShared(base net.PacketConn, cfg config.KCPConfig, share
 		baseRcv = maxSafeKCPWindow
 	}
 
+	bc, _ := base.(packetBatchConn)
 	p := &PacedPacketConn{
 		PacketConn:      base,
+		batchConn:       bc,
 		targetBps:       targetBps,
 		probeMaxBps:     probeMaxBps,
 		explicitMaxMbps: cfg.MaxBandwidthMbps,
@@ -547,7 +556,7 @@ func (p *PacedPacketConn) updateAutoFECLocked(hp *hostPacer, now time.Time, samp
 			if instantJump {
 				wantUp = p.maxFECPct
 			}
-			hp.activeFECPct.Store(int32(wantUp))
+			p.setActiveFECLocked(hp, wantUp)
 			hp.fecUpStreak = 0
 			floor := cur + 10
 			if floor > 20 {
@@ -585,7 +594,7 @@ func (p *PacedPacketConn) updateAutoFECLocked(hp *hostPacer, now time.Time, samp
 			if next < fastFloor {
 				next = fastFloor
 			}
-			hp.activeFECPct.Store(int32(next))
+			p.setActiveFECLocked(hp, next)
 			hp.fecDownSince = now
 			hp.fecWarmupDone = true
 			return fecChange{oldPct: cur, newPct: next, reason: "clean-fast", loss: hp.lossEWMA}
@@ -622,7 +631,7 @@ func (p *PacedPacketConn) updateAutoFECLocked(hp *hostPacer, now time.Time, samp
 		}
 		if now.Sub(hp.fecDownSince) >= stepDur {
 			next := cur - 1
-			hp.activeFECPct.Store(int32(next))
+			p.setActiveFECLocked(hp, next)
 			hp.fecDownSince = now
 			return fecChange{oldPct: cur, newPct: next, reason: "stable", loss: hp.lossEWMA}
 		}
@@ -639,6 +648,14 @@ func (p *PacedPacketConn) updateAutoFECLocked(hp *hostPacer, now time.Time, samp
 
 // resetIdleFECLocked restores full configured FEC once continuous traffic has been absent
 // for >= fecIdleReset (default 12s), even if background smux keepalives or sparse pings occurred.
+func (p *PacedPacketConn) setActiveFECLocked(hp *hostPacer, pct int) {
+	hp.activeFECPct.Store(int32(pct))
+	skip := p.autoFEC && pct == 0
+	for sess := range hp.sessions {
+		sess.SetFECParitySkip(skip)
+	}
+}
+
 func (p *PacedPacketConn) resetIdleFECLocked(hp *hostPacer, now time.Time) (chg fecChange) {
 	if !p.autoFEC || p.fecIdleReset <= 0 || hp.lastFlowAt.IsZero() {
 		return chg
@@ -647,7 +664,7 @@ func (p *PacedPacketConn) resetIdleFECLocked(hp *hostPacer, now time.Time) (chg 
 		return chg
 	}
 	oldPct := int(hp.activeFECPct.Load())
-	hp.activeFECPct.Store(int32(p.maxFECPct))
+	p.setActiveFECLocked(hp, p.maxFECPct)
 	hp.fecUpStreak = 0
 	hp.cleanBulkStreak = 0
 	hp.fecDownSince = time.Time{}
@@ -761,9 +778,14 @@ func (p *PacedPacketConn) RegisterKCPSession(addr net.Addr, sess *kcp.UDPSession
 	b := hp.kcpBucket
 	appliedWnd := hp.appliedWnd
 	appliedInt := hp.appliedInterval
+	fecPct := int(hp.activeFECPct.Load())
 	hp.mu.Unlock()
 	if b != nil {
 		sess.SetBucket(b)
+	}
+	if p.autoFEC {
+		sess.SetFECIdleReset(p.fecIdleReset)
+		sess.SetFECParitySkip(fecPct == 0)
 	}
 	if p.autoTune {
 		if appliedWnd > p.baseSndWnd && appliedWnd <= maxSafeKCPWindow {
@@ -972,29 +994,32 @@ func (p *PacedPacketConn) inspectOutgoing(pkt []byte) (isACKOnly bool, isPush bo
 	return true, false, 0, false, 0, -1
 }
 
-func (p *PacedPacketConn) pace(ps *peerSession, pktLen int, isPush bool, sn uint32) {
+func (p *PacedPacketConn) paceWait(ps *peerSession, pktLen int, isPush bool, sn uint32) time.Duration {
 	now := time.Now()
-	nowNs := now.UnixNano()
-	ps.lastActiveNs.Store(nowNs)
-
-	// 1. Classify new vs retransmitted PUSH strictly per KCP session.
-	var isNew, isRetrans bool
+	var newCount, retransCount, pushCount int
 	if isPush {
+		pushCount = 1
 		ps.snMu.Lock()
 		if !ps.hasMaxSN {
 			ps.hasMaxSN = true
 			ps.maxSN = sn
 			ps.txMaxSN.Store(sn)
-			isNew = true
+			newCount = 1
 		} else if int32(sn-ps.maxSN) > 0 {
 			ps.maxSN = sn
 			ps.txMaxSN.Store(sn)
-			isNew = true
+			newCount = 1
 		} else {
-			isRetrans = true
+			retransCount = 1
 		}
 		ps.snMu.Unlock()
 	}
+	return p.paceWaitBatch(ps, now, pktLen, pushCount, newCount, retransCount)
+}
+
+func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalBytes int, pushCount, newCount, retransCount int) time.Duration {
+	nowNs := now.UnixNano()
+	ps.lastActiveNs.Store(nowNs)
 
 	hp := ps.host
 	hp.lastActiveNs.Store(nowNs)
@@ -1007,6 +1032,7 @@ func (p *PacedPacketConn) pace(ps *peerSession, pktLen int, isPush bool, sn uint
 	var curWireBps, curTxBps, curLossEWMA float64
 	var curMinSRTT int32
 	var curAppliedWnd, curAppliedInt int
+	isPush := pushCount > 0
 
 	hp.mu.Lock()
 	// 2. Update host-level real-time loss estimator, adaptive FEC, and hybrid auto-tuning.
@@ -1017,10 +1043,11 @@ func (p *PacedPacketConn) pace(ps *peerSession, pktLen int, isPush bool, sn uint
 		// always enjoy full Reed-Solomon protection.
 		fecChg = p.resetIdleFECLocked(hp, now)
 	}
-	if isNew {
-		hp.winNew++
-	} else if isRetrans {
-		hp.winRetrans++
+	if newCount > 0 {
+		hp.winNew += uint64(newCount)
+	}
+	if retransCount > 0 {
+		hp.winRetrans += uint64(retransCount)
 	}
 	if isPush {
 		total := hp.winNew + hp.winRetrans
@@ -1398,7 +1425,7 @@ func (p *PacedPacketConn) pace(ps *peerSession, pktLen int, isPush bool, sn uint
 		if winClosed && p.autoTune && nSess > 0 {
 			p.tuneKCPSessions(hp, sessBuf[:nSess], now, curWireBps, curTxBps, curLossEWMA, curMinSRTT, curAppliedWnd, curAppliedInt)
 		}
-		return
+		return 0
 	}
 	dt := now.Sub(hp.lastRefill).Seconds()
 	maxBurst := p.burstFor(hp.wireBps)
@@ -1410,16 +1437,25 @@ func (p *PacedPacketConn) pace(ps *peerSession, pktLen int, isPush bool, sn uint
 		hp.lastRefill = now
 	}
 
-	need := float64(pktLen)
+	need := float64(totalBytes)
 	hp.tokens -= need
 	var waitDur time.Duration
 	if hp.tokens < 0 {
-		quantum := hp.wireBps * 0.0005 // 0.5ms micro-batch quantum to coalesce sub-ms timer sleeps
-		if quantum < need {
-			quantum = need
+		// Adaptive micro-batch quantum: ~1.5ms of wire rate (min 8 segments, capped at
+		// min(maxBurst/2, 24 KiB)) so 50-300 Mbps links amortize SYS_SENDMMSG syscalls
+		// across 8-18 frames without introducing perceptible RTT jitter.
+		quantum := hp.wireBps * 0.0015
+		if minQ := p.segPayloadB * 8; quantum < minQ {
+			quantum = minQ
 		}
-		if quantum > maxBurst {
-			quantum = maxBurst
+		if quantum > 24*1024 {
+			quantum = 24 * 1024
+		}
+		if halfBurst := maxBurst * 0.5; halfBurst > 0 && quantum > halfBurst {
+			quantum = halfBurst
+		}
+		if quantum < need && need <= maxBurst {
+			quantum = need
 		}
 		debt := -hp.tokens
 		if debt >= quantum {
@@ -1438,10 +1474,7 @@ func (p *PacedPacketConn) pace(ps *peerSession, pktLen int, isPush bool, sn uint
 	if winClosed && p.autoTune && nSess > 0 {
 		p.tuneKCPSessions(hp, sessBuf[:nSess], now, curWireBps, curTxBps, curLossEWMA, curMinSRTT, curAppliedWnd, curAppliedInt)
 	}
-
-	if waitDur > 0 {
-		waitPacingTimer(waitDur, p.doneCh)
-	}
+	return waitDur
 }
 
 func (p *PacedPacketConn) tuneKCPSessions(hp *hostPacer, sessions []*kcp.UDPSession, now time.Time, curWireBps, txBps, curLossEWMA float64, curMinSRTT int32, curAppliedWnd, curAppliedInt int) {
@@ -1639,37 +1672,304 @@ func (p *PacedPacketConn) maybeExpandRxWindow(hp *hostPacer, rxBps float64) {
 	}
 }
 
-func (p *PacedPacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
-	if !p.closed.Load() {
-		isACK, isPush, sn, isParity, groupIdx, parityIdx := p.inspectOutgoing(b)
-		if isParity && p.autoFEC && parityIdx >= 0 {
-			ps := p.getPeer(addr)
-			// Never prune parity shards after a long idle pause (>= fecIdleReset without
-			// continuous flow); restore full configured FEC so first packets of new requests
-			// stay protected.
-			lastFlow := ps.host.lastFlowNs.Load()
-			if lastFlow > 0 && p.fecIdleReset > 0 && (time.Now().UnixNano()-lastFlow) >= p.fecIdleReset.Nanoseconds() {
-				ps.host.mu.Lock()
-				chg := p.resetIdleFECLocked(ps.host, time.Now())
-				hk := ps.host.hostKey
-				ps.host.mu.Unlock()
-				p.logFECTransition(hk, chg.oldPct, chg.newPct, chg.reason, chg.loss)
-			}
-			fecPct := int(ps.host.activeFECPct.Load())
-			if !p.shouldEmitParity(groupIdx, parityIdx, fecPct) {
-				p.prunedFECPkts.Add(1)
-				return len(b), nil
-			}
-			p.pacedPkts.Add(1)
-			p.pace(ps, len(b), false, 0)
-		} else if isACK {
-			p.bypassedACKs.Add(1)
-		} else {
-			p.pacedPkts.Add(1)
-			p.pace(p.getPeer(addr), len(b), isPush, sn)
+func (p *PacedPacketConn) prepareOutgoingPacket(b []byte, addr net.Addr) (bool, time.Duration) {
+	if p.closed.Load() {
+		return true, 0
+	}
+	isACK, isPush, sn, isParity, groupIdx, parityIdx := p.inspectOutgoing(b)
+	if isParity && p.autoFEC && parityIdx >= 0 {
+		ps := p.getPeer(addr)
+		// Never prune parity shards after a long idle pause (>= fecIdleReset without
+		// continuous flow); restore full configured FEC so first packets of new requests
+		// stay protected.
+		lastFlow := ps.host.lastFlowNs.Load()
+		if lastFlow > 0 && p.fecIdleReset > 0 && (time.Now().UnixNano()-lastFlow) >= p.fecIdleReset.Nanoseconds() {
+			ps.host.mu.Lock()
+			chg := p.resetIdleFECLocked(ps.host, time.Now())
+			hk := ps.host.hostKey
+			ps.host.mu.Unlock()
+			p.logFECTransition(hk, chg.oldPct, chg.newPct, chg.reason, chg.loss)
 		}
+		fecPct := int(ps.host.activeFECPct.Load())
+		if !p.shouldEmitParity(groupIdx, parityIdx, fecPct) {
+			p.prunedFECPkts.Add(1)
+			return false, 0
+		}
+		p.pacedPkts.Add(1)
+		return true, p.paceWait(ps, len(b), false, 0)
+	}
+	if isACK {
+		p.bypassedACKs.Add(1)
+		return true, 0
+	}
+	p.pacedPkts.Add(1)
+	return true, p.paceWait(p.getPeer(addr), len(b), isPush, sn)
+}
+
+func (p *PacedPacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
+	send, waitDur := p.prepareOutgoingPacket(b, addr)
+	if !send {
+		return len(b), nil
+	}
+	if waitDur > 0 {
+		waitPacingTimer(waitDur, p.doneCh)
 	}
 	return p.PacketConn.WriteTo(b, addr)
+}
+
+func (p *PacedPacketConn) flushWriteBatch(msgs []ipv4.Message) error {
+	if len(msgs) == 0 {
+		return nil
+	}
+	if p.batchConn != nil {
+		for len(msgs) > 0 {
+			n, err := p.batchConn.WriteBatch(msgs, 0)
+			if err != nil {
+				return err
+			}
+			if n <= 0 {
+				break
+			}
+			msgs = msgs[n:]
+		}
+		return nil
+	}
+	var scratch [1600]byte
+	for i := range msgs {
+		var payload []byte
+		if len(msgs[i].Buffers) == 1 {
+			payload = msgs[i].Buffers[0]
+		} else if len(msgs[i].Buffers) > 1 {
+			off := 0
+			for _, buf := range msgs[i].Buffers {
+				off += copy(scratch[off:], buf)
+			}
+			payload = scratch[:off]
+		}
+		if _, err := p.PacketConn.WriteTo(payload, msgs[i].Addr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type pacedBatchState struct {
+	outBuf  [64]ipv4.Message
+	scratch [1600]byte
+	snBuf   [64]uint32
+}
+
+var pacedBatchPool = sync.Pool{
+	New: func() any { return new(pacedBatchState) },
+}
+
+func (p *PacedPacketConn) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
+	if len(ms) == 0 {
+		return 0, nil
+	}
+	if p.closed.Load() {
+		if err := p.flushWriteBatch(ms); err != nil {
+			return 0, err
+		}
+		return len(ms), nil
+	}
+
+	st := pacedBatchPool.Get().(*pacedBatchState)
+	maxOut := 0
+	defer func() {
+		for i := 0; i < maxOut; i++ {
+			st.outBuf[i] = ipv4.Message{}
+		}
+		pacedBatchPool.Put(st)
+	}()
+
+	now := time.Now()
+	nowNs := now.UnixNano()
+	const maxRunBytes = 24 * 1024
+
+	var cachedAddr net.Addr
+	var cachedPS *peerSession
+	outN := 0
+	runBytes := 0
+	runPkts := 0
+	pushN := 0
+	prunedN := 0
+	bypassedN := 0
+
+	flushRun := func() error {
+		if prunedN > 0 {
+			p.prunedFECPkts.Add(uint64(prunedN))
+			prunedN = 0
+		}
+		if bypassedN > 0 {
+			p.bypassedACKs.Add(uint64(bypassedN))
+			bypassedN = 0
+		}
+		if outN == 0 {
+			return nil
+		}
+		if outN > maxOut {
+			maxOut = outN
+		}
+
+		var waitDur time.Duration
+		if runPkts > 0 && cachedPS != nil {
+			p.pacedPkts.Add(uint64(runPkts))
+			var newCount, retransCount int
+			if pushN > 0 {
+				cachedPS.snMu.Lock()
+				for j := 0; j < pushN; j++ {
+					sn := st.snBuf[j]
+					if !cachedPS.hasMaxSN {
+						cachedPS.hasMaxSN = true
+						cachedPS.maxSN = sn
+						newCount++
+					} else if int32(sn-cachedPS.maxSN) > 0 {
+						cachedPS.maxSN = sn
+						newCount++
+					} else {
+						retransCount++
+					}
+				}
+				if cachedPS.hasMaxSN {
+					cachedPS.txMaxSN.Store(cachedPS.maxSN)
+				}
+				cachedPS.snMu.Unlock()
+			}
+			waitDur = p.paceWaitBatch(cachedPS, now, runBytes, pushN, newCount, retransCount)
+		}
+
+		err := p.flushWriteBatch(st.outBuf[:outN])
+		outN = 0
+		runBytes = 0
+		runPkts = 0
+		pushN = 0
+		if err != nil {
+			return err
+		}
+		if waitDur > 0 {
+			waitPacingTimer(waitDur, p.doneCh)
+			now = time.Now()
+			nowNs = now.UnixNano()
+		}
+		return nil
+	}
+
+	for i := range ms {
+		var payload []byte
+		if len(ms[i].Buffers) == 1 {
+			payload = ms[i].Buffers[0]
+		} else if len(ms[i].Buffers) > 1 {
+			off := 0
+			for _, buf := range ms[i].Buffers {
+				off += copy(st.scratch[off:], buf)
+			}
+			payload = st.scratch[:off]
+		}
+
+		addr := ms[i].Addr
+		if cachedPS != nil && addr != cachedAddr && outN > 0 {
+			if err := flushRun(); err != nil {
+				return i, err
+			}
+		}
+
+		isACK, isPush, sn, isParity, groupIdx, parityIdx := p.inspectOutgoing(payload)
+		if isParity && p.autoFEC && parityIdx >= 0 {
+			if cachedPS == nil || addr != cachedAddr {
+				cachedPS = p.getPeer(addr)
+				cachedAddr = addr
+			}
+			lastFlow := cachedPS.host.lastFlowNs.Load()
+			if lastFlow > 0 && p.fecIdleReset > 0 && (nowNs-lastFlow) >= p.fecIdleReset.Nanoseconds() {
+				cachedPS.host.mu.Lock()
+				chg := p.resetIdleFECLocked(cachedPS.host, now)
+				hk := cachedPS.host.hostKey
+				cachedPS.host.mu.Unlock()
+				p.logFECTransition(hk, chg.oldPct, chg.newPct, chg.reason, chg.loss)
+			}
+			fecPct := int(cachedPS.host.activeFECPct.Load())
+			if !p.shouldEmitParity(groupIdx, parityIdx, fecPct) {
+				prunedN++
+				continue
+			}
+			st.outBuf[outN] = ms[i]
+			outN++
+			runPkts++
+			runBytes += len(payload)
+		} else if isACK {
+			bypassedN++
+			st.outBuf[outN] = ms[i]
+			outN++
+		} else {
+			if cachedPS == nil || addr != cachedAddr {
+				cachedPS = p.getPeer(addr)
+				cachedAddr = addr
+			}
+			st.outBuf[outN] = ms[i]
+			outN++
+			runPkts++
+			runBytes += len(payload)
+			if isPush {
+				st.snBuf[pushN] = sn
+				pushN++
+			}
+		}
+
+		if outN == len(st.outBuf) || runBytes >= maxRunBytes {
+			if err := flushRun(); err != nil {
+				return i, err
+			}
+		}
+	}
+
+	if err := flushRun(); err != nil {
+		return len(ms) - outN, err
+	}
+	return len(ms), nil
+}
+
+func (p *PacedPacketConn) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
+	if len(ms) == 0 {
+		return 0, nil
+	}
+	var count int
+	var err error
+	if p.batchConn != nil {
+		count, err = p.batchConn.ReadBatch(ms, flags)
+	} else {
+		var n int
+		var addr net.Addr
+		n, addr, err = p.PacketConn.ReadFrom(ms[0].Buffers[0])
+		if err == nil {
+			ms[0].N = n
+			ms[0].Addr = addr
+			count = 1
+		}
+	}
+	if count > 0 {
+		var cachedAddr net.Addr
+		var cachedPS *peerSession
+		for i := 0; i < count; i++ {
+			n := ms[i].N
+			addr := ms[i].Addr
+			if n <= 0 || addr == nil || len(ms[i].Buffers) == 0 {
+				continue
+			}
+			una, hasUNA := p.inspectIncomingUNA(ms[i].Buffers[0][:n])
+			if !hasUNA && !p.autoTune {
+				continue
+			}
+			if addr != cachedAddr {
+				cachedPS = p.getPeerReadOnly(addr)
+				cachedAddr = addr
+			}
+			if cachedPS != nil {
+				p.recordIncomingPacketForPeer(cachedPS, una, n, hasUNA)
+			}
+		}
+	}
+	return count, err
 }
 
 func (p *PacedPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
@@ -1703,13 +2003,22 @@ func (p *PacedPacketConn) inspectIncomingUNA(pkt []byte) (uint32, bool) {
 	return binary.LittleEndian.Uint32(pkt[off+16 : off+20]), true
 }
 
-func (p *PacedPacketConn) recordIncomingPacket(addr net.Addr, una uint32, pktBytes int, hasUNA bool) {
+func (p *PacedPacketConn) getPeerReadOnly(addr net.Addr) *peerSession {
 	p.peersMu.RLock()
 	ps := p.peers[addr.String()]
 	p.peersMu.RUnlock()
+	return ps
+}
+
+func (p *PacedPacketConn) recordIncomingPacket(addr net.Addr, una uint32, pktBytes int, hasUNA bool) {
+	ps := p.getPeerReadOnly(addr)
 	if ps == nil {
 		return
 	}
+	p.recordIncomingPacketForPeer(ps, una, pktBytes, hasUNA)
+}
+
+func (p *PacedPacketConn) recordIncomingPacketForPeer(ps *peerSession, una uint32, pktBytes int, hasUNA bool) {
 	if hasUNA {
 		if !ps.hasRxUNA.Load() {
 			ps.rxUNA.Store(una)
