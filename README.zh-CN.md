@@ -122,6 +122,21 @@ sudo ./install-macos.sh uninstall
 
 ---
 
+## `v1.3.2` 单线程性能（以直连 TCP+TLS 为参照）
+
+`v1.3.2` 新增 **BBR/Brutal 混合自动调速**（`kcp.auto_tune`，`brutal` 模式默认开启）、面向高 BDP 链路的严格 FIFO RX 路径与 16 MB 环形缓冲、RTT 感知的 KCP `interval` / 窗口自适应、KCP 准入桶与线速 pacer 对齐、限速拐点（policer knee）检测与单调回退，以及防止真实丢包后立即把冗余归零的自适应 FEC 下限；与 `v1.3.0` / `v1.3.1` 对端线格式完全兼容。
+
+纯 **`1-stream`**、`256 MiB` 单次下载、服务端绑定 1 vCPU：
+
+| 场景 | 直连 TCP+TLS | `kcp-over-tcp v1.3.2` |
+| :--- | ---: | ---: |
+| `netns`，`180ms RTT / 0% 丢包 / 1 Gbps`（`600M->1000M`、`stripe: 1`、`FEC 10/3`） | `73.2 MB/s`（BBR） | **均值 `46.9 MB/s`**（峰值 `51.8`） |
+| 现网美国 VPS（`~178ms RTT`、`600M`、`stripe: 3`） | `48.0–51.6 MB/s` | **`35.2–40.3 MB/s`** |
+
+在丢包链路（`netns` `160ms RTT / 双向 15% 丢包`）下，`v1.3.2` 保持 `v1.3.0` 级别吞吐（均值约 `20–25 MB/s`）。
+
+---
+
 ## 详细文档导航
 
 | 文档 | 内容说明 |

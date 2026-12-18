@@ -122,6 +122,21 @@ In controlled same-host `netns` A/B tests (`stripe: 3`, `FEC 10/3`, TLS 1.3 + `a
 
 ---
 
+## Single-Thread Performance in `v1.3.2` (Direct TCP+TLS Reference)
+
+`v1.3.2` adds a hybrid **BBR/Brutal auto-tuner** (`kcp.auto_tune`, default on in `brutal` mode), a strict-FIFO RX path with a 16 MB ring for high-BDP links, RTT-aware KCP `interval` / window sizing, KCP admission-bucket alignment with the wire pacer, policer-knee detection with monotonic back-off, and an adaptive FEC floor that prevents re-zeroing parity right after real loss. It is wire-compatible with `v1.3.0` / `v1.3.1` peers.
+
+Pure **`1-stream`** results, `256 MiB` single download, server pinned to 1 vCPU:
+
+| Scenario | Direct TCP+TLS | `kcp-over-tcp v1.3.2` |
+| :--- | ---: | ---: |
+| `netns`, `180ms RTT / 0% loss / 1 Gbps` (`600M->1000M`, `stripe: 1`, `FEC 10/3`) | `73.2 MB/s` (BBR) | **`46.9 MB/s`** avg (peak `51.8`) |
+| Live US VPS (`~178ms RTT`, `600M`, `stripe: 3`) | `48.0–51.6 MB/s` | **`35.2–40.3 MB/s`** |
+
+On lossy links (`netns` `160ms RTT / 15% bidirectional loss`) `v1.3.2` keeps `v1.3.0`-class throughput (`~20–25 MB/s` avg).
+
+---
+
 ## Documentation
 
 | Document | Contents |

@@ -50,6 +50,9 @@ server_addr: "203.0.113.10:443"
 	if !cfg.VerifyChecksumEnabled() {
 		t.Errorf("VerifyChecksumEnabled = false, want true")
 	}
+	if cfg.KCP.AutoTuneEnabled() {
+		t.Errorf("AutoTuneEnabled = true, want false for fast2 mode")
+	}
 }
 
 func TestValidateRejectsInvalidConfig(t *testing.T) {
@@ -175,6 +178,16 @@ server_addr: 203.0.113.10:443
 socks5: { listen: "127.0.0.1:1080" }
 http: { listen: "127.0.0.1:1080" }
 `,
+		},
+		{
+			name: "max_bandwidth_mbps out of range",
+			mode: "client",
+			yaml: "psk: s\nserver_addr: 203.0.113.10:443\nkcp:\n  mode: brutal\n  max_bandwidth_mbps: 10001\n",
+		},
+		{
+			name: "negative max_bandwidth_mbps",
+			mode: "client",
+			yaml: "psk: s\nserver_addr: 203.0.113.10:443\nkcp:\n  mode: brutal\n  max_bandwidth_mbps: -5\n",
 		},
 	}
 
@@ -305,5 +318,76 @@ endpoints:
 	}
 	if eps[2].HTTP.Listen != "" {
 		t.Errorf("node-c should not enable http inbound, got %+v", eps[2].HTTP)
+	}
+}
+
+func TestAutoTuneDefaultsValidationAndInheritance(t *testing.T) {
+	// 1. Brutal mode defaults auto_tune=true and selects 8192 window when bandwidth_mbps=0.
+	brutalZeroRaw := []byte(`
+psk: shared-psk
+server_addr: 203.0.113.10:40443
+kcp:
+  mode: brutal
+`)
+	cfg, err := Parse(brutalZeroRaw)
+	if err != nil {
+		t.Fatalf("Parse brutalZero: %v", err)
+	}
+	if err := cfg.Validate("client"); err != nil {
+		t.Fatalf("Validate brutalZero: %v", err)
+	}
+	if !cfg.KCP.AutoTuneEnabled() {
+		t.Fatalf("expected brutal mode to default AutoTuneEnabled() = true")
+	}
+	if cfg.KCP.SndWnd != 8192 || cfg.KCP.RcvWnd != 8192 {
+		t.Fatalf("brutal auto_tune with bandwidth=0 should default window to 8192, got %d/%d", cfg.KCP.SndWnd, cfg.KCP.RcvWnd)
+	}
+
+	// 2. Multi-endpoint inheritance of auto_tune, max_bandwidth_mbps, and window re-evaluation.
+	multiRaw := []byte(`
+psk: shared-psk
+kcp:
+  mode: brutal
+  bandwidth_mbps: 200
+  max_bandwidth_mbps: 1200
+  auto_tune: true
+endpoints:
+  - name: inherit-ep
+    server_addr: 203.0.113.10:40443
+    socks5: { listen: "127.0.0.1:1081" }
+    kcp:
+      data_shards: 10
+      parity_shards: 3
+  - name: fast-ep
+    server_addr: 203.0.113.20:40443
+    socks5: { listen: "127.0.0.1:1082" }
+    kcp:
+      bandwidth_mbps: 600
+  - name: disabled-ep
+    server_addr: 203.0.113.30:40443
+    socks5: { listen: "127.0.0.1:1083" }
+    kcp:
+      auto_tune: false
+      max_bandwidth_mbps: 900
+`)
+	mcfg, err := Parse(multiRaw)
+	if err != nil {
+		t.Fatalf("Parse multiRaw: %v", err)
+	}
+	if err := mcfg.Validate("client"); err != nil {
+		t.Fatalf("Validate multiRaw: %v", err)
+	}
+	eps := mcfg.ResolvedEndpoints()
+	if len(eps) != 3 {
+		t.Fatalf("len(eps) = %d, want 3", len(eps))
+	}
+	if !eps[0].KCP.AutoTuneEnabled() || eps[0].KCP.MaxBandwidthMbps != 1200 || eps[0].KCP.SndWnd != 4096 || eps[0].KCP.RcvWnd != 4096 {
+		t.Fatalf("inherit-ep mismatch: %+v", eps[0].KCP)
+	}
+	if !eps[1].KCP.AutoTuneEnabled() || eps[1].KCP.MaxBandwidthMbps != 1200 || eps[1].KCP.SndWnd != 8192 || eps[1].KCP.RcvWnd != 8192 {
+		t.Fatalf("fast-ep mismatch (expected 8192 window for 600M override): %+v", eps[1].KCP)
+	}
+	if eps[2].KCP.AutoTuneEnabled() || eps[2].KCP.MaxBandwidthMbps != 900 {
+		t.Fatalf("disabled-ep mismatch: %+v", eps[2].KCP)
 	}
 }

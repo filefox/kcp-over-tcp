@@ -40,5 +40,9 @@ kcp:
   auto_fec: true
   # Optional Brutal target goodput in Mbps (0 disables wire pacing)
   bandwidth_mbps: 250
+  # Hybrid BBR/Brutal auto-tuning (default true in brutal mode): probes upward from bandwidth_mbps up to max_bandwidth_mbps
+  # on clean high-BDP routes and backs off monotonically at policer knees; set false to pin bandwidth_mbps
+  auto_tune: true
+  # max_bandwidth_mbps: 1000   # optional auto_tune probe ceiling (negotiated with the peer as min(server, client))
   brutal_max_loss: 0.50
   brutal_burst_kb: 48

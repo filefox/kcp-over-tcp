@@ -104,7 +104,7 @@ func ListenServer(link rawlink.RawLink, cfg ServerConfig) (*ServerConn, error) {
 	if nWorkers > 0 {
 		workers = make([]chan rxDecryptJob, nWorkers)
 		for i := range workers {
-			workers[i] = make(chan rxDecryptJob, 2048)
+			workers[i] = make(chan rxDecryptJob, 8192)
 		}
 	}
 
@@ -117,7 +117,7 @@ func ListenServer(link rawlink.RawLink, cfg ServerConfig) (*ServerConn, error) {
 		active:    make(map[PeerKey]*activePeer),
 		fallbacks: make(map[PeerKey]*fallbackPeer),
 		rxWorkers: workers,
-		rxCh:      make(chan rxItem, 8192),
+		rxCh:      make(chan rxItem, 16384),
 		readDL:    newDeadlineSignal(),
 		doneCh:    make(chan struct{}),
 	}
@@ -475,10 +475,10 @@ func (s *ServerConn) handleData(key PeerKey, pkt *packet.ParsedFrame, now time.T
 	}
 
 	nowNs := now.UnixNano()
-	// Dispatch bulk data packets (>=512B) to per-session sharded multi-core AEAD decrypt
-	// workers on >=2 CPUs, while keeping small KCP ACK frames (<512B) strictly inline for
-	// zero extra scheduling latency.
-	if nWorkers := len(s.rxWorkers); nWorkers > 0 && len(pkt.Payload) >= 512 && len(pkt.Payload) <= packet.MaxFrameSize {
+	// Dispatch all non-empty data frames from authenticated peers to per-session sharded
+	// multi-core AEAD decrypt workers on >=2 CPUs, preserving strict FIFO order across all
+	// packet sizes (including <512B tail segments) while avoiding worker wakeups on pure ACKs.
+	if nWorkers := len(s.rxWorkers); nWorkers > 0 && len(pkt.Payload) > 0 && len(pkt.Payload) <= packet.MaxFrameSize {
 		cipherBuf := s.pool.Get()
 		copy(cipherBuf[:], pkt.Payload)
 		shard := (uint32(key.Port) ^ uint32(key.IP[3])) % uint32(nWorkers)

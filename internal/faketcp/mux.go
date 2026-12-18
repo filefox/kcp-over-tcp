@@ -41,7 +41,7 @@ func NewClientMux(link rawlink.RawLink, verifyChecksum bool) *ClientMux {
 	if nWorkers > 0 {
 		workers = make([]chan muxRXJob, nWorkers)
 		for i := range workers {
-			workers[i] = make(chan muxRXJob, 2048)
+			workers[i] = make(chan muxRXJob, 8192)
 		}
 	}
 
@@ -92,11 +92,11 @@ func (m *ClientMux) readLoop() {
 		if h == nil {
 			continue
 		}
-		// Offload bulk data packets (>=512B) to per-port sharded multi-core workers so
-		// striped KCP pipes decrypt concurrently across CPU cores in strict FIFO order,
-		// while keeping small KCP ACKs (<512B) and handshake frames inline with 0us wake latency.
+		// Offload all non-empty non-SYN/RST data payloads to per-port sharded workers so
+		// striped KCP pipes decrypt concurrently across CPU cores while preserving strict FIFO
+		// ordering for every packet (including <512B tail segments) per flow.
 		if nWorkers := len(m.rxWorkers); nWorkers > 0 &&
-			len(parsed.Payload) >= 512 && len(parsed.Payload) <= packet.MaxFrameSize &&
+			len(parsed.Payload) > 0 && len(parsed.Payload) <= packet.MaxFrameSize &&
 			(parsed.Flags&(packet.FlagSYN|packet.FlagRST)) == 0 {
 			buf := m.pool.Get()
 			n := copy(buf[:], parsed.Payload)

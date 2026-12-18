@@ -768,6 +768,25 @@ func (c *prefixConn) Read(p []byte) (int, error) {
 	return c.Conn.Read(p)
 }
 
+func (c *prefixConn) WriteTo(w io.Writer) (int64, error) {
+	var written int64
+	if !c.used {
+		c.used = true
+		var b [1]byte
+		b[0] = c.first
+		nw, err := w.Write(b[:])
+		written += int64(nw)
+		if err != nil {
+			return written, err
+		}
+		if nw != 1 {
+			return written, io.ErrShortWrite
+		}
+	}
+	n, err := io.Copy(w, c.Conn)
+	return written + n, err
+}
+
 func (c *prefixConn) CloseWrite() error {
 	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
 		return cw.CloseWrite()

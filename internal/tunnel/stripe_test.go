@@ -360,3 +360,111 @@ func TestStripedConnOpportunisticReinjectAndStaleDuplicateDiscard(t *testing.T) 
 		t.Fatalf("stale duplicate chunk leaked %d bytes in rxBuffered, want 0", leaked)
 	}
 }
+
+func TestWarmStreamUnlocksSmuxWindowE2E(t *testing.T) {
+	for _, stripeN := range []int{1, 3} {
+		name := "unstriped"
+		if stripeN > 1 {
+			name = "striped"
+		}
+		t.Run(name, func(t *testing.T) {
+			cliLink, srvLink := rawlink.NewMockPair()
+			cliEnv := rawlink.NetEnv{
+				InterfaceName: "eth0",
+				LocalIP:       [4]byte{192, 168, 100, 20},
+				LocalMAC:      [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x88},
+				GatewayMAC:    [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+			}
+			srvEnv := rawlink.NetEnv{
+				InterfaceName: "eth0",
+				LocalIP:       [4]byte{203, 0, 113, 20},
+				LocalMAC:      [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+			}
+			srvCfg, _ := config.Parse([]byte("psk: warm-psk\nserver_addr: 203.0.113.20:443\nlisten_addr: 203.0.113.20:443\nkcp:\n  mode: brutal\n  bandwidth_mbps: 200\n"))
+			srvConn, err := faketcp.ListenServer(srvLink, faketcp.ServerConfig{
+				Env: srvEnv, ListenPort: 443, PSK: []byte(srvCfg.PSK), Cipher: srvCfg.Cipher, VerifyChecksum: true,
+			})
+			if err != nil {
+				t.Fatalf("ListenServer: %v", err)
+			}
+			srv, err := NewServer(srvConn, srvCfg, func(stream net.Conn) {
+				defer stream.Close()
+				_, _ = io.Copy(stream, stream)
+				if cw, ok := stream.(interface{ CloseWrite() error }); ok {
+					_ = cw.CloseWrite()
+				}
+			})
+			if err != nil {
+				t.Fatalf("NewServer: %v", err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go func() { _ = srv.Serve(ctx) }()
+			defer srv.Close()
+
+			mux := faketcp.NewClientMux(cliLink, true)
+			defer mux.Close()
+			defer srvLink.Close()
+
+			cliCfg, _ := config.Parse([]byte("psk: warm-psk\nserver_addr: 203.0.113.20:443\nkcp:\n  mode: brutal\n  bandwidth_mbps: 200\n"))
+			cliCfg.StripeConns = stripeN
+			if stripeN > 1 {
+				cliCfg.ConnNum = stripeN
+			}
+			pool, err := NewClientPool(func(dctx context.Context) (*faketcp.ClientConn, error) {
+				return faketcp.DialClientOnMux(dctx, mux, faketcp.ClientConfig{
+					Env: cliEnv, ServerIP: srvEnv.LocalIP, ServerPort: 443,
+					PSK: []byte(cliCfg.PSK), Cipher: cliCfg.Cipher, VerifyChecksum: true, HandshakeTimeout: 4 * time.Second,
+				})
+			}, cliCfg, nil)
+			if err != nil {
+				t.Fatalf("NewClientPool: %v", err)
+			}
+			defer pool.Close()
+
+			// First OpenStream dials slots and triggers capWarmStream background pre-warming.
+			st0, err := pool.OpenStream(ctx)
+			if err != nil {
+				t.Fatalf("OpenStream 0: %v", err)
+			}
+			_, _ = st0.Write([]byte{0x01, 'P', 'I', 'N', 'G'})
+			var pingBuf [5]byte
+			if _, err := io.ReadFull(st0, pingBuf[:]); err != nil {
+				t.Fatalf("ReadFull 0: %v", err)
+			}
+			_ = st0.Close()
+
+			// Wait for warmerLoop to populate at least 1 pre-warmed entry.
+			dl := time.Now().Add(2 * time.Second)
+			for time.Now().Before(dl) && len(pool.warmCh) == 0 {
+				time.Sleep(15 * time.Millisecond)
+			}
+			if len(pool.warmCh) == 0 {
+				t.Fatalf("expected warmCh to contain pre-warmed stream(s) for stripeN=%d", stripeN)
+			}
+
+			// Next OpenStream pops the pre-warmed stream and transfers 2 MiB cleanly.
+			st1, err := pool.OpenStream(ctx)
+			if err != nil {
+				t.Fatalf("OpenStream 1 (warm): %v", err)
+			}
+			payload := make([]byte, 2*1024*1024)
+			_, _ = rand.Read(payload[1:])
+			payload[0] = 0x01
+			go func() {
+				_, _ = st1.Write(payload)
+				if cw, ok := st1.(interface{ CloseWrite() error }); ok {
+					_ = cw.CloseWrite()
+				}
+			}()
+			got, err := io.ReadAll(st1)
+			_ = st1.Close()
+			if err != nil {
+				t.Fatalf("ReadAll 1: %v", err)
+			}
+			if !bytes.Equal(got, payload) {
+				t.Fatalf("warm stream echo mismatch: got %d want %d", len(got), len(payload))
+			}
+		})
+	}
+}

@@ -139,6 +139,7 @@ func TestTunnelOverLossyMockLink(t *testing.T) {
 
 			payload := make([]byte, 64*1024)
 			_, _ = rand.Read(payload)
+			payload[0] = 0x01 // valid SOCKS5 subprotocol lead byte (0x02-0x04 are tunnel control/stripe/warm magics)
 
 			errCh := make(chan error, 1)
 			go func() {
@@ -156,7 +157,7 @@ func TestTunnelOverLossyMockLink(t *testing.T) {
 				return
 			}
 			if !bytes.Equal(got, payload) {
-				t.Errorf("stream %d echo mismatch", id)
+				t.Errorf("stream %d echo mismatch (got[:8]=%x want[:8]=%x)", id, got[:8], payload[:8])
 			}
 		}(i)
 	}
@@ -267,6 +268,7 @@ func TestTunnelWithFECEnabled(t *testing.T) {
 
 	payload := make([]byte, 32*1024)
 	_, _ = rand.Read(payload)
+	payload[0] = 0x01 // valid SOCKS5 subprotocol lead byte (0x02-0x04 are tunnel control/stripe/warm magics)
 	go func() { _, _ = st.Write(payload) }()
 
 	got := make([]byte, len(payload))
