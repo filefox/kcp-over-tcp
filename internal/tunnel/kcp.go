@@ -9,10 +9,9 @@ import (
 	"kcp-over-tcp/internal/config"
 )
 
-// ApplyKCPConfig applies preset nodelay parameters, optional fine-grained overrides,
-// Brutal admission pacing, MTU, and window sizes to a KCP session.
-func ApplyKCPConfig(sess *kcp.UDPSession, cfg config.KCPConfig) {
-	var nodelay, interval, resend, nc int
+const maxSafeKCPWindow = 32768
+
+func resolvedKCPNoDelay(cfg config.KCPConfig) (nodelay, interval, resend, nc int) {
 	fecEnabled := cfg.DataShards > 0 && cfg.ParityShards > 0
 
 	switch cfg.Mode {
@@ -48,6 +47,13 @@ func ApplyKCPConfig(sess *kcp.UDPSession, cfg config.KCPConfig) {
 	if cfg.NC != nil {
 		nc = *cfg.NC
 	}
+	return nodelay, interval, resend, nc
+}
+
+// ApplyKCPConfig applies preset nodelay parameters, optional fine-grained overrides,
+// Brutal admission pacing, MTU, and window sizes to a KCP session.
+func ApplyKCPConfig(sess *kcp.UDPSession, cfg config.KCPConfig) {
+	nodelay, interval, resend, nc := resolvedKCPNoDelay(cfg)
 	sess.SetNoDelay(nodelay, interval, resend, nc)
 
 	sess.SetStreamMode(true)
@@ -64,19 +70,23 @@ func ApplyKCPConfig(sess *kcp.UDPSession, cfg config.KCPConfig) {
 		sess.SetMtu(cfg.MTU)
 	}
 	if cfg.SndWnd > 0 && cfg.RcvWnd > 0 {
-		sess.SetWindowSize(cfg.SndWnd, cfg.RcvWnd)
+		sndWnd := cfg.SndWnd
+		rcvWnd := cfg.RcvWnd
+		if sndWnd > maxSafeKCPWindow {
+			sndWnd = maxSafeKCPWindow
+		}
+		if rcvWnd > maxSafeKCPWindow {
+			rcvWnd = maxSafeKCPWindow
+		}
+		sess.SetWindowSize(sndWnd, rcvWnd)
 	}
 
-	// When Brutal target bandwidth is configured, apply application-layer admission
-	// pacing slightly below wire drain rate (0.98x target goodput) so kcp-go's async
-	// sender.queue stays near-empty (0ms internal queueing delay, preventing spurious RTOs),
-	// while PacedPacketConn smoothly drains data + FEC + loss-compensated retransmits at 1.08x / (1-loss).
+	// Apply a bounded admission bucket (<=512 KiB burst) instead of sess.SetRateLimit's
+	// 1-second burst capacity so kcp-go's async sender.queue (devBacklog=2048) never
+	// overflows or induces multi-10ms queueing RTOs.
 	if cfg.BandwidthMbps > 0 {
-		appBps := float64(cfg.BandwidthMbps) * 1_000_000.0 / 8.0 * 0.98
-		if appBps > float64(^uint32(0)) {
-			appBps = float64(^uint32(0))
-		}
-		sess.SetRateLimit(uint32(appBps))
+		targetBps := float64(cfg.BandwidthMbps) * 1_000_000.0 / 8.0
+		sess.SetBucket(makeKCPBucket(targetBps))
 	}
 }
 

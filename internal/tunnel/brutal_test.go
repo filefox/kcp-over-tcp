@@ -3,11 +3,15 @@ package tunnel
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"io"
 	"net"
+	"sync"
 	"testing"
 	"time"
+
+	kcp "github.com/xtaci/kcp-go/v5"
 
 	"kcp-over-tcp/internal/config"
 	"kcp-over-tcp/internal/faketcp"
@@ -742,3 +746,410 @@ func TestClientPoolSharedHostPacer(t *testing.T) {
 		t.Fatalf("expected shared negotiated target 180 Mbps on slot 2, got %.1f", got)
 	}
 }
+
+func TestAutoTuneCleanRouteProbeAndPolicerKnee(t *testing.T) {
+	stub := &stubPacketConn{}
+	cfg := config.KCPConfig{
+		Mode:             "brutal",
+		MTU:              1350,
+		DataShards:       10,
+		ParityShards:     3,
+		BandwidthMbps:    250,
+		MaxBandwidthMbps: 1200,
+		BrutalBurstKB:    48,
+	}
+	pacer := WrapBrutalPacketConn(stub, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 30), Port: 40443}
+	hp := pacer.getPeer(peer).host
+
+	sn := uint32(1)
+	runWindow := func(newPkts, retransPkts int, ackedMbps float64) {
+		if ackedMbps > 0 {
+			ackedSegs := uint64((ackedMbps * 1_000_000.0 / 8.0 * 0.300) / pacer.segPayloadB)
+			hp.winAckedSegs.Store(ackedSegs)
+		} else {
+			hp.winAckedSegs.Store(0)
+		}
+		for i := 0; i < newPkts-1; i++ {
+			_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn, 64), peer)
+			sn++
+		}
+		for i := 0; i < retransPkts; i++ {
+			_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn-1, 64), peer)
+		}
+		// Advance window past 250ms (and simulated lastProbeAt) just before the final packet closes the window.
+		hp.mu.Lock()
+		hp.winStart = time.Now().Add(-300 * time.Millisecond)
+		if !hp.lastProbeAt.IsZero() {
+			hp.lastProbeAt = hp.lastProbeAt.Add(-300 * time.Millisecond)
+		}
+		hp.mu.Unlock()
+		_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn, 64), peer)
+		sn++
+	}
+
+	// 1. Clean 0% loss delivery up to a 720 Mbps bottleneck should ramp 250 -> >720 Mbps in 6 windows.
+	for w := 0; w < 6; w++ {
+		curTarget := pacer.Stats().EffectiveTargetMbps
+		acked := curTarget
+		if acked > 720.0 {
+			acked = 720.0
+		}
+		runWindow(64, 0, acked)
+	}
+	ramped := pacer.Stats().EffectiveTargetMbps
+	if ramped < 720.0 {
+		t.Fatalf("expected auto_tune clean probe to ramp >= 720 Mbps, got %.1f Mbps", ramped)
+	}
+
+	// 2. Simulate hitting the 720 Mbps port policer knee across 2 consecutive bulk windows
+	//    (6000 new + 400 retransmits = 6.25% loss >= 25% of expected rate).
+	//    Must back off cleanly near 0.92 * 720 (~662 Mbps) WITHOUT 1/(1-loss) wire blowup,
+	//    without jumping FEC back to 30%, and preserve clean baseline across immediate drain windows!
+	hp.mu.Lock()
+	hp.activeFECPct.Store(0)
+	hp.mu.Unlock()
+	runWindow(6000, 400, 720.0)
+	runWindow(6000, 400, 720.0)
+	st := pacer.Stats()
+	if st.EffectiveTargetMbps >= 710.0 || st.EffectiveTargetMbps < 600.0 {
+		t.Fatalf("expected policer-knee backoff in [600, 710), got %.1f Mbps", st.EffectiveTargetMbps)
+	}
+	if st.WireMbps > 960.0 {
+		t.Fatalf("expected clean-baseline policer-knee to avoid 1/(1-loss) blowup, got WireMbps=%.1f", st.WireMbps)
+	}
+	if st.ActiveFECPct != 0 {
+		t.Fatalf("expected probe policer-knee to keep FEC at 0%% during drain, got %d%%", st.ActiveFECPct)
+	}
+	// Immediate post-knee drain window (within fecHoldUntil) must NOT wipe hasCleanBaseline.
+	runWindow(6000, 600, 650.0)
+	hp.mu.Lock()
+	keptClean := hp.hasCleanBaseline
+	// Simulate an ACK-compression spike inflating maxDeliveredBps above current target,
+	// then trigger another policer knee: target MUST back off monotonically, never jump up.
+	preKnee := hp.effectiveTargetBps
+	hp.maxDeliveredBps = preKnee * 1.6
+	hp.probingUp = true
+	hp.mu.Unlock()
+	if !keptClean {
+		t.Fatalf("expected immediate post-knee drain window to preserve hasCleanBaseline")
+	}
+	runWindow(6000, 400, 500.0)
+	runWindow(6000, 400, 500.0)
+	hp.mu.Lock()
+	postKnee := hp.effectiveTargetBps
+	hp.mu.Unlock()
+	if postKnee >= preKnee {
+		t.Fatalf("expected monotonic policer-knee backoff below %.1f, got %.1f", preKnee, postKnee)
+	}
+
+	// 3. Verify ctrlOpMaxBandwidth negotiation over MockPair (server 1200 vs client 900 -> 900).
+	cliLink, srvLink := rawlink.NewMockPair()
+	cliEnv := rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       [4]byte{192, 168, 100, 11},
+		LocalMAC:      [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x66},
+		GatewayMAC:    [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}
+	srvEnv := rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       [4]byte{203, 0, 113, 11},
+		LocalMAC:      [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}
+	srvCfg, _ := config.Parse([]byte("psk: maxbw-psk\nserver_addr: 203.0.113.11:443\nlisten_addr: 203.0.113.11:443\nkcp:\n  mode: brutal\n  bandwidth_mbps: 250\n  max_bandwidth_mbps: 1200\n"))
+	srvConn, err := faketcp.ListenServer(srvLink, faketcp.ServerConfig{
+		Env: srvEnv, ListenPort: 443, PSK: []byte(srvCfg.PSK), Cipher: srvCfg.Cipher, VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("ListenServer: %v", err)
+	}
+	srv, err := NewServer(srvConn, srvCfg, func(stream net.Conn) {
+		defer stream.Close()
+		_, _ = io.Copy(stream, stream)
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Serve(ctx) }()
+	defer srv.Close()
+
+	mux := faketcp.NewClientMux(cliLink, true)
+	defer mux.Close()
+	defer srvLink.Close()
+
+	cliCfg, _ := config.Parse([]byte("psk: maxbw-psk\nserver_addr: 203.0.113.11:443\nkcp:\n  mode: brutal\n  bandwidth_mbps: 250\n  max_bandwidth_mbps: 900\n"))
+	pool, err := NewClientPool(func(dctx context.Context) (*faketcp.ClientConn, error) {
+		return faketcp.DialClientOnMux(dctx, mux, faketcp.ClientConfig{
+			Env: cliEnv, ServerIP: srvEnv.LocalIP, ServerPort: 443,
+			PSK: []byte(cliCfg.PSK), Cipher: cliCfg.Cipher, VerifyChecksum: true, HandshakeTimeout: 4 * time.Second,
+		})
+	}, cliCfg, nil)
+	if err != nil {
+		t.Fatalf("NewClientPool: %v", err)
+	}
+	defer pool.Close()
+
+	stConn, err := pool.OpenStream(ctx)
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	defer stConn.Close()
+
+	wantMaxBps := 900.0 * 1_000_000.0 / 8.0
+	dl := time.Now().Add(2 * time.Second)
+	gotMaxBps := 0.0
+	for time.Now().Before(dl) {
+		srv.paced.peersMu.RLock()
+		for _, shp := range srv.paced.hosts {
+			shp.mu.Lock()
+			gotMaxBps = shp.probeMaxBps
+			shp.mu.Unlock()
+		}
+		srv.paced.peersMu.RUnlock()
+		if gotMaxBps == wantMaxBps {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if gotMaxBps != wantMaxBps {
+		t.Fatalf("expected negotiated server probeMaxBps=%.0f (900M), got %.0f", wantMaxBps, gotMaxBps)
+	}
+}
+
+func TestAutoTuneFastCleanFECScaleDown(t *testing.T) {
+	stub := &stubPacketConn{}
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		MTU:           1350,
+		DataShards:    10,
+		ParityShards:  3,
+		BandwidthMbps: 600,
+	}
+	pacer := WrapBrutalPacketConn(stub, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 40), Port: 40443}
+	hp := pacer.getPeer(peer).host
+
+	sn := uint32(1)
+	sendBulkWindow := func() {
+		for i := 0; i < 399; i++ {
+			_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn, 64), peer)
+			sn++
+		}
+		hp.mu.Lock()
+		hp.winStart = time.Now().Add(-300 * time.Millisecond)
+		hp.mu.Unlock()
+		_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn, 64), peer)
+		sn++
+	}
+
+	// Window 1: still 30% (requires 2 high-rate clean windows).
+	sendBulkWindow()
+	if got := hp.activeFECPct.Load(); got != 30 {
+		t.Fatalf("window 1 expected 30%% FEC, got %d%%", got)
+	}
+	// Windows 2..4: fast -10% per window -> 20% -> 10% -> 0%.
+	for _, want := range []int32{20, 10, 0} {
+		sendBulkWindow()
+		if got := hp.activeFECPct.Load(); got != want {
+			t.Fatalf("expected fast clean FEC scale-down to %d%%, got %d%%", want, got)
+		}
+	}
+
+	// Sudden 20% loss spike must snap right back to 30%.
+	for i := 0; i < 16; i++ {
+		_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn, 64), peer)
+		sn++
+	}
+	for i := 0; i < 3; i++ {
+		_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn-1, 64), peer)
+	}
+	hp.mu.Lock()
+	hp.winStart = time.Now().Add(-300 * time.Millisecond)
+	hp.mu.Unlock()
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn-1, 64), peer)
+	if got := hp.activeFECPct.Load(); got != 30 {
+		t.Fatalf("expected loss spike to restore 30%% FEC, got %d%%", got)
+	}
+	// Subsequent clean-fast windows must stop at fecFloorPct (10%), avoiding 0% oscillation.
+	for w := 0; w < 15; w++ {
+		sendBulkWindow()
+	}
+	if got := hp.activeFECPct.Load(); got != 10 {
+		t.Fatalf("expected post-loss clean-fast floor at 10%% FEC, got %d%%", got)
+	}
+}
+
+// delayedRawLink adds a fixed one-way propagation delay while preserving packet order
+// (like netem delay without jitter), so lossless test links never see reorder-induced
+// spurious KCP fast retransmits.
+type delayedRawLink struct {
+	rawlink.RawLink
+	delay  time.Duration
+	once   sync.Once
+	mu     sync.Mutex
+	closed bool
+	q      chan delayedPkt
+	done   chan struct{}
+}
+
+type delayedPkt struct {
+	due  time.Time
+	data []byte
+}
+
+func (d *delayedRawLink) start() {
+	d.q = make(chan delayedPkt, 65536)
+	d.done = make(chan struct{})
+	go func() {
+		defer close(d.done)
+		for pkt := range d.q {
+			if wait := time.Until(pkt.due); wait > 0 {
+				time.Sleep(wait)
+			}
+			_ = d.RawLink.WritePacketData(pkt.data)
+		}
+	}()
+}
+
+func (d *delayedRawLink) WritePacketData(data []byte) error {
+	d.once.Do(d.start)
+	cp := append([]byte(nil), data...)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return nil
+	}
+	select {
+	case d.q <- delayedPkt{due: time.Now().Add(d.delay), data: cp}:
+	default: // queue overflow: tail drop like a real bottleneck
+	}
+	return nil
+}
+
+func (d *delayedRawLink) Close() error {
+	d.once.Do(d.start)
+	err := d.RawLink.Close()
+	d.mu.Lock()
+	if !d.closed {
+		d.closed = true
+		close(d.q)
+	}
+	d.mu.Unlock()
+	<-d.done
+	return err
+}
+
+func TestAutoTuneHighRTTWindowAndIntervalE2E(t *testing.T) {
+	cliRaw, srvRaw := rawlink.NewMockPair()
+	cliLink := &delayedRawLink{RawLink: cliRaw, delay: 35 * time.Millisecond}
+	srvLink := &delayedRawLink{RawLink: srvRaw, delay: 35 * time.Millisecond}
+
+	cliEnv := rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       [4]byte{192, 168, 100, 12},
+		LocalMAC:      [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x77},
+		GatewayMAC:    [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}
+	srvEnv := rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       [4]byte{203, 0, 113, 12},
+		LocalMAC:      [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}
+
+	srvCfg, err := config.Parse([]byte("psk: rtt-tune-psk\nserver_addr: 203.0.113.12:443\nlisten_addr: 203.0.113.12:443\nkcp:\n  mode: brutal\n  bandwidth_mbps: 120\n  data_shards: 10\n  parity_shards: 3\n"))
+	if err != nil {
+		t.Fatalf("config.Parse server: %v", err)
+	}
+	srvConn, err := faketcp.ListenServer(srvLink, faketcp.ServerConfig{
+		Env: srvEnv, ListenPort: 443, PSK: []byte(srvCfg.PSK), Cipher: srvCfg.Cipher, VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("ListenServer: %v", err)
+	}
+	srv, err := NewServer(srvConn, srvCfg, func(stream net.Conn) {
+		defer stream.Close()
+		_, _ = io.Copy(stream, stream)
+		if cw, ok := stream.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Serve(ctx) }()
+	defer srv.Close()
+
+	mux := faketcp.NewClientMux(cliLink, true)
+	defer mux.Close()
+	defer srvLink.Close()
+
+	cliCfg, _ := config.Parse([]byte("psk: rtt-tune-psk\nserver_addr: 203.0.113.12:443\nkcp:\n  mode: brutal\n  bandwidth_mbps: 120\n  data_shards: 10\n  parity_shards: 3\n"))
+	pool, err := NewClientPool(func(dctx context.Context) (*faketcp.ClientConn, error) {
+		return faketcp.DialClientOnMux(dctx, mux, faketcp.ClientConfig{
+			Env: cliEnv, ServerIP: srvEnv.LocalIP, ServerPort: 443,
+			PSK: []byte(cliCfg.PSK), Cipher: cliCfg.Cipher, VerifyChecksum: true, HandshakeTimeout: 4 * time.Second,
+		})
+	}, cliCfg, nil)
+	if err != nil {
+		t.Fatalf("NewClientPool: %v", err)
+	}
+	defer pool.Close()
+
+	st, err := pool.OpenStream(ctx)
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	defer st.Close()
+
+	// Transfer 4 MiB over ~70ms RTT so multiple 250ms auto_tune windows fire and sample SRTT.
+	payload := make([]byte, 4*1024*1024)
+	_, _ = rand.Read(payload[1:])
+	payload[0] = 0x01
+
+	go func() {
+		_, _ = st.Write(payload)
+		if cw, ok := st.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+	}()
+	got, err := io.ReadAll(st)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("echo payload mismatch: got %d want %d", len(got), len(payload))
+	}
+
+	var gotSRTT int32
+	var gotInt int
+	var gotWnd int
+	srv.paced.peersMu.RLock()
+	for _, shp := range srv.paced.hosts {
+		shp.mu.Lock()
+		gotSRTT = shp.minSRTTMs
+		gotInt = shp.appliedInterval
+		gotWnd = shp.appliedWnd
+		shp.mu.Unlock()
+	}
+	srv.paced.peersMu.RUnlock()
+
+	if gotSRTT < 55 {
+		t.Fatalf("expected sampled minSRTTMs >= 55ms on 70ms RTT link, got %dms", gotSRTT)
+	}
+	if gotInt < 25 || gotInt > 90 {
+		t.Fatalf("expected SRTT-tuned bulk KCP interval in [25, 90], got %d", gotInt)
+	}
+	if gotWnd < 4096 || gotWnd > maxSafeKCPWindow {
+		t.Fatalf("expected valid KCP window in [4096, %d], got %d", maxSafeKCPWindow, gotWnd)
+	}
+}
+
+var _ = kcp.DefaultSnmp

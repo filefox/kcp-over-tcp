@@ -112,7 +112,7 @@ func dialClientInternal(ctx context.Context, link rawlink.RawLink, mux *ClientMu
 		isnC:       isnC,
 		synAckCh:   make(chan uint32, 1),
 		authDoneCh: make(chan struct{}),
-		rxCh:       make(chan rxItem, 8192),
+		rxCh:       make(chan rxItem, 16384),
 		readDL:     newDeadlineSignal(),
 		doneCh:     make(chan struct{}),
 	}

@@ -55,6 +55,58 @@ func (s *poolSlot) closeLocked() {
 	}
 }
 
+type warmStreamEntry struct {
+	pipes     []net.Conn
+	loadFns   []func() int
+	sessions  []*smux.Session
+	conns     []*faketcp.ClientConn
+	createdAt time.Time
+}
+
+func (e warmStreamEntry) isValid(maxAge time.Duration) bool {
+	if len(e.pipes) == 0 || time.Since(e.createdAt) >= maxAge {
+		return false
+	}
+	for i := range e.pipes {
+		if e.pipes[i] == nil || e.sessions[i] == nil || e.sessions[i].IsClosed() || e.conns[i] == nil {
+			return false
+		}
+		select {
+		case <-e.conns[i].Done():
+			return false
+		default:
+		}
+	}
+	return true
+}
+
+func (e warmStreamEntry) closeAll() {
+	for _, st := range e.pipes {
+		if st != nil {
+			_ = st.Close()
+		}
+	}
+}
+
+func (s *poolSlot) tryOpenExistingStream() (net.Conn, func() int, *smux.Session, *faketcp.ClientConn, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.isHealthyLocked() {
+		return nil, nil, nil, nil, false
+	}
+	st, err := s.smuxSess.OpenStream()
+	if err != nil {
+		return nil, nil, nil, nil, false
+	}
+	var loadFn func() int
+	if s.paced != nil && s.fakeConn != nil && s.fakeConn.RemoteAddr() != nil {
+		paced := s.paced
+		peerAddr := s.fakeConn.RemoteAddr().String()
+		loadFn = func() int { return paced.InFlight(peerAddr) }
+	}
+	return st, loadFn, s.smuxSess, s.fakeConn, true
+}
+
 type ClientPool struct {
 	dialFn         DialFakeTCPFunc
 	cfg            *config.Config
@@ -62,6 +114,10 @@ type ClientPool struct {
 	fecLogf        atomic.Pointer[func(string, ...any)]
 	hostPacers     *HostPacerTable
 	stripeReinject atomic.Bool
+	warmStreamCap  atomic.Bool
+	warmCh         chan warmStreamEntry
+	warmKick       chan struct{}
+	warmerWG       sync.WaitGroup
 	slots          []*poolSlot
 	rr             atomic.Uint64
 
@@ -85,14 +141,19 @@ func NewClientPool(dialFn DialFakeTCPFunc, cfg *config.Config, onReconnect func(
 	for i := range slots {
 		slots[i] = &poolSlot{}
 	}
-	return &ClientPool{
+	p := &ClientPool{
 		dialFn:      dialFn,
 		cfg:         cfg,
 		onReconnect: onReconnect,
 		hostPacers:  NewHostPacerTable(),
+		warmCh:      make(chan warmStreamEntry, 2),
+		warmKick:    make(chan struct{}, 1),
 		slots:       slots,
 		doneCh:      make(chan struct{}),
-	}, nil
+	}
+	p.warmerWG.Add(1)
+	go p.warmerLoop()
+	return p, nil
 }
 
 func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isReconnect bool) error {
@@ -154,21 +215,34 @@ func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isRecon
 		slot.kcpSess = kcpSess
 		slot.smuxSess = smuxSess
 
-		// Negotiate min(server, client) Brutal bandwidth asynchronously (backwards-compatible).
-		if p.cfg.KCP.BandwidthMbps > 0 {
+		// Negotiate min(server, client) Brutal bandwidth, max_bandwidth_mbps, and capabilities asynchronously (backwards-compatible).
+		if p.cfg.KCP.BandwidthMbps > 0 || p.cfg.KCP.AutoTuneEnabled() {
 			go negotiateClientBandwidth(smuxSess, p.cfg.KCP.BandwidthMbps, func(_ int, effUpMbps int) {
 				if paced != nil && effUpMbps > 0 {
 					paced.SetHostTargetMbps(fakeConn.RemoteAddr(), effUpMbps)
 				}
 			})
 		}
-		if p.cfg.StripeConns > 1 {
-			go negotiateClientCapabilities(smuxSess, capStripeReinject, func(agreed byte) {
-				if agreed&capStripeReinject != 0 {
-					p.stripeReinject.Store(true)
+		if p.cfg.KCP.MaxBandwidthMbps > 0 || p.cfg.KCP.AutoTuneEnabled() {
+			go negotiateClientMaxBandwidth(smuxSess, p.cfg.KCP.MaxBandwidthMbps, func(effMaxMbps int) {
+				if paced != nil && effMaxMbps > 0 {
+					paced.SetHostMaxTargetMbps(fakeConn.RemoteAddr(), effMaxMbps)
 				}
 			})
 		}
+		caps := capWarmStream
+		if p.cfg.StripeConns > 1 {
+			caps |= capStripeReinject
+		}
+		go negotiateClientCapabilities(smuxSess, caps, func(agreed byte) {
+			if agreed&capStripeReinject != 0 {
+				p.stripeReinject.Store(true)
+			}
+			if agreed&capWarmStream != 0 {
+				p.warmStreamCap.Store(true)
+				p.kickWarm()
+			}
+		})
 
 		// Tear down smux/KCP promptly if underlying Fake-TCP receives valid RST or closes.
 		go func(fc *faketcp.ClientConn, pc *PacedPacketConn, ks *kcp.UDPSession, ss *smux.Session) {
@@ -231,6 +305,177 @@ func (p *ClientPool) openSlotStream(ctx context.Context, slot *poolSlot) (net.Co
 	return st, makeLoadFn(), err
 }
 
+const warmStreamMaxAge = 25 * time.Second
+
+func (p *ClientPool) kickWarm() {
+	if !p.warmStreamCap.Load() || p.isClosed() {
+		return
+	}
+	select {
+	case p.warmKick <- struct{}{}:
+	default:
+	}
+}
+
+func warmPipe(st net.Conn) bool {
+	_ = st.SetDeadline(time.Now().Add(3 * time.Second))
+	var req [1]byte
+	req[0] = WarmStreamMagic
+	if _, err := st.Write(req[:]); err != nil {
+		return false
+	}
+	var ack [1]byte
+	if n, err := st.Read(ack[:]); err != nil || n != 1 || ack[0] != 0x00 {
+		return false
+	}
+	_ = st.SetDeadline(time.Time{})
+	return true
+}
+
+func (p *ClientPool) warmerLoop() {
+	defer p.warmerWG.Done()
+	for {
+		select {
+		case <-p.doneCh:
+			return
+		case <-p.warmKick:
+		}
+		if !p.warmStreamCap.Load() || p.isClosed() {
+			continue
+		}
+		for len(p.warmCh) < cap(p.warmCh) && !p.isClosed() {
+			entry, ok := p.buildWarmEntry()
+			if !ok {
+				break
+			}
+			select {
+			case p.warmCh <- entry:
+			case <-p.doneCh:
+				entry.closeAll()
+				return
+			default:
+				entry.closeAll()
+			}
+		}
+	}
+}
+
+func (p *ClientPool) buildWarmEntry() (warmStreamEntry, bool) {
+	stripeN := p.cfg.StripeConns
+	if stripeN < 2 || len(p.slots) < 2 {
+		baseIdx := int(p.rr.Add(1)-1) % len(p.slots)
+		for step := 0; step < len(p.slots); step++ {
+			slot := p.slots[(baseIdx+step)%len(p.slots)]
+			st, loadFn, ss, fc, ok := slot.tryOpenExistingStream()
+			if !ok {
+				continue
+			}
+			if !warmPipe(st) {
+				_ = st.Close()
+				return warmStreamEntry{}, false
+			}
+			return warmStreamEntry{
+				pipes:     []net.Conn{st},
+				loadFns:   []func() int{loadFn},
+				sessions:  []*smux.Session{ss},
+				conns:     []*faketcp.ClientConn{fc},
+				createdAt: time.Now(),
+			}, true
+		}
+		return warmStreamEntry{}, false
+	}
+
+	if stripeN > len(p.slots) {
+		stripeN = len(p.slots)
+	}
+	if stripeN > stripeMaxPipes {
+		stripeN = stripeMaxPipes
+	}
+
+	baseIdx := int(p.rr.Add(1)-1) % len(p.slots)
+	entry := warmStreamEntry{
+		pipes:     make([]net.Conn, stripeN),
+		loadFns:   make([]func() int, stripeN),
+		sessions:  make([]*smux.Session, stripeN),
+		conns:     make([]*faketcp.ClientConn, stripeN),
+		createdAt: time.Now(),
+	}
+	for i := 0; i < stripeN; i++ {
+		slot := p.slots[(baseIdx+i)%len(p.slots)]
+		st, loadFn, ss, fc, ok := slot.tryOpenExistingStream()
+		if !ok {
+			entry.closeAll()
+			return warmStreamEntry{}, false
+		}
+		entry.pipes[i] = st
+		entry.loadFns[i] = loadFn
+		entry.sessions[i] = ss
+		entry.conns[i] = fc
+	}
+
+	var warmErr atomic.Bool
+	var wg sync.WaitGroup
+	for i := 0; i < stripeN; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			if !warmPipe(entry.pipes[idx]) {
+				warmErr.Store(true)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if warmErr.Load() || p.isClosed() {
+		entry.closeAll()
+		return warmStreamEntry{}, false
+	}
+	return entry, true
+}
+
+func (p *ClientPool) popWarmStream(wantCount int) (net.Conn, bool) {
+	if !p.warmStreamCap.Load() {
+		return nil, false
+	}
+	for {
+		var entry warmStreamEntry
+		select {
+		case entry = <-p.warmCh:
+		default:
+			return nil, false
+		}
+		if len(entry.pipes) != wantCount || !entry.isValid(warmStreamMaxAge) {
+			entry.closeAll()
+			continue
+		}
+		p.kickWarm()
+		if wantCount < 2 {
+			return entry.pipes[0], true
+		}
+		flowID := randomFlowID()
+		var hdrErr atomic.Bool
+		var wg sync.WaitGroup
+		for i := 0; i < wantCount; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				if err := writeStripePipeHeader(entry.pipes[idx], flowID, uint8(wantCount), uint8(idx)); err != nil {
+					hdrErr.Store(true)
+				}
+			}(i)
+		}
+		wg.Wait()
+		if hdrErr.Load() {
+			entry.closeAll()
+			return nil, false
+		}
+		sc := NewStripedConnWithLoad(entry.pipes, entry.loadFns)
+		if p.stripeReinject.Load() {
+			sc.SetReinject(true)
+		}
+		return sc, true
+	}
+}
+
 // OpenStream opens a multiplexed smux stream, dialing or reconnecting Fake-TCP+KCP slot(s) as needed.
 // When cfg.StripeConns >= 2, it opens N parallel pipes across distinct KCP sessions and returns a
 // transparently bonded *StripedConn so a single TCP stream can utilize N tunnels simultaneously.
@@ -240,8 +485,14 @@ func (p *ClientPool) OpenStream(ctx context.Context) (net.Conn, error) {
 	}
 	stripeN := p.cfg.StripeConns
 	if stripeN < 2 || len(p.slots) < 2 {
+		if st, ok := p.popWarmStream(1); ok {
+			return st, nil
+		}
 		idx := int(p.rr.Add(1)-1) % len(p.slots)
 		st, _, err := p.openSlotStream(ctx, p.slots[idx])
+		if err == nil {
+			p.kickWarm()
+		}
 		return st, err
 	}
 	if stripeN > len(p.slots) {
@@ -249,6 +500,9 @@ func (p *ClientPool) OpenStream(ctx context.Context) (net.Conn, error) {
 	}
 	if stripeN > stripeMaxPipes {
 		stripeN = stripeMaxPipes
+	}
+	if st, ok := p.popWarmStream(stripeN); ok {
+		return st, nil
 	}
 
 	baseIdx := int(p.rr.Add(1)-1) % len(p.slots)
@@ -293,6 +547,7 @@ func (p *ClientPool) OpenStream(ctx context.Context) (net.Conn, error) {
 	if p.stripeReinject.Load() {
 		sc.SetReinject(true)
 	}
+	p.kickWarm()
 	return sc, nil
 }
 
@@ -334,5 +589,13 @@ func (p *ClientPool) Close() error {
 		slot.closeLocked()
 		slot.mu.Unlock()
 	}
-	return nil
+	p.warmerWG.Wait()
+	for {
+		select {
+		case entry := <-p.warmCh:
+			entry.closeAll()
+		default:
+			return nil
+		}
+	}
 }

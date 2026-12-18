@@ -73,7 +73,7 @@ func OpenLive(ifaceName string, spec FilterSpec) (RawLink, error) {
 	return OpenPcap(ifaceName, spec.BPFString())
 }
 
-// OpenPcap opens a live libpcap handle in non-blocking immediate mode with an 8MB
+// OpenPcap opens a live libpcap handle in non-blocking immediate mode with a 16MB
 // ring buffer and invokes pcap_sendpacket / pcap_next_ex via fastcgo assembly trampolines.
 func OpenPcap(ifaceName, bpfFilter string) (RawLink, error) {
 	cIface := C.CString(ifaceName)
@@ -100,7 +100,7 @@ func OpenPcap(ifaceName, bpfFilter string) (RawLink, error) {
 	if C.pcap_set_immediate_mode(h, 1) != 0 {
 		return nil, errors.New("pcap_set_immediate_mode failed")
 	}
-	if C.pcap_set_buffer_size(h, 8*1024*1024) != 0 {
+	if C.pcap_set_buffer_size(h, 16*1024*1024) != 0 {
 		return nil, errors.New("pcap_set_buffer_size failed")
 	}
 	if C.pcap_set_timeout(h, 100) != 0 {

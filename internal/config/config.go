@@ -72,27 +72,42 @@ type TLSConfig struct {
 }
 
 type KCPConfig struct {
-	Mode          string  `yaml:"mode"`
-	MTU           int     `yaml:"mtu"`
-	SndWnd        int     `yaml:"sndwnd"`
-	RcvWnd        int     `yaml:"rcvwnd"`
-	DataShards    int     `yaml:"data_shards"`
-	ParityShards  int     `yaml:"parity_shards"`
-	AutoFEC       *bool   `yaml:"auto_fec,omitempty"` // default true when FEC enabled: adaptively prune parity shards under low loss
-	Interval      int     `yaml:"interval,omitempty"`
-	Resend        *int    `yaml:"resend,omitempty"`
-	NoDelay       *int    `yaml:"nodelay,omitempty"`
-	NC            *int    `yaml:"nc,omitempty"`
-	ACKNoDelay    *bool   `yaml:"ack_nodelay,omitempty"`
-	BandwidthMbps int     `yaml:"bandwidth_mbps,omitempty"`
-	BrutalMaxLoss float64 `yaml:"brutal_max_loss,omitempty"`
-	BrutalBurstKB int     `yaml:"brutal_burst_kb,omitempty"`
+	Mode             string  `yaml:"mode"`
+	MTU              int     `yaml:"mtu"`
+	SndWnd           int     `yaml:"sndwnd"`
+	RcvWnd           int     `yaml:"rcvwnd"`
+	DataShards       int     `yaml:"data_shards"`
+	ParityShards     int     `yaml:"parity_shards"`
+	AutoFEC          *bool   `yaml:"auto_fec,omitempty"`  // default true when FEC enabled: adaptively prune parity shards under low loss
+	AutoTune         *bool   `yaml:"auto_tune,omitempty"` // default true in brutal mode: hybrid BBR/Brutal auto-tuning for clean & lossy links
+	Interval         int     `yaml:"interval,omitempty"`
+	Resend           *int    `yaml:"resend,omitempty"`
+	NoDelay          *int    `yaml:"nodelay,omitempty"`
+	NC               *int    `yaml:"nc,omitempty"`
+	ACKNoDelay       *bool   `yaml:"ack_nodelay,omitempty"`
+	BandwidthMbps    int     `yaml:"bandwidth_mbps,omitempty"`
+	MaxBandwidthMbps int     `yaml:"max_bandwidth_mbps,omitempty"`
+	BrutalMaxLoss    float64 `yaml:"brutal_max_loss,omitempty"`
+	BrutalBurstKB    int     `yaml:"brutal_burst_kb,omitempty"`
 }
 
 // AutoFECEnabled returns true when FEC is configured and adaptive parity pruning
 // is enabled (default true unless explicitly set to false).
 func (k KCPConfig) AutoFECEnabled() bool {
 	return k.DataShards > 0 && k.ParityShards > 0 && (k.AutoFEC == nil || *k.AutoFEC)
+}
+
+// AutoTuneEnabled returns true when KCP mode is brutal and automatic regime
+// tuning (probing, anti-policer knee lock, dynamic BDP window & RTO margin) is enabled.
+func (k KCPConfig) AutoTuneEnabled() bool {
+	return k.Mode == "brutal" && (k.AutoTune == nil || *k.AutoTune)
+}
+
+func defaultBrutalWnd(k KCPConfig) int {
+	if k.BandwidthMbps >= 600 || (k.BandwidthMbps == 0 && k.AutoTuneEnabled()) {
+		return 8192
+	}
+	return 4096
 }
 
 type SOCKS5Config struct {
@@ -188,22 +203,14 @@ func (c *Config) applyDefaults() {
 	}
 	if c.KCP.SndWnd == 0 {
 		if c.KCP.Mode == "brutal" {
-			if c.KCP.BandwidthMbps >= 600 {
-				c.KCP.SndWnd = 8192
-			} else {
-				c.KCP.SndWnd = 4096
-			}
+			c.KCP.SndWnd = defaultBrutalWnd(c.KCP)
 		} else {
 			c.KCP.SndWnd = DefaultSndWnd
 		}
 	}
 	if c.KCP.RcvWnd == 0 {
 		if c.KCP.Mode == "brutal" {
-			if c.KCP.BandwidthMbps >= 600 {
-				c.KCP.RcvWnd = 8192
-			} else {
-				c.KCP.RcvWnd = 4096
-			}
+			c.KCP.RcvWnd = defaultBrutalWnd(c.KCP)
 		} else {
 			c.KCP.RcvWnd = DefaultRcvWnd
 		}
@@ -291,17 +298,43 @@ func (c *Config) ResolvedEndpoints() []*Config {
 		}
 		if ep.KCP != nil {
 			k := *ep.KCP
+			overrodeRateOrMode := k.BandwidthMbps != 0 || k.Mode != "" || k.AutoTune != nil
 			if k.Mode == "" {
 				k.Mode = c.KCP.Mode
 			}
 			if k.MTU == 0 {
 				k.MTU = c.KCP.MTU
 			}
+			if k.AutoTune == nil {
+				k.AutoTune = c.KCP.AutoTune
+			}
+			if k.MaxBandwidthMbps == 0 {
+				k.MaxBandwidthMbps = c.KCP.MaxBandwidthMbps
+			}
+			if k.BandwidthMbps == 0 {
+				k.BandwidthMbps = c.KCP.BandwidthMbps
+			}
 			if k.SndWnd == 0 {
-				k.SndWnd = c.KCP.SndWnd
+				if overrodeRateOrMode {
+					if k.Mode == "brutal" {
+						k.SndWnd = defaultBrutalWnd(k)
+					} else {
+						k.SndWnd = DefaultSndWnd
+					}
+				} else {
+					k.SndWnd = c.KCP.SndWnd
+				}
 			}
 			if k.RcvWnd == 0 {
-				k.RcvWnd = c.KCP.RcvWnd
+				if overrodeRateOrMode {
+					if k.Mode == "brutal" {
+						k.RcvWnd = defaultBrutalWnd(k)
+					} else {
+						k.RcvWnd = DefaultRcvWnd
+					}
+				} else {
+					k.RcvWnd = c.KCP.RcvWnd
+				}
 			}
 			if k.Interval == 0 {
 				k.Interval = c.KCP.Interval
@@ -320,9 +353,6 @@ func (c *Config) ResolvedEndpoints() []*Config {
 			}
 			if k.ACKNoDelay == nil {
 				k.ACKNoDelay = c.KCP.ACKNoDelay
-			}
-			if k.BandwidthMbps == 0 {
-				k.BandwidthMbps = c.KCP.BandwidthMbps
 			}
 			if k.BrutalMaxLoss == 0 {
 				k.BrutalMaxLoss = c.KCP.BrutalMaxLoss
@@ -412,6 +442,9 @@ func (c *Config) validateSingle(mode string) error {
 	}
 	if c.KCP.BandwidthMbps < 0 || c.KCP.BandwidthMbps > 10000 {
 		return fmt.Errorf("kcp.bandwidth_mbps %d out of range [0, 10000]", c.KCP.BandwidthMbps)
+	}
+	if c.KCP.MaxBandwidthMbps < 0 || c.KCP.MaxBandwidthMbps > 10000 {
+		return fmt.Errorf("kcp.max_bandwidth_mbps %d out of range [0, 10000]", c.KCP.MaxBandwidthMbps)
 	}
 	if c.KCP.BrutalMaxLoss < 0 || c.KCP.BrutalMaxLoss > 0.80 {
 		return fmt.Errorf("kcp.brutal_max_loss %.2f out of range [0, 0.80]", c.KCP.BrutalMaxLoss)

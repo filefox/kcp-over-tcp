@@ -136,9 +136,21 @@ func (s *Server) serveSession(ctx context.Context, kcpSess *kcp.UDPSession) {
 
 func (s *Server) dispatchStream(stream net.Conn, peerAddr net.Addr, loadFn func() int) {
 	var first [1]byte
-	if _, err := io.ReadFull(stream, first[:]); err != nil {
-		_ = stream.Close()
-		return
+	for {
+		if _, err := io.ReadFull(stream, first[:]); err != nil {
+			_ = stream.Close()
+			return
+		}
+		if first[0] == WarmStreamMagic {
+			// Acknowledge warm probe so smux v2 immediately emits cmdUPD(32 MiB)
+			// without invoking s.handler until real stream magic arrives.
+			if _, err := stream.Write([]byte{0x00}); err != nil {
+				_ = stream.Close()
+				return
+			}
+			continue
+		}
+		break
 	}
 	if first[0] == CtrlMagic {
 		s.handleCtrlStream(stream, peerAddr)

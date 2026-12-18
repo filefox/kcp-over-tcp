@@ -33,10 +33,11 @@ func buildAFPacketBPF(spec FilterSpec) []unix.SockFilter {
 }
 
 const (
-	tpacketBlockSize = 65536 // 64 KiB per TPACKET_V3 block
-	tpacketBlockNr   = 64    // 64 * 64 KiB = 4 MiB zero-copy mmap RX ring
-	tpacketFrameSize = 8192  // matches 8192B GRO snaplen
-	tpacketRetireMs  = 1     // 1ms retire timeout: crisp ACK latency + high-PPS batching
+	tpacketBlockSize       = 65536 // 64 KiB per TPACKET_V3 block
+	tpacketBlockNr         = 256   // 256 * 64 KiB = 16 MiB zero-copy mmap RX ring
+	tpacketFallbackBlockNr = 64    // 4 MiB fallback for constrained-memory hosts
+	tpacketFrameSize       = 8192  // matches 8192B GRO snaplen
+	tpacketRetireMs        = 1     // 1ms retire timeout: crisp ACK latency + high-PPS batching
 )
 
 type afPacketLink struct {
@@ -92,28 +93,35 @@ func OpenLive(ifaceName string, spec FilterSpec) (RawLink, error) {
 		return nil, fmt.Errorf("SO_ATTACH_FILTER: %w", err)
 	}
 
-	// Best-effort TPACKET_V3 zero-copy mmap RX ring (50x fewer RX syscalls under high PPS).
+	// Best-effort TPACKET_V3 zero-copy mmap RX ring (16 MiB primary, 4 MiB fallback).
 	if err := unix.SetsockoptInt(fd, unix.SOL_PACKET, unix.PACKET_VERSION, unix.TPACKET_V3); err == nil {
-		req := unix.TpacketReq3{
-			Block_size:     tpacketBlockSize,
-			Block_nr:       tpacketBlockNr,
-			Frame_size:     tpacketFrameSize,
-			Frame_nr:       tpacketBlockNr * (tpacketBlockSize / tpacketFrameSize),
-			Retire_blk_tov: tpacketRetireMs,
-		}
-		if err := unix.SetsockoptTpacketReq3(fd, unix.SOL_PACKET, unix.PACKET_RX_RING, &req); err == nil {
-			if mapped, err := unix.Mmap(fd, 0, tpacketBlockSize*tpacketBlockNr, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED); err == nil {
-				ring = mapped
+		for _, nr := range []int{tpacketBlockNr, tpacketFallbackBlockNr} {
+			req := unix.TpacketReq3{
+				Block_size:     tpacketBlockSize,
+				Block_nr:       uint32(nr),
+				Frame_size:     tpacketFrameSize,
+				Frame_nr:       uint32(nr * (tpacketBlockSize / tpacketFrameSize)),
+				Retire_blk_tov: tpacketRetireMs,
+			}
+			if err := unix.SetsockoptTpacketReq3(fd, unix.SOL_PACKET, unix.PACKET_RX_RING, &req); err == nil {
+				if mapped, err := unix.Mmap(fd, 0, tpacketBlockSize*nr, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED); err == nil {
+					ring = mapped
+					break
+				}
 			}
 		}
 	}
 
 	// Best-effort large kernel TX/RX buffers to sustain high PPS bursts without drops.
-	_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUFFORCE, 8*1024*1024)
-	_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUF, 8*1024*1024)
+	for _, sz := range []int{8 * 1024 * 1024, 16 * 1024 * 1024} {
+		_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUF, sz)
+		_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUFFORCE, sz)
+	}
 	if ring == nil {
-		_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, 8*1024*1024)
-		_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, 8*1024*1024)
+		for _, sz := range []int{8 * 1024 * 1024, 16 * 1024 * 1024} {
+			_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, sz)
+			_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, sz)
+		}
 		// Bounded recv timeout so Close() promptly unblocks fallback ZeroCopyReadPacketData.
 		tv := unix.Timeval{Sec: 0, Usec: 100_000}
 		if err := unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv); err != nil {
