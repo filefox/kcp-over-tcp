@@ -43,6 +43,23 @@ func TestFirewallRulesSubcommand(t *testing.T) {
 		!strings.Contains(out, "remoteip=203.0.113.10 remoteport=443") {
 		t.Fatalf("unexpected firewall-rules output:\n%s", out)
 	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{
+		"firewall-rules",
+		"-c", "../../configs/client.macos-clash.example.yaml",
+		"--os", "darwin",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("runCLI darwin exit=%d stderr=%s", code, stderr.String())
+	}
+	darwinOut := stdout.String()
+	if !strings.Contains(darwinOut, "pfctl -a com.apple/kcp-over-tcp -f -") ||
+		!strings.Contains(darwinOut, "203.0.113.10 port 40443") ||
+		!strings.Contains(darwinOut, "203.0.113.20 port 40443") {
+		t.Fatalf("unexpected darwin firewall-rules output:\n%s", darwinOut)
+	}
 }
 
 func TestEndToEndSOCKS5OverFakeTCPKCP(t *testing.T) {

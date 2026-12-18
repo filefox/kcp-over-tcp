@@ -21,86 +21,13 @@ func htons(v uint16) uint16 {
 	return (v << 8) | (v >> 8)
 }
 
-// buildAFPacketBPF compiles a minimal kernel cBPF program filtering only the
-// target Fake-TCP IPv4/TCP flow (with dynamic IPv4 IHL handling).
+// buildAFPacketBPF converts the shared Fake-TCP flow cBPF program into the
+// Linux struct sock_filter representation for SO_ATTACH_FILTER.
 func buildAFPacketBPF(spec FilterSpec) []unix.SockFilter {
-	var f []unix.SockFilter
-	// Helper to append jump placeholders resolved at the end to accept/drop.
-	const (
-		jmpDrop   = 0xFE
-		jmpAccept = 0xFF
-	)
-
-	// [0] EtherType == 0x0800 (IPv4)
-	f = append(f,
-		unix.SockFilter{Code: unix.BPF_LD | unix.BPF_H | unix.BPF_ABS, K: 12},
-		unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 0, Jf: jmpDrop, K: 0x0800},
-	)
-	// IPv4 Protocol == 6 (TCP) at offset 14+9=23
-	f = append(f,
-		unix.SockFilter{Code: unix.BPF_LD | unix.BPF_B | unix.BPF_ABS, K: 23},
-		unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 0, Jf: jmpDrop, K: 6},
-	)
-
-	if spec.IsServer {
-		if spec.LocalIP != ([4]byte{}) {
-			dstIP := binary.BigEndian.Uint32(spec.LocalIP[:])
-			f = append(f,
-				unix.SockFilter{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: 30},
-				unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 0, Jf: jmpDrop, K: dstIP},
-			)
-		}
-	} else {
-		srcIP := binary.BigEndian.Uint32(spec.RemoteIP[:])
-		dstIP := binary.BigEndian.Uint32(spec.LocalIP[:])
-		f = append(f,
-			unix.SockFilter{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: 26},
-			unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 0, Jf: jmpDrop, K: srcIP},
-			unix.SockFilter{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: 30},
-			unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 0, Jf: jmpDrop, K: dstIP},
-		)
-	}
-
-	// Non-fragmented IPv4 check (Flags/FragOffset at 14+6=20, mask 0x1fff == 0)
-	f = append(f,
-		unix.SockFilter{Code: unix.BPF_LD | unix.BPF_H | unix.BPF_ABS, K: 20},
-		unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JSET | unix.BPF_K, Jt: jmpDrop, Jf: 0, K: 0x1fff},
-	)
-
-	// X = 4 * (byte[14] & 0x0f) = IPv4 header length
-	f = append(f,
-		unix.SockFilter{Code: unix.BPF_LDX | unix.BPF_B | unix.BPF_MSH, K: 14},
-	)
-
-	// TCP port match: server checks dst port [X+16], client checks src port [X+14]
-	portOff := uint32(14)
-	if spec.IsServer {
-		portOff = 16
-	}
-	f = append(f,
-		unix.SockFilter{Code: unix.BPF_LD | unix.BPF_H | unix.BPF_IND, K: portOff},
-		unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: jmpAccept, Jf: jmpDrop, K: uint32(spec.Port)},
-	)
-
-	acceptIdx := len(f)
-	dropIdx := acceptIdx + 1
-	f = append(f,
-		unix.SockFilter{Code: unix.BPF_RET | unix.BPF_K, K: 8192},
-		unix.SockFilter{Code: unix.BPF_RET | unix.BPF_K, K: 0},
-	)
-
-	// Resolve placeholder jump offsets relative to next instruction (i+1).
-	for i := 0; i < acceptIdx; i++ {
-		if f[i].Jt == jmpAccept {
-			f[i].Jt = uint8(acceptIdx - (i + 1))
-		} else if f[i].Jt == jmpDrop {
-			f[i].Jt = uint8(dropIdx - (i + 1))
-		}
-		if f[i].Jf == jmpAccept {
-			f[i].Jf = uint8(acceptIdx - (i + 1))
-		} else if f[i].Jf == jmpDrop {
-			f[i].Jf = uint8(dropIdx - (i + 1))
-		}
+	prog := buildFlowBPF(spec)
+	f := make([]unix.SockFilter, len(prog))
+	for i, in := range prog {
+		f[i] = unix.SockFilter{Code: in.Code, Jt: in.Jt, Jf: in.Jf, K: in.K}
 	}
 	return f
 }

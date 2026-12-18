@@ -109,3 +109,62 @@ func TestManagerApplyAndCleanup(t *testing.T) {
 		t.Fatalf("Windows Apply should pre-clean 2 + add 2 = 4 cmds, got %d: %v", len(executed), executed)
 	}
 }
+
+func TestRenderRulesAndMultiClientDarwinPF(t *testing.T) {
+	if got := DefaultBackend("darwin"); got != "pf" {
+		t.Fatalf("DefaultBackend(darwin) = %q, want pf", got)
+	}
+	if _, err := RenderRules("darwin", "server", "", 40443, ""); err == nil {
+		t.Fatal("expected error for darwin server mode, got nil")
+	}
+
+	rules, err := RenderRules("darwin", "client", "203.0.113.10", 40443, "")
+	if err != nil {
+		t.Fatalf("RenderRules darwin client: %v", err)
+	}
+	joined := strings.Join(rules, "\n")
+	if !strings.Contains(joined, "pfctl -a com.apple/kcp-over-tcp -f -") ||
+		!strings.Contains(joined, "from 203.0.113.10 port 40443 to any") ||
+		!strings.Contains(joined, "from any to 203.0.113.10 port 40443") {
+		t.Fatalf("unexpected darwin pf rules:\n%s", joined)
+	}
+
+	multi, err := RenderMultiClientRules("darwin", []Target{
+		{IP: "203.0.113.10", Port: 40443},
+		{IP: "203.0.113.20", Port: 443},
+	}, "")
+	if err != nil {
+		t.Fatalf("RenderMultiClientRules darwin: %v", err)
+	}
+	if len(multi) != 3 {
+		t.Fatalf("got %d pf commands, want 3: %v", len(multi), multi)
+	}
+	if !strings.Contains(multi[0], "203.0.113.10 port 40443") || !strings.Contains(multi[0], "203.0.113.20 port 443") {
+		t.Fatalf("multi-client pf command missing targets: %q", multi[0])
+	}
+
+	var executed []string
+	mgr, err := NewMultiClientManager("darwin", []Target{
+		{IP: "203.0.113.10", Port: 40443},
+		{IP: "203.0.113.20", Port: 443},
+	}, "pf", func(cmd string) error {
+		executed = append(executed, cmd)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("NewMultiClientManager darwin: %v", err)
+	}
+	if err := mgr.Apply(); err != nil {
+		t.Fatalf("Apply failed: %v", err)
+	}
+	if len(executed) != 3 {
+		t.Fatalf("Apply executed %d cmds, want 3", len(executed))
+	}
+	executed = nil
+	if err := mgr.Cleanup(); err != nil {
+		t.Fatalf("Cleanup failed: %v", err)
+	}
+	if len(executed) != 1 || executed[0] != "pfctl -a com.apple/kcp-over-tcp -F all" {
+		t.Fatalf("unexpected pf cleanup: %v", executed)
+	}
+}

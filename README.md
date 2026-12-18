@@ -6,7 +6,7 @@
 
 [![Go Version](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPLv3-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows-lightgrey)](#quick-start-one-click-deployment)
+[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows%20%7C%20macOS%20(Demo)-lightgrey)](#quick-start-one-click-deployment)
 [![Inbound](https://img.shields.io/badge/Inbound-VLESS%20%7C%20HTTP%20%7C%20SOCKS5%20%7C%20Forward-success)](docs/clash-and-firewall.md)
 
 **English** | [简体中文](README.zh-CN.md)
@@ -22,7 +22,7 @@
 - **Stateful Fake-TCP + L3/L4 Camouflage**: Full 3-way TCP handshake (`SYN`/`SYN-ACK`/`ACK`), RFC 1982 wrap-around `seq`/`ack`, dynamic `PSH` flags & receive window, randomized IP ID, jittered NAT keepalive, and graceful `FIN|ACK` teardown — bypasses ISP UDP QoS without Fake-TCP retransmission or HoL blocking.
 - **Xray REALITY-Style TLS 1.3 Camouflage & Active-Probe Fallback**: Chrome 125+ `ClientHello` fingerprint (1-RTT X25519 + PSK auth), realistic 3-segment ~3–4 KB `ServerHello` flight, virtual multi-segment `17 03 03` TLS record framing, 8128-packet anti-replay window, and transparent active-probe fallback (`tls.fallback_addr`, returning real X.509 cert chains & HTTP/2 responses to scanners with 0% hot-path overhead).
 - **Brutal Pacing, Adaptive FEC & Multi-Pipe Striping**: Shared host-level Brutal wire pacer across all client stripe slots with zero-delay ACK bypass, delivery-rate-aware overload self-protection, encrypted bandwidth auto-negotiation, **Adaptive FEC Parity Pruning (`kcp.auto_fec`, default on — saves up to 30% traffic under low loss, 100% backwards-compatible)**, `64 KiB`-aligned multi-pipe striping (`stripe_conns`), and **MPTCP-style opportunistic head-of-line reinjection (`ctrlOpCaps`)**.
-- **Zero-Allocation Multi-Core Hot Path (`0 B/op, 0 allocs/op`)**: Assembly `fastcgo` libpcap trampolines (`3.22 ns/op`, 7.3× faster than standard CGO) with lock-free concurrent TX, pure-Go Linux `TPACKET_V3` zero-copy mmap RX static binary, multi-core sharded AEAD decryption, fast authenticated frame parsing, and zero-CGO Windows single-file binary dynamically loading Npcap `wpcap.dll`.
+- **Zero-Allocation Multi-Core Hot Path (`0 B/op, 0 allocs/op`)**: Assembly `fastcgo` libpcap trampolines (`3.22 ns/op`, 7.3× faster than standard CGO) with lock-free concurrent TX, pure-Go Linux `TPACKET_V3` zero-copy mmap RX static binary, multi-core sharded AEAD decryption, fast authenticated frame parsing, zero-CGO Windows single-file binary dynamically loading Npcap `wpcap.dll`, and pure-Go macOS `/dev/bpf` + `pf` **Demo** client (`CGO_ENABLED=0`, Apple Silicon & Intel).
 - **Native VLESS / HTTP / SOCKS5 / Clash Integration**: Single-process multi-endpoint gateway supporting per-node VLESS, local HTTP/HTTPS (`CONNECT`), SOCKS5, and TCP forward inbounds, plus `/clash.yaml`, `/merge.yaml`, and `/proxies.yaml` for OpenClash, Clash Verge Rev, and Mihomo Party.
 
 ---
@@ -88,6 +88,21 @@ Download and extract `kcp-over-tcp-windows-amd64.zip` from **GitHub Releases**, 
 
 Local Clash URLs exposed automatically: `http://127.0.0.1:18080/clash.yaml` (standalone), `/merge.yaml` (override), `/proxies.yaml` (provider).
 
+### 4. Deploy Client on macOS (Demo — Untested on Real Mac)
+
+> **DEMO Notice**: macOS (`darwin/arm64` Apple Silicon & `darwin/amd64` Intel) support is a **Demo** build cross-compiled with pure Go (`CGO_ENABLED=0`, `/dev/bpfN` + `pf` anchor) and has **not yet been tested on physical Apple hardware**. Client mode only; requires `sudo` for raw `/dev/bpf*` access and `pfctl`.
+
+Download and extract `kcp-over-tcp-darwin-arm64-demo.tar.gz` (Apple Silicon) or `kcp-over-tcp-darwin-amd64-demo.tar.gz` (Intel) from **GitHub Releases**, then run:
+
+```bash
+# Interactive or non-interactive LaunchDaemon install + Clash Verge Rev / Mihomo Party import
+sudo ./install-macos.sh --hosts "jp=203.0.113.10:40443,hk=203.0.113.20:40443" --psk "<PSK_FROM_SERVER>" --open-clash
+
+# Status & logs / clean uninstall (removes LaunchDaemon and flushes com.apple/kcp-over-tcp pf anchor)
+sudo ./install-macos.sh status
+sudo ./install-macos.sh uninstall
+```
+
 ---
 
 ## Single-Thread Performance (`v1.3.0` vs `v1.2.3` vs Direct TCP+TLS)
@@ -122,6 +137,7 @@ In controlled same-host `netns` A/B tests (`stripe: 3`, `FEC 10/3`, TLS 1.3 + `a
 - [configs/client.example.yaml](configs/client.example.yaml) — Single-endpoint SOCKS5 client
 - [configs/client.clash-multi.example.yaml](configs/client.clash-multi.example.yaml) — Multi-endpoint VLESS gateway + OpenClash `proxy-providers`
 - [configs/client.windows-clash.example.yaml](configs/client.windows-clash.example.yaml) — Windows desktop multi-endpoint VLESS + Clash Verge Rev / Mihomo Party
+- [configs/client.macos-clash.example.yaml](configs/client.macos-clash.example.yaml) — macOS desktop (**Demo**, untested on real Mac) multi-endpoint VLESS + Clash Verge Rev / Mihomo Party
 
 ## License
 

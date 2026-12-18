@@ -1,0 +1,59 @@
+# macOS Desktop (DEMO - Untested on Real Mac Hardware) + Clash Verge Rev / Mihomo Party Example Config
+# WARNING: macOS support is a DEMO build cross-compiled with CGO_ENABLED=0 (pure-Go /dev/bpf + pf)
+# and has not yet been validated on physical Mac hardware. Client mode only; requires sudo/root.
+#
+# Copy to /etc/kcp-over-tcp/client.yaml or run `sudo ./install-macos.sh`
+#
+# Local Clash URLs served automatically by kcp-over-tcp:
+#   - Full Clash Profile (direct import, includes anti-loop DIRECT rules): http://127.0.0.1:18080/clash.yaml
+#   - Merge override snippet (for existing Clash subscriptions):           http://127.0.0.1:18080/merge.yaml
+#   - Pure proxy-providers fragment:                                       http://127.0.0.1:18080/proxies.yaml
+
+mode: client
+psk: "replace-with-random-hex-psk"
+cipher: aes-256-gcm
+verify_checksum: true
+keepalive_interval: 20s
+conn_num: 3
+# Optional single-stream multi-pipe striping (set 3 for high-loss links, 1 for low-loss links)
+stripe_conns: 3
+# Optional physical NIC override if Clash TUN / VPN intercepts the default route (e.g. "en0")
+# interface: "en0"
+
+tls:
+  enabled: true
+  sni: "www.microsoft.com"
+  alpn: ["h2", "http/1.1"]
+  fingerprint: chrome
+
+kcp:
+  mode: brutal
+  mtu: 1350
+  sndwnd: 4096
+  rcvwnd: 4096
+  data_shards: 10
+  parity_shards: 3
+  bandwidth_mbps: 250
+  brutal_max_loss: 0.50
+  brutal_burst_kb: 48
+
+clash_provider:
+  listen: "127.0.0.1:18080"
+  public_host: "127.0.0.1"
+
+endpoints:
+  - name: "jp-faketcp-vless"
+    server_addr: "203.0.113.10:40443"
+    vless:
+      listen: "127.0.0.1:10811"
+      uuid: "11111111-2222-3333-4444-555555555555"
+    http:
+      listen: "127.0.0.1:10821"
+
+  - name: "hk-faketcp-vless"
+    server_addr: "203.0.113.20:40443"
+    vless:
+      listen: "127.0.0.1:10812"
+      uuid: "11111111-2222-3333-4444-555555555555"
+    http:
+      listen: "127.0.0.1:10822"
