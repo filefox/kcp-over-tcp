@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 
@@ -83,8 +84,8 @@ func buildProxiesAndServerIPs(cfg *config.Config, publicHost string) ([]ProxyEnt
 
 	for _, ep := range cfg.ResolvedEndpoints() {
 		if host, _, err := net.SplitHostPort(ep.ServerAddr); err == nil {
-			if ip := net.ParseIP(host); ip != nil && ip.To4() != nil {
-				ipStr := ip.To4().String()
+			if ip, err := netip.ParseAddr(host); err == nil {
+				ipStr := ip.Unmap().String()
 				if !seenIP[ipStr] {
 					seenIP[ipStr] = true
 					serverIPs = append(serverIPs, ipStr)
@@ -204,24 +205,37 @@ func RenderFullProfileYAML(cfg *config.Config, publicHost string) (string, error
 		}
 	}
 
-	rules := make([]string, 0, len(serverIPs)+6)
-	for _, ip := range serverIPs {
-		rules = append(rules, fmt.Sprintf("IP-CIDR,%s/32,DIRECT,no-resolve", ip))
+	rules := make([]string, 0, len(serverIPs)+9)
+	hasIPv6Server := false
+	for _, ipStr := range serverIPs {
+		if addr, err := netip.ParseAddr(ipStr); err == nil && addr.Is6() {
+			hasIPv6Server = true
+			rules = append(rules, fmt.Sprintf("IP-CIDR6,%s/128,DIRECT,no-resolve", addr.String()))
+		} else {
+			rules = append(rules, fmt.Sprintf("IP-CIDR,%s/32,DIRECT,no-resolve", ipStr))
+		}
 	}
 	rules = append(rules,
 		"IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
 		"IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
 		"IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
 		"IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
-		"MATCH,🚀 FakeTCP",
 	)
+	if hasIPv6Server {
+		rules = append(rules,
+			"IP-CIDR6,::1/128,DIRECT,no-resolve",
+			"IP-CIDR6,fc00::/7,DIRECT,no-resolve",
+			"IP-CIDR6,fe80::/10,DIRECT,no-resolve",
+		)
+	}
+	rules = append(rules, "MATCH,🚀 FakeTCP")
 
 	doc := FullProfileDoc{
 		MixedPort:   7897,
 		AllowLan:    false,
 		Mode:        "rule",
 		LogLevel:    "info",
-		IPv6:        false,
+		IPv6:        hasIPv6Server,
 		Proxies:     proxies,
 		ProxyGroups: groups,
 		Rules:       rules,
@@ -264,8 +278,12 @@ func RenderMergeYAML(cfg *config.Config, providerURL string) (string, error) {
 	b.WriteString("    use:\n")
 	b.WriteString("      - kcp-faketcp\n\n")
 	b.WriteString("prepend-rules:\n")
-	for _, ip := range serverIPs {
-		b.WriteString(fmt.Sprintf("  - IP-CIDR,%s/32,DIRECT,no-resolve\n", ip))
+	for _, ipStr := range serverIPs {
+		if addr, err := netip.ParseAddr(ipStr); err == nil && addr.Is6() {
+			b.WriteString(fmt.Sprintf("  - IP-CIDR6,%s/128,DIRECT,no-resolve\n", addr.String()))
+		} else {
+			b.WriteString(fmt.Sprintf("  - IP-CIDR,%s/32,DIRECT,no-resolve\n", ipStr))
+		}
 	}
 	b.WriteString("  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve\n")
 	return b.String(), nil
@@ -294,7 +312,7 @@ func ServeProviderHTTP(ctx context.Context, listenAddr string, cfg *config.Confi
 		hostForURL = "127.0.0.1"
 	}
 	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
-	defaultProviderURL := fmt.Sprintf("http://%s:%s/proxies.yaml", hostForURL, portStr)
+	defaultProviderURL := fmt.Sprintf("http://%s/proxies.yaml", net.JoinHostPort(hostForURL, portStr))
 	mergeContent, err := RenderMergeYAML(cfg, defaultProviderURL)
 	if err != nil {
 		_ = ln.Close()

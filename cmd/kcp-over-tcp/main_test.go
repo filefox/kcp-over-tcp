@@ -9,7 +9,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -108,13 +111,13 @@ func TestEndToEndSOCKS5OverFakeTCPKCP(t *testing.T) {
 
 	cliEnv := rawlink.NetEnv{
 		InterfaceName: "eth0",
-		LocalIP:       [4]byte{192, 168, 100, 10},
+		LocalIP:       netip.MustParseAddr("192.168.100.10"),
 		LocalMAC:      [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x55},
 		GatewayMAC:    [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
 	}
 	srvEnv := rawlink.NetEnv{
 		InterfaceName: "eth0",
-		LocalIP:       [4]byte{203, 0, 113, 10},
+		LocalIP:       netip.MustParseAddr("203.0.113.10"),
 		LocalMAC:      [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
 	}
 
@@ -314,13 +317,13 @@ func TestEndToEndVLESSOverFakeTCPKCPTLS(t *testing.T) {
 
 	cliEnv := rawlink.NetEnv{
 		InterfaceName: "eth0",
-		LocalIP:       [4]byte{192, 168, 1, 4},
+		LocalIP:       netip.MustParseAddr("192.168.1.4"),
 		LocalMAC:      [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x55},
 		GatewayMAC:    [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
 	}
 	srvEnv := rawlink.NetEnv{
 		InterfaceName: "eth0",
-		LocalIP:       [4]byte{203, 0, 113, 10},
+		LocalIP:       netip.MustParseAddr("203.0.113.10"),
 		LocalMAC:      [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
 	}
 
@@ -456,10 +459,10 @@ func TestEndToEndMultiNodeHTTPProxyOverFakeTCPKCP(t *testing.T) {
 		cliLink, srvLink := rawlink.NewMockPair()
 		defer srvLink.Close()
 
-		srvIP := [4]byte{203, 0, 113, byte(10 + idx)}
+		srvIP := netip.AddrFrom4([4]byte{203, 0, 113, byte(10 + idx)})
 		cliEnv := rawlink.NetEnv{
 			InterfaceName: "eth0",
-			LocalIP:       [4]byte{192, 168, 100, byte(10 + idx)},
+			LocalIP:       netip.AddrFrom4([4]byte{192, 168, 100, byte(10 + idx)}),
 			LocalMAC:      [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, byte(0x55 + idx)},
 			GatewayMAC:    [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, byte(0xee + idx)},
 		}
@@ -469,7 +472,7 @@ func TestEndToEndMultiNodeHTTPProxyOverFakeTCPKCP(t *testing.T) {
 			LocalMAC:      [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, byte(0xee + idx)},
 		}
 
-		cfg, err := config.Parse([]byte("psk: http-e2e-psk\nserver_addr: " + net.IP(srvIP[:]).String() + ":443\nlisten_addr: " + net.IP(srvIP[:]).String() + ":443\ntls:\n  enabled: true\n"))
+		cfg, err := config.Parse([]byte("psk: http-e2e-psk\nserver_addr: " + srvIP.String() + ":443\nlisten_addr: " + srvIP.String() + ":443\ntls:\n  enabled: true\n"))
 		if err != nil {
 			t.Fatalf("config.Parse: %v", err)
 		}
@@ -618,12 +621,12 @@ func TestSharedClientMuxMultipleServers(t *testing.T) {
 
 	cliEnv := rawlink.NetEnv{
 		InterfaceName: "eth0",
-		LocalIP:       [4]byte{192, 168, 100, 10},
+		LocalIP:       netip.MustParseAddr("192.168.100.10"),
 		LocalMAC:      [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x55},
 		GatewayMAC:    [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
 	}
 
-	srvIPs := [2][4]byte{{203, 0, 113, 10}, {203, 0, 113, 11}}
+	srvIPs := [2]netip.Addr{netip.MustParseAddr("203.0.113.10"), netip.MustParseAddr("203.0.113.11")}
 	srvLinks := make([]*sharedRouteLink, 2)
 	var cliLink *sharedRouteLink
 	cliLink = &sharedRouteLink{
@@ -632,8 +635,9 @@ func TestSharedClientMuxMultipleServers(t *testing.T) {
 			if len(pkt) < 34 {
 				return nil
 			}
-			var dst [4]byte
-			copy(dst[:], pkt[30:34])
+			var dst4 [4]byte
+			copy(dst4[:], pkt[30:34])
+			dst := netip.AddrFrom4(dst4)
 			for i, ip := range srvIPs {
 				if dst == ip && !srvLinks[i].closed.Load() {
 					select {
@@ -676,7 +680,7 @@ func TestSharedClientMuxMultipleServers(t *testing.T) {
 			LocalIP:       srvIP,
 			LocalMAC:      [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, byte(0xee + i)},
 		}
-		cfg, err := config.Parse([]byte("psk: shared-mux-psk\nserver_addr: " + net.IP(srvIP[:]).String() + ":40443\nlisten_addr: " + net.IP(srvIP[:]).String() + ":40443\n"))
+		cfg, err := config.Parse([]byte("psk: shared-mux-psk\nserver_addr: " + srvIP.String() + ":40443\nlisten_addr: " + srvIP.String() + ":40443\n"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -735,5 +739,135 @@ func TestSharedClientMuxMultipleServers(t *testing.T) {
 		if srvStreams[i].Load() < 1 {
 			t.Fatalf("ep%d expected stream on server %d", i, i)
 		}
+	}
+}
+
+func TestEndToEndIPv6TunnelProxyAndFirewallCLI(t *testing.T) {
+	// 1. Verify firewall-rules CLI outputs ip6tables rules for IPv6 server/client configs.
+	dir := t.TempDir()
+	srvCfgPath := filepath.Join(dir, "srv6.yaml")
+	if err := os.WriteFile(srvCfgPath, []byte("mode: server\npsk: secret\nlisten_addr: \"[::]:40443\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := runCLI([]string{"firewall-rules", "-c", srvCfgPath, "--os", "linux", "--backend", "iptables"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("firewall-rules v6 server failed (%d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "ip6tables -t raw -I PREROUTING -p tcp --dport 40443") {
+		t.Fatalf("expected ip6tables server rule, got:\n%s", stdout.String())
+	}
+
+	// 2. Full end-to-end HTTP proxy over IPv6 Fake-TCP + TLS camouflage + KCP + smux.
+	httpOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ipv6-tunnel-ok:" + r.URL.Path))
+	}))
+	defer httpOrigin.Close()
+
+	cliLink, srvLink := rawlink.NewMockPair()
+	defer srvLink.Close()
+
+	cliEnv := rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       netip.MustParseAddr("2001:db8:1::10"),
+		LocalMAC:      [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x55},
+		GatewayIP:     netip.MustParseAddr("fe80::1"),
+		GatewayMAC:    [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}
+	srvIP := netip.MustParseAddr("2001:db8:2::20")
+	srvEnv := rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       netip.IPv6Unspecified(), // wildcard [::] server
+		LocalMAC:      [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}
+
+	cfg, err := config.Parse([]byte(`
+psk: ipv6-e2e-psk
+server_addr: "[2001:db8:2::20]:443"
+listen_addr: "[::]:443"
+tls:
+  enabled: true
+  sni: "www.microsoft.com"
+  server_names: ["www.microsoft.com"]
+kcp:
+  mode: fast3
+  mtu: 1350
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Validate("client"); err != nil {
+		t.Fatalf("Validate(client v6): %v", err)
+	}
+	if err := cfg.Validate("server"); err != nil {
+		t.Fatalf("Validate(server v6): %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srvConn, err := faketcp.ListenServer(srvLink, faketcp.ServerConfig{
+		Env:            srvEnv,
+		ListenPort:     443,
+		PSK:            []byte(cfg.PSK),
+		Cipher:         cfg.Cipher,
+		TLS:            crypto.TLSOptions{Enabled: true, ServerNames: cfg.TLS.ServerNames},
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tunSrv, err := tunnel.NewServer(srvConn, cfg, func(stream net.Conn) {
+		socks5.HandleServerStream(ctx, stream, 5*time.Second)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = tunSrv.Serve(ctx) }()
+	defer tunSrv.Close()
+
+	mux := faketcp.NewClientMux(cliLink, true)
+	defer mux.Close()
+	pool, err := tunnel.NewClientPool(func(dctx context.Context) (*faketcp.ClientConn, error) {
+		return faketcp.DialClientOnMux(dctx, mux, faketcp.ClientConfig{
+			Env:            cliEnv,
+			ServerIP:       srvIP,
+			ServerPort:     443,
+			PSK:            []byte(cfg.PSK),
+			Cipher:         cfg.Cipher,
+			TLS:            crypto.TLSOptions{Enabled: true, SNI: cfg.TLS.SNI, Fingerprint: cfg.TLS.Fingerprint},
+			VerifyChecksum: true,
+		})
+	}, cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+
+	hp := httpproxy.NewServer("127.0.0.1:0", "", "", pool.OpenStream)
+	go func() { _ = hp.Serve(ctx) }()
+	defer hp.Close()
+
+	var proxyAddr string
+	for i := 0; i < 100; i++ {
+		if a := hp.Addr(); a != nil {
+			proxyAddr = a.String()
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if proxyAddr == "" {
+		t.Fatal("HTTP proxy did not start")
+	}
+
+	pURL, _ := url.Parse("http://" + proxyAddr)
+	httpCli := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(pURL)}, Timeout: 5 * time.Second}
+	resp, err := httpCli.Get(httpOrigin.URL + "/hello6")
+	if err != nil {
+		t.Fatalf("HTTP GET over IPv6 tunnel failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(body) != "ipv6-tunnel-ok:/hello6" {
+		t.Fatalf("unexpected body %q", body)
 	}
 }

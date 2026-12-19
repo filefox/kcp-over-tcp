@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os/exec"
 	"time"
 )
@@ -20,22 +21,25 @@ func runDarwinCmd(name string, args ...string) (string, error) {
 	return string(out), err
 }
 
-func lookupRouteDarwin(targetIP [4]byte) (string, [4]byte, error) {
-	var nextHop [4]byte
-	out, err := runDarwinCmd("/sbin/route", "-n", "get", formatIPv4(targetIP))
+func lookupRouteDarwin(targetIP netip.Addr) (string, netip.Addr, error) {
+	targetIP = targetIP.Unmap()
+	args := []string{"-n", "get"}
+	if targetIP.Is6() {
+		args = append(args, "-inet6")
+	}
+	args = append(args, targetIP.String())
+	out, err := runDarwinCmd("/sbin/route", args...)
 	if err != nil {
-		return "", nextHop, fmt.Errorf("route -n get %s: %v: %s", formatIPv4(targetIP), err, out)
+		return "", netip.Addr{}, fmt.Errorf("route -n get %s: %v: %s", targetIP, err, out)
 	}
 	iface, gw, hasGW, err := parseDarwinRouteGet(out)
 	if err != nil {
-		return "", nextHop, fmt.Errorf("route -n get %s: %w", formatIPv4(targetIP), err)
+		return "", netip.Addr{}, fmt.Errorf("route -n get %s: %w", targetIP, err)
 	}
 	if hasGW {
-		nextHop = gw
-	} else {
-		nextHop = targetIP
+		return iface, gw, nil
 	}
-	return iface, nextHop, nil
+	return iface, targetIP, nil
 }
 
 func isEthernetIface(name string) bool {
@@ -46,71 +50,114 @@ func isEthernetIface(name string) bool {
 // physicalDefaultRouteDarwin finds a default route via a physical Ethernet/Wi-Fi
 // interface, used when the kernel route points at utun (Clash TUN / VPN).
 // Raw BPF frames bypass the routing table, so egressing en0 directly is fine.
-func physicalDefaultRouteDarwin() (string, [4]byte, error) {
-	out, err := runDarwinCmd("/usr/sbin/netstat", "-rn", "-f", "inet")
+func physicalDefaultRouteDarwin(isV6 bool) (string, netip.Addr, error) {
+	family := "inet"
+	if isV6 {
+		family = "inet6"
+	}
+	out, err := runDarwinCmd("/usr/sbin/netstat", "-rn", "-f", family)
 	if err != nil {
-		return "", [4]byte{}, fmt.Errorf("netstat -rn: %v", err)
+		return "", netip.Addr{}, fmt.Errorf("netstat -rn -f %s: %v", family, err)
 	}
 	for _, r := range parseDarwinNetstatDefaults(out) {
-		if isEthernetIface(r.iface) {
+		if r.gateway.Is6() == isV6 && isEthernetIface(r.iface) {
 			return r.iface, r.gateway, nil
 		}
 	}
-	return "", [4]byte{}, errors.New("no default route via a physical Ethernet/Wi-Fi interface")
+	return "", netip.Addr{}, errors.New("no default route via a physical Ethernet/Wi-Fi interface")
 }
 
-func lookupARPDarwin(ip [4]byte, ifaceName string) ([6]byte, bool) {
-	out, _ := runDarwinCmd("/usr/sbin/arp", "-n", formatIPv4(ip))
+func lookupNeighborDarwin(ip netip.Addr, ifaceName string) ([6]byte, bool) {
+	ip = ip.Unmap()
+	if ip.Is6() {
+		out, _ := runDarwinCmd("/usr/sbin/ndp", "-an")
+		return parseDarwinNDP(out, ip, ifaceName)
+	}
+	out, _ := runDarwinCmd("/usr/sbin/arp", "-n", ip.String())
 	return parseDarwinARP(out, ip, ifaceName)
 }
 
-func warmARPDarwin(ip [4]byte, ifaceName string) {
+func warmNeighborDarwin(ip netip.Addr, ifaceName string) {
+	ip = ip.Unmap()
+	if ip.Is6() {
+		target := ip.String()
+		if ip.IsLinkLocalUnicast() && ifaceName != "" {
+			target = ip.WithZone(ifaceName).String()
+		}
+		if ifaceName != "" {
+			_, _ = runDarwinCmd("/sbin/ping6", "-c", "1", "-I", ifaceName, target)
+		}
+		conn, err := net.DialTimeout("udp6", net.JoinHostPort(target, "9"), 200*time.Millisecond)
+		if err == nil {
+			_, _ = conn.Write([]byte{0})
+			_ = conn.Close()
+		}
+		return
+	}
 	// Bind the probe to the physical interface so ARP is triggered even when the
 	// default route points at a utun device.
 	if ifaceName != "" {
-		_, _ = runDarwinCmd("/sbin/ping", "-c", "1", "-t", "1", "-b", ifaceName, formatIPv4(ip))
+		_, _ = runDarwinCmd("/sbin/ping", "-c", "1", "-t", "1", "-b", ifaceName, ip.String())
 	}
-	conn, err := net.DialTimeout("udp4", fmt.Sprintf("%s:9", formatIPv4(ip)), 200*time.Millisecond)
+	conn, err := net.DialTimeout("udp4", net.JoinHostPort(ip.String(), "9"), 200*time.Millisecond)
 	if err == nil {
 		_, _ = conn.Write([]byte{0})
 		_ = conn.Close()
 	}
 }
 
-func findInterfaceByIPv4Darwin(want [4]byte) (*net.Interface, error) {
+func findInterfaceByIPDarwin(want netip.Addr) (*net.Interface, error) {
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return nil, err
 	}
 	for i := range ifaces {
-		ip, err := interfaceIPv4(&ifaces[i])
-		if err == nil && ip == want {
+		if interfaceHasIP(&ifaces[i], want) {
 			return &ifaces[i], nil
 		}
 	}
-	return nil, fmt.Errorf("no interface has IPv4 %s", formatIPv4(want))
+	return nil, fmt.Errorf("no interface has IP %s", want)
 }
 
-// DiscoverNetEnv resolves local interface, IPv4/MAC and next-hop gateway MAC on
+// DiscoverNetEnv resolves local interface, IPv4/IPv6 & MAC and next-hop gateway MAC on
 // macOS (DEMO), honoring manual overrides from the config.
-func DiscoverNetEnv(targetIP [4]byte, ifaceOverride, localIPOverride, gatewayMACOverride string) (*NetEnv, error) {
+func DiscoverNetEnv(targetIP netip.Addr, ifaceOverride, localIPOverride, gatewayMACOverride string) (*NetEnv, error) {
 	env := &NetEnv{}
-	needGateway := targetIP != ([4]byte{})
+
+	var localIPVal netip.Addr
+	hasLocalIP := false
+	if localIPOverride != "" {
+		ip, err := parseOverrideIP(localIPOverride)
+		if err != nil {
+			return nil, err
+		}
+		localIPVal, hasLocalIP = ip, true
+	}
+
+	if targetIP.IsValid() {
+		targetIP = targetIP.Unmap()
+	}
+	isV6 := (targetIP.IsValid() && targetIP.Is6()) || (hasLocalIP && localIPVal.Is6())
+	needGateway := targetIP.IsValid() && !targetIP.IsUnspecified()
 
 	var routeIface string
-	var nextHop [4]byte
-	if needGateway || (ifaceOverride == "" && localIPOverride == "") {
+	var nextHop netip.Addr
+	if needGateway || (ifaceOverride == "" && (!hasLocalIP || localIPVal.IsUnspecified())) {
 		probe := targetIP
 		if !needGateway {
-			probe = [4]byte{8, 8, 8, 8}
+			if isV6 {
+				probe = netip.MustParseAddr("2001:4860:4860::8888")
+			} else {
+				probe = netip.AddrFrom4([4]byte{8, 8, 8, 8})
+			}
 		}
 		ri, nh, err := lookupRouteDarwin(probe)
 		if err == nil && !isEthernetIface(ri) {
 			// utun / VPN / Clash TUN default route: fall back to the physical NIC.
-			if pi, pgw, perr := physicalDefaultRouteDarwin(); perr == nil {
+			if pi, pgw, perr := physicalDefaultRouteDarwin(isV6); perr == nil {
 				ri, nh = pi, pgw
 			} else {
-				err = fmt.Errorf("route to %s uses non-Ethernet interface %q and %v", formatIPv4(probe), ri, perr)
+				err = fmt.Errorf("route to %s uses non-Ethernet interface %q and %v", probe, ri, perr)
 			}
 		}
 		if err != nil {
@@ -125,16 +172,6 @@ func DiscoverNetEnv(targetIP [4]byte, ifaceOverride, localIPOverride, gatewayMAC
 		env.GatewayIP = nextHop
 	}
 
-	var localIPVal [4]byte
-	hasLocalIP := false
-	if localIPOverride != "" {
-		ip, err := parseOverrideIPv4(localIPOverride)
-		if err != nil {
-			return nil, err
-		}
-		localIPVal, hasLocalIP = ip, true
-	}
-
 	var iface *net.Interface
 	var err error
 	switch {
@@ -143,8 +180,8 @@ func DiscoverNetEnv(targetIP [4]byte, ifaceOverride, localIPOverride, gatewayMAC
 		if err != nil {
 			return nil, fmt.Errorf("interface %q: %w", ifaceOverride, err)
 		}
-	case hasLocalIP && localIPVal != ([4]byte{}):
-		iface, err = findInterfaceByIPv4Darwin(localIPVal)
+	case hasLocalIP && !localIPVal.IsUnspecified():
+		iface, err = findInterfaceByIPDarwin(localIPVal)
 		if err != nil && routeIface != "" {
 			iface, err = net.InterfaceByName(routeIface)
 		}
@@ -164,8 +201,16 @@ func DiscoverNetEnv(targetIP [4]byte, ifaceOverride, localIPOverride, gatewayMAC
 	if len(iface.HardwareAddr) == 6 {
 		copy(env.LocalMAC[:], iface.HardwareAddr)
 	}
-	if hasLocalIP && localIPVal != ([4]byte{}) {
+	if hasLocalIP && !localIPVal.IsUnspecified() {
 		env.LocalIP = localIPVal
+	} else if isV6 {
+		if probed, ok := probeLocalIPv6(targetIP, iface); ok {
+			env.LocalIP = probed
+		} else if ip, err := interfaceIPv6(iface, targetIP.IsLinkLocalUnicast()); err == nil {
+			env.LocalIP = ip
+		} else {
+			return nil, err
+		}
 	} else {
 		ip, err := interfaceIPv4(iface)
 		if err != nil {
@@ -185,20 +230,20 @@ func DiscoverNetEnv(targetIP [4]byte, ifaceOverride, localIPOverride, gatewayMAC
 	if !needGateway {
 		return env, nil
 	}
-	if env.GatewayIP == ([4]byte{}) {
+	if !env.GatewayIP.IsValid() || env.GatewayIP.IsUnspecified() {
 		env.GatewayIP = targetIP
 	}
-	if mac, ok := lookupARPDarwin(env.GatewayIP, env.InterfaceName); ok {
+	if mac, ok := lookupNeighborDarwin(env.GatewayIP, env.InterfaceName); ok {
 		env.GatewayMAC = mac
 		return env, nil
 	}
-	warmARPDarwin(env.GatewayIP, env.InterfaceName)
+	warmNeighborDarwin(env.GatewayIP, env.InterfaceName)
 	for i := 0; i < 10; i++ {
 		time.Sleep(100 * time.Millisecond)
-		if mac, ok := lookupARPDarwin(env.GatewayIP, env.InterfaceName); ok {
+		if mac, ok := lookupNeighborDarwin(env.GatewayIP, env.InterfaceName); ok {
 			env.GatewayMAC = mac
 			return env, nil
 		}
 	}
-	return nil, fmt.Errorf("could not resolve MAC for next hop %s on %s (arp -n); set gateway_mac manually", formatIPv4(env.GatewayIP), env.InterfaceName)
+	return nil, fmt.Errorf("could not resolve MAC for next hop %s on %s; set gateway_mac manually", env.GatewayIP, env.InterfaceName)
 }

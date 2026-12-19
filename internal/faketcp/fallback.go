@@ -204,7 +204,8 @@ func (s *ServerConn) sendFallbackData(fp *fallbackPeer, data []byte) {
 		fp.mu.Unlock()
 
 		buf := s.pool.Get()
-		copy(buf[packet.FixedHeaderLen:], seg)
+		hdrLen := fp.tpl.HeaderLen()
+		copy(buf[hdrLen:], seg)
 		frameLen, err := fp.tpl.BuildDataFrameWithOpts(buf[:], n, seq, ack, flags, packet.DefaultWindow, uint16(fp.ipID.Add(1)))
 		if err == nil {
 			_ = s.link.WritePacketData(buf[:frameLen])

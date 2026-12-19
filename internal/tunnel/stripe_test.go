@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"io"
 	"net"
+	"net/netip"
 	"sync"
 	"testing"
 	"time"
@@ -166,13 +167,13 @@ func TestStripedTunnelE2EAndBackwardsCompat(t *testing.T) {
 
 	cliEnv := rawlink.NetEnv{
 		InterfaceName: "eth0",
-		LocalIP:       [4]byte{192, 168, 100, 10},
+		LocalIP:       netip.MustParseAddr("192.168.100.10"),
 		LocalMAC:      [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x55},
 		GatewayMAC:    [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
 	}
 	srvEnv := rawlink.NetEnv{
 		InterfaceName: "eth0",
-		LocalIP:       [4]byte{203, 0, 113, 10},
+		LocalIP:       netip.MustParseAddr("203.0.113.10"),
 		LocalMAC:      [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
 	}
 
@@ -371,13 +372,13 @@ func TestWarmStreamUnlocksSmuxWindowE2E(t *testing.T) {
 			cliLink, srvLink := rawlink.NewMockPair()
 			cliEnv := rawlink.NetEnv{
 				InterfaceName: "eth0",
-				LocalIP:       [4]byte{192, 168, 100, 20},
+				LocalIP:       netip.MustParseAddr("192.168.100.20"),
 				LocalMAC:      [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x88},
 				GatewayMAC:    [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
 			}
 			srvEnv := rawlink.NetEnv{
 				InterfaceName: "eth0",
-				LocalIP:       [4]byte{203, 0, 113, 20},
+				LocalIP:       netip.MustParseAddr("203.0.113.20"),
 				LocalMAC:      [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
 			}
 			srvCfg, _ := config.Parse([]byte("psk: warm-psk\nserver_addr: 203.0.113.20:443\nlisten_addr: 203.0.113.20:443\nkcp:\n  mode: brutal\n  bandwidth_mbps: 200\n"))

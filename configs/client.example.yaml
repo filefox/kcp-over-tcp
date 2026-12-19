@@ -5,7 +5,7 @@ psk: "change-this-to-a-strong-random-pre-shared-key"
 # AEAD cipher: "aes-128-gcm" (fastest on AES-NI CPUs), "aes-256-gcm" (default), or "chacha20-poly1305"
 cipher: aes-256-gcm
 
-# Server IPv4 address and Fake-TCP port
+# Server IPv4 or bracketed IPv6 address and Fake-TCP port (e.g. "203.0.113.10:443" or "[2001:db8::10]:443")
 server_addr: "203.0.113.10:443"
 
 # Optional manual overrides (leave empty for automatic route/ARP discovery)
@@ -13,7 +13,7 @@ interface: ""
 local_ip: ""
 gateway_mac: ""
 
-# Verify incoming IPv4/TCP checksums (set false only when testing NIC checksum offload quirks)
+# Verify incoming IPv4/IPv6/TCP checksums (set false only when testing NIC checksum offload quirks)
 verify_checksum: true
 
 # NAT keepalive interval, tunnel pool size, and optional single-stream multi-pipe striping
@@ -34,7 +34,7 @@ tls:
 kcp:
   # Preset: brutal (recommended), fast3, fast2 (default), fast, normal
   mode: brutal
-  # Must fit Ethernet 1500B MTU minus IPv4(20)+TCP(20)+AEAD(25)=1435B (<=1427B with FEC)
+  # Must fit Ethernet 1500B MTU minus IP+TCP+AEAD (IPv4 <=1435B / <=1423B with TLS+FEC; IPv6 <=1415B / <=1403B with TLS+FEC)
   mtu: 1350
   sndwnd: 4096
   rcvwnd: 4096

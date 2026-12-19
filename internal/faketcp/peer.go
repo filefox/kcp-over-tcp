@@ -4,12 +4,13 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"kcp-over-tcp/internal/crypto"
 	"kcp-over-tcp/internal/packet"
 )
 
@@ -36,22 +37,27 @@ type Hooks struct {
 }
 
 type PeerKey struct {
-	IP   [4]byte
+	IP   netip.Addr
 	Port uint16
 }
 
-// PeerAddr implements net.Addr for Fake-TCP peers.
+// PeerAddr implements net.Addr for Fake-TCP peers (IPv4 or IPv6).
 type PeerAddr struct {
-	IP   [4]byte
+	IP   netip.Addr
 	Port uint16
 	str  string
 }
 
-func NewPeerAddr(ip [4]byte, port uint16) *PeerAddr {
+func NewPeerAddr(ip netip.Addr, port uint16) *PeerAddr {
+	if ip.IsValid() {
+		ip = ip.Unmap()
+	} else {
+		ip = netip.IPv4Unspecified()
+	}
 	return &PeerAddr{
 		IP:   ip,
 		Port: port,
-		str:  fmt.Sprintf("%d.%d.%d.%d:%d", ip[0], ip[1], ip[2], ip[3], port),
+		str:  netip.AddrPortFrom(ip, port).String(),
 	}
 }
 
@@ -60,11 +66,37 @@ func (a *PeerAddr) String() string {
 	if a.str != "" {
 		return a.str
 	}
-	return fmt.Sprintf("%d.%d.%d.%d:%d", a.IP[0], a.IP[1], a.IP[2], a.IP[3], a.Port)
+	ip := a.IP
+	if !ip.IsValid() {
+		ip = netip.IPv4Unspecified()
+	}
+	return netip.AddrPortFrom(ip.Unmap(), a.Port).String()
 }
 
 func (a *PeerAddr) Key() PeerKey {
 	return PeerKey{IP: a.IP, Port: a.Port}
+}
+
+func maxPlaintextForTemplate(tpl *packet.HeaderTemplate, cipher *crypto.SessionCipher) int {
+	if tpl != nil && tpl.IsIPv6() {
+		if cipher.IsTLSMode() {
+			return packet.MaxTLSPlaintextV6
+		}
+		return packet.MaxPlaintextLenV6
+	}
+	return cipher.MaxPlaintextLen()
+}
+
+func peerKeyShard(key PeerKey, nWorkers int) int {
+	var ipMix uint32
+	if key.IP.Is6() {
+		b := key.IP.As16()
+		ipMix = uint32(b[15]) ^ uint32(b[14])
+	} else if key.IP.Is4() {
+		b := key.IP.As4()
+		ipMix = uint32(b[3])
+	}
+	return int((uint32(key.Port) ^ ipMix) % uint32(nWorkers))
 }
 
 // SeqAfter reports whether sequence number a is strictly after b in RFC 1982 32-bit serial arithmetic.

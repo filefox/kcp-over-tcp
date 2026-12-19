@@ -93,11 +93,11 @@ Common Options:
   --non-interactive          Fail instead of prompting for missing required options
 
 Server Options:
-  --listen-ip <ipv4>         Server public IPv4 to bind (auto-detected if omitted)
+  --listen-ip <ip>           Bind IP (default: "::" dual-stack IPv4+IPv6; or specific IPv4/IPv6)
   --port <port>              Fake-TCP listen port (default: 40443)
 
 Client Options:
-  --server <ip:port>         Remote Fake-TCP server IPv4:Port (required for client)
+  --server <ip:port>         Remote Fake-TCP server IPv4:Port or [IPv6]:Port (required for client)
   --name <node-name>         OpenClash proxy node name (default: kcp-faketcp-vless)
   --vless-port <port>        VLESS inbound listen port (default: 10811; set "" to disable)
   --uuid <uuid>              VLESS UUID (auto-generated if omitted)
@@ -152,6 +152,10 @@ detect_local_ipv4() {
     ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}' || true
 }
 
+detect_local_ipv6() {
+    ip -6 route get 2606:4700:4700::1111 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}' || true
+}
+
 detect_fw_backend() {
     if [ "$FW_BACKEND" != "auto" ]; then
         echo "$FW_BACKEND"
@@ -159,10 +163,10 @@ detect_fw_backend() {
     fi
     if command -v nft >/dev/null 2>&1; then
         echo "nftables"
-    elif command -v iptables >/dev/null 2>&1; then
+    elif command -v iptables >/dev/null 2>&1 || command -v ip6tables >/dev/null 2>&1; then
         echo "iptables"
     else
-        fatal "Neither nftables nor iptables found. Install nftables or iptables first."
+        fatal "Neither nftables nor iptables/ip6tables found. Install nftables or iptables first."
     fi
 }
 
@@ -345,9 +349,25 @@ deploy_server() {
     local fw
     fw="$(detect_fw_backend)"
 
+    local listen_addr advertise_ip advertise_ip6
+    advertise_ip6=""
     if [ -z "$LISTEN_IP" ]; then
-        LISTEN_IP="$(detect_local_ipv4)"
-        [ -n "$LISTEN_IP" ] || fatal "Could not auto-detect server IPv4; specify --listen-ip <ipv4>"
+        listen_addr="[::]:${PORT}"
+        advertise_ip="$(detect_local_ipv4 2>/dev/null || true)"
+        advertise_ip6="$(detect_local_ipv6 2>/dev/null || true)"
+        if [ -z "$advertise_ip" ] && [ -n "$advertise_ip6" ]; then
+            advertise_ip="[${advertise_ip6}]"
+            advertise_ip6=""
+        fi
+        [ -n "$advertise_ip" ] || advertise_ip="[::]"
+    elif [[ "$LISTEN_IP" == *:* ]]; then
+        local clean_ip="${LISTEN_IP#[}"
+        clean_ip="${clean_ip%]}"
+        listen_addr="[${clean_ip}]:${PORT}"
+        advertise_ip="[${clean_ip}]"
+    else
+        listen_addr="${LISTEN_IP}:${PORT}"
+        advertise_ip="${LISTEN_IP}"
     fi
     if [ -z "$PSK" ]; then
         PSK="$(gen_psk)"
@@ -364,7 +384,7 @@ deploy_server() {
 mode: server
 psk: "${PSK}"
 cipher: ${CIPHER}
-listen_addr: "${LISTEN_IP}:${PORT}"
+listen_addr: "${listen_addr}"
 verify_checksum: true
 pending_limit: 4096
 pending_timeout: 5s
@@ -414,7 +434,7 @@ EOF
     echo ""
     ok "KCP-over-FakeTCP Server deployed and running!"
     echo "------------------------------------------------------------------"
-    echo "  Server Addr : ${LISTEN_IP}:${PORT}"
+    echo "  Listen Addr : ${listen_addr}"
     echo "  PSK         : ${PSK}"
     echo "  Cipher      : ${CIPHER}"
     echo "  TLS 1.3 SNI : ${SNI} (enabled=${TLS_ENABLED})"
@@ -423,7 +443,11 @@ EOF
     echo "  Config      : ${CONFIG_DIR}/server.yaml"
     echo "------------------------------------------------------------------"
     echo "Client deploy command:"
-    echo "  sudo ./scripts/deploy.sh client --server ${LISTEN_IP}:${PORT} --psk '${PSK}' --sni ${SNI} --fec ${DATA_SHARDS}/${PARITY_SHARDS} --bandwidth ${BANDWIDTH_MBPS} --stripe ${RECOMMENDED_STRIPE}"
+    echo "  sudo ./scripts/deploy.sh client --server ${advertise_ip}:${PORT} --psk '${PSK}' --sni ${SNI} --fec ${DATA_SHARDS}/${PARITY_SHARDS} --bandwidth ${BANDWIDTH_MBPS} --stripe ${RECOMMENDED_STRIPE}"
+    if [ -n "$advertise_ip6" ]; then
+        echo "  # Or via IPv6:"
+        echo "  sudo ./scripts/deploy.sh client --server '[${advertise_ip6}]:${PORT}' --psk '${PSK}' --sni ${SNI} --fec ${DATA_SHARDS}/${PARITY_SHARDS} --bandwidth ${BANDWIDTH_MBPS} --stripe ${RECOMMENDED_STRIPE}"
+    fi
 }
 
 deploy_client() {

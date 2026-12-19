@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"net/netip"
 	"sync"
 	"testing"
 	"time"
@@ -209,13 +210,13 @@ func TestBandwidthNegotiationMinServerClient(t *testing.T) {
 	cliLink, srvLink := rawlink.NewMockPair()
 	cliEnv := rawlink.NetEnv{
 		InterfaceName: "eth0",
-		LocalIP:       [4]byte{192, 168, 100, 10},
+		LocalIP:       netip.MustParseAddr("192.168.100.10"),
 		LocalMAC:      [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x55},
 		GatewayMAC:    [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
 	}
 	srvEnv := rawlink.NetEnv{
 		InterfaceName: "eth0",
-		LocalIP:       [4]byte{203, 0, 113, 10},
+		LocalIP:       netip.MustParseAddr("203.0.113.10"),
 		LocalMAC:      [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
 	}
 
@@ -455,13 +456,13 @@ func TestAutoFECEndToEndKCPCompat(t *testing.T) {
 	cliLink, srvLink := rawlink.NewMockPair()
 	cliEnv := rawlink.NetEnv{
 		InterfaceName: "eth0",
-		LocalIP:       [4]byte{192, 0, 2, 10},
+		LocalIP:       netip.MustParseAddr("192.0.2.10"),
 		LocalMAC:      [6]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x10},
 		GatewayMAC:    [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
 	}
 	srvEnv := rawlink.NetEnv{
 		InterfaceName: "eth0",
-		LocalIP:       [4]byte{203, 0, 113, 10},
+		LocalIP:       netip.MustParseAddr("203.0.113.10"),
 		LocalMAC:      [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
 	}
 
@@ -849,13 +850,13 @@ func TestAutoTuneCleanRouteProbeAndPolicerKnee(t *testing.T) {
 	cliLink, srvLink := rawlink.NewMockPair()
 	cliEnv := rawlink.NetEnv{
 		InterfaceName: "eth0",
-		LocalIP:       [4]byte{192, 168, 100, 11},
+		LocalIP:       netip.MustParseAddr("192.168.100.11"),
 		LocalMAC:      [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x66},
 		GatewayMAC:    [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
 	}
 	srvEnv := rawlink.NetEnv{
 		InterfaceName: "eth0",
-		LocalIP:       [4]byte{203, 0, 113, 11},
+		LocalIP:       netip.MustParseAddr("203.0.113.11"),
 		LocalMAC:      [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
 	}
 	srvCfg, _ := config.Parse([]byte("psk: maxbw-psk\nserver_addr: 203.0.113.11:443\nlisten_addr: 203.0.113.11:443\nkcp:\n  mode: brutal\n  bandwidth_mbps: 250\n  max_bandwidth_mbps: 1200\n"))
@@ -1052,13 +1053,13 @@ func TestAutoTuneHighRTTWindowAndIntervalE2E(t *testing.T) {
 
 	cliEnv := rawlink.NetEnv{
 		InterfaceName: "eth0",
-		LocalIP:       [4]byte{192, 168, 100, 12},
+		LocalIP:       netip.MustParseAddr("192.168.100.12"),
 		LocalMAC:      [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x77},
 		GatewayMAC:    [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
 	}
 	srvEnv := rawlink.NetEnv{
 		InterfaceName: "eth0",
-		LocalIP:       [4]byte{203, 0, 113, 12},
+		LocalIP:       netip.MustParseAddr("203.0.113.12"),
 		LocalMAC:      [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
 	}
 

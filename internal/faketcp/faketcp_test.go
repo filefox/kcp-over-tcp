@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -20,14 +21,30 @@ import (
 func testEnvs() (cliEnv, srvEnv rawlink.NetEnv) {
 	cliEnv = rawlink.NetEnv{
 		InterfaceName: "eth0",
-		LocalIP:       [4]byte{192, 168, 100, 10},
+		LocalIP:       netip.MustParseAddr("192.168.100.10"),
 		LocalMAC:      [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x55},
-		GatewayIP:     [4]byte{192, 168, 100, 1},
+		GatewayIP:     netip.MustParseAddr("192.168.100.1"),
 		GatewayMAC:    [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
 	}
 	srvEnv = rawlink.NetEnv{
 		InterfaceName: "eth0",
-		LocalIP:       [4]byte{203, 0, 113, 10},
+		LocalIP:       netip.MustParseAddr("203.0.113.10"),
+		LocalMAC:      [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}
+	return cliEnv, srvEnv
+}
+
+func testEnvsV6() (cliEnv, srvEnv rawlink.NetEnv) {
+	cliEnv = rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       netip.MustParseAddr("2001:db8:1::10"),
+		LocalMAC:      [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x55},
+		GatewayIP:     netip.MustParseAddr("fe80::1"),
+		GatewayMAC:    [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}
+	srvEnv = rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       netip.MustParseAddr("2001:db8:2::20"),
 		LocalMAC:      [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
 	}
 	return cliEnv, srvEnv
@@ -924,5 +941,190 @@ func TestFakeTCPReadWriteBatch(t *testing.T) {
 			}
 		}
 		received += n
+	}
+}
+
+func TestIPv6ClientServerTLSAndBatch(t *testing.T) {
+	cliLink, srvLink := rawlink.NewMockPair()
+	defer cliLink.Close()
+	defer srvLink.Close()
+	cliEnv, srvEnv := testEnvsV6()
+
+	// Listen on [::]:443 to also verify wildcard IPv6 server replies using pkt.DstIP.
+	srvListenEnv := srvEnv
+	srvListenEnv.LocalIP = netip.IPv6Unspecified()
+
+	srv, err := ListenServer(srvLink, ServerConfig{
+		Env:            srvListenEnv,
+		ListenPort:     443,
+		PSK:            []byte("ipv6-secret-psk"),
+		Cipher:         "aes-256-gcm",
+		TLS:            crypto.TLSOptions{Enabled: true, ServerNames: []string{"www.microsoft.com"}},
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("ListenServer(v6): %v", err)
+	}
+	defer srv.Close()
+
+	mux := NewClientMux(cliLink, true)
+	defer mux.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cli, err := DialClientOnMux(ctx, mux, ClientConfig{
+		Env:            cliEnv,
+		ServerIP:       srvEnv.LocalIP,
+		ServerPort:     443,
+		PSK:            []byte("ipv6-secret-psk"),
+		Cipher:         "aes-256-gcm",
+		TLS:            crypto.TLSOptions{Enabled: true, SNI: "www.microsoft.com", Fingerprint: "chrome"},
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("DialClientOnMux(v6): %v", err)
+	}
+	defer cli.Close()
+
+	if cli.RemoteAddr().String() != "[2001:db8:2::20]:443" {
+		t.Errorf("RemoteAddr = %q, want [2001:db8:2::20]:443", cli.RemoteAddr().String())
+	}
+
+	// Single-packet WriteTo/ReadFrom up to MaxTLSPlaintextV6 (1411B)
+	payload := bytes.Repeat([]byte{0x6B}, packet.MaxTLSPlaintextV6)
+	if _, err := cli.WriteTo(payload, cli.RemoteAddr()); err != nil {
+		t.Fatalf("cli.WriteTo(v6 1411B): %v", err)
+	}
+	// Oversized IPv6 TLS plaintext (1412B) must be rejected cleanly.
+	if _, err := cli.WriteTo(make([]byte, packet.MaxTLSPlaintextV6+1), cli.RemoteAddr()); err == nil {
+		t.Fatalf("expected error for oversized IPv6 TLS plaintext")
+	}
+
+	buf := make([]byte, 1600)
+	_ = srv.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, from, err := srv.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("srv.ReadFrom(v6): %v", err)
+	}
+	if !bytes.Equal(buf[:n], payload) {
+		t.Fatalf("srv got mismatched v6 payload len=%d", n)
+	}
+
+	// Batch round-trip over IPv6
+	const batchN = 12
+	s2c := make([]ipv4.Message, batchN)
+	for i := 0; i < batchN; i++ {
+		s2c[i].Addr = from
+		s2c[i].Buffers = [][]byte{[]byte(fmt.Sprintf("v6-s2c-%02d", i))}
+	}
+	if sent, err := srv.WriteBatch(s2c, 0); err != nil || sent != batchN {
+		t.Fatalf("srv.WriteBatch(v6) = (%d, %v)", sent, err)
+	}
+	rx := make([]ipv4.Message, batchN)
+	for i := range rx {
+		rx[i].Buffers = [][]byte{make([]byte, 1600)}
+	}
+	received := 0
+	_ = cli.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for received < batchN {
+		k, err := cli.ReadBatch(rx[received:], 0)
+		if err != nil {
+			t.Fatalf("cli.ReadBatch(v6): %v", err)
+		}
+		for i := 0; i < k; i++ {
+			idx := received + i
+			if got := string(rx[idx].Buffers[0][:rx[idx].N]); got != fmt.Sprintf("v6-s2c-%02d", idx) {
+				t.Fatalf("v6 s2c[%d] = %q", idx, got)
+			}
+		}
+		received += k
+	}
+}
+
+func TestDualStackServerSimultaneousIPv4AndIPv6(t *testing.T) {
+	cliLink, srvLink := rawlink.NewMockPair()
+	defer cliLink.Close()
+	defer srvLink.Close()
+	cliEnv4, srvEnv4 := testEnvs()
+	cliEnv6, srvEnv6 := testEnvsV6()
+
+	dualEnv := rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       netip.IPv6Unspecified(),
+		LocalMAC:      srvEnv4.LocalMAC,
+	}
+	srv, err := ListenServer(srvLink, ServerConfig{
+		Env:            dualEnv,
+		ListenPort:     443,
+		DualStack:      true,
+		PSK:            []byte("dual-stack-psk"),
+		Cipher:         "aes-128-gcm",
+		TLS:            crypto.TLSOptions{Enabled: true, ServerNames: []string{"www.microsoft.com"}},
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("ListenServer(dual): %v", err)
+	}
+	defer srv.Close()
+
+	mux := NewClientMux(cliLink, true)
+	defer mux.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+
+	cli4, err := DialClientOnMux(ctx, mux, ClientConfig{
+		Env: cliEnv4, ServerIP: srvEnv4.LocalIP, ServerPort: 443,
+		PSK: []byte("dual-stack-psk"), Cipher: "aes-128-gcm",
+		TLS: crypto.TLSOptions{Enabled: true, SNI: "www.microsoft.com", Fingerprint: "chrome"}, VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("DialClientOnMux(v4): %v", err)
+	}
+	defer cli4.Close()
+
+	cli6, err := DialClientOnMux(ctx, mux, ClientConfig{
+		Env: cliEnv6, ServerIP: srvEnv6.LocalIP, ServerPort: 443,
+		PSK: []byte("dual-stack-psk"), Cipher: "aes-128-gcm",
+		TLS: crypto.TLSOptions{Enabled: true, SNI: "www.microsoft.com", Fingerprint: "chrome"}, VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("DialClientOnMux(v6): %v", err)
+	}
+	defer cli6.Close()
+
+	if _, err := cli4.WriteTo([]byte("hello-from-v4"), cli4.RemoteAddr()); err != nil {
+		t.Fatalf("cli4.WriteTo: %v", err)
+	}
+	if _, err := cli6.WriteTo([]byte("hello-from-v6"), cli6.RemoteAddr()); err != nil {
+		t.Fatalf("cli6.WriteTo: %v", err)
+	}
+
+	got := make(map[string]net.Addr)
+	buf := make([]byte, 1600)
+	_ = srv.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for len(got) < 2 {
+		n, from, err := srv.ReadFrom(buf)
+		if err != nil {
+			t.Fatalf("srv.ReadFrom: %v", err)
+		}
+		got[string(buf[:n])] = from
+	}
+	if got["hello-from-v4"] == nil || got["hello-from-v6"] == nil {
+		t.Fatalf("missing dual-stack messages: %+v", got)
+	}
+	if _, err := srv.WriteTo([]byte("reply-to-v4"), got["hello-from-v4"]); err != nil {
+		t.Fatalf("srv.WriteTo(v4): %v", err)
+	}
+	if _, err := srv.WriteTo([]byte("reply-to-v6"), got["hello-from-v6"]); err != nil {
+		t.Fatalf("srv.WriteTo(v6): %v", err)
+	}
+	_ = cli4.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n4, _, err := cli4.ReadFrom(buf)
+	if err != nil || string(buf[:n4]) != "reply-to-v4" {
+		t.Fatalf("cli4 got (%q, %v)", buf[:n4], err)
+	}
+	_ = cli6.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n6, _, err := cli6.ReadFrom(buf)
+	if err != nil || string(buf[:n6]) != "reply-to-v6" {
+		t.Fatalf("cli6 got (%q, %v)", buf[:n6], err)
 	}
 }

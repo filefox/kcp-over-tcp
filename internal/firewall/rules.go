@@ -3,10 +3,18 @@ package firewall
 import (
 	"errors"
 	"fmt"
-	"net"
+	"net/netip"
 	"os/exec"
 	"strings"
 )
+
+func parseFirewallIP(s string) (netip.Addr, error) {
+	ip, err := netip.ParseAddr(s)
+	if err != nil || ip.Zone() != "" {
+		return netip.Addr{}, fmt.Errorf("invalid IP address %q", s)
+	}
+	return ip.Unmap(), nil
+}
 
 const (
 	winRuleInName  = "kcp-over-tcp-in"
@@ -36,10 +44,18 @@ func DefaultBackend(osName string) string {
 func renderPFRules(targets []Target) []string {
 	var lines []string
 	for _, t := range targets {
-		lines = append(lines,
-			fmt.Sprintf("'block drop in quick proto tcp from %s port %d to any'", t.IP, t.Port),
-			fmt.Sprintf("'block drop out quick proto tcp from any to %s port %d'", t.IP, t.Port),
-		)
+		ip, err := parseFirewallIP(t.IP)
+		if err == nil && ip.Is6() {
+			lines = append(lines,
+				fmt.Sprintf("'block drop in quick inet6 proto tcp from %s port %d to any'", ip.String(), t.Port),
+				fmt.Sprintf("'block drop out quick inet6 proto tcp from any to %s port %d'", ip.String(), t.Port),
+			)
+		} else {
+			lines = append(lines,
+				fmt.Sprintf("'block drop in quick proto tcp from %s port %d to any'", t.IP, t.Port),
+				fmt.Sprintf("'block drop out quick proto tcp from any to %s port %d'", t.IP, t.Port),
+			)
+		}
 	}
 	return []string{
 		fmt.Sprintf("printf '%%s\\n' %s | pfctl -a %s -f -", strings.Join(lines, " "), pfAnchor),
@@ -61,10 +77,17 @@ func RenderRules(osName, mode, serverIP string, serverPort uint16, backend strin
 		return nil, errors.New("serverPort must be > 0")
 	}
 	if mode == "client" {
-		ip := net.ParseIP(serverIP)
-		if ip == nil || ip.To4() == nil {
-			return nil, fmt.Errorf("client mode requires valid IPv4 serverIP, got %q", serverIP)
+		ip, err := parseFirewallIP(serverIP)
+		if err != nil {
+			return nil, fmt.Errorf("client mode requires valid IPv4 or IPv6 serverIP, got %q", serverIP)
 		}
+		serverIP = ip.String()
+	} else if serverIP != "" {
+		ip, err := parseFirewallIP(serverIP)
+		if err != nil {
+			return nil, fmt.Errorf("server mode invalid listen IP %q: %w", serverIP, err)
+		}
+		serverIP = ip.String()
 	}
 
 	osName = strings.ToLower(osName)
@@ -101,21 +124,50 @@ func RenderRules(osName, mode, serverIP string, serverPort uint16, backend strin
 }
 
 func renderLinuxRules(mode, serverIP string, serverPort uint16, backend string) ([]string, error) {
+	isV6 := false
+	isDualStackServer := false
+	if serverIP != "" {
+		if ip, err := parseFirewallIP(serverIP); err == nil {
+			isV6 = ip.Is6()
+			isDualStackServer = mode == "server" && ip.Is6() && ip.IsUnspecified()
+			serverIP = ip.String()
+		}
+	}
 	switch backend {
 	case "iptables":
 		if mode == "server" {
+			if isDualStackServer {
+				return []string{
+					fmt.Sprintf("iptables -t raw -I PREROUTING -p tcp --dport %d -j CT --notrack", serverPort),
+					fmt.Sprintf("iptables -t raw -I OUTPUT -p tcp --sport %d -j CT --notrack", serverPort),
+					fmt.Sprintf("iptables -I INPUT -p tcp --dport %d -j DROP", serverPort),
+					fmt.Sprintf("iptables -I OUTPUT -p tcp --sport %d --tcp-flags RST RST -j DROP", serverPort),
+					fmt.Sprintf("ip6tables -t raw -I PREROUTING -p tcp --dport %d -j CT --notrack", serverPort),
+					fmt.Sprintf("ip6tables -t raw -I OUTPUT -p tcp --sport %d -j CT --notrack", serverPort),
+					fmt.Sprintf("ip6tables -I INPUT -p tcp --dport %d -j DROP", serverPort),
+					fmt.Sprintf("ip6tables -I OUTPUT -p tcp --sport %d --tcp-flags RST RST -j DROP", serverPort),
+				}, nil
+			}
+			bin := "iptables"
+			if isV6 {
+				bin = "ip6tables"
+			}
 			return []string{
-				fmt.Sprintf("iptables -t raw -I PREROUTING -p tcp --dport %d -j CT --notrack", serverPort),
-				fmt.Sprintf("iptables -t raw -I OUTPUT -p tcp --sport %d -j CT --notrack", serverPort),
-				fmt.Sprintf("iptables -I INPUT -p tcp --dport %d -j DROP", serverPort),
-				fmt.Sprintf("iptables -I OUTPUT -p tcp --sport %d --tcp-flags RST RST -j DROP", serverPort),
+				fmt.Sprintf("%s -t raw -I PREROUTING -p tcp --dport %d -j CT --notrack", bin, serverPort),
+				fmt.Sprintf("%s -t raw -I OUTPUT -p tcp --sport %d -j CT --notrack", bin, serverPort),
+				fmt.Sprintf("%s -I INPUT -p tcp --dport %d -j DROP", bin, serverPort),
+				fmt.Sprintf("%s -I OUTPUT -p tcp --sport %d --tcp-flags RST RST -j DROP", bin, serverPort),
 			}, nil
 		}
+		bin := "iptables"
+		if isV6 {
+			bin = "ip6tables"
+		}
 		return []string{
-			fmt.Sprintf("iptables -t raw -I PREROUTING -s %s -p tcp --sport %d -j CT --notrack", serverIP, serverPort),
-			fmt.Sprintf("iptables -t raw -I OUTPUT -d %s -p tcp --dport %d -j CT --notrack", serverIP, serverPort),
-			fmt.Sprintf("iptables -I INPUT -s %s -p tcp --sport %d -j DROP", serverIP, serverPort),
-			fmt.Sprintf("iptables -I OUTPUT -d %s -p tcp --dport %d --tcp-flags RST RST -j DROP", serverIP, serverPort),
+			fmt.Sprintf("%s -t raw -I PREROUTING -s %s -p tcp --sport %d -j CT --notrack", bin, serverIP, serverPort),
+			fmt.Sprintf("%s -t raw -I OUTPUT -d %s -p tcp --dport %d -j CT --notrack", bin, serverIP, serverPort),
+			fmt.Sprintf("%s -I INPUT -s %s -p tcp --sport %d -j DROP", bin, serverIP, serverPort),
+			fmt.Sprintf("%s -I OUTPUT -d %s -p tcp --dport %d --tcp-flags RST RST -j DROP", bin, serverIP, serverPort),
 		}, nil
 
 	case "nftables":
@@ -132,16 +184,20 @@ func renderLinuxRules(mode, serverIP string, serverPort uint16, backend string) 
 				fmt.Sprintf("nft add rule inet %s filter_output tcp sport %d tcp flags '&' rst == rst drop", nftTableName, serverPort),
 			}, nil
 		}
+		ipFam := "ip"
+		if isV6 {
+			ipFam = "ip6"
+		}
 		return []string{
 			fmt.Sprintf("nft add table inet %s", nftTableName),
 			fmt.Sprintf("nft add chain inet %s raw_prerouting '{ type filter hook prerouting priority raw; policy accept; }'", nftTableName),
 			fmt.Sprintf("nft add chain inet %s raw_output '{ type filter hook output priority raw; policy accept; }'", nftTableName),
 			fmt.Sprintf("nft add chain inet %s filter_input '{ type filter hook input priority filter; policy accept; }'", nftTableName),
 			fmt.Sprintf("nft add chain inet %s filter_output '{ type filter hook output priority filter; policy accept; }'", nftTableName),
-			fmt.Sprintf("nft add rule inet %s raw_prerouting ip saddr %s tcp sport %d notrack", nftTableName, serverIP, serverPort),
-			fmt.Sprintf("nft add rule inet %s raw_output ip daddr %s tcp dport %d notrack", nftTableName, serverIP, serverPort),
-			fmt.Sprintf("nft add rule inet %s filter_input ip saddr %s tcp sport %d drop", nftTableName, serverIP, serverPort),
-			fmt.Sprintf("nft add rule inet %s filter_output ip daddr %s tcp dport %d tcp flags '&' rst == rst drop", nftTableName, serverIP, serverPort),
+			fmt.Sprintf("nft add rule inet %s raw_prerouting %s saddr %s tcp sport %d notrack", nftTableName, ipFam, serverIP, serverPort),
+			fmt.Sprintf("nft add rule inet %s raw_output %s daddr %s tcp dport %d notrack", nftTableName, ipFam, serverIP, serverPort),
+			fmt.Sprintf("nft add rule inet %s filter_input %s saddr %s tcp sport %d drop", nftTableName, ipFam, serverIP, serverPort),
+			fmt.Sprintf("nft add rule inet %s filter_output %s daddr %s tcp dport %d tcp flags '&' rst == rst drop", nftTableName, ipFam, serverIP, serverPort),
 		}, nil
 
 	default:
@@ -188,8 +244,10 @@ func RenderCleanupRules(osName, mode, serverIP string, serverPort uint16, backen
 type Manager struct {
 	osName       string
 	backend      string
+	bestEffortV4 bool // dual-stack iptables: tolerate IPv4-only or IPv6-only hosts
 	applyRules   []string
 	cleanupRules []string
+	appliedClean []string
 	execFn       func(cmd string) error
 }
 
@@ -208,9 +266,16 @@ func NewManager(osName, mode, serverIP string, serverPort uint16, backend string
 	if execFn == nil {
 		execFn = defaultExec(osName)
 	}
+	bestEffort := false
+	if strings.ToLower(backend) == "iptables" && mode == "server" && serverIP != "" {
+		if ip, err := parseFirewallIP(serverIP); err == nil && ip.Is6() && ip.IsUnspecified() {
+			bestEffort = true
+		}
+	}
 	return &Manager{
 		osName:       strings.ToLower(osName),
 		backend:      strings.ToLower(backend),
+		bestEffortV4: bestEffort,
 		applyRules:   applyRules,
 		cleanupRules: cleanupRules,
 		execFn:       execFn,
@@ -258,8 +323,7 @@ func NewMultiClientManager(osName string, targets []Target, backend string, exec
 			return nil, fmt.Errorf("pf backend is only supported on darwin, got %q", osNameLower)
 		}
 		for _, t := range targets {
-			ip := net.ParseIP(t.IP)
-			if ip == nil || ip.To4() == nil || t.Port == 0 {
+			if _, err := parseFirewallIP(t.IP); err != nil || t.Port == 0 {
 				return nil, fmt.Errorf("invalid pf target %s:%d", t.IP, t.Port)
 			}
 		}
@@ -275,11 +339,19 @@ func NewMultiClientManager(osName string, targets []Target, backend string, exec
 			fmt.Sprintf("nft add chain inet %s filter_output '{ type filter hook output priority filter; policy accept; }'", nftTableName),
 		)
 		for _, t := range targets {
+			ip, err := parseFirewallIP(t.IP)
+			if err != nil || t.Port == 0 {
+				return nil, fmt.Errorf("invalid nftables target %s:%d", t.IP, t.Port)
+			}
+			ipFam := "ip"
+			if ip.Is6() {
+				ipFam = "ip6"
+			}
 			applyRules = append(applyRules,
-				fmt.Sprintf("nft add rule inet %s raw_prerouting ip saddr %s tcp sport %d notrack", nftTableName, t.IP, t.Port),
-				fmt.Sprintf("nft add rule inet %s raw_output ip daddr %s tcp dport %d notrack", nftTableName, t.IP, t.Port),
-				fmt.Sprintf("nft add rule inet %s filter_input ip saddr %s tcp sport %d drop", nftTableName, t.IP, t.Port),
-				fmt.Sprintf("nft add rule inet %s filter_output ip daddr %s tcp dport %d tcp flags '&' rst == rst drop", nftTableName, t.IP, t.Port),
+				fmt.Sprintf("nft add rule inet %s raw_prerouting %s saddr %s tcp sport %d notrack", nftTableName, ipFam, ip.String(), t.Port),
+				fmt.Sprintf("nft add rule inet %s raw_output %s daddr %s tcp dport %d notrack", nftTableName, ipFam, ip.String(), t.Port),
+				fmt.Sprintf("nft add rule inet %s filter_input %s saddr %s tcp sport %d drop", nftTableName, ipFam, ip.String(), t.Port),
+				fmt.Sprintf("nft add rule inet %s filter_output %s daddr %s tcp dport %d tcp flags '&' rst == rst drop", nftTableName, ipFam, ip.String(), t.Port),
 			)
 		}
 		cleanupRules = []string{fmt.Sprintf("nft delete table inet %s", nftTableName)}
@@ -319,6 +391,42 @@ func NewMultiClientManager(osName string, targets []Target, backend string, exec
 }
 
 func (m *Manager) Apply() error {
+	// Dual-stack iptables server mode: apply IPv4 (iptables) and IPv6 (ip6tables)
+	// rule groups independently so IPv4-only hosts (without ip6tables/IPv6) and
+	// IPv6-only hosts (without iptables) both succeed cleanly.
+	if m.bestEffortV4 && len(m.applyRules) == 8 && len(m.cleanupRules) == 8 {
+		var v4Err, v6Err error
+		v4Applied := make([]string, 0, 4)
+		for i := 0; i < 4; i++ {
+			if err := m.execFn(m.applyRules[i]); err != nil {
+				v4Err = err
+				for _, c := range v4Applied {
+					_ = m.execFn(c)
+				}
+				v4Applied = nil
+				break
+			}
+			v4Applied = append(v4Applied, m.cleanupRules[i])
+		}
+		v6Applied := make([]string, 0, 4)
+		for i := 4; i < 8; i++ {
+			if err := m.execFn(m.applyRules[i]); err != nil {
+				v6Err = err
+				for _, c := range v6Applied {
+					_ = m.execFn(c)
+				}
+				v6Applied = nil
+				break
+			}
+			v6Applied = append(v6Applied, m.cleanupRules[i])
+		}
+		m.appliedClean = append(v4Applied, v6Applied...)
+		if v4Err != nil && v6Err != nil {
+			return fmt.Errorf("apply dual-stack firewall failed (iptables: %v; ip6tables: %v)", v4Err, v6Err)
+		}
+		return nil
+	}
+
 	// Pre-clean stale rules on Windows/nftables for idempotency.
 	if m.backend == "netsh" || m.backend == "nftables" {
 		for _, cmd := range m.cleanupRules {
@@ -334,8 +442,12 @@ func (m *Manager) Apply() error {
 }
 
 func (m *Manager) Cleanup() error {
+	rules := m.cleanupRules
+	if m.bestEffortV4 && len(m.appliedClean) > 0 {
+		rules = m.appliedClean
+	}
 	var errs []string
-	for _, cmd := range m.cleanupRules {
+	for _, cmd := range rules {
 		if err := m.execFn(cmd); err != nil {
 			errs = append(errs, fmt.Sprintf("%s (%v)", cmd, err))
 		}

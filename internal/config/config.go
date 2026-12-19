@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -19,6 +20,7 @@ const (
 	DefaultKCPMTU            = 1350
 	MinKCPMTU                = 256
 	MaxPlaintextMTU          = 1435
+	MaxPlaintextMTUV6        = 1415
 	TLSExtraOverhead         = 4 // TLS 1.3 Record (5B) vs native FrameType (1B)
 	FECHeaderOverhead        = 8
 	DefaultTLSSNI            = "www.microsoft.com"
@@ -458,7 +460,25 @@ func (c *Config) validateSingle(mode string) error {
 	if (c.KCP.DataShards == 0) != (c.KCP.ParityShards == 0) {
 		return errors.New("kcp.data_shards and kcp.parity_shards must both be 0 or both > 0")
 	}
+	var tunnelIP netip.Addr
+	if mode == "client" {
+		ip, _, err := ParseIPHostPort(c.ServerAddr)
+		if err != nil {
+			return fmt.Errorf("invalid server_addr: %w", err)
+		}
+		tunnelIP = ip
+	} else {
+		ip, _, err := ParseIPHostPort(c.ListenAddr)
+		if err != nil {
+			return fmt.Errorf("invalid listen_addr: %w", err)
+		}
+		tunnelIP = ip
+	}
+
 	maxMTU := MaxPlaintextMTU
+	if tunnelIP.Is6() {
+		maxMTU = MaxPlaintextMTUV6
+	}
 	if c.TLS.Enabled {
 		maxMTU -= TLSExtraOverhead
 	}
@@ -497,9 +517,13 @@ func (c *Config) validateSingle(mode string) error {
 		return errors.New("conn_num must be > 0")
 	}
 	if c.LocalIP != "" {
-		ip := net.ParseIP(c.LocalIP)
-		if ip == nil || ip.To4() == nil {
-			return fmt.Errorf("local_ip %q must be a valid IPv4 address", c.LocalIP)
+		ip, err := netip.ParseAddr(c.LocalIP)
+		if err != nil || ip.Zone() != "" {
+			return fmt.Errorf("local_ip %q must be a valid IPv4 or IPv6 address", c.LocalIP)
+		}
+		ip = ip.Unmap()
+		if tunnelIP.IsValid() && ip.Is6() != tunnelIP.Is6() {
+			return fmt.Errorf("local_ip %q address family does not match tunnel address %s", c.LocalIP, tunnelIP)
 		}
 	}
 	if c.GatewayMAC != "" {
@@ -516,9 +540,6 @@ func (c *Config) validateSingle(mode string) error {
 	}
 
 	if mode == "client" {
-		if _, _, err := ParseIPv4HostPort(c.ServerAddr); err != nil {
-			return fmt.Errorf("invalid server_addr: %w", err)
-		}
 		if c.SOCKS5.Listen == "" && c.HTTP.Listen == "" && c.VLESS.Listen == "" && c.Forward.Listen == "" {
 			return errors.New("at least one inbound (socks5.listen, http.listen, vless.listen, or forward.listen) must be configured")
 		}
@@ -566,12 +587,33 @@ func (c *Config) validateSingle(mode string) error {
 			}
 			seenLocal[item.addr] = item.name
 		}
-	} else {
-		if _, _, err := ParseIPv4HostPort(c.ListenAddr); err != nil {
-			return fmt.Errorf("invalid listen_addr: %w", err)
-		}
 	}
 	return nil
+}
+
+// ParseIPHostPort parses an IPv4, bracketed IPv6, or wildcard ":port" host:port string
+// (e.g. "203.0.113.10:443", "[2001:db8::10]:443", "[::]:443", or ":443") into a
+// normalized netip.Addr and TCP port. An empty host ":port" maps to "::" (dual-stack).
+func ParseIPHostPort(addr string) (netip.Addr, uint16, error) {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return netip.Addr{}, 0, fmt.Errorf("split host:port %q: %w", addr, err)
+	}
+	var ip netip.Addr
+	if host == "" {
+		ip = netip.IPv6Unspecified()
+	} else {
+		parsed, err := netip.ParseAddr(host)
+		if err != nil || parsed.Zone() != "" {
+			return netip.Addr{}, 0, fmt.Errorf("host %q must be a valid IPv4 or IPv6 address", host)
+		}
+		ip = parsed.Unmap()
+	}
+	portNum, err := strconv.Atoi(portStr)
+	if err != nil || portNum <= 0 || portNum > 65535 {
+		return netip.Addr{}, 0, fmt.Errorf("invalid port %q", portStr)
+	}
+	return ip, uint16(portNum), nil
 }
 
 // ParseUUID parses a canonical 36-char hyphenated UUID or 32-char hex string into 16 bytes.

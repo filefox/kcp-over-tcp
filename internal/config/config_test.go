@@ -87,9 +87,24 @@ func TestValidateRejectsInvalidConfig(t *testing.T) {
 			yaml: "psk: s\nserver_addr: 203.0.113.10:443\nkcp:\n  mtu: 1435\n  data_shards: 4\n  parity_shards: 2\n",
 		},
 		{
-			name: "ipv6 server addr",
+			name: "hostname server addr",
 			mode: "client",
-			yaml: "psk: s\nserver_addr: \"[::1]:443\"\n",
+			yaml: "psk: s\nserver_addr: \"example.com:443\"\n",
+		},
+		{
+			name: "ipv6 mtu too large",
+			mode: "client",
+			yaml: "psk: s\nserver_addr: \"[2001:db8::1]:443\"\nkcp:\n  mtu: 1416\n",
+		},
+		{
+			name: "ipv6 mtu too large with tls and fec",
+			mode: "client",
+			yaml: "psk: s\nserver_addr: \"[2001:db8::1]:443\"\ntls:\n  enabled: true\nkcp:\n  mtu: 1404\n  data_shards: 4\n  parity_shards: 2\n",
+		},
+		{
+			name: "mismatched local_ip family",
+			mode: "client",
+			yaml: "psk: s\nserver_addr: \"[2001:db8::1]:443\"\nlocal_ip: \"192.168.1.10\"\n",
 		},
 		{
 			name: "partial fec",
@@ -389,5 +404,38 @@ endpoints:
 	}
 	if eps[2].KCP.AutoTuneEnabled() || eps[2].KCP.MaxBandwidthMbps != 900 {
 		t.Fatalf("disabled-ep mismatch: %+v", eps[2].KCP)
+	}
+}
+
+func TestValidateIPv6Configs(t *testing.T) {
+	cli, err := Parse([]byte(`
+psk: secret
+server_addr: "[2001:db8::10]:443"
+local_ip: "2001:db8::2"
+tls:
+  enabled: true
+kcp:
+  mtu: 1403
+  data_shards: 4
+  parity_shards: 2
+`))
+	if err != nil {
+		t.Fatalf("Parse IPv6 client: %v", err)
+	}
+	if err := cli.Validate("client"); err != nil {
+		t.Fatalf("Validate IPv6 client failed: %v", err)
+	}
+
+	srv, err := Parse([]byte(`
+psk: secret
+listen_addr: "[::]:443"
+kcp:
+  mtu: 1415
+`))
+	if err != nil {
+		t.Fatalf("Parse IPv6 server: %v", err)
+	}
+	if err := srv.Validate("server"); err != nil {
+		t.Fatalf("Validate IPv6 server failed: %v", err)
 	}
 }

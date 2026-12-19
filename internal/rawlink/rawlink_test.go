@@ -4,17 +4,18 @@ import (
 	"bytes"
 	"io"
 	"net"
+	"net/netip"
 	"testing"
 )
 
 func TestBuildBPFFilters(t *testing.T) {
-	srv := BuildServerBPF([4]byte{10, 0, 0, 1}, 443)
+	srv := BuildServerBPF(netip.MustParseAddr("10.0.0.1"), 443)
 	wantSrv := "tcp and dst host 10.0.0.1 and dst port 443"
 	if srv != wantSrv {
 		t.Errorf("BuildServerBPF = %q, want %q", srv, wantSrv)
 	}
 
-	cli := BuildClientBPF([4]byte{192, 168, 1, 5}, [4]byte{203, 0, 113, 10}, 443)
+	cli := BuildClientBPF(netip.MustParseAddr("192.168.1.5"), netip.MustParseAddr("203.0.113.10"), 443)
 	wantCli := "tcp and src host 203.0.113.10 and src port 443 and dst host 192.168.1.5"
 	if cli != wantCli {
 		t.Errorf("BuildClientBPF = %q, want %q", cli, wantCli)
@@ -22,16 +23,39 @@ func TestBuildBPFFilters(t *testing.T) {
 
 	multi := FilterSpec{
 		IsServer: false,
-		LocalIP:  [4]byte{192, 168, 1, 5},
+		LocalIP:  netip.MustParseAddr("192.168.1.5"),
 		Peers: []RemotePeer{
-			{RemoteIP: [4]byte{203, 0, 113, 10}, Port: 443},
-			{RemoteIP: [4]byte{203, 0, 113, 11}, Port: 40443},
-			{RemoteIP: [4]byte{203, 0, 113, 10}, Port: 443}, // duplicate ignored
+			{RemoteIP: netip.MustParseAddr("203.0.113.10"), Port: 443},
+			{RemoteIP: netip.MustParseAddr("203.0.113.11"), Port: 40443},
+			{RemoteIP: netip.MustParseAddr("203.0.113.10"), Port: 443}, // duplicate ignored
 		},
 	}
 	wantMulti := "tcp and dst host 192.168.1.5 and ((src host 203.0.113.10 and src port 443) or (src host 203.0.113.11 and src port 40443))"
 	if got := multi.BPFString(); got != wantMulti {
 		t.Errorf("multi.BPFString() = %q, want %q", got, wantMulti)
+	}
+
+	// IPv6 BPF strings
+	if got := BuildServerBPF(netip.IPv6Unspecified(), 443); got != "ip6 and tcp and dst port 443" {
+		t.Errorf("BuildServerBPF(::) = %q", got)
+	}
+	if got := BuildServerBPF(netip.MustParseAddr("2001:db8::1"), 443); got != "ip6 and tcp and dst host 2001:db8::1 and dst port 443" {
+		t.Errorf("BuildServerBPF(v6) = %q", got)
+	}
+	if got := BuildClientBPF(netip.MustParseAddr("2001:db8::2"), netip.MustParseAddr("2001:db8::1"), 40443); got != "ip6 and tcp and src host 2001:db8::1 and src port 40443 and dst host 2001:db8::2" {
+		t.Errorf("BuildClientBPF(v6) = %q", got)
+	}
+	multiV6 := FilterSpec{
+		IsServer: false,
+		LocalIP:  netip.MustParseAddr("2001:db8::2"),
+		Peers: []RemotePeer{
+			{RemoteIP: netip.MustParseAddr("2001:db8::10"), Port: 443},
+			{RemoteIP: netip.MustParseAddr("2001:db8::20"), Port: 40443},
+		},
+	}
+	wantMultiV6 := "ip6 and tcp and dst host 2001:db8::2 and ((src host 2001:db8::10 and src port 443) or (src host 2001:db8::20 and src port 40443))"
+	if got := multiV6.BPFString(); got != wantMultiV6 {
+		t.Errorf("multiV6.BPFString() = %q, want %q", got, wantMultiV6)
 	}
 }
 
@@ -74,25 +98,40 @@ func evalBPF(prog []bpfInsn, pkt []byte) bool {
 	return false
 }
 
-func makeFakeEthTCP(srcIP, dstIP [4]byte, srcPort, dstPort uint16) []byte {
+func makeFakeEthTCP(srcIP, dstIP netip.Addr, srcPort, dstPort uint16) []byte {
+	if srcIP.Is6() || dstIP.Is6() {
+		pkt := make([]byte, 74)
+		pkt[12], pkt[13] = 0x86, 0xDD // IPv6
+		pkt[14] = 0x60
+		pkt[20] = 6 // NextHeader = TCP
+		s16 := srcIP.As16()
+		d16 := dstIP.As16()
+		copy(pkt[22:38], s16[:])
+		copy(pkt[38:54], d16[:])
+		pkt[54], pkt[55] = byte(srcPort>>8), byte(srcPort)
+		pkt[56], pkt[57] = byte(dstPort>>8), byte(dstPort)
+		return pkt
+	}
 	pkt := make([]byte, 54)
 	pkt[12], pkt[13] = 0x08, 0x00 // IPv4
 	pkt[14] = 0x45                // IHL=5 (20B)
 	pkt[23] = 6                   // TCP
-	copy(pkt[26:30], srcIP[:])
-	copy(pkt[30:34], dstIP[:])
+	s4 := srcIP.As4()
+	d4 := dstIP.As4()
+	copy(pkt[26:30], s4[:])
+	copy(pkt[30:34], d4[:])
 	pkt[34], pkt[35] = byte(srcPort>>8), byte(srcPort)
 	pkt[36], pkt[37] = byte(dstPort>>8), byte(dstPort)
 	return pkt
 }
 
 func TestBuildFlowBPFMultiPeer(t *testing.T) {
-	localIP := [4]byte{192, 168, 1, 4}
+	localIP := netip.MustParseAddr("192.168.1.4")
 	peers := []RemotePeer{
-		{RemoteIP: [4]byte{45, 66, 218, 3}, Port: 40443},
-		{RemoteIP: [4]byte{45, 129, 9, 105}, Port: 40443},
-		{RemoteIP: [4]byte{38, 147, 188, 182}, Port: 40443},
-		{RemoteIP: [4]byte{154, 81, 164, 147}, Port: 40443},
+		{RemoteIP: netip.MustParseAddr("203.0.113.10"), Port: 40443},
+		{RemoteIP: netip.MustParseAddr("203.0.113.11"), Port: 40443},
+		{RemoteIP: netip.MustParseAddr("198.51.100.10"), Port: 40443},
+		{RemoteIP: netip.MustParseAddr("198.51.100.11"), Port: 40443},
 	}
 	prog := buildFlowBPF(FilterSpec{IsServer: false, LocalIP: localIP, Peers: peers})
 
@@ -101,14 +140,86 @@ func TestBuildFlowBPFMultiPeer(t *testing.T) {
 			t.Fatalf("expected match for peer %v:%d", p.RemoteIP, p.Port)
 		}
 	}
-	if evalBPF(prog, makeFakeEthTCP([4]byte{1, 2, 3, 4}, localIP, 40443, 51234)) {
+	if evalBPF(prog, makeFakeEthTCP(netip.MustParseAddr("1.2.3.4"), localIP, 40443, 51234)) {
 		t.Fatalf("unexpected match for unknown src IP")
 	}
 	if evalBPF(prog, makeFakeEthTCP(peers[1].RemoteIP, localIP, 443, 51234)) {
 		t.Fatalf("unexpected match for wrong src port")
 	}
-	if evalBPF(prog, makeFakeEthTCP(peers[0].RemoteIP, [4]byte{192, 168, 1, 99}, 40443, 51234)) {
+	if evalBPF(prog, makeFakeEthTCP(peers[0].RemoteIP, netip.MustParseAddr("192.168.1.99"), 40443, 51234)) {
 		t.Fatalf("unexpected match for wrong dst IP")
+	}
+}
+
+func TestBuildFlowBPFV6ClientAndServer(t *testing.T) {
+	localV6 := netip.MustParseAddr("2001:db8:1::100")
+	peers := []RemotePeer{
+		{RemoteIP: netip.MustParseAddr("2001:db8:a::1"), Port: 40443},
+		{RemoteIP: netip.MustParseAddr("2001:db8:b::2"), Port: 443},
+		{RemoteIP: netip.MustParseAddr("2606:4700:4700::1111"), Port: 8443},
+	}
+	cliProg := buildFlowBPF(FilterSpec{IsServer: false, LocalIP: localV6, Peers: peers})
+	for _, p := range peers {
+		if !evalBPF(cliProg, makeFakeEthTCP(p.RemoteIP, localV6, p.Port, 51234)) {
+			t.Fatalf("v6 client BPF rejected matching peer %v:%d", p.RemoteIP, p.Port)
+		}
+	}
+	if evalBPF(cliProg, makeFakeEthTCP(netip.MustParseAddr("2001:db8:c::9"), localV6, 40443, 51234)) {
+		t.Fatalf("v6 client BPF accepted unknown src IP")
+	}
+	if evalBPF(cliProg, makeFakeEthTCP(peers[0].RemoteIP, localV6, 443, 51234)) {
+		t.Fatalf("v6 client BPF accepted wrong src port")
+	}
+	if evalBPF(cliProg, makeFakeEthTCP(peers[0].RemoteIP, netip.MustParseAddr("2001:db8:1::999"), 40443, 51234)) {
+		t.Fatalf("v6 client BPF accepted wrong dst IP")
+	}
+	if evalBPF(cliProg, makeFakeEthTCP(netip.MustParseAddr("1.2.3.4"), netip.MustParseAddr("192.168.1.4"), 40443, 51234)) {
+		t.Fatalf("v6 client BPF accepted IPv4 frame")
+	}
+
+	// Server specific IPv6
+	srvProg := buildFlowBPF(FilterSpec{IsServer: true, LocalIP: localV6, Port: 443})
+	if !evalBPF(srvProg, makeFakeEthTCP(peers[0].RemoteIP, localV6, 51234, 443)) {
+		t.Fatalf("v6 server BPF rejected matching packet")
+	}
+	if evalBPF(srvProg, makeFakeEthTCP(peers[0].RemoteIP, localV6, 51234, 22)) {
+		t.Fatalf("v6 server BPF accepted wrong dport")
+	}
+	if evalBPF(srvProg, makeFakeEthTCP(peers[0].RemoteIP, netip.MustParseAddr("2001:db8:1::200"), 51234, 443)) {
+		t.Fatalf("v6 server BPF accepted wrong dst IP")
+	}
+
+	// Server unspecified [::] (IPv6-only when DualStack=false)
+	srvAnyProg := buildFlowBPF(FilterSpec{IsServer: true, LocalIP: netip.IPv6Unspecified(), Port: 443})
+	if !evalBPF(srvAnyProg, makeFakeEthTCP(peers[0].RemoteIP, netip.MustParseAddr("2001:db8:1::200"), 51234, 443)) {
+		t.Fatalf("v6 server [::] BPF rejected valid IPv6 packet")
+	}
+	if evalBPF(srvAnyProg, makeFakeEthTCP(netip.MustParseAddr("1.2.3.4"), netip.MustParseAddr("10.0.0.1"), 51234, 443)) {
+		t.Fatalf("v6 server [::] BPF accepted IPv4 packet")
+	}
+
+	// Dual-stack server (IPv4 + IPv6 on same port)
+	dualSpec := FilterSpec{IsServer: true, DualStack: true, LocalIP: netip.IPv6Unspecified(), Port: 40443}
+	if got, want := dualSpec.BPFString(), "(tcp and dst port 40443) or (ip6 and tcp and dst port 40443)"; got != want {
+		t.Fatalf("dualSpec.BPFString() = %q, want %q", got, want)
+	}
+	dualProg := buildFlowBPF(dualSpec)
+	if !evalBPF(dualProg, makeFakeEthTCP(netip.MustParseAddr("1.2.3.4"), netip.MustParseAddr("10.0.0.1"), 51234, 40443)) {
+		t.Fatalf("dual-stack BPF rejected valid IPv4 packet")
+	}
+	if !evalBPF(dualProg, makeFakeEthTCP(peers[0].RemoteIP, localV6, 51234, 40443)) {
+		t.Fatalf("dual-stack BPF rejected valid IPv6 packet")
+	}
+	if evalBPF(dualProg, makeFakeEthTCP(netip.MustParseAddr("1.2.3.4"), netip.MustParseAddr("10.0.0.1"), 51234, 443)) {
+		t.Fatalf("dual-stack BPF accepted wrong IPv4 dport")
+	}
+	if evalBPF(dualProg, makeFakeEthTCP(peers[0].RemoteIP, localV6, 51234, 443)) {
+		t.Fatalf("dual-stack BPF accepted wrong IPv6 dport")
+	}
+	arp := makeFakeEthTCP(netip.MustParseAddr("1.2.3.4"), netip.MustParseAddr("10.0.0.1"), 51234, 40443)
+	arp[12], arp[13] = 0x08, 0x06
+	if evalBPF(dualProg, arp) {
+		t.Fatalf("dual-stack BPF accepted ARP frame")
 	}
 }
 
@@ -176,17 +287,25 @@ func TestDiscoverNetEnvManualOverride(t *testing.T) {
 		t.Skip("no active network interface")
 	}
 
-	env, err := DiscoverNetEnv([4]byte{203, 0, 113, 10}, chosen, "192.0.2.10", "aa:bb:cc:dd:ee:ff")
+	env, err := DiscoverNetEnv(netip.MustParseAddr("203.0.113.10"), chosen, "192.0.2.10", "aa:bb:cc:dd:ee:ff")
 	if err != nil {
-		t.Fatalf("DiscoverNetEnv with overrides failed: %v", err)
+		t.Fatalf("DiscoverNetEnv with IPv4 overrides failed: %v", err)
 	}
 	if env.InterfaceName != chosen {
 		t.Errorf("InterfaceName = %q, want %q", env.InterfaceName, chosen)
 	}
-	if env.LocalIP != ([4]byte{192, 0, 2, 10}) {
+	if env.LocalIP != netip.MustParseAddr("192.0.2.10") {
 		t.Errorf("LocalIP = %v", env.LocalIP)
 	}
 	if env.GatewayMAC != ([6]byte{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}) {
 		t.Errorf("GatewayMAC = %v", env.GatewayMAC)
+	}
+
+	env6, err := DiscoverNetEnv(netip.MustParseAddr("2001:db8::10"), chosen, "2001:db8::2", "11:22:33:44:55:66")
+	if err != nil {
+		t.Fatalf("DiscoverNetEnv with IPv6 overrides failed: %v", err)
+	}
+	if env6.InterfaceName != chosen || env6.LocalIP != netip.MustParseAddr("2001:db8::2") || env6.GatewayMAC != ([6]byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66}) {
+		t.Errorf("unexpected IPv6 env: %+v", env6)
 	}
 }

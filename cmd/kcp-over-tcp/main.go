@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"os/signal"
 	"runtime"
@@ -146,12 +147,12 @@ func runFirewallRules(args []string, stdout, stderr io.Writer) int {
 	if resolvedMode == "client" {
 		var targets []firewall.Target
 		for _, ep := range cfg.ResolvedEndpoints() {
-			ip4, p, err := config.ParseIPv4HostPort(ep.ServerAddr)
+			ip, p, err := config.ParseIPHostPort(ep.ServerAddr)
 			if err != nil {
 				fmt.Fprintf(stderr, "error: %v\n", err)
 				return 1
 			}
-			targets = append(targets, firewall.Target{IP: net.IP(ip4[:]).String(), Port: p})
+			targets = append(targets, firewall.Target{IP: ip.String(), Port: p})
 		}
 		rules, err := firewall.RenderMultiClientRules(*osName, targets, *backend)
 		if err != nil {
@@ -164,12 +165,12 @@ func runFirewallRules(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	_, p, err := config.ParseIPv4HostPort(cfg.ListenAddr)
+	listenIP, p, err := config.ParseIPHostPort(cfg.ListenAddr)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
-	rules, err := firewall.RenderRules(*osName, "server", "", p, *backend)
+	rules, err := firewall.RenderRules(*osName, "server", listenIP.String(), p, *backend)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -229,8 +230,8 @@ func runProxy(mode string, args []string, stdout, stderr io.Writer) int {
 	return runServer(ctx, cfg, *autoFW, *fwBackend, counters, logger)
 }
 
-func setupServerFirewall(port uint16, autoFW bool, backend string, logger *log.Logger) func() {
-	rules, err := firewall.RenderRules(runtime.GOOS, "server", "", port, backend)
+func setupServerFirewall(listenIP string, port uint16, autoFW bool, backend string, logger *log.Logger) func() {
+	rules, err := firewall.RenderRules(runtime.GOOS, "server", listenIP, port, backend)
 	if err != nil {
 		logger.Printf("firewall rules unavailable for %s: %v", runtime.GOOS, err)
 		return func() {}
@@ -242,7 +243,7 @@ func setupServerFirewall(port uint16, autoFW bool, backend string, logger *log.L
 		}
 		return func() {}
 	}
-	mgr, err := firewall.NewManager(runtime.GOOS, "server", "", port, backend, nil)
+	mgr, err := firewall.NewManager(runtime.GOOS, "server", listenIP, port, backend, nil)
 	if err != nil {
 		logger.Printf("firewall manager init failed: %v", err)
 		return func() {}
@@ -295,12 +296,12 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 
 	var fwTargets []firewall.Target
 	for _, ep := range endpoints {
-		ip4, port, err := config.ParseIPv4HostPort(ep.ServerAddr)
+		ip, port, err := config.ParseIPHostPort(ep.ServerAddr)
 		if err != nil {
 			logger.Printf("endpoint %q invalid server_addr: %v", ep.Name, err)
 			return 1
 		}
-		fwTargets = append(fwTargets, firewall.Target{IP: net.IP(ip4[:]).String(), Port: port})
+		fwTargets = append(fwTargets, firewall.Target{IP: ip.String(), Port: port})
 	}
 
 	cleanupFW := setupClientFirewall(fwTargets, autoFW, fwBackend, logger)
@@ -327,12 +328,12 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 	type resolvedClientEndpoint struct {
 		ep         *config.Config
 		env        *rawlink.NetEnv
-		serverIP   [4]byte
+		serverIP   netip.Addr
 		serverPort uint16
 	}
 	type muxGroupKey struct {
 		iface          string
-		localIP        [4]byte
+		localIP        netip.Addr
 		verifyChecksum bool
 		bucket         int
 	}
@@ -346,10 +347,13 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 
 	resolved := make([]resolvedClientEndpoint, 0, len(endpoints))
 	muxGroups := make(map[muxGroupKey]*sharedMuxGroup)
-	const maxPeersPerMux = 40
+	const (
+		maxPeersPerMuxV4 = 40
+		maxPeersPerMuxV6 = 20
+	)
 
 	for _, ep := range endpoints {
-		serverIP, serverPort, err := config.ParseIPv4HostPort(ep.ServerAddr)
+		serverIP, serverPort, err := config.ParseIPHostPort(ep.ServerAddr)
 		if err != nil {
 			logger.Printf("[%s] invalid server_addr: %v", ep.Name, err)
 			return 1
@@ -367,6 +371,10 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 		})
 
 		vchk := ep.VerifyChecksumEnabled()
+		maxPeersPerMux := maxPeersPerMuxV4
+		if serverIP.Is6() {
+			maxPeersPerMux = maxPeersPerMuxV6
+		}
 		bucket := 0
 		var grp *sharedMuxGroup
 		for {
@@ -406,7 +414,7 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 		grp.mux = mux
 		closers = append(closers, func() { _ = mux.Close() })
 		logger.Printf("shared rawlink iface=%s local=%s endpoints=%d (%v) bpf=%q",
-			key.iface, net.IP(grp.env.LocalIP[:]), len(grp.endpoints), grp.endpoints, spec.BPFString())
+			key.iface, grp.env.LocalIP, len(grp.endpoints), grp.endpoints, spec.BPFString())
 		for _, epName := range grp.endpoints {
 			epMux[epName] = mux
 		}
@@ -419,9 +427,9 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 		serverPort := item.serverPort
 		mux := epMux[ep.Name]
 
-		logger.Printf("[%s] client iface=%s local=%s (%s) gw_mac=%s server=%s:%d",
-			ep.Name, env.InterfaceName, net.IP(env.LocalIP[:]), net.HardwareAddr(env.LocalMAC[:]),
-			net.HardwareAddr(env.GatewayMAC[:]), net.IP(serverIP[:]), serverPort)
+		logger.Printf("[%s] client iface=%s local=%s (%s) gw_mac=%s server=%s",
+			ep.Name, env.InterfaceName, env.LocalIP, net.HardwareAddr(env.LocalMAC[:]),
+			net.HardwareAddr(env.GatewayMAC[:]), netip.AddrPortFrom(serverIP, serverPort))
 
 		hooks := faketcp.Hooks{
 			OnTx:       counters.AddTx,
@@ -564,34 +572,47 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 		logger.Println("server mode is not supported on macOS (darwin demo build is client-only); run the server on Linux")
 		return 1
 	}
-	listenIP, listenPort, err := config.ParseIPv4HostPort(cfg.ListenAddr)
+	listenIP, listenPort, err := config.ParseIPHostPort(cfg.ListenAddr)
 	if err != nil {
 		logger.Printf("invalid listen_addr: %v", err)
 		return 1
 	}
 
-	cleanupFW := setupServerFirewall(listenPort, autoFW, fwBackend, logger)
+	cleanupFW := setupServerFirewall(listenIP.String(), listenPort, autoFW, fwBackend, logger)
 	defer cleanupFW()
 
-	localIPOverride := cfg.LocalIP
-	if localIPOverride == "" && listenIP != ([4]byte{}) {
-		localIPOverride = net.IP(listenIP[:]).String()
+	targetHint := netip.IPv4Unspecified()
+	if listenIP.Is6() {
+		targetHint = netip.IPv6Unspecified()
 	}
-	env, err := rawlink.DiscoverNetEnv([4]byte{}, cfg.Interface, localIPOverride, "")
+	localIPOverride := cfg.LocalIP
+	if localIPOverride == "" && !listenIP.IsUnspecified() {
+		localIPOverride = listenIP.String()
+	}
+	env, err := rawlink.DiscoverNetEnv(targetHint, cfg.Interface, localIPOverride, "")
 	if err != nil {
 		logger.Printf("network environment discovery failed: %v", err)
 		return 1
 	}
-	if listenIP != ([4]byte{}) {
+	dualStack := listenIP.Is6() && listenIP.IsUnspecified() && cfg.LocalIP == ""
+	if !listenIP.IsUnspecified() {
 		env.LocalIP = listenIP
+	} else if dualStack {
+		// Listening on [::]:port / :port accepts both IPv4 and IPv6 on the NIC and replies from pkt.DstIP.
+		env.LocalIP = netip.IPv6Unspecified()
 	}
 	spec := rawlink.FilterSpec{
-		IsServer: true,
-		LocalIP:  env.LocalIP,
-		Port:     listenPort,
+		IsServer:  true,
+		DualStack: dualStack,
+		LocalIP:   env.LocalIP,
+		Port:      listenPort,
 	}
-	logger.Printf("server iface=%s listen=%s:%d mac=%s bpf=%q",
-		env.InterfaceName, net.IP(env.LocalIP[:]), listenPort, net.HardwareAddr(env.LocalMAC[:]), spec.BPFString())
+	stackLabel := ""
+	if dualStack {
+		stackLabel = " (dual-stack IPv4+IPv6)"
+	}
+	logger.Printf("server iface=%s listen=%s%s mac=%s bpf=%q",
+		env.InterfaceName, netip.AddrPortFrom(env.LocalIP, listenPort), stackLabel, net.HardwareAddr(env.LocalMAC[:]), spec.BPFString())
 
 	link, err := rawlink.OpenLive(env.InterfaceName, spec)
 	if err != nil {
@@ -622,6 +643,7 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 	srvConn, err := faketcp.ListenServer(link, faketcp.ServerConfig{
 		Env:        *env,
 		ListenPort: listenPort,
+		DualStack:  dualStack,
 		PSK:        []byte(cfg.PSK),
 		Cipher:     cfg.Cipher,
 		TLS: crypto.TLSOptions{
@@ -657,8 +679,8 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 	tunSrv.SetFECLogger(logger.Printf)
 	defer tunSrv.Close()
 
-	logger.Printf("Fake-TCP KCP server ready on %s:%d (cipher=%s tls=%v kcp=%s mtu=%d fec=%d/%d)",
-		net.IP(env.LocalIP[:]), listenPort, cfg.Cipher, cfg.TLS.Enabled, cfg.KCP.Mode, cfg.KCP.MTU, cfg.KCP.DataShards, cfg.KCP.ParityShards)
+	logger.Printf("Fake-TCP KCP server ready on %s (cipher=%s tls=%v kcp=%s mtu=%d fec=%d/%d)",
+		netip.AddrPortFrom(env.LocalIP, listenPort), cfg.Cipher, cfg.TLS.Enabled, cfg.KCP.Mode, cfg.KCP.MTU, cfg.KCP.DataShards, cfg.KCP.ParityShards)
 
 	if err := tunSrv.Serve(ctx); err != nil {
 		logger.Printf("tunnel server exited with error: %v", err)
