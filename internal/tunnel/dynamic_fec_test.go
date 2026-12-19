@@ -97,25 +97,39 @@ func TestDynamicMultiTierFECScaleUpAndColdFastConverge(t *testing.T) {
 	hp := ps.host
 	now := time.Now()
 
-	// 1. 20% loss spike -> instant escalation to Tier 1 (40%, 20/8).
+	// 0. EOF tail-drain window (winNew == 0, 100% retrans ratio) MUST NOT escalate above base 30%!
 	hp.mu.Lock()
+	hp.winNew = 0
+	hp.lossEWMA = 0.98
+	chg := pacer.updateAutoFECLocked(hp, now, 1.00, true, false, true)
+	hp.mu.Unlock()
+	if chg.newPct != 0 || hp.activeFECPct.Load() != 30 {
+		t.Fatalf("EOF tail-drain (winNew=0) falsely escalated FEC: chg=%+v active=%d", chg, hp.activeFECPct.Load())
+	}
+
+	// 1. Sustained 20% bulk loss (2 consecutive bulk windows with winNew >= 32) -> escalates to Tier 1 (40%, 20/8).
+	hp.mu.Lock()
+	hp.winNew = 128
 	hp.lossEWMA = 0.20
-	chg := pacer.updateAutoFECLocked(hp, now, 0.20, true, false, true)
+	_ = pacer.updateAutoFECLocked(hp, now, 0.20, true, false, true)
+	chg = pacer.updateAutoFECLocked(hp, now.Add(300*time.Millisecond), 0.20, true, false, true)
 	hp.mu.Unlock()
 	if chg.newPct != 40 || hp.activeFECPct.Load() != 40 {
-		t.Fatalf("expected 20%% loss to jump to 40%% (20/8), got chg=%+v active=%d", chg, hp.activeFECPct.Load())
+		t.Fatalf("expected sustained 20%% bulk loss to escalate to 40%% (20/8), got chg=%+v active=%d", chg, hp.activeFECPct.Load())
 	}
 	if tier, ds, pr := pacer.tierForFECPct(40, true); tier != 1 || ds != 20 || pr != 8 {
 		t.Fatalf("tierForFECPct(40) = (%d, %d, %d), want (1, 20, 8)", tier, ds, pr)
 	}
 
-	// 2. 35% loss spike -> instant escalation to Tier 2 (60%, 20/12).
+	// 2. Sustained 35% bulk loss (2 consecutive bulk windows) -> escalates to Tier 2 (60%, 20/12).
 	hp.mu.Lock()
+	hp.winNew = 128
 	hp.lossEWMA = 0.35
-	chg = pacer.updateAutoFECLocked(hp, now.Add(time.Second), 0.35, true, false, true)
+	_ = pacer.updateAutoFECLocked(hp, now.Add(time.Second), 0.35, true, false, true)
+	chg = pacer.updateAutoFECLocked(hp, now.Add(1300*time.Millisecond), 0.35, true, false, true)
 	hp.mu.Unlock()
 	if chg.newPct != 60 || hp.activeFECPct.Load() != 60 {
-		t.Fatalf("expected 35%% loss to jump to 60%% (20/12), got chg=%+v active=%d", chg, hp.activeFECPct.Load())
+		t.Fatalf("expected sustained 35%% bulk loss to escalate to 60%% (20/12), got chg=%+v active=%d", chg, hp.activeFECPct.Load())
 	}
 	if tier, ds, pr := pacer.tierForFECPct(60, true); tier != 2 || ds != 20 || pr != 12 {
 		t.Fatalf("tierForFECPct(60) = (%d, %d, %d), want (2, 20, 12)", tier, ds, pr)

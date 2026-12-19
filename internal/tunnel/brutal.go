@@ -607,10 +607,11 @@ func (p *PacedPacketConn) updateAutoFECLocked(hp *hostPacer, now time.Time, samp
 	}
 	cur := int(hp.activeFECPct.Load())
 	maxPct := p.maxFECPctForHost(hp)
-	// Never escalate into high-redundancy dynamic tiers (>base 30%) while queueing delay
-	// is inflated or policer overload backoff is active: congested/policed ports need rate
-	// backoff, not 40%-60% extra parity traffic.
-	if maxPct > p.maxFECPct && (srttInflated || hp.overloadStreak > 0 || hp.kneeStreak > 0) {
+	// Never escalate into high-redundancy dynamic tiers (>base 30%) unless:
+	//  - we are in a real sustained bulk transfer (isBulkWindow && winNew >= 32, NOT an EOF tail-drain
+	//    or connection-reset window where winNew == 0 yields artificial 99%-100% retrans ratios), AND
+	//  - queueing delay / policer overload is absent (congested ports need rate backoff, not 60% parity).
+	if maxPct > p.maxFECPct && (srttInflated || hp.overloadStreak > 0 || hp.kneeStreak > 0 || !isBulkWindow || hp.winNew < 32) {
 		maxPct = p.maxFECPct
 	}
 	upLoss := hp.lossEWMA
@@ -626,17 +627,23 @@ func (p *PacedPacketConn) updateAutoFECLocked(hp *hostPacer, now time.Time, samp
 		if p.autoTune && hp.hasCleanBaseline && (!isBulkWindow || hp.probingUp || (!hp.fecHoldUntil.IsZero() && now.Before(hp.fecHoldUntil))) {
 			return chg
 		}
-		wantUp := p.desiredFECPctForMax(upLoss, maxPct)
+		// Require smoothed EWMA loss (not a single-window tail spike) to authorize >base 30% tiers.
+		tierLoss := upLoss
+		if cur >= p.maxFECPct {
+			tierLoss = hp.lossEWMA
+		}
+		wantUp := p.desiredFECPctForMax(tierLoss, maxPct)
 		if cur < p.maxFECPct {
 			if wantUp < cur+5 {
 				wantUp = cur + 5
 			}
-			if wantUp > p.maxFECPct && upLoss < 0.16 {
+			// Never jump directly past base 30% on a single transient spike; require sustained EWMA >= 16%.
+			if wantUp > p.maxFECPct && hp.lossEWMA < 0.16 {
 				wantUp = p.maxFECPct
 			}
 		} else if wantUp <= cur {
 			// Already at >=base 30% (10/3): do NOT escalate into high-redundancy Tier 1/2
-			// (40%/50%/60%) unless observed loss genuinely exceeds that tier's threshold.
+			// (40%/50%/60%) unless smoothed EWMA loss genuinely exceeds that tier's threshold.
 			hp.fecUpStreak = 0
 			return chg
 		}
@@ -648,24 +655,13 @@ func (p *PacedPacketConn) updateAutoFECLocked(hp *hostPacer, now time.Time, samp
 		hp.fecColdFastConverge = false
 		hp.fecDownSince = time.Time{}
 		hp.fecWarmupDone = false
-		// Fast scale-up: immediate jump on heavy spike (>=14%) before clean baseline,
-		// or step up after 2 consecutive bulk windows (~500ms).
-		instantJump := sampleLoss >= 0.14 && (!p.autoTune || !hp.hasCleanBaseline)
+		// Fast scale-up: immediate jump up to base 30% on heavy spike (>=14%) before clean baseline;
+		// escalating ABOVE base 30% into 20/8 (40%) or 20/12 (60%) always requires >=2 consecutive
+		// bulk windows (~500ms) of sustained loss so EOF tails / brief bursts never waste 60% parity.
+		instantJump := cur < p.maxFECPct && sampleLoss >= 0.14 && (!p.autoTune || !hp.hasCleanBaseline)
 		if instantJump || hp.fecUpStreak >= 2 {
 			if instantJump {
-				if maxPct <= p.maxFECPct {
-					wantUp = maxPct
-				} else {
-					// On dynamic multi-tier peers, jump immediately to at least baseMax (30%)
-					// or directly to 40%/50%/60% matching the observed loss magnitude.
-					wantUp = p.desiredFECPctForMax(upLoss, maxPct)
-					if wantUp < p.maxFECPct {
-						wantUp = p.maxFECPct
-					}
-					if wantUp > maxPct {
-						wantUp = maxPct
-					}
-				}
+				wantUp = p.maxFECPct
 			}
 			p.setActiveFECLocked(hp, wantUp)
 			hp.fecUpStreak = 0
@@ -682,7 +678,7 @@ func (p *PacedPacketConn) updateAutoFECLocked(hp *hostPacer, now time.Time, samp
 				hp.fecFloorPct = floor
 			}
 			hp.fecFloorUntil = now.Add(60 * time.Second)
-			return fecChange{oldPct: cur, newPct: wantUp, reason: "loss", loss: upLoss}
+			return fecChange{oldPct: cur, newPct: wantUp, reason: "loss", loss: tierLoss}
 		}
 		return chg
 	}
