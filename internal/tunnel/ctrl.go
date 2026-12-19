@@ -17,9 +17,15 @@ const (
 	ctrlOpBandwidth    byte = 0x01
 	ctrlOpCaps         byte = 0x02
 	ctrlOpMaxBandwidth byte = 0x03
+	ctrlOpFEC          byte = 0x04
 	ctrlBWFrameLen          = 6 // [0x03][op][4B payload]
 	capStripeReinject  byte = 0x01
 	capWarmStream      byte = 0x02
+	capDynamicFEC      byte = 0x04
+
+	fecCtrlFlagHasMem  byte = 0x01
+	fecCtrlFlagDynamic byte = 0x02
+	fecPctUnknown      byte = 0xFF
 )
 
 // negotiateBandwidthMbps returns min(local, remote) when both are > 0, or whichever side
@@ -154,6 +160,72 @@ func negotiateClientMaxBandwidth(smuxSess *smux.Session, clientMaxMbps int, onNe
 	}
 }
 
+// negotiateClientFEC exchanges dynamic multi-tier FEC capability (0% <-> 10/3 <-> 20/8 <-> 20/12)
+// and optional client-remembered initial (downPct, upPct) FEC percentages on connection startup.
+// Older v1.x servers ignore unknown op 0x04 and close the control stream harmlessly.
+func negotiateClientFEC(
+	smuxSess *smux.Session,
+	wantDynamic bool,
+	hasMem bool,
+	downPct, upPct int,
+	onNegotiated func(dynamic bool, effDown, effUp, maxPct int),
+) {
+	if smuxSess == nil {
+		return
+	}
+	stream, err := smuxSess.OpenStream()
+	if err != nil {
+		return
+	}
+	defer stream.Close()
+	_ = stream.SetDeadline(time.Now().Add(3 * time.Second))
+
+	var flags byte
+	if hasMem {
+		flags |= fecCtrlFlagHasMem
+	}
+	if wantDynamic {
+		flags |= fecCtrlFlagDynamic
+	}
+	clampByte := func(v int, known bool) byte {
+		if !known {
+			return fecPctUnknown
+		}
+		if v < 0 {
+			return 0
+		}
+		if v > dynamicMaxFECPct {
+			return dynamicMaxFECPct
+		}
+		return byte(v)
+	}
+
+	var req [ctrlBWFrameLen]byte
+	req[0] = CtrlMagic
+	req[1] = ctrlOpFEC
+	req[2] = flags
+	req[3] = clampByte(downPct, hasMem)
+	req[4] = clampByte(upPct, hasMem)
+	if _, err := stream.Write(req[:]); err != nil {
+		return
+	}
+
+	var resp [ctrlBWFrameLen]byte
+	if _, err := io.ReadFull(stream, resp[:]); err != nil {
+		return
+	}
+	if resp[0] != CtrlMagic || resp[1] != ctrlOpFEC {
+		return
+	}
+	dynamic := (resp[2] & fecCtrlFlagDynamic) != 0
+	effDown := int(resp[3])
+	effUp := int(resp[4])
+	maxPct := int(resp[5])
+	if onNegotiated != nil {
+		onNegotiated(dynamic, effDown, effUp, maxPct)
+	}
+}
+
 func (s *Server) handleCtrlStream(stream net.Conn, peerAddr net.Addr) {
 	defer stream.Close()
 	_ = stream.SetDeadline(time.Now().Add(3 * time.Second))
@@ -180,14 +252,67 @@ func (s *Server) handleCtrlStream(stream net.Conn, peerAddr net.Addr) {
 		binary.BigEndian.PutUint16(resp[4:6], clampUint16Mbps(effUp))
 		_, _ = stream.Write(resp[:])
 	case ctrlOpCaps:
-		agreed := rest[1] & (capStripeReinject | capWarmStream)
+		supported := capStripeReinject | capWarmStream
+		if s.cfg.KCP.AutoFECEnabled() {
+			supported |= capDynamicFEC
+		}
+		agreed := rest[1] & supported
 		if agreed&capStripeReinject != 0 && peerAddr != nil {
 			s.setHostReinject(peerAddr, true)
+		}
+		if agreed&capDynamicFEC != 0 && s.paced != nil && peerAddr != nil {
+			s.paced.EnableHostDynamicFEC(peerAddr)
 		}
 		var resp [ctrlBWFrameLen]byte
 		resp[0] = CtrlMagic
 		resp[1] = ctrlOpCaps
 		resp[2] = agreed
+		_, _ = stream.Write(resp[:])
+	case ctrlOpFEC:
+		reqFlags := rest[1]
+		reqDown := rest[2]
+		reqUp := rest[3]
+		hasMem := (reqFlags & fecCtrlFlagHasMem) != 0
+		wantDyn := (reqFlags & fecCtrlFlagDynamic) != 0
+
+		var respFlags byte
+		effDown := s.cfg.KCP.DefaultBaseFECPct()
+		effUp := effDown
+		maxPct := effDown
+
+		if s.paced != nil && peerAddr != nil && s.cfg.KCP.AutoFECEnabled() {
+			if wantDyn {
+				s.paced.EnableHostDynamicFEC(peerAddr)
+				respFlags |= fecCtrlFlagDynamic
+			}
+			maxPct = s.paced.HostMaxFECPct(peerAddr)
+			if hasMem && reqDown != fecPctUnknown {
+				effDown = s.paced.SetHostInitialFECPct(peerAddr, int(reqDown), true)
+				respFlags |= fecCtrlFlagHasMem
+			} else {
+				// Cold start: protect first packets at base FEC (e.g. 30%), enable fast 3s clean convergence.
+				effDown = s.paced.SetHostInitialFECPct(peerAddr, s.cfg.KCP.DefaultBaseFECPct(), false)
+			}
+			if hasMem && reqUp != fecPctUnknown {
+				effUp = int(reqUp)
+				if effUp > maxPct {
+					effUp = maxPct
+				}
+			} else {
+				effUp = s.cfg.KCP.DefaultBaseFECPct()
+				if effUp > maxPct {
+					effUp = maxPct
+				}
+			}
+		}
+
+		var resp [ctrlBWFrameLen]byte
+		resp[0] = CtrlMagic
+		resp[1] = ctrlOpFEC
+		resp[2] = respFlags
+		resp[3] = byte(effDown)
+		resp[4] = byte(effUp)
+		resp[5] = byte(maxPct)
 		_, _ = stream.Write(resp[:])
 	case ctrlOpMaxBandwidth:
 		cliMax := int(binary.BigEndian.Uint16(rest[1:3]))

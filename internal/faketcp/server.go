@@ -33,6 +33,7 @@ type ServerConfig struct {
 type pendingEntry struct {
 	srcMAC    [6]byte
 	tpl       packet.HeaderTemplate
+	peerOffer packet.TCPOffer
 	isnC      uint32
 	isnS      uint32
 	createdAt time.Time
@@ -53,6 +54,7 @@ type activePeer struct {
 	lastSeen         atomic.Int64
 	lastTxNano       atomic.Int64
 	ipID             atomic.Uint32
+	winTrack         tcpWindowTracker
 }
 
 type rxDecryptJob struct {
@@ -101,6 +103,9 @@ func ListenServer(link rawlink.RawLink, cfg ServerConfig) (*ServerConn, error) {
 	}
 	if cfg.SessionTimeout <= 0 {
 		cfg.SessionTimeout = 90 * time.Second
+	}
+	if cfg.TLS.Enabled && cfg.TLS.Flights == nil {
+		cfg.TLS.Flights = crypto.NewTLSFlightStore()
 	}
 
 	nWorkers := runtime.NumCPU()
@@ -155,6 +160,22 @@ func (s *ServerConn) ActiveCount() int {
 	n := len(s.active)
 	s.mu.RUnlock()
 	return n
+}
+
+// SetTLSFlights atomically updates the sampled real-site TLS 1.3 ServerHello flight
+// shapes used when answering authenticated TLS-camouflaged clients.
+func (s *ServerConn) SetTLSFlights(profiles []crypto.TLSFlightProfile) {
+	if s.cfg.TLS.Flights != nil {
+		s.cfg.TLS.Flights.Set(profiles)
+	}
+}
+
+// TLSFlightCount returns the number of active sampled ServerHello flight profiles.
+func (s *ServerConn) TLSFlightCount() int {
+	if s.cfg.TLS.Flights == nil {
+		return 0
+	}
+	return s.cfg.TLS.Flights.Count()
 }
 
 func (s *ServerConn) PeerMAC(key PeerKey) ([6]byte, bool) {
@@ -322,23 +343,31 @@ func (s *ServerConn) handleSYN(key PeerKey, pkt *packet.ParsedFrame, now time.Ti
 				s.cfg.ListenPort,
 				pkt.SrcPort,
 			),
+			peerOffer: packet.ParseTCPOptions(pkt.Options),
 			isnC:      pkt.Seq,
 			isnS:      isnS,
 			createdAt: now,
 		}
+		pe.tpl.SetTTL(serverProfileLinux.ttl)
 		s.pending[key] = pe
 	} else {
 		pe.isnC = pkt.Seq
 		pe.srcMAC = pkt.SrcMAC
+		pe.peerOffer = packet.ParseTCPOptions(pkt.Options)
 		pe.createdAt = now
 	}
 	tpl := pe.tpl
+	peerOffer := pe.peerOffer
 	isnS := pe.isnS
 	ackNum := pe.isnC + 1
 	s.mu.Unlock()
 
 	buf := s.pool.Get()
-	n := tpl.BuildSYNACK(buf[:], isnS, ackNum, uint16(cryptoRandUint32()))
+	var optBuf [12]byte
+	synOpts := buildServerSYNACKOptions(optBuf[:], peerOffer, tpl.IsIPv6())
+	synWin := serverProfileLinux.synWindow(tpl.IsIPv6())
+	// Authentic Linux server SYN-ACKs emit IPv4 Identification = 0 (DF=1).
+	n := tpl.BuildSYNACKWithOpts(buf[:], isnS, ackNum, synWin, synOpts, 0)
 	_ = s.link.WritePacketData(buf[:n])
 	s.pool.Put(buf)
 }
@@ -357,7 +386,7 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 		ap.mu.Unlock()
 		if len(cached) > 0 {
 			ap.lastSeen.Store(now.UnixNano())
-			s.sendAuthFlight(&tpl, cached, authSeq, rcvNxt, &ap.ipID)
+			s.sendAuthFlight(&tpl, cached, authSeq, rcvNxt, &ap.ipID, &ap.winTrack)
 		} else if s.cfg.Hooks.OnAuthDrop != nil {
 			s.cfg.Hooks.OnAuthDrop()
 		}
@@ -413,6 +442,9 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 	peer.ipID.Store(cryptoRandUint32() & 0xFFFF)
 	peer.lastSeen.Store(now.UnixNano())
 	peer.lastTxNano.Store(now.UnixNano())
+	peer.winTrack.init(serverProfileLinux.initWindow(pe.tpl.IsIPv6()), serverProfileLinux.maxWin, serverProfileLinux.wscale)
+	peer.winTrack.setNegotiatedScale(serverProfileLinux.wscale, pe.peerOffer.Scale)
+	peer.winTrack.onRecv(uint32(len(pkt.Payload)))
 
 	s.mu.Lock()
 	delete(s.pending, key)
@@ -420,10 +452,10 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 	s.publishActiveLocked()
 	s.mu.Unlock()
 
-	s.sendAuthFlight(&peer.tpl, serverAuth, authSeq, rcvNxt, &peer.ipID)
+	s.sendAuthFlight(&peer.tpl, serverAuth, authSeq, rcvNxt, &peer.ipID, &peer.winTrack)
 }
 
-func (s *ServerConn) sendAuthFlight(tpl *packet.HeaderTemplate, payload []byte, seq, ack uint32, ipID *atomic.Uint32) {
+func (s *ServerConn) sendAuthFlight(tpl *packet.HeaderTemplate, payload []byte, seq, ack uint32, ipID *atomic.Uint32, winTrack *tcpWindowTracker) {
 	segs := crypto.SplitTLSRecordsForTCP(payload, 1360)
 	curSeq := seq
 	hdrLen := tpl.HeaderLen()
@@ -434,7 +466,8 @@ func (s *ServerConn) sendAuthFlight(tpl *packet.HeaderTemplate, payload []byte, 
 		if i == len(segs)-1 {
 			flags = packet.FlagPSH | packet.FlagACK
 		}
-		n, err := tpl.BuildDataFrameWithOpts(buf[:], len(seg), curSeq, ack, flags, packet.DefaultWindow, uint16(ipID.Add(1)))
+		win := winTrack.advertise(len(s.rxCh), cap(s.rxCh), curSeq)
+		n, err := tpl.BuildDataFrameWithOpts(buf[:], len(seg), curSeq, ack, flags, win, uint16(ipID.Add(1)))
 		if err == nil {
 			_ = s.link.WritePacketData(buf[:n])
 		}
@@ -461,7 +494,8 @@ func (s *ServerConn) rxWorkerLoop(ch chan rxDecryptJob) {
 	}
 }
 
-func (s *ServerConn) finishDeliver(peer *activePeer, endSeq uint32, outBuf *[packet.MaxFrameSize]byte, outOff, outLen int, nowNs int64) {
+func (s *ServerConn) finishDeliver(peer *activePeer, endSeq uint32, wireLen int, outBuf *[packet.MaxFrameSize]byte, outOff, outLen int, nowNs int64) {
+	peer.winTrack.onRecv(uint32(wireLen))
 	advanceSeqAtomic(&peer.rcvNxtAtomic, endSeq)
 	if peer.hasCachedAuth.Load() {
 		peer.mu.Lock()
@@ -491,7 +525,7 @@ func (s *ServerConn) decryptAndDeliverOwned(peer *activePeer, seq uint32, cipher
 		}
 		return
 	}
-	s.finishDeliver(peer, seq+uint32(payloadLen), cipherBuf, off, n, nowNs)
+	s.finishDeliver(peer, seq+uint32(payloadLen), payloadLen, cipherBuf, off, n, nowNs)
 }
 
 func (s *ServerConn) decryptAndDeliver(peer *activePeer, seq uint32, payload []byte, nowNs int64) {
@@ -504,7 +538,7 @@ func (s *ServerConn) decryptAndDeliver(peer *activePeer, seq uint32, payload []b
 		}
 		return
 	}
-	s.finishDeliver(peer, seq+uint32(len(payload)), plainBuf, 0, len(plain), nowNs)
+	s.finishDeliver(peer, seq+uint32(len(payload)), len(payload), plainBuf, 0, len(plain), nowNs)
 }
 
 func (s *ServerConn) handleDataPeer(key PeerKey, peer *activePeer, pkt *packet.ParsedFrame, nowNs int64) {
@@ -645,7 +679,7 @@ func (s *ServerConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if sealedLen < 1200 || nowNs-prevTx > int64(2*time.Millisecond) {
 		flags = packet.FlagPSH | packet.FlagACK
 	}
-	win := dynamicTCPWindow(len(s.rxCh), cap(s.rxCh), seq)
+	win := peer.winTrack.advertise(len(s.rxCh), cap(s.rxCh), seq)
 	frameLen, err := peer.tpl.BuildDataFrameWithOpts(frame[:], sealedLen, seq, ack, flags, win, uint16(peer.ipID.Add(1)))
 	if err != nil {
 		s.pool.Put(frame)

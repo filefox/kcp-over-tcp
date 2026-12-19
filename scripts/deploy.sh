@@ -81,7 +81,7 @@ Common Options:
   --kcp-mode <mode>          brutal (default) | fast3 | fast2 | fast | normal
   --mtu <bytes>              KCP MTU (default: 1350)
   --wnd <packets>            KCP SndWnd/RcvWnd (default: 4096)
-  --fec <data/parity>        Reed-Solomon FEC shards, e.g. 10/3 (default) or 0/0 to disable
+  --fec <data/parity>        Optional override (default: auto multi-tier 0%..60% [10/3->20/8->20/12]; 0/0 disables)
   --bandwidth-mbps <mbps>    Brutal target bandwidth Mbps (alias: --bandwidth; default: 250, auto=test, 0=off)
   --auto-bandwidth           Run lightweight upload test during server deploy to auto-size bandwidth_mbps
   --bench-detailed           With --auto-bandwidth, run extended sustained/speedtest verification
@@ -107,14 +107,14 @@ Client Options:
   --public-host <ipv4>       LAN/host IP advertised in OpenClash YAML (auto-detected if omitted)
 
 Examples:
-  # 1. Deploy server with automatic lightweight bandwidth sizing (~3-43 MiB)
-  sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec 10/3 --auto-bandwidth
+  # 1. Deploy server with automatic lightweight bandwidth sizing (~3-43 MiB; FEC is fully automatic)
+  sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --auto-bandwidth
 
-  # 2. Deploy server using safe 250 Mbps default (zero test traffic)
-  sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec 10/3 --no-bench
+  # 2. Deploy server using safe 250 Mbps default (zero test traffic; FEC auto-negotiated & memorized)
+  sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --no-bench
 
   # 3. Run standalone bandwidth test (server / probe / sweep)
-  ./scripts/deploy.sh bench server --fec 10/3
+  ./scripts/deploy.sh bench server
 
   # 4. Deploy client / OpenClash gateway
   sudo ./scripts/deploy.sh client --server 203.0.113.10:40443 --psk "<YOUR_PSK>" --vless-port 10811 --clash-port 18080
@@ -400,6 +400,7 @@ kcp:
   rcvwnd: ${WND}
   data_shards: ${DATA_SHARDS}
   parity_shards: ${PARITY_SHARDS}
+  auto_fec: true
   bandwidth_mbps: ${BANDWIDTH_MBPS}
   brutal_max_loss: ${BRUTAL_MAX_LOSS}
   brutal_burst_kb: ${BRUTAL_BURST_KB}
@@ -438,15 +439,23 @@ EOF
     echo "  PSK         : ${PSK}"
     echo "  Cipher      : ${CIPHER}"
     echo "  TLS 1.3 SNI : ${SNI} (enabled=${TLS_ENABLED})"
-    echo "  KCP / FEC   : mode=${KCP_MODE}, mtu=${MTU}, wnd=${WND}, fec=${DATA_SHARDS}/${PARITY_SHARDS}, bw=${BANDWIDTH_MBPS}Mbps"
+    local fec_label="auto (0%..60%, base ${DATA_SHARDS}/${PARITY_SHARDS})"
+    local cli_fec_arg=""
+    if [ "$DATA_SHARDS" = "0" ] && [ "$PARITY_SHARDS" = "0" ]; then
+        fec_label="disabled (0/0)"
+        cli_fec_arg=" --fec 0/0"
+    elif [ "${FEC_EXPLICIT:-false}" = "true" ] && [ "${FEC}" != "10/3" ]; then
+        cli_fec_arg=" --fec ${DATA_SHARDS}/${PARITY_SHARDS}"
+    fi
+    echo "  KCP / FEC   : mode=${KCP_MODE}, mtu=${MTU}, wnd=${WND}, fec=${fec_label}, bw=${BANDWIDTH_MBPS}Mbps"
     echo "  Firewall    : ${fw} (--auto-firewall)"
     echo "  Config      : ${CONFIG_DIR}/server.yaml"
     echo "------------------------------------------------------------------"
     echo "Client deploy command:"
-    echo "  sudo ./scripts/deploy.sh client --server ${advertise_ip}:${PORT} --psk '${PSK}' --sni ${SNI} --fec ${DATA_SHARDS}/${PARITY_SHARDS} --bandwidth ${BANDWIDTH_MBPS} --stripe ${RECOMMENDED_STRIPE}"
+    echo "  sudo ./scripts/deploy.sh client --server ${advertise_ip}:${PORT} --psk '${PSK}' --sni ${SNI}${cli_fec_arg} --bandwidth ${BANDWIDTH_MBPS} --stripe ${RECOMMENDED_STRIPE}"
     if [ -n "$advertise_ip6" ]; then
         echo "  # Or via IPv6:"
-        echo "  sudo ./scripts/deploy.sh client --server '[${advertise_ip6}]:${PORT}' --psk '${PSK}' --sni ${SNI} --fec ${DATA_SHARDS}/${PARITY_SHARDS} --bandwidth ${BANDWIDTH_MBPS} --stripe ${RECOMMENDED_STRIPE}"
+        echo "  sudo ./scripts/deploy.sh client --server '[${advertise_ip6}]:${PORT}' --psk '${PSK}' --sni ${SNI}${cli_fec_arg} --bandwidth ${BANDWIDTH_MBPS} --stripe ${RECOMMENDED_STRIPE}"
     fi
 }
 
@@ -530,6 +539,7 @@ kcp:
   rcvwnd: ${WND}
   data_shards: ${DATA_SHARDS}
   parity_shards: ${PARITY_SHARDS}
+  auto_fec: true
   bandwidth_mbps: ${BANDWIDTH_MBPS}
   brutal_max_loss: ${BRUTAL_MAX_LOSS}
   brutal_burst_kb: ${BRUTAL_BURST_KB}
@@ -670,7 +680,7 @@ while [ $# -gt 0 ]; do
         --kcp-mode)       KCP_MODE="$2"; shift 2 ;;
         --mtu)            MTU="$2"; shift 2 ;;
         --wnd)            WND="$2"; WND_SET="true"; shift 2 ;;
-        --fec)            FEC="$2"; shift 2 ;;
+        --fec)            FEC="$2"; FEC_EXPLICIT="true"; shift 2 ;;
         --bandwidth-mbps|--bandwidth)
             if [ "$2" = "auto" ]; then
                 AUTO_BANDWIDTH="true"

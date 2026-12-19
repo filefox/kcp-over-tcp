@@ -80,8 +80,9 @@ type KCPConfig struct {
 	RcvWnd           int     `yaml:"rcvwnd"`
 	DataShards       int     `yaml:"data_shards"`
 	ParityShards     int     `yaml:"parity_shards"`
-	AutoFEC          *bool   `yaml:"auto_fec,omitempty"`  // default true when FEC enabled: adaptively prune parity shards under low loss
-	AutoTune         *bool   `yaml:"auto_tune,omitempty"` // default true in brutal mode: hybrid BBR/Brutal auto-tuning for clean & lossy links
+	AutoFEC          *bool   `yaml:"auto_fec,omitempty"`        // default true when FEC enabled: adaptively scale 0% <-> 10/3 <-> 20/8 <-> 20/12
+	FECMemoryPath    string  `yaml:"fec_memory_path,omitempty"` // optional client FEC memory JSON path ("none" disables persistence)
+	AutoTune         *bool   `yaml:"auto_tune,omitempty"`       // default true in brutal mode: hybrid BBR/Brutal auto-tuning for clean & lossy links
 	Interval         int     `yaml:"interval,omitempty"`
 	Resend           *int    `yaml:"resend,omitempty"`
 	NoDelay          *int    `yaml:"nodelay,omitempty"`
@@ -97,6 +98,14 @@ type KCPConfig struct {
 // is enabled (default true unless explicitly set to false).
 func (k KCPConfig) AutoFECEnabled() bool {
 	return k.DataShards > 0 && k.ParityShards > 0 && (k.AutoFEC == nil || *k.AutoFEC)
+}
+
+// DefaultBaseFECPct returns the configured base FEC overhead percentage (e.g. 30 for 10/3).
+func (k KCPConfig) DefaultBaseFECPct() int {
+	if k.DataShards <= 0 || k.ParityShards <= 0 {
+		return 0
+	}
+	return (k.ParityShards*100 + k.DataShards - 1) / k.DataShards
 }
 
 // AutoTuneEnabled returns true when KCP mode is brutal and automatic regime
@@ -199,6 +208,12 @@ func (c *Config) applyDefaults() {
 	}
 	if c.KCP.Mode == "" {
 		c.KCP.Mode = DefaultKCPMode
+	}
+	// When auto_fec is explicitly enabled without fixed shards, default to 10/3 base
+	// (which dynamically scales across 0% <-> 10/3 <-> 20/8 <-> 20/12).
+	if c.KCP.DataShards == 0 && c.KCP.ParityShards == 0 && c.KCP.AutoFEC != nil && *c.KCP.AutoFEC {
+		c.KCP.DataShards = 10
+		c.KCP.ParityShards = 3
 	}
 	if c.KCP.MTU == 0 {
 		c.KCP.MTU = DefaultKCPMTU
@@ -352,6 +367,13 @@ func (c *Config) ResolvedEndpoints() []*Config {
 			}
 			if k.AutoFEC == nil {
 				k.AutoFEC = c.KCP.AutoFEC
+			}
+			if k.FECMemoryPath == "" {
+				k.FECMemoryPath = c.KCP.FECMemoryPath
+			}
+			if k.DataShards == 0 && k.ParityShards == 0 && k.AutoFEC != nil && *k.AutoFEC {
+				k.DataShards = 10
+				k.ParityShards = 3
 			}
 			if k.ACKNoDelay == nil {
 				k.ACKNoDelay = c.KCP.ACKNoDelay

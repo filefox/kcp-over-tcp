@@ -72,7 +72,8 @@ type TLSOptions struct {
 	SNI         string
 	ServerNames []string
 	ALPN        []string
-	Fingerprint string // chrome, firefox, safari
+	Fingerprint string          // chrome, firefox, safari
+	Flights     *TLSFlightStore // optional sampled real-site ServerHello flight profiles
 }
 
 type TLSClientHandshake struct {
@@ -482,13 +483,20 @@ func parseClientHelloRecord(raw []byte) (*parsedClientHello, error) {
 	return out, nil
 }
 
-func buildServerHelloFlight(serverRandom [32]byte, echoedSessionID [32]byte, serverPub [32]byte, serverTag [32]byte, cipherName string) []byte {
+func buildServerHelloFlight(serverRandom [32]byte, echoedSessionID [32]byte, serverPub [32]byte, serverTag [32]byte, cipherName string, profile *TLSFlightProfile) []byte {
 	selectedCipher := tlsCipherAES256GCM
 	switch cipherName {
 	case "aes-128-gcm":
 		selectedCipher = tlsCipherAES128GCM
 	case "chacha20-poly1305":
 		selectedCipher = tlsCipherChaCha20Poly1305
+	}
+	hasCCS := true
+	var recSizes []int
+	if profile != nil && isValidTLS13Cipher(profile.CipherSuite) && len(profile.RecordSizes) > 0 && profile.RecordSizes[0] >= AuthTagLen {
+		selectedCipher = profile.CipherSuite
+		hasCCS = profile.HasCCS
+		recSizes = profile.RecordSizes
 	}
 
 	var exts []byte
@@ -509,29 +517,29 @@ func buildServerHelloFlight(serverRandom [32]byte, echoedSessionID [32]byte, ser
 	shBody = appendU16(shBody, uint16(len(exts)))
 	shBody = append(shBody, exts...)
 
-	// Build realistic TLS 1.3 multi-record ServerHello + EncryptedExtensions + Certificate +
-	// CertificateVerify + Finished flight (~2.9–4.1 KB across 3 standard TCP segments).
-	// Record 3 fits together with ServerHello + CCS inside Segment 1 (<=1360B) and carries
-	// serverTag so the client still completes 1-RTT authentication immediately on Segment 1
-	// with zero extra latency, even if trailing dummy cert records are delayed or dropped.
-	var rnd [4]byte
-	_, _ = rand.Read(rnd[:])
-	rec3Len := 900 + int(rnd[0]) // 900..1155B (Seg 1 total ~1040..1295B)
-	rec4Len := 1260 + int(rnd[1]%100)
-	rec5Len := 420 + int(binary.BigEndian.Uint16(rnd[2:4])%700) // 420..1119B
-
-	app3 := make([]byte, rec3Len)
-	copy(app3[:AuthTagLen], serverTag[:])
-	_, _ = rand.Read(app3[AuthTagLen:])
-
-	app4 := make([]byte, rec4Len)
-	_, _ = rand.Read(app4)
-
-	app5 := make([]byte, rec5Len)
-	_, _ = rand.Read(app5)
+	if len(recSizes) == 0 {
+		// Default realistic TLS 1.3 multi-record ServerHello + EncryptedExtensions + Certificate +
+		// CertificateVerify + Finished flight (~2.9–4.1 KB across 3 standard TCP segments).
+		// Record 3 fits together with ServerHello + CCS inside Segment 1 (<=1360B) and carries
+		// serverTag so the client still completes 1-RTT authentication immediately on Segment 1
+		// with zero extra latency, even if trailing dummy cert records are delayed or dropped.
+		var rnd [4]byte
+		_, _ = rand.Read(rnd[:])
+		rec3Len := 900 + int(rnd[0]) // 900..1155B (Seg 1 total ~1040..1295B)
+		rec4Len := 1260 + int(rnd[1]%100)
+		rec5Len := 420 + int(binary.BigEndian.Uint16(rnd[2:4])%700) // 420..1119B
+		recSizes = []int{rec3Len, rec4Len, rec5Len}
+	}
 
 	hsLen := 4 + len(shBody)
-	out := make([]byte, 0, 5+hsLen+6+5+len(app3)+5+len(app4)+5+len(app5))
+	totalCap := 5 + hsLen
+	if hasCCS {
+		totalCap += 6
+	}
+	for _, sz := range recSizes {
+		totalCap += 5 + sz
+	}
+	out := make([]byte, 0, totalCap)
 
 	// Record 1: ServerHello
 	out = append(out, TLSRecordHandshake, 0x03, 0x03)
@@ -540,22 +548,25 @@ func buildServerHelloFlight(serverRandom [32]byte, echoedSessionID [32]byte, ser
 	out = append(out, shBody...)
 
 	// Record 2: ChangeCipherSpec (RFC 8446 middlebox compatibility)
-	out = append(out, TLSRecordChangeCipherSpec, 0x03, 0x03, 0x00, 0x01, 0x01)
+	if hasCCS {
+		out = append(out, TLSRecordChangeCipherSpec, 0x03, 0x03, 0x00, 0x01, 0x01)
+	}
 
-	// Record 3: EncryptedExtensions + cert start (carries serverTag in first 32B)
-	out = append(out, TLSRecordAppData, 0x03, 0x03)
-	out = appendU16(out, uint16(len(app3)))
-	out = append(out, app3...)
-
-	// Record 4: Simulated encrypted X.509 certificate chain body
-	out = append(out, TLSRecordAppData, 0x03, 0x03)
-	out = appendU16(out, uint16(len(app4)))
-	out = append(out, app4...)
-
-	// Record 5: Simulated encrypted CertificateVerify + Finished
-	out = append(out, TLSRecordAppData, 0x03, 0x03)
-	out = appendU16(out, uint16(len(app5)))
-	out = append(out, app5...)
+	// Encrypted handshake records (first carries serverTag in [:32] for 1-RTT auth).
+	for i, sz := range recSizes {
+		out = append(out, TLSRecordAppData, 0x03, 0x03)
+		out = appendU16(out, uint16(sz))
+		start := len(out)
+		out = append(out, make([]byte, sz)...)
+		if i == 0 {
+			copy(out[start:start+AuthTagLen], serverTag[:])
+			if sz > AuthTagLen {
+				_, _ = rand.Read(out[start+AuthTagLen:])
+			}
+		} else {
+			_, _ = rand.Read(out[start:])
+		}
+	}
 	return out
 }
 
@@ -642,6 +653,9 @@ func parseServerHelloFlight(raw []byte) (*parsedServerHelloFlight, error) {
 				return nil, ErrInvalidTLSRecord
 			}
 			body := payload[4 : 4+hsLen]
+			if len(body) < 2+32+1 {
+				return nil, ErrInvalidTLSRecord
+			}
 			off := 2
 			copy(out.serverNonce[:], body[off:off+NonceLen])
 			off += 32
@@ -829,6 +843,12 @@ func ServerHandleTLSClientHello(psk []byte, isnC, isnS uint32, clientHello []byt
 	}
 
 	serverTag := computeTLSServerTag(psk, isnC, isnS, parsed.clientPub[:], parsed.clientNonce[:], serverPub[:], serverNonce[:], parsed.sni)
-	flight := buildServerHelloFlight(serverRandom, parsed.sessionID, serverPub, serverTag, cipherName)
+	var prof *TLSFlightProfile
+	if opts.Flights != nil {
+		if p, ok := opts.Flights.Pick(); ok {
+			prof = &p
+		}
+	}
+	flight := buildServerHelloFlight(serverRandom, parsed.sessionID, serverPub, serverTag, cipherName, prof)
 	return flight, sessCipher, nil
 }

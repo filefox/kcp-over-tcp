@@ -49,14 +49,48 @@ import (
 
 // FEC (Forward Error Correction) protocol constants
 const (
-	fecHeaderSize = 6    // FEC header: seqid(4B) + type(2B)
-	typeData      = 0xf1 // FEC packet type: data shard
-	typeParity    = 0xf2 // FEC packet type: parity shard
-	typeOOB       = 0xf3 // FEC packet type: out-of-band (unreliable)
-	maxShardSets  = 3    // discard sets more than this many shard-set intervals behind the newest
-	fecRingSlots  = 8    // fixed power-of-2 ring slots (covers maxShardSets+1=4 active groups with zero map hashing)
-	fecRingMask   = fecRingSlots - 1
+	fecHeaderSize     = 6    // FEC header: seqid(4B) + type(2B)
+	typeData          = 0xf1 // FEC packet type: data shard
+	typeParity        = 0xf2 // FEC packet type: parity shard
+	typeOOB           = 0xf3 // FEC packet type: out-of-band (unreliable)
+	maxDynamicFECTier = 2    // 0 = base (e.g. 10/3), 1 = 20/8 (40%), 2 = 20/12 (60%)
+	fecTierBypass     = 3    // 0x03f1: explicit 0% FEC data packet (receiver skips fecDecoder completely)
+	maxShardSets      = 3    // discard sets more than this many shard-set intervals behind the newest
+	fecRingSlots      = 8    // fixed power-of-2 ring slots (covers maxShardSets+1=4 active groups with zero map hashing)
+	fecRingMask       = fecRingSlots - 1
 )
+
+// DynamicFECTierShards returns the (dataShards, parityShards) geometry for a
+// dynamic FEC tier ID (1 = 20/8 [40%], 2 = 20/12 [60%]). Tier 0 uses the
+// session's base configured shards (typically 10/3 [30%]).
+func DynamicFECTierShards(tier uint8) (dataShards, parityShards int, ok bool) {
+	switch tier {
+	case 1:
+		return 20, 8, true
+	case 2:
+		return 20, 12, true
+	default:
+		return 0, 0, false
+	}
+}
+
+// parseFECFlag extracts the base FEC packet type (typeData/typeParity/typeOOB)
+// and dynamic tier ID (encoded in the high byte of the 16-bit FEC flag).
+// Tier 0 uses exact legacy wire markers 0x00f1/0x00f2/0x00f3.
+func parseFECFlag(raw uint16) (baseType uint16, tier uint8, ok bool) {
+	b := raw & 0x00ff
+	t := uint8(raw >> 8)
+	if b == typeOOB && t == 0 {
+		return typeOOB, 0, true
+	}
+	if b == typeData && t == fecTierBypass {
+		return typeData, fecTierBypass, true
+	}
+	if (b == typeData || b == typeParity) && t <= maxDynamicFECTier {
+		return b, t, true
+	}
+	return 0, 0, false
+}
 
 type fecSlot struct {
 	active  bool
@@ -68,7 +102,8 @@ type fecSlot struct {
 type fecPacket []byte
 
 func (bts fecPacket) seqid() uint32 { return binary.LittleEndian.Uint32(bts) }
-func (bts fecPacket) flag() uint16  { return binary.LittleEndian.Uint16(bts[4:]) }
+func (bts fecPacket) flag() uint16  { return binary.LittleEndian.Uint16(bts[4:]) & 0x00ff }
+func (bts fecPacket) tier() uint8   { return uint8(binary.LittleEndian.Uint16(bts[4:]) >> 8) }
 func (bts fecPacket) data() []byte  { return bts[6:] }
 
 // shardGroup holds the deduplicated FEC shards belonging to one shard set.
@@ -144,6 +179,7 @@ type fecDecoder struct {
 	// by detecting the period of data vs parity pulses in the incoming stream
 	autoTune   autoTune
 	shouldTune bool // true when a type mismatch is detected, triggering auto-tune
+	fixedTier  bool // true for explicit dynamic FEC tiers (exact geometry, no period guessing)
 }
 
 func (dec *fecDecoder) lookupShard(shardId uint32) (*shardGroup, bool) {
@@ -193,6 +229,14 @@ func newFECDecoder(dataShards, parityShards int) *fecDecoder {
 	return dec
 }
 
+func newFECDecoderFixed(dataShards, parityShards int) *fecDecoder {
+	dec := newFECDecoder(dataShards, parityShards)
+	if dec != nil {
+		dec.fixedTier = true
+	}
+	return dec
+}
+
 // decode a fec packet
 func (dec *fecDecoder) decode(in fecPacket) [][]byte {
 	// guard against packets exceeding the buffer pool capacity
@@ -200,62 +244,72 @@ func (dec *fecDecoder) decode(in fecPacket) [][]byte {
 		return nil
 	}
 
-	// Sample the packet type for auto-tuning
-	if in.flag() == typeData {
-		dec.autoTune.Sample(true, in.seqid())
-	} else {
-		dec.autoTune.Sample(false, in.seqid())
-	}
-
 	// Reject sequence IDs at or beyond paws.
 	if in.seqid() >= dec.paws {
 		return nil
 	}
 
-	// check if the packet type matches the current FEC parameters
-	if in.seqid()%uint32(dec.shardSize) < uint32(dec.dataShards) {
-		if in.flag() != typeData { // expect typeData
-			dec.shouldTune = true
+	if !dec.fixedTier {
+		// Sample the packet type for auto-tuning
+		if in.flag() == typeData {
+			dec.autoTune.Sample(true, in.seqid())
+		} else {
+			dec.autoTune.Sample(false, in.seqid())
+		}
+
+		// check if the packet type matches the current FEC parameters
+		if in.seqid()%uint32(dec.shardSize) < uint32(dec.dataShards) {
+			if in.flag() != typeData { // expect typeData
+				dec.shouldTune = true
+			}
+		} else {
+			if in.flag() != typeParity {
+				dec.shouldTune = true
+			}
+		}
+
+		// perform auto-tuning if the decoder detects packet type mismatches.
+		// This means the peer has changed FEC parameters and we must adapt.
+		if dec.shouldTune {
+			autoDS := dec.autoTune.FindPeriod(true)  // detect data shard period
+			autoPS := dec.autoTune.FindPeriod(false) // detect parity shard period
+
+			// validate the auto-tuned parameters
+			if autoDS > 0 && autoPS > 0 && autoDS+autoPS <= 256 {
+				if autoDS != dec.dataShards || autoPS != dec.parityShards {
+					// apply the new FEC parameters
+					dec.dataShards = autoDS
+					dec.parityShards = autoPS
+					dec.shardSize = autoDS + autoPS
+					// recycle old shards before resetting slots
+					dec.clearAllSlots()
+					codec, err := reedsolomon.New(autoDS, autoPS)
+					if err != nil {
+						return nil
+					}
+					dec.codec = codec
+					dec.decodeCache = make([][]byte, dec.shardSize)
+					dec.flagCache = make([]bool, dec.shardSize)
+					dec.paws = 0xffffffff / uint32(dec.shardSize) * uint32(dec.shardSize)
+					dec.newestShardId = in.seqid() / uint32(dec.shardSize)
+					dec.hasNewest = true
+					DefaultSnmp.storeFECShardMin(dec.newestShardId)
+				}
+				// reset shouldTune flag regardless of whether parameters changed
+				// to avoid permanent blocking when detected parameters match current ones
+				dec.shouldTune = false
+			}
+			return nil
 		}
 	} else {
-		if in.flag() != typeParity {
-			dec.shouldTune = true
-		}
-	}
-
-	// perform auto-tuning if the decoder detects packet type mismatches.
-	// This means the peer has changed FEC parameters and we must adapt.
-	if dec.shouldTune {
-		autoDS := dec.autoTune.FindPeriod(true)  // detect data shard period
-		autoPS := dec.autoTune.FindPeriod(false) // detect parity shard period
-
-		// validate the auto-tuned parameters
-		if autoDS > 0 && autoPS > 0 && autoDS+autoPS <= 256 {
-			if autoDS != dec.dataShards || autoPS != dec.parityShards {
-				// apply the new FEC parameters
-				dec.dataShards = autoDS
-				dec.parityShards = autoPS
-				dec.shardSize = autoDS + autoPS
-				// recycle old shards before resetting slots
-				dec.clearAllSlots()
-				codec, err := reedsolomon.New(autoDS, autoPS)
-				if err != nil {
-					return nil
-				}
-				dec.codec = codec
-				dec.decodeCache = make([][]byte, dec.shardSize)
-				dec.flagCache = make([]bool, dec.shardSize)
-				dec.paws = 0xffffffff / uint32(dec.shardSize) * uint32(dec.shardSize)
-				dec.newestShardId = in.seqid() / uint32(dec.shardSize)
-				dec.hasNewest = true
-				DefaultSnmp.storeFECShardMin(dec.newestShardId)
-				//log.Println("autotune to :", dec.dataShards, dec.parityShards)
+		// Fixed-tier geometry: strictly validate shard index vs type.
+		if in.seqid()%uint32(dec.shardSize) < uint32(dec.dataShards) {
+			if in.flag() != typeData {
+				return nil
 			}
-			// reset shouldTune flag regardless of whether parameters changed
-			// to avoid permanent blocking when detected parameters match current ones
-			dec.shouldTune = false
+		} else if in.flag() != typeParity {
+			return nil
 		}
-		return nil
 	}
 
 	// get the shard group for this shard id via O(1) fixed ring slot
@@ -432,11 +486,23 @@ func (dec *fecDecoder) discardShards() {
 type (
 	// fecEncoder for encoding outgoing packets
 	fecEncoder struct {
-		dataShards   int
-		parityShards int
-		shardSize    int
-		paws         uint32 // Protect Against Wrapped Sequence numbers
-		next         uint32 // next seqid
+		baseDataShards   int
+		baseParityShards int
+		dataShards       int
+		parityShards     int
+		shardSize        int
+		paws             uint32 // Protect Against Wrapped Sequence numbers
+		next             uint32 // next seqid for activeTier
+
+		// Dynamic multi-tier FEC state:
+		//   0 = base (dataShards/parityShards), 1 = 20/8 (40%), 2 = 20/12 (60%)
+		// Tier switches happen cleanly at group boundaries (shardCount == 0), and
+		// each tier keeps its own monotonic seqid space so out-of-order cross-tier
+		// packets decode independently at the receiver with zero loss or stall.
+		activeTier  uint8
+		desiredTier atomic.Uint32
+		tierNext    [maxDynamicFECTier + 1]uint32
+		tierCodecs  [maxDynamicFECTier + 1]reedsolomon.Encoder
 
 		shardCount int // number of data shards collected
 		maxSize    int // maximum data shard length
@@ -446,7 +512,10 @@ type (
 
 		// Adaptive parity skip: when activeFECPct == 0, skip Reed-Solomon encoding
 		// at group boundaries while advancing seqid cleanly so decoder stays synced.
+		// When bypassMarker is enabled (dynamic-FEC peers), 0% data packets are tagged
+		// with 0x03f1 so the receiver also bypasses fecDecoder (zero-copy RX).
 		paritySkip    atomic.Bool
+		bypassMarker  atomic.Bool
 		idleResetMs   atomic.Int64
 		lastGroupMs   uint32
 		hasLastGroup  bool
@@ -457,7 +526,7 @@ type (
 		encodeCache    [][]byte
 		tsLatestPacket int64
 
-		// RS encoder
+		// RS encoder for activeTier
 		codec reedsolomon.Encoder
 	}
 )
@@ -466,8 +535,69 @@ func (enc *fecEncoder) SetParitySkip(skip bool) {
 	enc.paritySkip.Store(skip)
 }
 
+// SetBypassMarker enables explicit 0x03f1 tagging when paritySkip is active
+// (only enable after confirming peer supports dynamic FEC).
+func (enc *fecEncoder) SetBypassMarker(enable bool) {
+	enc.bypassMarker.Store(enable)
+}
+
 func (enc *fecEncoder) SetIdleReset(d time.Duration) {
 	enc.idleResetMs.Store(d.Milliseconds())
+}
+
+// SetTier requests a dynamic FEC tier transition (0=base, 1=20/8, 2=20/12).
+// Applied cleanly on the next shard-group boundary (shardCount == 0).
+func (enc *fecEncoder) SetTier(tier uint8) {
+	if tier > maxDynamicFECTier {
+		tier = maxDynamicFECTier
+	}
+	enc.desiredTier.Store(uint32(tier))
+}
+
+func (enc *fecEncoder) ActiveTier() uint8 {
+	return uint8(enc.desiredTier.Load())
+}
+
+func (enc *fecEncoder) switchTierAtBoundary(want uint8) {
+	if want == enc.activeTier || want > maxDynamicFECTier {
+		return
+	}
+	ds, ps := enc.baseDataShards, enc.baseParityShards
+	if want > 0 {
+		var ok bool
+		ds, ps, ok = DynamicFECTierShards(want)
+		if !ok {
+			return
+		}
+	}
+	codec := enc.tierCodecs[want]
+	if codec == nil {
+		var err error
+		codec, err = reedsolomon.New(ds, ps)
+		if err != nil {
+			return
+		}
+		enc.tierCodecs[want] = codec
+	}
+	need := ds + ps
+	if len(enc.shardCache) < need {
+		old := len(enc.shardCache)
+		grown := make([][]byte, need)
+		copy(grown, enc.shardCache)
+		for k := old; k < need; k++ {
+			grown[k] = make([]byte, maxPacketSize)
+		}
+		enc.shardCache = grown
+		enc.encodeCache = make([][]byte, need)
+	}
+	enc.tierNext[enc.activeTier] = enc.next
+	enc.activeTier = want
+	enc.dataShards = ds
+	enc.parityShards = ps
+	enc.shardSize = need
+	enc.paws = 0xffffffff / uint32(need) * uint32(need)
+	enc.codec = codec
+	enc.next = enc.tierNext[want]
 }
 
 func newFECEncoder(dataShards, parityShards, offset int) *fecEncoder {
@@ -475,6 +605,8 @@ func newFECEncoder(dataShards, parityShards, offset int) *fecEncoder {
 		return nil
 	}
 	enc := new(fecEncoder)
+	enc.baseDataShards = dataShards
+	enc.baseParityShards = parityShards
 	enc.dataShards = dataShards
 	enc.parityShards = parityShards
 	enc.shardSize = dataShards + parityShards
@@ -487,6 +619,7 @@ func newFECEncoder(dataShards, parityShards, offset int) *fecEncoder {
 		return nil
 	}
 	enc.codec = codec
+	enc.tierCodecs[0] = codec
 
 	// caches
 	enc.encodeCache = make([][]byte, enc.shardSize)
@@ -500,16 +633,12 @@ func newFECEncoder(dataShards, parityShards, offset int) *fecEncoder {
 // encode encodes a packet and may output parity shards once enough data shards
 // have been collected. The contents of ps are overwritten on subsequent calls.
 func (enc *fecEncoder) encode(b []byte, rto uint32) [][]byte {
-	// The header format:
-	// | FEC SEQID(4B) | FEC TYPE(2B) | SIZE (2B) | PAYLOAD(SIZE-2) |
-	// |<-headerOffset                |<-payloadOffset
-	enc.sealData(b[enc.headerOffset:])
-	binary.LittleEndian.PutUint16(b[enc.payloadOffset:], uint16(len(b[enc.payloadOffset:])))
-
-	// At shard group boundary, decide whether to skip Reed-Solomon encoding for this group.
-	// If the flow has been idle >= idleResetMs, automatically encode full parity so the
-	// very first burst after idle retains full FEC protection.
+	// At shard group boundary, apply any requested dynamic tier switch and decide
+	// whether to skip Reed-Solomon encoding for this group.
 	if enc.shardCount == 0 {
+		if want := uint8(enc.desiredTier.Load()); want != enc.activeTier {
+			enc.switchTierAtBoundary(want)
+		}
 		skip := enc.paritySkip.Load()
 		curMs := currentMs()
 		if skip {
@@ -523,7 +652,17 @@ func (enc *fecEncoder) encode(b []byte, rto uint32) [][]byte {
 		enc.skippingGroup = skip
 	}
 
+	// The header format:
+	// | FEC SEQID(4B) | FEC TYPE(2B) | SIZE (2B) | PAYLOAD(SIZE-2) |
+	// |<-headerOffset                |<-payloadOffset
 	if enc.skippingGroup {
+		if enc.bypassMarker.Load() {
+			enc.sealBypassData(b[enc.headerOffset:])
+			binary.LittleEndian.PutUint16(b[enc.payloadOffset:], uint16(len(b[enc.payloadOffset:])))
+			return nil
+		}
+		enc.sealData(b[enc.headerOffset:])
+		binary.LittleEndian.PutUint16(b[enc.payloadOffset:], uint16(len(b[enc.payloadOffset:])))
 		enc.shardCount++
 		if enc.shardCount == enc.dataShards {
 			enc.shardCount = 0
@@ -531,6 +670,9 @@ func (enc *fecEncoder) encode(b []byte, rto uint32) [][]byte {
 		}
 		return nil
 	}
+
+	enc.sealData(b[enc.headerOffset:])
+	binary.LittleEndian.PutUint16(b[enc.payloadOffset:], uint16(len(b[enc.payloadOffset:])))
 
 	// copy data from payloadOffset to fec shard cache
 	sz := len(b)
@@ -586,7 +728,7 @@ func (enc *fecEncoder) encode(b []byte, rto uint32) [][]byte {
 	}
 
 	// construct equal-sized slice with stripped header
-	cache := enc.encodeCache
+	cache := enc.encodeCache[:enc.shardSize]
 	for k := range cache {
 		cache[k] = enc.shardCache[k][enc.payloadOffset:maxSize]
 	}
@@ -600,7 +742,7 @@ func (enc *fecEncoder) encode(b []byte, rto uint32) [][]byte {
 		return nil
 	}
 
-	ps := enc.shardCache[enc.dataShards:]
+	ps := enc.shardCache[enc.dataShards:enc.shardSize]
 	for k := range ps {
 		enc.sealParity(ps[k][enc.headerOffset:]) // NOTE(x): seal parity will increase the seqid by 1
 		ps[k] = ps[k][:maxSize]
@@ -608,16 +750,22 @@ func (enc *fecEncoder) encode(b []byte, rto uint32) [][]byte {
 	return ps
 }
 
-// sealData and sealParity write the sequence number and type into the FEC header
+// sealData and sealParity write the sequence number and type (with tier in high byte) into the FEC header.
 func (enc *fecEncoder) sealData(data []byte) {
 	binary.LittleEndian.PutUint32(data, enc.next)
-	binary.LittleEndian.PutUint16(data[4:], typeData)
+	binary.LittleEndian.PutUint16(data[4:], uint16(enc.activeTier)<<8|typeData)
 	enc.next = (enc.next + 1) % enc.paws
+}
+
+// sealBypassData tags a 0% FEC data packet with 0x03f1 without advancing Tier 0's seqid.
+func (enc *fecEncoder) sealBypassData(data []byte) {
+	binary.LittleEndian.PutUint32(data, 0)
+	binary.LittleEndian.PutUint16(data[4:], uint16(fecTierBypass)<<8|typeData)
 }
 
 func (enc *fecEncoder) sealParity(data []byte) {
 	binary.LittleEndian.PutUint32(data, enc.next)
-	binary.LittleEndian.PutUint16(data[4:], typeParity)
+	binary.LittleEndian.PutUint16(data[4:], uint16(enc.activeTier)<<8|typeParity)
 	enc.next = (enc.next + 1) % enc.paws
 }
 

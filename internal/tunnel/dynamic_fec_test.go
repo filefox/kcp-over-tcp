@@ -1,0 +1,335 @@
+package tunnel
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net"
+	"net/netip"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"kcp-over-tcp/internal/config"
+	"kcp-over-tcp/internal/crypto"
+	"kcp-over-tcp/internal/faketcp"
+	"kcp-over-tcp/internal/rawlink"
+)
+
+func TestFECMemoryStorePersistenceAndDecay(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fec-memory.json")
+	st := OpenFECMemoryStore(path)
+	now := time.Unix(1766000000, 0)
+
+	// Cold start: no memory.
+	if _, _, ok := st.ResolveInitial("203.0.113.10:443", now, 60); ok {
+		t.Fatal("expected cold start (hasMem=false) for unknown node")
+	}
+
+	// Save clean node (0%/5%) and lossy node (40%/20%).
+	st.Update("203.0.113.10:443", 0, 5, true, true, now)
+	st.Update("203.0.113.20:443", 40, 20, true, true, now)
+	if err := st.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	// Reload from disk.
+	reloaded := OpenFECMemoryStore(path)
+
+	// 1. Fresh (10m old): exact values returned.
+	d, u, ok := reloaded.ResolveInitial("203.0.113.10:443", now.Add(10*time.Minute), 60)
+	if !ok || d != 0 || u != 5 {
+		t.Fatalf("fresh clean node = (%d, %d, %v), want (0, 5, true)", d, u, ok)
+	}
+	d, u, ok = reloaded.ResolveInitial("203.0.113.20:443", now.Add(10*time.Minute), 60)
+	if !ok || d != 40 || u != 20 {
+		t.Fatalf("fresh lossy node = (%d, %d, %v), want (40, 20, true)", d, u, ok)
+	}
+
+	// 2. Medium age (2h old): low values get +10% cushion (capped at 20%), high values preserved.
+	d, u, ok = reloaded.ResolveInitial("203.0.113.10:443", now.Add(2*time.Hour), 60)
+	if !ok || d != 10 || u != 15 {
+		t.Fatalf("2h clean node = (%d, %d, %v), want (10, 15, true)", d, u, ok)
+	}
+	d, u, ok = reloaded.ResolveInitial("203.0.113.20:443", now.Add(2*time.Hour), 60)
+	if !ok || d != 40 || u != 20 {
+		t.Fatalf("2h lossy node = (%d, %d, %v), want (40, 20, true)", d, u, ok)
+	}
+
+	// 3. Stale (48h old): low values get +15% cushion.
+	d, u, ok = reloaded.ResolveInitial("203.0.113.10:443", now.Add(48*time.Hour), 60)
+	if !ok || d != 15 || u != 20 {
+		t.Fatalf("48h clean node = (%d, %d, %v), want (15, 20, true)", d, u, ok)
+	}
+
+	// 4. Expired (8d old): treated as cold start.
+	if _, _, ok := reloaded.ResolveInitial("203.0.113.10:443", now.Add(8*24*time.Hour), 60); ok {
+		t.Fatal("expected expired 8d entry to return hasMem=false")
+	}
+
+	// 5. "none" disables persistence cleanly.
+	if SharedFECMemoryStore("none") != nil {
+		t.Fatal("expected nil store for path='none'")
+	}
+}
+
+func TestDynamicMultiTierFECScaleUpAndColdFastConverge(t *testing.T) {
+	stub := &stubPacketConn{}
+	autoTuneOff := false
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		BandwidthMbps: 100,
+		DataShards:    10,
+		ParityShards:  3,
+		AutoTune:      &autoTuneOff,
+	}
+	pacer := WrapBrutalPacketConn(stub, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 10), Port: 443}
+	pacer.EnableHostDynamicFEC(peer)
+	if got := pacer.HostMaxFECPct(peer); got != 60 {
+		t.Fatalf("HostMaxFECPct = %d, want 60", got)
+	}
+
+	ps := pacer.getPeer(peer)
+	hp := ps.host
+	now := time.Now()
+
+	// 1. 20% loss spike -> instant escalation to Tier 1 (40%, 20/8).
+	hp.mu.Lock()
+	hp.lossEWMA = 0.20
+	chg := pacer.updateAutoFECLocked(hp, now, 0.20, true, false, true)
+	hp.mu.Unlock()
+	if chg.newPct != 40 || hp.activeFECPct.Load() != 40 {
+		t.Fatalf("expected 20%% loss to jump to 40%% (20/8), got chg=%+v active=%d", chg, hp.activeFECPct.Load())
+	}
+	if tier, ds, pr := pacer.tierForFECPct(40, true); tier != 1 || ds != 20 || pr != 8 {
+		t.Fatalf("tierForFECPct(40) = (%d, %d, %d), want (1, 20, 8)", tier, ds, pr)
+	}
+
+	// 2. 35% loss spike -> instant escalation to Tier 2 (60%, 20/12).
+	hp.mu.Lock()
+	hp.lossEWMA = 0.35
+	chg = pacer.updateAutoFECLocked(hp, now.Add(time.Second), 0.35, true, false, true)
+	hp.mu.Unlock()
+	if chg.newPct != 60 || hp.activeFECPct.Load() != 60 {
+		t.Fatalf("expected 35%% loss to jump to 60%% (20/12), got chg=%+v active=%d", chg, hp.activeFECPct.Load())
+	}
+	if tier, ds, pr := pacer.tierForFECPct(60, true); tier != 2 || ds != 20 || pr != 12 {
+		t.Fatalf("tierForFECPct(60) = (%d, %d, %d), want (2, 20, 12)", tier, ds, pr)
+	}
+
+	// Verify fractional dithering on 20/12 at 50% emits exactly 10 of 12 parity shards.
+	emitted := 0
+	for pIdx := 0; pIdx < 12; pIdx++ {
+		if pacer.shouldEmitParityShards(0, pIdx, 50, 20, 12) {
+			emitted++
+		}
+	}
+	if emitted != 10 {
+		t.Fatalf("50%% dithering on 20/12 emitted %d parity shards, want 10", emitted)
+	}
+
+	// 3. Cold-start fast convergence: after 3s clean warmup, steps down -5%/1s.
+	pacer.SetHostInitialFECPct(peer, 30, false)
+	hp.mu.Lock()
+	hp.lossEWMA = 0
+	hp.fecFloorPct = 0
+	hp.fecFloorUntil = time.Time{}
+	t0 := time.Now()
+	_ = pacer.updateAutoFECLocked(hp, t0, 0, true, false, true)                         // starts timer
+	_ = pacer.updateAutoFECLocked(hp, t0.Add(3*time.Second), 0, true, false, true)      // completes 3s warmup
+	chg = pacer.updateAutoFECLocked(hp, t0.Add(4*time.Second), 0, true, false, true)    // -5% step
+	hp.mu.Unlock()
+	if chg.newPct != 25 || chg.reason != "cold-converge" {
+		t.Fatalf("cold fast converge step = %+v, want newPct=25 reason=cold-converge", chg)
+	}
+
+	// 4. Warm-start from memory immediately sets 0% with zero-compute parity skip.
+	if got := pacer.SetHostInitialFECPct(peer, 0, true); got != 0 {
+		t.Fatalf("warm-start SetHostInitialFECPct(0) = %d, want 0", got)
+	}
+	if hp.activeFECPct.Load() != 0 {
+		t.Fatalf("activeFECPct = %d, want 0", hp.activeFECPct.Load())
+	}
+}
+
+func TestDynamicFECNegotiationMemoryAndHighLossE2E(t *testing.T) {
+	cliLink, srvLink := rawlink.NewMockPair()
+	defer cliLink.Close()
+	defer srvLink.Close()
+
+	cliEnv := rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       netip.MustParseAddr("192.168.100.10"),
+		LocalMAC:      [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x55},
+		GatewayIP:     netip.MustParseAddr("192.168.100.1"),
+		GatewayMAC:    [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}
+	srvEnv := rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       netip.MustParseAddr("203.0.113.10"),
+		LocalMAC:      [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}
+
+	autoFEC := true
+	srvCfg, err := config.Parse([]byte(`
+mode: server
+psk: "dyn-fec-psk"
+listen_addr: "203.0.113.10:443"
+tls:
+  enabled: true
+  server_names: ["www.microsoft.com"]
+kcp:
+  mode: brutal
+  mtu: 1350
+  auto_fec: true
+  bandwidth_mbps: 100
+`))
+	if err != nil {
+		t.Fatalf("parse server config: %v", err)
+	}
+	if srvCfg.KCP.DataShards != 10 || srvCfg.KCP.ParityShards != 3 {
+		t.Fatalf("auto_fec without explicit shards gave %d/%d, want 10/3", srvCfg.KCP.DataShards, srvCfg.KCP.ParityShards)
+	}
+
+	srvFake, err := faketcp.ListenServer(srvLink, faketcp.ServerConfig{
+		Env: srvEnv, ListenPort: 443, PSK: []byte(srvCfg.PSK), Cipher: srvCfg.Cipher,
+		TLS: crypto.TLSOptions{Enabled: true, ServerNames: srvCfg.TLS.ServerNames}, VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("ListenServer: %v", err)
+	}
+	defer srvFake.Close()
+
+	srvCtx, srvCancel := context.WithCancel(context.Background())
+	defer srvCancel()
+	tunSrv, err := NewServer(srvFake, srvCfg, func(stream net.Conn) {
+		defer stream.Close()
+		_, _ = io.Copy(stream, stream)
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer tunSrv.Close()
+	go func() { _ = tunSrv.Serve(srvCtx) }()
+
+	// Pre-populate client memory with a remembered clean downlink (0%) and uplink (0%).
+	memPath := filepath.Join(t.TempDir(), "fec-mem.json")
+	memStore := OpenFECMemoryStore(memPath)
+	memStore.Update("203.0.113.10:443", 0, 0, true, true, time.Now())
+	if err := memStore.Save(); err != nil {
+		t.Fatalf("Save memory: %v", err)
+	}
+
+	cliCfg := &config.Config{
+		Mode:       "client",
+		ServerAddr: "203.0.113.10:443",
+		PSK:        srvCfg.PSK,
+		Cipher:     srvCfg.Cipher,
+		ConnNum:    1,
+		TLS:        config.TLSConfig{Enabled: true, SNI: "www.microsoft.com", Fingerprint: "chrome"},
+		KCP: config.KCPConfig{
+			Mode:          "brutal",
+			MTU:           1350,
+			SndWnd:        2048,
+			RcvWnd:        2048,
+			DataShards:    10,
+			ParityShards:  3,
+			AutoFEC:       &autoFEC,
+			FECMemoryPath: memPath,
+			BandwidthMbps: 100,
+		},
+	}
+
+	pool, err := NewClientPool(func(ctx context.Context) (*faketcp.ClientConn, error) {
+		return faketcp.DialClient(ctx, cliLink, faketcp.ClientConfig{
+			Env: cliEnv, ServerIP: srvEnv.LocalIP, ServerPort: 443,
+			PSK: []byte(cliCfg.PSK), Cipher: cliCfg.Cipher,
+			TLS:            crypto.TLSOptions{Enabled: true, SNI: "www.microsoft.com", Fingerprint: "chrome"},
+			VerifyChecksum: true,
+		})
+	}, cliCfg, nil)
+	if err != nil {
+		t.Fatalf("NewClientPool: %v", err)
+	}
+	defer pool.Close()
+	pool.SetFECMemoryStore(OpenFECMemoryStore(memPath))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	st, err := pool.OpenStream(ctx)
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	defer st.Close()
+
+	// Wait briefly for asynchronous ctrlOpFEC negotiation to complete.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if tunSrv.paced.Stats().ActiveFECPct == 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := tunSrv.paced.Stats().ActiveFECPct; got != 0 {
+		t.Fatalf("server did not apply remembered down_fec_pct=0%% via ctrlOpFEC: got %d%%", got)
+	}
+
+	// Verify server unlocked dynamic 60% ceiling for this client.
+	cliPaced := pool.slots[0].paced
+	remoteAddr := pool.slots[0].fakeConn.RemoteAddr()
+	if got := cliPaced.HostMaxFECPct(remoteAddr); got != 60 {
+		t.Fatalf("client HostMaxFECPct = %d, want 60 after negotiation", got)
+	}
+
+	// Exchange a small burst at 0% FEC -> server emits 0x03f1 bypass packets and
+	// client RX instantaneously observes downPct=0% without waiting for 64 packets!
+	ping := []byte("bypass-0x03f1-check")
+	if _, err := st.Write(ping); err != nil {
+		t.Fatalf("Write ping at 0%% FEC: %v", err)
+	}
+	pong := make([]byte, len(ping))
+	_ = st.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.ReadFull(st, pong); err != nil || !bytes.Equal(pong, ping) {
+		t.Fatalf("echo ping at 0%% FEC failed: %q err=%v", pong, err)
+	}
+	if _, downPct, _, hasDown := cliPaced.HostFECMemorySample(remoteAddr); !hasDown || downPct != 0 {
+		t.Fatalf("expected instant 0x03f1 downlink observation (hasDown=%v, downPct=%d), want (true, 0)", hasDown, downPct)
+	}
+
+	// Now force server to Tier 2 (60%, 20/12) and inject 25% downlink packet drops!
+	tunSrv.paced.peersMu.RLock()
+	for _, hp := range tunSrv.paced.hosts {
+		hp.mu.Lock()
+		tunSrv.paced.setActiveFECLocked(hp, 60)
+		hp.mu.Unlock()
+	}
+	tunSrv.paced.peersMu.RUnlock()
+
+	var pktIdx atomic.Uint64
+	srvLink.SetDropFunc(func(_ []byte) bool {
+		// Drop 1 out of every 4 packets (25% loss) on server->client path.
+		return pktIdx.Add(1)%4 == 0
+	})
+
+	payload := bytes.Repeat([]byte("DYNAMIC-FEC-TIER2-20-12-RECOVERY-"), 1024) // ~33 KiB
+	go func() {
+		_, _ = st.Write(payload)
+	}()
+	echoed := make([]byte, len(payload))
+	_ = st.SetReadDeadline(time.Now().Add(4 * time.Second))
+	if _, err := io.ReadFull(st, echoed); err != nil {
+		t.Fatalf("ReadFull under 25%% loss with Tier 2 (20/12) FEC failed: %v", err)
+	}
+	if !bytes.Equal(echoed, payload) {
+		t.Fatal("echoed payload mismatch under 25% loss")
+	}
+
+	// Verify client RX observer noticed downlink FEC activity and FlushFECMemory saves it cleanly.
+	if err := pool.FlushFECMemory(); err != nil {
+		t.Fatalf("FlushFECMemory: %v", err)
+	}
+}

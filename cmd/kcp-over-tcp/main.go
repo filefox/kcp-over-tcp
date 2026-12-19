@@ -667,6 +667,28 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 	}
 	defer srvConn.Close()
 
+	// Sample real fallback site's TLS 1.3 ServerHello cipher suite and encrypted
+	// record length profile in the background (non-blocking startup).
+	if cfg.TLS.Enabled && fallbackAddr != "" {
+		probeSNI := ""
+		if len(cfg.TLS.ServerNames) > 0 {
+			probeSNI = strings.TrimSpace(cfg.TLS.ServerNames[0])
+		}
+		alpn := append([]string(nil), cfg.TLS.ALPN...)
+		go func() {
+			probeCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+			defer cancel()
+			profiles, err := crypto.ProbeSiteTLS(probeCtx, fallbackAddr, probeSNI, alpn, 3)
+			if err != nil {
+				logger.Printf("TLS ServerHello profile probe skipped (%s): %v", fallbackAddr, err)
+				return
+			}
+			srvConn.SetTLSFlights(profiles)
+			logger.Printf("TLS ServerHello profile sampled from %s (%d samples, cipher=0x%04x, ccs=%v, records=%v)",
+				fallbackAddr, len(profiles), profiles[0].CipherSuite, profiles[0].HasCCS, profiles[0].RecordSizes)
+		}()
+	}
+
 	tunSrv, err := tunnel.NewServer(srvConn, cfg, func(stream net.Conn) {
 		counters.IncStream()
 		defer counters.DecStream()
