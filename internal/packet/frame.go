@@ -53,6 +53,8 @@ const (
 	DefaultWindow      uint16 = 65535
 	DefaultWindowScale uint8  = 7
 	DefaultWindowSize  uint32 = uint32(DefaultWindow) << DefaultWindowScale
+	LinuxSYNWindowV4   uint16 = 64240 // 44 * 1460B (Linux/Windows default SYN window without TCP timestamps)
+	LinuxSYNWindowV6   uint16 = 64800 // 45 * 1440B (IPv6 MSS=1440 aligned SYN window)
 )
 
 // Standard 12-byte 4-byte-aligned TCP SYN options:
@@ -138,6 +140,26 @@ func (t *HeaderTemplate) MaxTCPPayload() int {
 		return MaxTCPPayloadV6
 	}
 	return MaxTCPPayload
+}
+
+// SetTTL overrides the IPv4 TTL or IPv6 Hop Limit in the header template.
+func (t *HeaderTemplate) SetTTL(ttl uint8) {
+	if ttl == 0 {
+		return
+	}
+	if t.isV6 {
+		t.hdr[21] = ttl
+	} else {
+		t.hdr[22] = ttl
+	}
+}
+
+// TTL returns the IPv4 TTL or IPv6 Hop Limit configured on the header template.
+func (t *HeaderTemplate) TTL() uint8 {
+	if t.isV6 {
+		return t.hdr[21]
+	}
+	return t.hdr[22]
 }
 
 // NewHeaderTemplate builds an Ethernet + IPv4/IPv6 + TCP header template for the given endpoints.
@@ -270,18 +292,42 @@ func (t *HeaderTemplate) synOptions() *[SYNOptionsLen]byte {
 
 // BuildSYN writes an Ethernet+IP+TCP SYN frame with 12B options into buf (66B IPv4, 86B IPv6).
 func (t *HeaderTemplate) BuildSYN(buf []byte, seq uint32, ipID uint16) int {
+	return t.BuildSYNWithOpts(buf, seq, DefaultWindow, t.synOptions()[:], ipID)
+}
+
+// BuildSYNWithOpts writes an Ethernet+IP+TCP SYN frame with explicit window and 4-byte-aligned TCP options.
+func (t *HeaderTemplate) BuildSYNWithOpts(buf []byte, seq uint32, window uint16, opts []byte, ipID uint16) int {
 	h := t.HeaderLen()
 	copy(buf[:h], t.hdr[:h])
-	copy(buf[h:h+SYNOptionsLen], t.synOptions()[:])
-	return t.finishHeader(buf, TCPHeaderLen+SYNOptionsLen, 8, seq, 0, FlagSYN, DefaultWindow, ipID)
+	optLen := len(opts)
+	if optLen > 40 {
+		optLen = 40
+	}
+	optLen &^= 3 // TCP data offset is in 32-bit words
+	if optLen > 0 {
+		copy(buf[h:h+optLen], opts[:optLen])
+	}
+	return t.finishHeader(buf, TCPHeaderLen+optLen, 5+uint8(optLen/4), seq, 0, FlagSYN, window, ipID)
 }
 
 // BuildSYNACK writes an Ethernet+IP+TCP SYN-ACK frame with 12B options into buf (66B IPv4, 86B IPv6).
 func (t *HeaderTemplate) BuildSYNACK(buf []byte, seq, ack uint32, ipID uint16) int {
+	return t.BuildSYNACKWithOpts(buf, seq, ack, DefaultWindow, t.synOptions()[:], ipID)
+}
+
+// BuildSYNACKWithOpts writes an Ethernet+IP+TCP SYN-ACK frame with explicit window and 4-byte-aligned TCP options.
+func (t *HeaderTemplate) BuildSYNACKWithOpts(buf []byte, seq, ack uint32, window uint16, opts []byte, ipID uint16) int {
 	h := t.HeaderLen()
 	copy(buf[:h], t.hdr[:h])
-	copy(buf[h:h+SYNOptionsLen], t.synOptions()[:])
-	return t.finishHeader(buf, TCPHeaderLen+SYNOptionsLen, 8, seq, ack, FlagSYN|FlagACK, DefaultWindow, ipID)
+	optLen := len(opts)
+	if optLen > 40 {
+		optLen = 40
+	}
+	optLen &^= 3
+	if optLen > 0 {
+		copy(buf[h:h+optLen], opts[:optLen])
+	}
+	return t.finishHeader(buf, TCPHeaderLen+optLen, 5+uint8(optLen/4), seq, ack, FlagSYN|FlagACK, window, ipID)
 }
 
 // BuildACK writes a pure ACK frame into buf (54B IPv4, 74B IPv6).
@@ -332,6 +378,52 @@ func (t *HeaderTemplate) BuildDataFrameWithOpts(buf []byte, payloadLen int, seq,
 	return t.finishHeader(buf, TCPHeaderLen+payloadLen, 5, seq, ack, flags, window, ipID), nil
 }
 
+// TCPOffer holds parsed TCP SYN/SYN-ACK options offered by a peer.
+type TCPOffer struct {
+	MSS   uint16
+	Scale int8 // window scale shift [0..14], or -1 if not offered
+	SACK  bool
+	TS    bool
+}
+
+// ParseTCPOptions decodes standard TCP header options (MSS, WScale, SACKPerm, Timestamps).
+func ParseTCPOptions(opts []byte) TCPOffer {
+	o := TCPOffer{Scale: -1}
+	for i := 0; i < len(opts); {
+		kind := opts[i]
+		if kind == 0 { // EOL
+			break
+		}
+		if kind == 1 { // NOP
+			i++
+			continue
+		}
+		if i+1 >= len(opts) {
+			break
+		}
+		n := int(opts[i+1])
+		if n < 2 || i+n > len(opts) {
+			break
+		}
+		switch {
+		case kind == 2 && n == 4:
+			o.MSS = binary.BigEndian.Uint16(opts[i+2 : i+4])
+		case kind == 3 && n == 3:
+			sc := opts[i+2]
+			if sc > 14 {
+				sc = 14
+			}
+			o.Scale = int8(sc)
+		case kind == 4 && n == 2:
+			o.SACK = true
+		case kind == 8 && n == 10:
+			o.TS = true
+		}
+		i += n
+	}
+	return o
+}
+
 type ParsedFrame struct {
 	SrcMAC  [6]byte
 	DstMAC  [6]byte
@@ -343,6 +435,7 @@ type ParsedFrame struct {
 	Ack     uint32
 	Flags   uint8
 	Window  uint16
+	Options []byte // zero-copy subslice of TCP options (nil when dataOffset == 20)
 	Payload []byte // zero-copy subslice of raw input
 }
 
@@ -469,6 +562,11 @@ func parseFrameInternal(raw []byte, verifyChecksums bool, forceTCPChecksum bool,
 	out.Ack = binary.BigEndian.Uint32(tcpSeg[8:12])
 	out.Flags = tcpSeg[13]
 	out.Window = binary.BigEndian.Uint16(tcpSeg[14:16])
+	if dataOffset > TCPHeaderLen {
+		out.Options = tcpSeg[TCPHeaderLen:dataOffset]
+	} else {
+		out.Options = nil
+	}
 	out.Payload = tcpSeg[dataOffset:]
 
 	// On Linux NICs with GRO enabled, multi-segment TCP frames (>1500B IP total length,

@@ -20,10 +20,11 @@ type packetBatchConn interface {
 }
 
 const (
-	fecHeaderLen   = 6 // kcp-go FEC header: seqid(4B) + type(2B); followed by 2B payload len
-	fecTypeData    = 0x00f1
-	fecTypeParity  = 0x00f2
-	kcpCmdPush     = 81
+	fecHeaderLen     = 6 // kcp-go FEC header: seqid(4B) + type(2B); followed by 2B payload len
+	fecTypeData      = 0x00f1
+	fecTypeParity    = 0x00f2
+	fecTypeBypass    = 0x03f1 // explicit 0% FEC bypass data packet (dynamic-FEC peers)
+	kcpCmdPush       = 81
 	kcpMinHeader   = 24
 	ackBypassMaxSz = 160
 
@@ -31,6 +32,7 @@ const (
 	defaultAutoInitMbps  = 250.0
 	defaultAutoMaxMbps   = 1000.0
 	hardAutoCapMbps      = 2500.0
+	dynamicMaxFECPct     = 60               // max FEC% when dynamic multi-tier FEC (20/8, 20/12) is negotiated
 	defaultFECDownWarmup = 10 * time.Second // hold full configured FEC for 10s of clean flow before scaling down
 	defaultFECDownStep   = 2 * time.Second  // -1% FEC every 2s after warm-up (30%->20% at 30s, 30%->0% at 70s)
 	defaultFECIdleReset  = 12 * time.Second // restore full configured FEC after >=12s without continuous flow
@@ -81,7 +83,9 @@ type hostPacer struct {
 	deliveryEWMA         float64
 	overloadStreak       int
 	recoverStreak        int
-	activeFECPct         atomic.Int32 // adaptive FEC overhead percentage (0..maxFECPct, e.g. 0..30 for 10/3)
+	activeFECPct         atomic.Int32 // adaptive FEC overhead percentage (0..maxFECPctForHost, e.g. 0..30 legacy, 0..60 dynamic)
+	dynamicFEC           atomic.Bool  // true once peer negotiated capDynamicFEC (unlocks 20/8 & 20/12 tiers)
+	fecColdFastConverge  bool         // true on cold start without memory: faster clean scale-down after 3s
 	fecUpStreak          int
 	fecDownSince         time.Time
 	fecWarmupDone        bool
@@ -90,6 +94,11 @@ type hostPacer struct {
 	fecFloorUntil        time.Time
 	lastFlowAt           time.Time
 	lastFlowNs           atomic.Int64
+	rxFECData            atomic.Uint64
+	rxFECParity          atomic.Uint64
+	rxLastFECData        atomic.Uint64
+	rxLastFECParity      atomic.Uint64
+	rxObservedFECPct     atomic.Int32 // observed remote->local FEC% (-1 when not enough samples)
 	minSRTTMs            int32
 	lastSRTTMs           int32
 	lastRTTVarMs         int32
@@ -397,26 +406,64 @@ func (p *PacedPacketConn) logFECTransition(host string, oldPct, newPct int, reas
 	(*fnPtr)("[auto-fec] host=%s fec=%d%%->%d%% (%s, loss=%.1f%%)", host, oldPct, newPct, reason, loss*100)
 }
 
+func (p *PacedPacketConn) maxFECPctForHost(hp *hostPacer) int {
+	if !p.fecEnabled {
+		return 0
+	}
+	if p.autoFEC && hp != nil && hp.dynamicFEC.Load() {
+		if dynamicMaxFECPct > p.maxFECPct {
+			return dynamicMaxFECPct
+		}
+	}
+	return p.maxFECPct
+}
+
+func (p *PacedPacketConn) tierForFECPct(pct int, dynamic bool) (tier uint8, ds, ps int) {
+	if !dynamic || pct <= p.maxFECPct {
+		return 0, p.dataShards, p.parityShards
+	}
+	if pct <= 40 {
+		return 1, 20, 8
+	}
+	return 2, 20, 12
+}
+
+func (p *PacedPacketConn) fecShardsForTier(tier uint8) (ds, ps int) {
+	if tier > 0 {
+		if d, pr, ok := kcp.DynamicFECTierShards(tier); ok {
+			return d, pr
+		}
+	}
+	return p.dataShards, p.parityShards
+}
+
 func (p *PacedPacketConn) fecFactorFor(fecPct int) float64 {
+	return p.fecFactorForHost(nil, fecPct)
+}
+
+func (p *PacedPacketConn) fecFactorForHost(hp *hostPacer, fecPct int) float64 {
 	if !p.fecEnabled || p.dataShards <= 0 || fecPct <= 0 {
 		return 1.0
 	}
-	shardsX100 := fecPct * p.dataShards
-	maxX100 := p.parityShards * 100
-	if shardsX100 > maxX100 {
-		shardsX100 = maxX100
+	maxPct := p.maxFECPctForHost(hp)
+	if fecPct > maxPct {
+		fecPct = maxPct
 	}
-	return 1.0 + float64(shardsX100)/float64(p.dataShards*100)
+	return 1.0 + float64(fecPct)/100.0
 }
 
 func (p *PacedPacketConn) parityShardsForPct(fecPct int) int {
 	if !p.fecEnabled || p.dataShards <= 0 || fecPct <= 0 {
 		return 0
 	}
+	_, ds, ps := p.tierForFECPct(fecPct, fecPct > p.maxFECPct)
+	if ds <= 0 || ps <= 0 {
+		return 0
+	}
 	// Round to nearest whole shard count for telemetry summary.
-	n := (fecPct*p.dataShards + 50) / 100
-	if n > p.parityShards {
-		n = p.parityShards
+	n := (fecPct*ds + 50) / 100
+	if n > ps {
+		n = ps
 	}
 	return n
 }
@@ -426,13 +473,17 @@ func (p *PacedPacketConn) parityShardsForPct(fecPct int) int {
 // Uses deterministic uniform dithering so e.g. 27% on 10/3 emits shards 0 & 1 always and
 // shard 2 in 7 out of every 10 groups — 100% compatible with standard kcp-go FEC decoders.
 func (p *PacedPacketConn) shouldEmitParity(groupIdx uint32, parityIdx int, fecPct int) bool {
-	if !p.fecEnabled || p.dataShards <= 0 || p.parityShards <= 0 || fecPct <= 0 {
+	return p.shouldEmitParityShards(groupIdx, parityIdx, fecPct, p.dataShards, p.parityShards)
+}
+
+func (p *PacedPacketConn) shouldEmitParityShards(groupIdx uint32, parityIdx int, fecPct int, ds, ps int) bool {
+	if !p.fecEnabled || ds <= 0 || ps <= 0 || fecPct <= 0 {
 		return false
 	}
-	shardsX100 := fecPct * p.dataShards
-	maxX100 := p.parityShards * 100
+	shardsX100 := fecPct * ds
+	maxX100 := ps * 100
 	if shardsX100 >= maxX100 {
-		return parityIdx < p.parityShards
+		return parityIdx < ps
 	}
 	whole := shardsX100 / 100
 	if parityIdx < whole {
@@ -450,26 +501,55 @@ func (p *PacedPacketConn) shouldEmitParity(groupIdx uint32, parityIdx int, fecPc
 }
 
 func (p *PacedPacketConn) desiredFECPct(loss float64) int {
-	if !p.fecEnabled || p.maxFECPct <= 0 {
+	return p.desiredFECPctForMax(loss, p.maxFECPct)
+}
+
+func (p *PacedPacketConn) desiredFECPctForMax(loss float64, maxPct int) int {
+	if !p.fecEnabled || maxPct <= 0 {
 		return 0
 	}
+	if maxPct <= 30 {
+		switch {
+		case loss < 0.01:
+			return 0
+		case loss < 0.05:
+			n := (maxPct + 2) / 3
+			if n > maxPct {
+				n = maxPct
+			}
+			return n
+		case loss < 0.14:
+			n := (maxPct*2 + 2) / 3
+			if n > maxPct {
+				n = maxPct
+			}
+			return n
+		default:
+			return maxPct
+		}
+	}
+	// Dynamic multi-tier mapping (0% -> 10/3 [10..30%] -> 20/8 [40%] -> 20/12 [50..60%]):
 	switch {
 	case loss < 0.01:
 		return 0
 	case loss < 0.05:
-		n := (p.maxFECPct + 2) / 3
-		if n > p.maxFECPct {
-			n = p.maxFECPct
+		return 10
+	case loss < 0.11:
+		return 20
+	case loss < 0.16:
+		return 30
+	case loss < 0.23:
+		if maxPct < 40 {
+			return maxPct
 		}
-		return n
-	case loss < 0.14:
-		n := (p.maxFECPct*2 + 2) / 3
-		if n > p.maxFECPct {
-			n = p.maxFECPct
+		return 40
+	case loss < 0.30:
+		if maxPct < 50 {
+			return maxPct
 		}
-		return n
+		return 50
 	default:
-		return p.maxFECPct
+		return maxPct
 	}
 }
 
@@ -513,7 +593,7 @@ func (p *PacedPacketConn) updateWireBpsLocked(hp *hostPacer) {
 			effLoss = 0.03
 		}
 	}
-	fecFac := p.fecFactorFor(activeFEC)
+	fecFac := p.fecFactorForHost(hp, activeFEC)
 	hp.wireBps = (hp.effectiveTargetBps * fecFac * headroom) / (1.0 - effLoss)
 	if p.autoTune && hp.hasCleanBaseline && activeFEC > 0 && !hp.probingUp && hp.knownWireCapBps > 0 && hp.wireBps > hp.knownWireCapBps {
 		hp.wireBps = hp.knownWireCapBps
@@ -526,44 +606,77 @@ func (p *PacedPacketConn) updateAutoFECLocked(hp *hostPacer, now time.Time, samp
 		return chg
 	}
 	cur := int(hp.activeFECPct.Load())
+	maxPct := p.maxFECPctForHost(hp)
+	// Never escalate into high-redundancy dynamic tiers (>base 30%) while queueing delay
+	// is inflated or policer overload backoff is active: congested/policed ports need rate
+	// backoff, not 40%-60% extra parity traffic.
+	if maxPct > p.maxFECPct && (srttInflated || hp.overloadStreak > 0 || hp.kneeStreak > 0) {
+		maxPct = p.maxFECPct
+	}
 	upLoss := hp.lossEWMA
 	if sampleLoss > upLoss {
 		upLoss = sampleLoss
 	}
 
-	// 1. Post-FEC KCP packet loss detected (>=1%): scale UP, capped at configured maxFECPct.
+	// 1. Post-FEC KCP packet loss detected (>=1%): scale UP, capped at maxFECPctForHost
+	//    (30% for legacy 10/3 peers, up to 60% [20/12] when capDynamicFEC is negotiated).
 	//    When auto_tune is probing a proven clean link (or draining right after a policer-knee
 	//    backoff), suppress FEC scale-up so probe-induced policer drops do not multiply wire rate.
-	if upLoss >= 0.01 && cur < p.maxFECPct {
+	if upLoss >= 0.01 && cur < maxPct {
 		if p.autoTune && hp.hasCleanBaseline && (!isBulkWindow || hp.probingUp || (!hp.fecHoldUntil.IsZero() && now.Before(hp.fecHoldUntil))) {
 			return chg
 		}
-		wantUp := p.desiredFECPct(upLoss)
-		if wantUp < cur+5 {
-			wantUp = cur + 5
+		wantUp := p.desiredFECPctForMax(upLoss, maxPct)
+		if cur < p.maxFECPct {
+			if wantUp < cur+5 {
+				wantUp = cur + 5
+			}
+			if wantUp > p.maxFECPct && upLoss < 0.16 {
+				wantUp = p.maxFECPct
+			}
+		} else if wantUp <= cur {
+			// Already at >=base 30% (10/3): do NOT escalate into high-redundancy Tier 1/2
+			// (40%/50%/60%) unless observed loss genuinely exceeds that tier's threshold.
+			hp.fecUpStreak = 0
+			return chg
 		}
-		if wantUp > p.maxFECPct {
-			wantUp = p.maxFECPct
+		if wantUp > maxPct {
+			wantUp = maxPct
 		}
 		hp.fecUpStreak++
 		hp.cleanBulkStreak = 0
+		hp.fecColdFastConverge = false
 		hp.fecDownSince = time.Time{}
 		hp.fecWarmupDone = false
-		// Fast scale-up: immediate jump to max on heavy spike (>=14%) before clean baseline,
-		// or +5%/desired tier after 2 consecutive bulk windows (~500ms) on proven clean routes.
+		// Fast scale-up: immediate jump on heavy spike (>=14%) before clean baseline,
+		// or step up after 2 consecutive bulk windows (~500ms).
 		instantJump := sampleLoss >= 0.14 && (!p.autoTune || !hp.hasCleanBaseline)
 		if instantJump || hp.fecUpStreak >= 2 {
 			if instantJump {
-				wantUp = p.maxFECPct
+				if maxPct <= p.maxFECPct {
+					wantUp = maxPct
+				} else {
+					// On dynamic multi-tier peers, jump immediately to at least baseMax (30%)
+					// or directly to 40%/50%/60% matching the observed loss magnitude.
+					wantUp = p.desiredFECPctForMax(upLoss, maxPct)
+					if wantUp < p.maxFECPct {
+						wantUp = p.maxFECPct
+					}
+					if wantUp > maxPct {
+						wantUp = maxPct
+					}
+				}
 			}
 			p.setActiveFECLocked(hp, wantUp)
 			hp.fecUpStreak = 0
 			floor := cur + 10
-			if floor > 20 {
+			if floor > 20 && maxPct <= 30 {
 				floor = 20
+			} else if floor > 30 {
+				floor = 30
 			}
-			if floor > p.maxFECPct {
-				floor = p.maxFECPct
+			if floor > maxPct {
+				floor = maxPct
 			}
 			if floor > hp.fecFloorPct {
 				hp.fecFloorPct = floor
@@ -597,6 +710,9 @@ func (p *PacedPacketConn) updateAutoFECLocked(hp *hostPacer, now time.Time, samp
 			p.setActiveFECLocked(hp, next)
 			hp.fecDownSince = now
 			hp.fecWarmupDone = true
+			if next == 0 {
+				hp.fecColdFastConverge = false
+			}
 			return fecChange{oldPct: cur, newPct: next, reason: "clean-fast", loss: hp.lossEWMA}
 		}
 		if hp.fecDownSince.IsZero() {
@@ -606,34 +722,50 @@ func (p *PacedPacketConn) updateAutoFECLocked(hp *hostPacer, now time.Time, samp
 	}
 	hp.cleanBulkStreak = 0
 
-	// 2. Sustained continuous lossless traffic (<1%): hold for fecDownWarmup (default 10s),
-	//    then step DOWN smoothly by 1% every fecDownStep (default 2s) down to 0% (10/0).
-	//    For 10/3 (30%): stays 30% for 10s, reaches 20% at 30s, 10% at 50s, 0% at 70s.
+	// 2. Sustained continuous lossless traffic (<1%):
+	//    - Cold-start without memory (fecColdFastConverge): 3s warm-up, then -5%/1s fast convergence.
+	//    - Normal mode: hold for fecDownWarmup (default 10s), then step DOWN smoothly by 1% every
+	//      fecDownStep (default 2s) down to 0% (10/0).
 	if allowScaleDown && sampleLoss < 0.01 && hp.lossEWMA < 0.01 && cur > 0 {
 		hp.fecUpStreak = 0
 		if hp.fecDownSince.IsZero() {
 			hp.fecDownSince = now
 			return chg
 		}
+		warmup := p.fecDownWarmup
+		stepDur := p.fecDownStep
+		stepDelta := 1
+		reason := "stable"
+		if hp.fecColdFastConverge && p.fecDownWarmup == defaultFECDownWarmup && p.fecDownStep == defaultFECDownStep {
+			warmup = 3 * time.Second
+			stepDur = 1 * time.Second
+			stepDelta = 5
+			reason = "cold-converge"
+		}
 		if !hp.fecWarmupDone {
-			if p.fecDownWarmup > 0 && now.Sub(hp.fecDownSince) < p.fecDownWarmup {
+			if warmup > 0 && now.Sub(hp.fecDownSince) < warmup {
 				return chg
 			}
 			hp.fecWarmupDone = true
-			if p.fecDownWarmup > 0 {
+			if warmup > 0 {
 				hp.fecDownSince = now
 				return chg
 			}
 		}
-		stepDur := p.fecDownStep
 		if stepDur <= 0 {
 			stepDur = defaultFECDownStep
 		}
 		if now.Sub(hp.fecDownSince) >= stepDur {
-			next := cur - 1
+			next := cur - stepDelta
+			if next < 0 {
+				next = 0
+			}
 			p.setActiveFECLocked(hp, next)
 			hp.fecDownSince = now
-			return fecChange{oldPct: cur, newPct: next, reason: "stable", loss: hp.lossEWMA}
+			if next == 0 {
+				hp.fecColdFastConverge = false
+			}
+			return fecChange{oldPct: cur, newPct: next, reason: reason, loss: hp.lossEWMA}
 		}
 		return chg
 	}
@@ -646,13 +778,25 @@ func (p *PacedPacketConn) updateAutoFECLocked(hp *hostPacer, now time.Time, samp
 	return chg
 }
 
-// resetIdleFECLocked restores full configured FEC once continuous traffic has been absent
-// for >= fecIdleReset (default 12s), even if background smux keepalives or sparse pings occurred.
+// setActiveFECLocked updates the host's active FEC overhead percentage and synchronizes
+// both zero-compute parity skipping (0%) and dynamic RS tier (10/3 vs 20/8 vs 20/12)
+// across all registered KCP sessions for this host.
 func (p *PacedPacketConn) setActiveFECLocked(hp *hostPacer, pct int) {
+	maxPct := p.maxFECPctForHost(hp)
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > maxPct {
+		pct = maxPct
+	}
 	hp.activeFECPct.Store(int32(pct))
+	dyn := hp.dynamicFEC.Load()
 	skip := p.autoFEC && pct == 0
+	tier, _, _ := p.tierForFECPct(pct, dyn)
 	for sess := range hp.sessions {
+		sess.SetFECBypassMarker(dyn)
 		sess.SetFECParitySkip(skip)
+		sess.SetDynamicFECTier(tier)
 	}
 }
 
@@ -710,8 +854,109 @@ func (p *PacedPacketConn) newHostPacerLocked(hk string, now time.Time) *hostPace
 		sessions:           make(map[*kcp.UDPSession]struct{}),
 	}
 	hp.activeFECPct.Store(int32(p.maxFECPct))
+	hp.rxObservedFECPct.Store(-1)
 	hp.lastActiveNs.Store(now.UnixNano())
 	return hp
+}
+
+// EnableHostDynamicFEC unlocks multi-tier dynamic FEC (0% [0x03f1] <-> 10/3 <-> 20/8 [40%] <-> 20/12 [60%])
+// for the remote host once both endpoints have negotiated capDynamicFEC.
+func (p *PacedPacketConn) EnableHostDynamicFEC(addr net.Addr) {
+	if !p.fecEnabled || !p.autoFEC || addr == nil {
+		return
+	}
+	now := time.Now()
+	p.peersMu.Lock()
+	hp := p.getHostLocked(addr, now)
+	p.peersMu.Unlock()
+	hp.dynamicFEC.Store(true)
+	hp.mu.Lock()
+	for sess := range hp.sessions {
+		sess.SetFECBypassMarker(true)
+	}
+	hp.mu.Unlock()
+}
+
+// HostMaxFECPct returns the active upper FEC ceiling (%) for addr (60% when dynamic multi-tier
+// FEC is negotiated, otherwise the configured base maxFECPct such as 30%).
+func (p *PacedPacketConn) HostMaxFECPct(addr net.Addr) int {
+	if !p.fecEnabled {
+		return 0
+	}
+	if addr == nil {
+		return p.maxFECPct
+	}
+	p.peersMu.RLock()
+	hp := p.hosts[hostKey(addr)]
+	p.peersMu.RUnlock()
+	return p.maxFECPctForHost(hp)
+}
+
+// SetHostInitialFECPct applies a negotiated initial FEC overhead percentage for addr.
+// When fromMemory is true, the host immediately starts from the remembered level and
+// skips the initial 10s warmup hold; when false (cold start), it enables faster initial
+// lossless convergence after 3s while keeping full initial loss protection.
+func (p *PacedPacketConn) SetHostInitialFECPct(addr net.Addr, pct int, fromMemory bool) int {
+	if !p.fecEnabled || !p.autoFEC || addr == nil {
+		return p.maxFECPct
+	}
+	now := time.Now()
+	p.peersMu.Lock()
+	hp := p.getHostLocked(addr, now)
+	p.peersMu.Unlock()
+
+	hp.mu.Lock()
+	maxPct := p.maxFECPctForHost(hp)
+	oldPct := int(hp.activeFECPct.Load())
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > maxPct {
+		pct = maxPct
+	}
+	p.setActiveFECLocked(hp, pct)
+	if fromMemory {
+		hp.fecWarmupDone = true
+		hp.fecColdFastConverge = false
+		hp.fecDownSince = now
+	} else {
+		hp.fecWarmupDone = false
+		hp.fecColdFastConverge = true
+		hp.fecDownSince = time.Time{}
+	}
+	if hp.ceilingTargetBps > 0 {
+		p.updateWireBpsLocked(hp)
+	}
+	hk := hp.hostKey
+	loss := hp.lossEWMA
+	hp.mu.Unlock()
+	if fromMemory && oldPct != pct {
+		p.logFECTransition(hk, oldPct, pct, "negotiated", loss)
+	}
+	return pct
+}
+
+// HostFECMemorySample returns the host's current local->remote (upPct) and observed
+// remote->local (downPct) FEC percentages for client-side persistent node memory.
+func (p *PacedPacketConn) HostFECMemorySample(addr net.Addr) (upPct int, downPct int, hasUp bool, hasDown bool) {
+	if !p.fecEnabled || addr == nil {
+		return 0, 0, false, false
+	}
+	p.peersMu.RLock()
+	hp := p.hosts[hostKey(addr)]
+	p.peersMu.RUnlock()
+	if hp == nil {
+		return 0, 0, false, false
+	}
+	if hp.lastFlowNs.Load() > 0 {
+		upPct = int(hp.activeFECPct.Load())
+		hasUp = true
+	}
+	if obs := int(hp.rxObservedFECPct.Load()); obs >= 0 {
+		downPct = obs
+		hasDown = true
+	}
+	return upPct, downPct, hasUp, hasDown
 }
 
 func (p *PacedPacketConn) getHostLocked(addr net.Addr, now time.Time) *hostPacer {
@@ -741,7 +986,7 @@ func (p *PacedPacketConn) syncKCPBucketLocked(hp *hostPacer, force bool) {
 		return
 	}
 	if hp.wireBps > 0 {
-		fecFac := p.fecFactorFor(int(hp.activeFECPct.Load()))
+		fecFac := p.fecFactorForHost(hp, int(hp.activeFECPct.Load()))
 		if maxApp := hp.wireBps / (fecFac * 1.05); maxApp > 0 && appTarget > maxApp {
 			appTarget = maxApp
 		}
@@ -779,13 +1024,17 @@ func (p *PacedPacketConn) RegisterKCPSession(addr net.Addr, sess *kcp.UDPSession
 	appliedWnd := hp.appliedWnd
 	appliedInt := hp.appliedInterval
 	fecPct := int(hp.activeFECPct.Load())
+	dyn := hp.dynamicFEC.Load()
+	tier, _, _ := p.tierForFECPct(fecPct, dyn)
 	hp.mu.Unlock()
 	if b != nil {
 		sess.SetBucket(b)
 	}
 	if p.autoFEC {
 		sess.SetFECIdleReset(p.fecIdleReset)
+		sess.SetFECBypassMarker(dyn)
 		sess.SetFECParitySkip(fecPct == 0)
+		sess.SetDynamicFECTier(tier)
 	}
 	if p.autoTune {
 		if appliedWnd > p.baseSndWnd && appliedWnd <= maxSafeKCPWindow {
@@ -961,37 +1210,41 @@ func (p *PacedPacketConn) burstFor(wireBps float64) float64 {
 // inspectOutgoing classifies a KCP/FEC packet:
 //   - isACKOnly: small pure ACK/window-probe frame that should bypass pacing
 //   - isPush:    KCP data segment with sequence number sn
-//   - isParity:  FEC parity shard in block groupIdx with 0-based index parityIdx
-func (p *PacedPacketConn) inspectOutgoing(pkt []byte) (isACKOnly bool, isPush bool, sn uint32, isParity bool, groupIdx uint32, parityIdx int) {
+//   - isParity:  FEC parity shard in block groupIdx with 0-based index parityIdx and tier geometry (ds, ps)
+func (p *PacedPacketConn) inspectOutgoing(pkt []byte) (isACKOnly bool, isPush bool, sn uint32, isParity bool, groupIdx uint32, parityIdx int, ds int, ps int) {
 	off := 0
 	if p.fecEnabled {
 		if len(pkt) < fecHeaderLen {
-			return len(pkt) < ackBypassMaxSz, false, 0, false, 0, -1
+			return len(pkt) < ackBypassMaxSz, false, 0, false, 0, -1, 0, 0
 		}
-		fecType := binary.LittleEndian.Uint16(pkt[4:6])
+		fecRaw := binary.LittleEndian.Uint16(pkt[4:6])
+		fecType := fecRaw & 0x00ff
+		tier := uint8(fecRaw >> 8)
 		if fecType == fecTypeParity {
 			seqid := binary.LittleEndian.Uint32(pkt[0:4])
+			d, pr := p.fecShardsForTier(tier)
+			ss := d + pr
 			pIdx := -1
 			var gIdx uint32
-			if p.shardSize > 0 {
-				gIdx = seqid / uint32(p.shardSize)
-				pIdx = int(seqid%uint32(p.shardSize)) - p.dataShards
+			if ss > 0 {
+				gIdx = seqid / uint32(ss)
+				pIdx = int(seqid%uint32(ss)) - d
 			}
-			return false, false, 0, true, gIdx, pIdx
+			return false, false, 0, true, gIdx, pIdx, d, pr
 		}
 		if fecType == fecTypeData {
 			off = fecHeaderLen + 2 // kcp-go FEC data packets prefix 2-byte length before KCP payload
 		}
 	}
 	if len(pkt) < off+kcpMinHeader {
-		return len(pkt) < ackBypassMaxSz, false, 0, false, 0, -1
+		return len(pkt) < ackBypassMaxSz, false, 0, false, 0, -1, 0, 0
 	}
 	cmd := pkt[off+4]
 	if cmd == kcpCmdPush {
-		return false, true, binary.LittleEndian.Uint32(pkt[off+12 : off+16]), false, 0, -1
+		return false, true, binary.LittleEndian.Uint32(pkt[off+12 : off+16]), false, 0, -1, 0, 0
 	}
 	// Pure ACK / WASK / WINS packet (single or coalesced): bypass pacing so ACKs stay instant.
-	return true, false, 0, false, 0, -1
+	return true, false, 0, false, 0, -1, 0, 0
 }
 
 func (p *PacedPacketConn) paceWait(ps *peerSession, pktLen int, isPush bool, sn uint32) time.Duration {
@@ -1676,7 +1929,7 @@ func (p *PacedPacketConn) prepareOutgoingPacket(b []byte, addr net.Addr) (bool, 
 	if p.closed.Load() {
 		return true, 0
 	}
-	isACK, isPush, sn, isParity, groupIdx, parityIdx := p.inspectOutgoing(b)
+	isACK, isPush, sn, isParity, groupIdx, parityIdx, ds, pr := p.inspectOutgoing(b)
 	if isParity && p.autoFEC && parityIdx >= 0 {
 		ps := p.getPeer(addr)
 		// Never prune parity shards after a long idle pause (>= fecIdleReset without
@@ -1691,7 +1944,7 @@ func (p *PacedPacketConn) prepareOutgoingPacket(b []byte, addr net.Addr) (bool, 
 			p.logFECTransition(hk, chg.oldPct, chg.newPct, chg.reason, chg.loss)
 		}
 		fecPct := int(ps.host.activeFECPct.Load())
-		if !p.shouldEmitParity(groupIdx, parityIdx, fecPct) {
+		if !p.shouldEmitParityShards(groupIdx, parityIdx, fecPct, ds, pr) {
 			p.prunedFECPkts.Add(1)
 			return false, 0
 		}
@@ -1874,7 +2127,7 @@ func (p *PacedPacketConn) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 			}
 		}
 
-		isACK, isPush, sn, isParity, groupIdx, parityIdx := p.inspectOutgoing(payload)
+		isACK, isPush, sn, isParity, groupIdx, parityIdx, ds, pr := p.inspectOutgoing(payload)
 		if isParity && p.autoFEC && parityIdx >= 0 {
 			if cachedPS == nil || addr != cachedAddr {
 				cachedPS = p.getPeer(addr)
@@ -1889,7 +2142,7 @@ func (p *PacedPacketConn) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 				p.logFECTransition(hk, chg.oldPct, chg.newPct, chg.reason, chg.loss)
 			}
 			fecPct := int(cachedPS.host.activeFECPct.Load())
-			if !p.shouldEmitParity(groupIdx, parityIdx, fecPct) {
+			if !p.shouldEmitParityShards(groupIdx, parityIdx, fecPct, ds, pr) {
 				prunedN++
 				continue
 			}
@@ -1956,8 +2209,8 @@ func (p *PacedPacketConn) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
 			if n <= 0 || addr == nil || len(ms[i].Buffers) == 0 {
 				continue
 			}
-			una, hasUNA := p.inspectIncomingUNA(ms[i].Buffers[0][:n])
-			if !hasUNA && !p.autoTune {
+			una, hasUNA, isFECData, isFECParity, isBypass := p.inspectIncoming(ms[i].Buffers[0][:n])
+			if !hasUNA && !p.autoTune && !isFECData && !isFECParity && !isBypass {
 				continue
 			}
 			if addr != cachedAddr {
@@ -1965,7 +2218,7 @@ func (p *PacedPacketConn) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
 				cachedAddr = addr
 			}
 			if cachedPS != nil {
-				p.recordIncomingPacketForPeer(cachedPS, una, n, hasUNA)
+				p.recordIncomingPacketForPeer(cachedPS, una, n, hasUNA, isFECData, isFECParity, isBypass)
 			}
 		}
 	}
@@ -1975,32 +2228,39 @@ func (p *PacedPacketConn) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
 func (p *PacedPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	n, addr, err := p.PacketConn.ReadFrom(b)
 	if err == nil && n > 0 && addr != nil {
-		una, hasUNA := p.inspectIncomingUNA(b[:n])
-		if hasUNA || p.autoTune {
-			p.recordIncomingPacket(addr, una, n, hasUNA)
+		una, hasUNA, isFECData, isFECParity, isBypass := p.inspectIncoming(b[:n])
+		if hasUNA || p.autoTune || isFECData || isFECParity || isBypass {
+			p.recordIncomingPacket(addr, una, n, hasUNA, isFECData, isFECParity, isBypass)
 		}
 	}
 	return n, addr, err
 }
 
-func (p *PacedPacketConn) inspectIncomingUNA(pkt []byte) (uint32, bool) {
+func (p *PacedPacketConn) inspectIncoming(pkt []byte) (una uint32, hasUNA bool, isFECData bool, isFECParity bool, isBypass bool) {
 	off := 0
 	if p.fecEnabled {
 		if len(pkt) < fecHeaderLen {
-			return 0, false
+			return 0, false, false, false, false
 		}
-		fecType := binary.LittleEndian.Uint16(pkt[4:6])
-		if fecType == fecTypeParity {
-			return 0, false
-		}
-		if fecType == fecTypeData {
+		fecRaw := binary.LittleEndian.Uint16(pkt[4:6])
+		if fecRaw == fecTypeBypass {
+			isBypass = true
 			off = fecHeaderLen + 2
+		} else {
+			fecType := fecRaw & 0x00ff
+			if fecType == fecTypeParity {
+				return 0, false, false, true, false
+			}
+			if fecType == fecTypeData {
+				isFECData = true
+				off = fecHeaderLen + 2
+			}
 		}
 	}
 	if len(pkt) < off+kcpMinHeader {
-		return 0, false
+		return 0, false, isFECData, false, isBypass
 	}
-	return binary.LittleEndian.Uint32(pkt[off+16 : off+20]), true
+	return binary.LittleEndian.Uint32(pkt[off+16 : off+20]), true, isFECData, false, isBypass
 }
 
 func (p *PacedPacketConn) getPeerReadOnly(addr net.Addr) *peerSession {
@@ -2010,15 +2270,35 @@ func (p *PacedPacketConn) getPeerReadOnly(addr net.Addr) *peerSession {
 	return ps
 }
 
-func (p *PacedPacketConn) recordIncomingPacket(addr net.Addr, una uint32, pktBytes int, hasUNA bool) {
+func (p *PacedPacketConn) recordIncomingPacket(addr net.Addr, una uint32, pktBytes int, hasUNA, isFECData, isFECParity, isBypass bool) {
 	ps := p.getPeerReadOnly(addr)
 	if ps == nil {
 		return
 	}
-	p.recordIncomingPacketForPeer(ps, una, pktBytes, hasUNA)
+	p.recordIncomingPacketForPeer(ps, una, pktBytes, hasUNA, isFECData, isFECParity, isBypass)
 }
 
-func (p *PacedPacketConn) recordIncomingPacketForPeer(ps *peerSession, una uint32, pktBytes int, hasUNA bool) {
+func (p *PacedPacketConn) recordIncomingPacketForPeer(ps *peerSession, una uint32, pktBytes int, hasUNA, isFECData, isFECParity, isBypass bool) {
+	if isBypass {
+		ps.host.rxObservedFECPct.Store(0)
+	} else if isFECParity {
+		ps.host.rxFECParity.Add(1)
+	} else if isFECData {
+		dTotal := ps.host.rxFECData.Add(1)
+		if dTotal&63 == 0 {
+			prevD := ps.host.rxLastFECData.Swap(dTotal)
+			pTotal := ps.host.rxFECParity.Load()
+			prevP := ps.host.rxLastFECParity.Swap(pTotal)
+			if dd := dTotal - prevD; dd >= 32 {
+				dp := pTotal - prevP
+				pct := int((dp*100 + dd/2) / dd)
+				if pct > dynamicMaxFECPct {
+					pct = dynamicMaxFECPct
+				}
+				ps.host.rxObservedFECPct.Store(int32(pct))
+			}
+		}
+	}
 	if hasUNA {
 		if !ps.hasRxUNA.Load() {
 			ps.rxUNA.Store(una)

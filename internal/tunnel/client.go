@@ -112,6 +112,9 @@ type ClientPool struct {
 	cfg            *config.Config
 	onReconnect    func()
 	fecLogf        atomic.Pointer[func(string, ...any)]
+	fecMemoryMu    sync.RWMutex
+	fecMemory      *FECMemoryStore
+	fecNegotiated  atomic.Bool // ensure initial FEC negotiation runs once per pool epoch
 	hostPacers     *HostPacerTable
 	stripeReinject atomic.Bool
 	warmStreamCap  atomic.Bool
@@ -141,10 +144,15 @@ func NewClientPool(dialFn DialFakeTCPFunc, cfg *config.Config, onReconnect func(
 	for i := range slots {
 		slots[i] = &poolSlot{}
 	}
+	var fecMem *FECMemoryStore
+	if cfg.KCP.AutoFECEnabled() && (cfg.ServerAddr != "" || cfg.KCP.FECMemoryPath != "") {
+		fecMem = SharedFECMemoryStore(cfg.KCP.FECMemoryPath)
+	}
 	p := &ClientPool{
 		dialFn:      dialFn,
 		cfg:         cfg,
 		onReconnect: onReconnect,
+		fecMemory:   fecMem,
 		hostPacers:  NewHostPacerTable(),
 		warmCh:      make(chan warmStreamEntry, 2),
 		warmKick:    make(chan struct{}, 1),
@@ -153,6 +161,10 @@ func NewClientPool(dialFn DialFakeTCPFunc, cfg *config.Config, onReconnect func(
 	}
 	p.warmerWG.Add(1)
 	go p.warmerLoop()
+	if cfg.KCP.AutoFECEnabled() {
+		p.warmerWG.Add(1)
+		go p.fecMemoryLoop()
+	}
 	return p, nil
 }
 
@@ -234,15 +246,41 @@ func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isRecon
 		if p.cfg.StripeConns > 1 {
 			caps |= capStripeReinject
 		}
+		if p.cfg.KCP.AutoFECEnabled() {
+			caps |= capDynamicFEC
+		}
+		remoteAddr := fakeConn.RemoteAddr()
 		go negotiateClientCapabilities(smuxSess, caps, func(agreed byte) {
 			if agreed&capStripeReinject != 0 {
 				p.stripeReinject.Store(true)
+			}
+			if agreed&capDynamicFEC != 0 && paced != nil {
+				paced.EnableHostDynamicFEC(remoteAddr)
 			}
 			if agreed&capWarmStream != 0 {
 				p.warmStreamCap.Store(true)
 				p.kickWarm()
 			}
 		})
+		if p.cfg.KCP.AutoFECEnabled() && paced != nil && p.fecNegotiated.CompareAndSwap(false, true) {
+			memKey := p.fecMemoryKey(remoteAddr)
+			memStore := p.getFECMemoryStore()
+			downPct, upPct, hasMem := memStore.ResolveInitial(memKey, time.Now(), dynamicMaxFECPct)
+			go negotiateClientFEC(smuxSess, true, hasMem, downPct, upPct, func(dynamic bool, effDown, effUp, maxPct int) {
+				if dynamic {
+					paced.EnableHostDynamicFEC(remoteAddr)
+				}
+				appliedUp := paced.SetHostInitialFECPct(remoteAddr, effUp, hasMem)
+				if fnPtr := p.fecLogf.Load(); fnPtr != nil && *fnPtr != nil {
+					mode := "cold-start"
+					if hasMem {
+						mode = "memory"
+					}
+					(*fnPtr)("[auto-fec] node=%s negotiated (%s, dynamic=%v, max=%d%%, init down=%d%% up=%d%%)",
+						memKey, mode, dynamic, maxPct, effDown, appliedUp)
+				}
+			})
+		}
 
 		// Tear down smux/KCP promptly if underlying Fake-TCP receives valid RST or closes.
 		go func(fc *faketcp.ClientConn, pc *PacedPacketConn, ks *kcp.UDPSession, ss *smux.Session) {
@@ -574,7 +612,74 @@ func (p *ClientPool) SetFECLogger(fn func(string, ...any)) {
 	}
 }
 
+// SetFECMemoryStore overrides the per-node FEC memory store used by this ClientPool.
+func (p *ClientPool) SetFECMemoryStore(store *FECMemoryStore) {
+	p.fecMemoryMu.Lock()
+	p.fecMemory = store
+	p.fecMemoryMu.Unlock()
+}
+
+func (p *ClientPool) getFECMemoryStore() *FECMemoryStore {
+	p.fecMemoryMu.RLock()
+	st := p.fecMemory
+	p.fecMemoryMu.RUnlock()
+	return st
+}
+
+func (p *ClientPool) fecMemoryKey(remoteAddr net.Addr) string {
+	if p.cfg.ServerAddr != "" {
+		return p.cfg.ServerAddr
+	}
+	if remoteAddr != nil {
+		return remoteAddr.String()
+	}
+	return ""
+}
+
+// FlushFECMemory records the current observed uplink/downlink FEC percentages into
+// the client's persistent memory store and atomically saves it to disk.
+func (p *ClientPool) FlushFECMemory() error {
+	store := p.getFECMemoryStore()
+	if store == nil {
+		return nil
+	}
+	now := time.Now()
+	for _, slot := range p.slots {
+		slot.mu.Lock()
+		paced := slot.paced
+		var remoteAddr net.Addr
+		if slot.fakeConn != nil {
+			remoteAddr = slot.fakeConn.RemoteAddr()
+		}
+		slot.mu.Unlock()
+		if paced == nil || remoteAddr == nil {
+			continue
+		}
+		upPct, downPct, hasUp, hasDown := paced.HostFECMemorySample(remoteAddr)
+		if hasUp || hasDown {
+			store.Update(p.fecMemoryKey(remoteAddr), downPct, upPct, hasDown, hasUp, now)
+			break
+		}
+	}
+	return store.Save()
+}
+
+func (p *ClientPool) fecMemoryLoop() {
+	defer p.warmerWG.Done()
+	ticker := time.NewTicker(3 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-p.doneCh:
+			return
+		case <-ticker.C:
+			_ = p.FlushFECMemory()
+		}
+	}
+}
+
 func (p *ClientPool) Close() error {
+	_ = p.FlushFECMemory()
 	p.closeMu.Lock()
 	if p.closed {
 		p.closeMu.Unlock()

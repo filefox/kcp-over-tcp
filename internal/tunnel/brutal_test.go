@@ -70,12 +70,12 @@ func TestBrutalPacerACKBypassAndFECLossCompensation(t *testing.T) {
 
 	// 1. Verify FEC data packet + ACK classification
 	ackPkt := makeKCPPkt(true, 82, 10, 0)
-	isACK, isPush, _, _, _, _ := pacer.inspectOutgoing(ackPkt)
+	isACK, isPush, _, _, _, _, _, _ := pacer.inspectOutgoing(ackPkt)
 	if !isACK || isPush {
 		t.Fatalf("expected ACK packet to bypass pacing: isACK=%v isPush=%v", isACK, isPush)
 	}
 	dataPkt := makeKCPPkt(true, kcpCmdPush, 42, 1200)
-	isACK, isPush, sn, _, _, _ := pacer.inspectOutgoing(dataPkt)
+	isACK, isPush, sn, _, _, _, _, _ := pacer.inspectOutgoing(dataPkt)
 	if isACK || !isPush || sn != 42 {
 		t.Fatalf("expected PUSH sn=42: isACK=%v isPush=%v sn=%d", isACK, isPush, sn)
 	}

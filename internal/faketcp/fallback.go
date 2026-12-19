@@ -31,8 +31,9 @@ type fallbackPeer struct {
 	ooo     map[uint32][]byte
 	finSeen bool
 	finSeq  uint32
-	ipID    atomic.Uint32
-	inCh    chan []byte
+	ipID     atomic.Uint32
+	winTrack tcpWindowTracker
+	inCh     chan []byte
 	finCh   chan struct{}
 	finOnce sync.Once
 	doneCh  chan struct{}
@@ -117,6 +118,9 @@ func (s *ServerConn) startFallback(key PeerKey, pe *pendingEntry, pkt *packet.Pa
 		doneCh: make(chan struct{}),
 	}
 	fp.ipID.Store(cryptoRandUint32() & 0xFFFF)
+	fp.winTrack.init(serverProfileLinux.initWindow(pe.tpl.IsIPv6()), serverProfileLinux.maxWin, serverProfileLinux.wscale)
+	fp.winTrack.setNegotiatedScale(serverProfileLinux.wscale, pe.peerOffer.Scale)
+	fp.winTrack.onRecv(uint32(len(pkt.Payload)))
 	ready, fireFIN := fp.ingestLocked(pkt.Seq, pkt.Payload, (pkt.Flags&packet.FlagFIN) != 0)
 	s.fallbacks[key] = fp
 	s.fallbackCount.Store(int32(len(s.fallbacks)))
@@ -145,6 +149,7 @@ func (s *ServerConn) handleFallbackFrame(fp *fallbackPeer, pkt *packet.ParsedFra
 		return
 	}
 
+	fp.winTrack.onRecv(uint32(len(pkt.Payload)))
 	fp.mu.Lock()
 	ready, fireFIN := fp.ingestLocked(pkt.Seq, pkt.Payload, hasFIN)
 	fp.mu.Unlock()
@@ -169,7 +174,8 @@ func (s *ServerConn) sendFallbackACK(fp *fallbackPeer) {
 	seq, ack := fp.sndNxt, fp.rcvNxt
 	fp.mu.Unlock()
 	buf := s.pool.Get()
-	n := fp.tpl.BuildACKWithWindow(buf[:], seq, ack, packet.DefaultWindow, uint16(fp.ipID.Add(1)))
+	win := fp.winTrack.advertise(0, 0, seq)
+	n := fp.tpl.BuildACKWithWindow(buf[:], seq, ack, win, uint16(fp.ipID.Add(1)))
 	_ = s.link.WritePacketData(buf[:n])
 	s.pool.Put(buf)
 }
@@ -180,8 +186,11 @@ func (s *ServerConn) sendFallbackFIN(fp *fallbackPeer) {
 	fp.sndNxt++
 	fp.mu.Unlock()
 	buf := s.pool.Get()
-	n := fp.tpl.BuildFINACK(buf[:], seq, ack, uint16(fp.ipID.Add(1)))
-	_ = s.link.WritePacketData(buf[:n])
+	win := fp.winTrack.advertise(0, 0, seq)
+	n, err := fp.tpl.BuildDataFrameWithOpts(buf[:], 0, seq, ack, packet.FlagFIN|packet.FlagACK, win, uint16(fp.ipID.Add(1)))
+	if err == nil {
+		_ = s.link.WritePacketData(buf[:n])
+	}
 	s.pool.Put(buf)
 }
 
@@ -206,7 +215,8 @@ func (s *ServerConn) sendFallbackData(fp *fallbackPeer, data []byte) {
 		buf := s.pool.Get()
 		hdrLen := fp.tpl.HeaderLen()
 		copy(buf[hdrLen:], seg)
-		frameLen, err := fp.tpl.BuildDataFrameWithOpts(buf[:], n, seq, ack, flags, packet.DefaultWindow, uint16(fp.ipID.Add(1)))
+		win := fp.winTrack.advertise(0, 0, seq)
+		frameLen, err := fp.tpl.BuildDataFrameWithOpts(buf[:], n, seq, ack, flags, win, uint16(fp.ipID.Add(1)))
 		if err == nil {
 			_ = s.link.WritePacketData(buf[:frameLen])
 		}

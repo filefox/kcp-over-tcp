@@ -40,14 +40,14 @@
 curl -fLO https://github.com/filefox/kcp-over-tcp/releases/latest/download/kcp-over-tcp-linux-amd64.tar.gz
 tar -xzf kcp-over-tcp-linux-amd64.tar.gz && cd kcp-over-tcp-linux-amd64
 
-# 2) Deploy server (auto-selects kcp-over-tcp-fastcgo; prompts [y/N] for optional bandwidth test)
-sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec 10/3
+# 2) Deploy server (FEC is automatic 0%..60% multi-tier with per-node client memory; prompts [y/N] for bandwidth test)
+sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com
 
 # Optional: auto-measure steady-state upload & configure optimal bandwidth_mbps / burst
-sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec 10/3 --auto-bandwidth
+sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --auto-bandwidth
 
 # Optional: zero-dependency static binary (older glibc < 2.32 / Alpine / low RAM; auto-selects kcp-over-tcp-static)
-sudo ./scripts/deploy.sh server --no-cgo --port 40443 --sni www.microsoft.com --fec 10/3
+sudo ./scripts/deploy.sh server --no-cgo --port 40443 --sni www.microsoft.com
 ```
 
 > **Dual-Stack IPv4 + IPv6 by Default**: Servers deployed with `listen_addr: "[::]:443"` (default in `deploy.sh` and `server.example.yaml`) accept both IPv4 and IPv6 clients simultaneously on the same port. `--auto-firewall` installs matching `nftables` (`table inet`) or `iptables` + `ip6tables` rules automatically.
@@ -57,18 +57,17 @@ sudo ./scripts/deploy.sh server --no-cgo --port 40443 --sni www.microsoft.com --
 After extracting the matching Linux release archive on your client or soft-router host:
 
 ```bash
-# Built-in defaults: --bandwidth 250 --stripe 3 (both optional; auto-negotiated with server)
+# Built-in defaults: --bandwidth 250, --stripe 3, and automatic dynamic multi-tier FEC with per-node memory
 # Supports IPv4 (203.0.113.10:40443) or bracketed IPv6 ([2001:db8::10]:40443)
 sudo ./scripts/deploy.sh client \
   --server 203.0.113.10:40443 \
   --psk "<PSK_FROM_SERVER>" \
   --sni www.microsoft.com \
-  --fec 10/3 \
   --vless-port 10811 \
   --clash-port 18080
 
 # Standalone bandwidth test / status / clean uninstall
-./scripts/deploy.sh bench server --fec 10/3
+./scripts/deploy.sh bench server
 sudo ./scripts/deploy.sh status
 sudo ./scripts/deploy.sh uninstall
 ```

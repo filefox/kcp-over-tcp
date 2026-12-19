@@ -217,7 +217,7 @@ func (c *ClientConn) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 			if i == k-1 || sl < 1200 || nowNs-prevTx > int64(2*time.Millisecond) {
 				flags = packet.FlagPSH | packet.FlagACK
 			}
-			win := dynamicTCPWindow(rxLen, rxCap, seq)
+			win := c.winTrack.advertise(rxLen, rxCap, seq)
 			frameLen, err := c.tpl.BuildDataFrameWithOpts(st.frames[i][:], sl, seq, ack, flags, win, uint16(baseIPID+uint32(i)))
 			if err != nil {
 				releaseFrames(k)
@@ -367,7 +367,7 @@ func (s *ServerConn) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 				if i == runEnd-1 || sl < 1200 || nowNs-prevTx > int64(2*time.Millisecond) {
 					flags = packet.FlagPSH | packet.FlagACK
 				}
-				win := dynamicTCPWindow(rxLen, rxCap, seq)
+				win := peer.winTrack.advertise(rxLen, rxCap, seq)
 				frameLen, err := peer.tpl.BuildDataFrameWithOpts(
 					st.frames[i][:], sl, seq, ack, flags, win, uint16(baseIPID+uint32(i-runStart)),
 				)

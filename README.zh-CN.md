@@ -21,7 +21,7 @@
 
 - **IPv4 / IPv6 双栈有状态 Fake-TCP 与 L3/L4 拟真**：完整模拟 TCP 三次握手（`SYN`/`SYN-ACK`/`ACK`）、RFC 1982 序列号推进、动态 `PSH` 与接收窗口、随机化 IPv4 ID / 稳定 IPv6 Flow Label、抖动 NAT 保活及优雅 `FIN|ACK` 挥手。原生支持 IPv6 隧道传输（`listen_addr: "[::]:443"`、`server_addr: "[2001:db8::10]:443"`）、全平台 IPv6 路由与 NDP 网关 MAC 自动发现（Linux Netlink `RTM_GETNEIGH`、Windows `netsh`、macOS `ndp`）、IPv6 cBPF/libpcap 过滤及 `ip6tables` / `nftables` / `pf inet6` / `netsh` 防 `RST` 规则，且单进程多节点客户端支持 IPv4 与 IPv6 混合配置。
 - **Xray REALITY 风格 TLS 1.3 深度伪装与主动探测回落**：Chrome 125+ `ClientHello` 指纹（1-RTT X25519 + PSK 鉴权）、~3–4 KB 多段真实体量 `ServerHello`、虚拟多段 `17 03 03` 分帧、8128 包防重放窗口，以及主动探测真实站点透明回落（`tls.fallback_addr`，对外返回真站 X.509 证书链与 HTTP/2，合法流量 0 开销）。
-- **Brutal 线速平滑、自适应 FEC 与单流多管道条带化**：客户端全槽位共享按 IP 聚合 Brutal 令牌桶 + 纯 ACK 零延迟直通、交付率感知过载自保护、加密通道双向带宽自动协商、**零空算自适应 FEC（`kcp.auto_fec` 默认开启，低丢包降至 0% 时直接下沉跳过 Reed-Solomon 编码省算力与流量，空闲 12s 自动恢复满额 30% 抗丢包保护）**、`64 KiB` 对齐多管道条带化（`stripe_conns`），以及 **MPTCP 风格慢管道队头重投（`ctrlOpCaps`）**。
+- **Brutal 线速平滑、动态多档自适应 FEC（0%–60%）与客户端记忆**：客户端全槽位共享按 IP 聚合 Brutal 令牌桶 + 纯 ACK 零延迟直通、交付率感知过载自保护、加密通道双向带宽与初始 FEC 自动协商、**零空算多档自适应 FEC（`kcp.auto_fec` 默认开启：低丢包降至 0% 时下沉跳过 RS 编码省算力与流量，常规丢包使用 `10/3` 细粒度动态调节，中高丢包自动无缝升档至 `20/8 (40%)` / `20/12 (60%)` 抗突发与极端丢包，客户端持久化按节点记忆历史最优初始值并带时间衰减，且 100% 向后兼容旧版 `10/3` 节点）**、`64 KiB` 对齐多管道条带化（`stripe_conns`），以及 **MPTCP 风格慢管道队头重投（`ctrlOpCaps`）**。
 - **低 CPU、低内存零分配热路径（`0 B/op, 0 allocs/op`）**：定制优化 `kcp-go`（`O(1)` `parse_ack`、`O(K+N)` 批量 `parse_fastack_batch`、`IKCP_FLUSH_NEW` 队尾快发与 8 槽位零 map `fecDecoder`）；Linux `SYS_SENDMMSG` 批量发包 + `PACKET_QDISC_BYPASS`；64-bit 硬件进位链 IPv4/IPv6/TCP 校验和；`aes-128-gcm` / `aes-256-gcm` / `chacha20-poly1305` 批量封包、原地 AEAD 解密与 RX 无锁热路径；多端点网关按网卡共享单 `RawLink` + `ClientMux` 与小内存主机自适应 `GOMEMLIMIT`；支持 `fastcgo` 汇编调用、纯 Go `TPACKET_V3` 静态版、零 CGO Windows Npcap 单文件版及纯 Go macOS `/dev/bpf` + `pf` **Demo** 客户端。
 - **原生 VLESS / HTTP / SOCKS5 / Clash 生态集成**：单进程多节点汇聚，支持为每个节点独立暴露 VLESS、本地 HTTP/HTTPS（`CONNECT`）、SOCKS5 与 TCP 转发端口（均支持访问 IPv4/IPv6 目标），并内置 `/clash.yaml`、`/merge.yaml`、`/proxies.yaml` 订阅接口与自动 `IP-CIDR` / `IP-CIDR6` 防环路规则，无缝对接 OpenClash、Clash Verge Rev 与 Mihomo Party。
 
@@ -40,14 +40,14 @@
 curl -fLO https://github.com/filefox/kcp-over-tcp/releases/latest/download/kcp-over-tcp-linux-amd64.tar.gz
 tar -xzf kcp-over-tcp-linux-amd64.tar.gz && cd kcp-over-tcp-linux-amd64
 
-# 2) 一键部署服务端（自动使用包内 kcp-over-tcp-fastcgo，交互提示是否测速，回车跳过）
-sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec 10/3
+# 2) 一键部署服务端（无需手配 --fec，默认全自动动态多档 FEC + 建连协商初始值；交互提示是否测速，回车跳过）
+sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com
 
 # 可选：自动轻量测速并按稳态结果配参（波动过大时支持 --bench-detailed）
-sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec 10/3 --auto-bandwidth
+sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --auto-bandwidth
 
 # 可选：老系统（glibc < 2.32）/ 小内存 / Alpine 使用零依赖纯 Go 静态版（自动选 kcp-over-tcp-static）
-sudo ./scripts/deploy.sh server --no-cgo --port 40443 --sni www.microsoft.com --fec 10/3
+sudo ./scripts/deploy.sh server --no-cgo --port 40443 --sni www.microsoft.com
 ```
 
 > **默认 IPv4 + IPv6 双栈监听**：服务端默认使用 `listen_addr: "[::]:443"`（`deploy.sh` 与 `server.example.yaml` 默认值），单进程同端口即可同时接收 IPv4 与 IPv6 客户端连接，`--auto-firewall` 自动下发双栈 `nftables`（`table inet`）或 `iptables` + `ip6tables` 防 `RST` 规则。
@@ -57,18 +57,17 @@ sudo ./scripts/deploy.sh server --no-cgo --port 40443 --sni www.microsoft.com --
 同样从 Releases 下载解压对应架构的 Linux 发布包后执行：
 
 ```bash
-# 默认内置 --bandwidth 250 与 --stripe 3（均非必填，服务端与客户端自动协商上限）
-# --server 支持 IPv4（203.0.113.10:40443）或方括号 IPv6（[2001:db8::10]:40443）
+# 默认内置 --bandwidth 250、--stripe 3 与全自动动态多档 FEC（含本地按节点记忆，均无需手配）
+# --server 支持 IPv4（203.0.113.10:40443）或方括号 IPv6（[2001:db8::10]:443）
 sudo ./scripts/deploy.sh client \
   --server 203.0.113.10:40443 \
   --psk "<服务端生成的PSK>" \
   --sni www.microsoft.com \
-  --fec 10/3 \
   --vless-port 10811 \
   --clash-port 18080
 
 # 独立带宽测速 / 查看状态 / 彻底卸载
-./scripts/deploy.sh bench server --fec 10/3
+./scripts/deploy.sh bench server
 sudo ./scripts/deploy.sh status
 sudo ./scripts/deploy.sh uninstall
 ```

@@ -62,9 +62,12 @@ type ClientConn struct {
 	authDoneCh   chan struct{}
 	authDoneOnce sync.Once
 
-	ipID       atomic.Uint32
-	lastTxNano atomic.Int64
-	lastRxNano atomic.Int64
+	ipID               atomic.Uint32
+	lastTxNano         atomic.Int64
+	lastRxNano         atomic.Int64
+	lastChallengeAckNs atomic.Int64
+	stackProfile       tcpStackProfile
+	winTrack           tcpWindowTracker
 
 	rxCh     chan rxItem
 	readDL   *deadlineSignal
@@ -151,6 +154,7 @@ func dialClientInternal(ctx context.Context, link rawlink.RawLink, mux *ClientMu
 	}
 
 	c.localAddr = NewPeerAddr(cfg.Env.LocalIP, c.localPort)
+	c.stackProfile = clientStackProfile(cfg.TLS.Fingerprint)
 	c.tpl = packet.NewHeaderTemplate(
 		net.HardwareAddr(cfg.Env.LocalMAC[:]),
 		net.HardwareAddr(cfg.Env.GatewayMAC[:]),
@@ -159,6 +163,8 @@ func dialClientInternal(ctx context.Context, link rawlink.RawLink, mux *ClientMu
 		c.localPort,
 		cfg.ServerPort,
 	)
+	c.tpl.SetTTL(c.stackProfile.ttl)
+	c.winTrack.init(c.stackProfile.initWindow(c.tpl.IsIPv6()), c.stackProfile.maxWin, c.stackProfile.wscale)
 
 	if mux == nil {
 		go c.directReadLoop()
@@ -297,7 +303,8 @@ func (c *ClientConn) nextIPID() uint16 {
 
 func (c *ClientConn) sendSYN() error {
 	buf := c.pool.Get()
-	n := c.tpl.BuildSYN(buf[:], c.isnC, c.nextIPID())
+	opts := buildClientSYNOptions(c.stackProfile, c.tpl.IsIPv6())
+	n := c.tpl.BuildSYNWithOpts(buf[:], c.isnC, c.stackProfile.synWindow(c.tpl.IsIPv6()), opts[:], c.nextIPID())
 	err := c.writer(buf[:n])
 	c.pool.Put(buf)
 	if err == nil {
@@ -323,9 +330,11 @@ func dynamicTCPWindow(rxLen, rxCap int, seq uint32) uint16 {
 	return uint16(base)
 }
 
+const challengeAckMinInterval = 20 * time.Millisecond
+
 func (c *ClientConn) sendACK(seq, ack uint32) error {
 	buf := c.pool.Get()
-	win := dynamicTCPWindow(len(c.rxCh), cap(c.rxCh), seq)
+	win := c.winTrack.advertise(len(c.rxCh), cap(c.rxCh), seq)
 	n := c.tpl.BuildACKWithWindow(buf[:], seq, ack, win, c.nextIPID())
 	err := c.writer(buf[:n])
 	c.pool.Put(buf)
@@ -333,6 +342,23 @@ func (c *ClientConn) sendACK(seq, ack uint32) error {
 		c.lastTxNano.Store(time.Now().UnixNano())
 	}
 	return err
+}
+
+// sendChallengeACK emits a rate-limited RFC 5961 Section 3.2/7 Challenge ACK
+// in response to an in-window non-exact RST segment without closing the connection.
+func (c *ClientConn) sendChallengeACK(rcvNxt uint32) {
+	nowNs := time.Now().UnixNano()
+	prev := c.lastChallengeAckNs.Load()
+	if prev != 0 && nowNs-prev < int64(challengeAckMinInterval) {
+		return
+	}
+	if !c.lastChallengeAckNs.CompareAndSwap(prev, nowNs) {
+		return
+	}
+	c.stateMu.Lock()
+	s := c.sndNxt
+	c.stateMu.Unlock()
+	_ = c.sendACK(s, rcvNxt)
 }
 
 func (c *ClientConn) sendFIN() {
@@ -344,8 +370,11 @@ func (c *ClientConn) sendFIN() {
 		return
 	}
 	buf := c.pool.Get()
-	n := c.tpl.BuildFINACK(buf[:], s, c.rcvNxtAtomic.Load(), c.nextIPID())
-	_ = c.writer(buf[:n])
+	win := c.winTrack.advertise(len(c.rxCh), cap(c.rxCh), s)
+	n, err := c.tpl.BuildDataFrameWithOpts(buf[:], 0, s, c.rcvNxtAtomic.Load(), packet.FlagFIN|packet.FlagACK, win, c.nextIPID())
+	if err == nil {
+		_ = c.writer(buf[:n])
+	}
 	c.pool.Put(buf)
 }
 
@@ -353,7 +382,8 @@ func (c *ClientConn) sendRawPayload(payload []byte, seq, ack uint32) error {
 	buf := c.pool.Get()
 	hdrLen := c.tpl.HeaderLen()
 	copy(buf[hdrLen:], payload)
-	n, err := c.tpl.BuildDataFrame(buf[:], len(payload), seq, ack, c.nextIPID())
+	win := c.winTrack.advertise(len(c.rxCh), cap(c.rxCh), seq)
+	n, err := c.tpl.BuildDataFrameWithOpts(buf[:], len(payload), seq, ack, packet.FlagPSH|packet.FlagACK, win, c.nextIPID())
 	if err != nil {
 		c.pool.Put(buf)
 		return err
@@ -402,7 +432,8 @@ func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[pac
 		}
 		if c.cfg.TLS.Enabled {
 			if pkt.Payload[0] == crypto.TLSRecordChangeCipherSpec {
-				advanceSeqAtomic(&c.rcvNxtAtomic, pkt.Seq+uint32(len(pkt.Payload)))
+				c.winTrack.onRecv(uint32(len(pkt.Payload)))
+		advanceSeqAtomic(&c.rcvNxtAtomic, pkt.Seq+uint32(len(pkt.Payload)))
 				if ownedBuf != nil {
 					c.pool.Put(ownedBuf)
 				}
@@ -438,7 +469,7 @@ func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[pac
 				endSeq := pkt.Seq + payloadLen
 				c.stateMu.Lock()
 				isTrailingCert := !c.establishedAt.IsZero() && time.Since(c.establishedAt) < 3*time.Second &&
-					(pkt.Seq-c.serverAuthEndSeq) < 4096
+					(pkt.Seq-c.serverAuthEndSeq) < 12288
 				c.stateMu.Unlock()
 				if isTrailingCert {
 					advanceSeqAtomic(&c.rcvNxtAtomic, endSeq)
@@ -451,6 +482,7 @@ func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[pac
 			return
 		}
 
+		c.winTrack.onRecv(uint32(len(pkt.Payload)))
 		advanceSeqAtomic(&c.rcvNxtAtomic, pkt.Seq+uint32(len(pkt.Payload)))
 		if c.cfg.Hooks.OnRx != nil {
 			c.cfg.Hooks.OnRx(outLen)
@@ -475,7 +507,16 @@ func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[pac
 	c.stateMu.Unlock()
 
 	if phase == clientPhaseSynSent {
+		if (pkt.Flags & packet.FlagRST) != 0 {
+			// RFC 793 / RFC 5961: in SYN-SENT a RST is acceptable iff ACK matches ISN+1.
+			if (pkt.Flags&packet.FlagACK) != 0 && pkt.Ack == c.isnC+1 {
+				c.fail(ErrPeerReset)
+			}
+			return
+		}
 		if (pkt.Flags&(packet.FlagSYN|packet.FlagACK)) == (packet.FlagSYN|packet.FlagACK) && pkt.Ack == c.isnC+1 {
+			offer := packet.ParseTCPOptions(pkt.Options)
+			c.winTrack.setNegotiatedScale(c.stackProfile.wscale, offer.Scale)
 			select {
 			case c.synAckCh <- pkt.Seq:
 			default:
@@ -484,10 +525,16 @@ func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[pac
 		return
 	}
 
-	// Validate RST against current receive window (RFC 5961 / stateful middlebox).
+	// RFC 5961 Section 3.2 strict RST validation:
+	// - Exact match (SEG.SEQ == RCV.NXT): genuine reset -> tear down connection.
+	// - In-window non-exact (RCV.NXT < SEG.SEQ < RCV.NXT + RCV.WND): do NOT reset;
+	//   reply with a rate-limited Challenge ACK so spoofed/injected RSTs cannot kill the flow.
+	// - Outside window: silently drop.
 	if (pkt.Flags & packet.FlagRST) != 0 {
-		if SeqInWindow(pkt.Seq, rcvNxt, packet.DefaultWindowSize) {
+		if pkt.Seq == rcvNxt {
 			c.fail(ErrPeerReset)
+		} else if uint32(pkt.Seq-rcvNxt) < c.winTrack.windowBytes() {
+			c.sendChallengeACK(rcvNxt)
 		}
 		return
 	}
@@ -660,7 +707,7 @@ func (c *ClientConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 	if sealedLen < 1200 || nowNs-prevTx > int64(2*time.Millisecond) {
 		flags = packet.FlagPSH | packet.FlagACK
 	}
-	win := dynamicTCPWindow(len(c.rxCh), cap(c.rxCh), seq)
+	win := c.winTrack.advertise(len(c.rxCh), cap(c.rxCh), seq)
 	frameLen, err := c.tpl.BuildDataFrameWithOpts(frame[:], sealedLen, seq, ack, flags, win, c.nextIPID())
 	if err != nil {
 		c.pool.Put(frame)

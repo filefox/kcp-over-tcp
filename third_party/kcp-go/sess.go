@@ -160,8 +160,9 @@ type (
 		cmsg *[]byte
 
 		// FEC codec
-		fecDecoder *fecDecoder
-		fecEncoder *fecEncoder
+		fecDecoder      *fecDecoder
+		fecTierDecoders [maxDynamicFECTier + 1]*fecDecoder // lazily allocated fixed-geometry decoders for tiers 1..N
+		fecEncoder      *fecEncoder
 
 		// settings
 		laddr                       libnetip.AddrInterface
@@ -780,12 +781,37 @@ func (s *UDPSession) SetFECParitySkip(skip bool) {
 	}
 }
 
+// SetFECBypassMarker enables explicit 0x03f1 tagging for 0% FEC data packets so a
+// dynamic-FEC-capable peer can bypass fecDecoder copying on the receive hot path.
+func (s *UDPSession) SetFECBypassMarker(enable bool) {
+	if s.fecEncoder != nil {
+		s.fecEncoder.SetBypassMarker(enable)
+	}
+}
+
 // SetFECIdleReset configures the idle duration after which a skipped FEC encoder
 // automatically re-enables full Reed-Solomon parity for the first burst after idle.
 func (s *UDPSession) SetFECIdleReset(d time.Duration) {
 	if s.fecEncoder != nil {
 		s.fecEncoder.SetIdleReset(d)
 	}
+}
+
+// SetDynamicFECTier switches the outgoing FEC encoder between tier 0 (base configured
+// shards, e.g. 10/3), tier 1 (20/8 = 40%), and tier 2 (20/12 = 60%) cleanly at the
+// next shard-group boundary. Only call with tier > 0 when the peer supports dynamic FEC.
+func (s *UDPSession) SetDynamicFECTier(tier uint8) {
+	if s.fecEncoder != nil {
+		s.fecEncoder.SetTier(tier)
+	}
+}
+
+// DynamicFECTier returns the currently requested dynamic FEC tier ID (0..2).
+func (s *UDPSession) DynamicFECTier() uint8 {
+	if s.fecEncoder == nil {
+		return 0
+	}
+	return s.fecEncoder.ActiveTier()
 }
 
 // SetNoDelay sets the KCP no-delay options.
@@ -1295,8 +1321,9 @@ func (s *UDPSession) kcpInput(data []byte) {
 	// The 16-bit KCP cmd/frg field (cmd 81-84, frg 0-255) cannot match the FEC
 	// type markers 0x00f1-0x00f3.
 	fecFlag := binary.LittleEndian.Uint16(data[4:])
+	baseType, tier, isFEC := parseFECFlag(fecFlag)
 
-	if fecFlag == typeOOB {
+	if isFEC && baseType == typeOOB {
 		DefaultSnmp.increaseOOBPackets()
 		if callback := s.callbackForOOB.Load(); callback != nil {
 			// Data layout: | FEC header (fecPacketHeaderSize) | conv (4B) | OOB payload |
@@ -1304,7 +1331,7 @@ func (s *UDPSession) kcpInput(data []byte) {
 		}
 		return
 	}
-	if (fecFlag == typeData || fecFlag == typeParity) && len(data) < fecPacketHeaderSize {
+	if isFEC && (baseType == typeData || baseType == typeParity) && len(data) < fecPacketHeaderSize {
 		DefaultSnmp.increaseInErrs()
 		return
 	}
@@ -1317,50 +1344,71 @@ func (s *UDPSession) kcpInput(data []byte) {
 		return
 	}
 
-	switch fecFlag {
-	case typeData, typeParity: // packet with FEC
-		var kcpInErrors uint64
-		f := fecPacket(data)
-
-		// if fecDecoder is not initialized, create one with default parameter
-		// lazy initialization
-		if s.fecDecoder == nil {
-			s.fecDecoder = newFECDecoder(1, 1)
-		}
-
-		// KCP input for data packets
-		// only data packets are fed into kcp directly
-		// parity packets are only used for recovery
-		if f.flag() == typeData {
+	if isFEC && (baseType == typeData || baseType == typeParity) {
+		// Explicit 0% FEC bypass packet (0x03f1): feed directly into KCP without
+		// touching fecDecoder (zero buffer-pool copy and zero ring-slot churn).
+		if baseType == typeData && tier == fecTierBypass {
 			if ret := s.kcp.Input(data[fecPacketHeaderSize:], IKCP_PACKET_REGULAR, s.ackNoDelay); ret != 0 {
-				kcpInErrors++
+				DefaultSnmp.addKCPInErrors(1)
 			}
-		}
+		} else {
+			var kcpInErrors uint64
+			f := fecPacket(data)
 
-		// FEC decoding
-		// If any packets were recovered by FEC, feed them into KCP.
-		recovers := s.fecDecoder.decode(f)
-		for _, r := range recovers {
-			if len(r) >= 2 { // Must be at least 2 bytes.
-				sz := binary.LittleEndian.Uint16(r)
-				if int(sz) <= len(r) && sz >= 2 {
-					if ret := s.kcp.Input(r[2:sz], IKCP_PACKET_FEC, s.ackNoDelay); ret != 0 {
-						kcpInErrors++
+			var dec *fecDecoder
+			if tier == 0 {
+				// if fecDecoder is not initialized, create one with default parameter
+				// lazy initialization
+				if s.fecDecoder == nil {
+					s.fecDecoder = newFECDecoder(1, 1)
+				}
+				dec = s.fecDecoder
+			} else {
+				dec = s.fecTierDecoders[tier]
+				if dec == nil {
+					if ds, ps, ok := DynamicFECTierShards(tier); ok {
+						dec = newFECDecoderFixed(ds, ps)
+						s.fecTierDecoders[tier] = dec
 					}
 				}
 			}
-			// recycle the buffer
-			defaultBufferPool.Put(r)
-		}
 
-		if kcpInErrors > 0 {
-			DefaultSnmp.addKCPInErrors(kcpInErrors)
+			// KCP input for data packets
+			// only data packets are fed into kcp directly
+			// parity packets are only used for recovery
+			if baseType == typeData {
+				if ret := s.kcp.Input(data[fecPacketHeaderSize:], IKCP_PACKET_REGULAR, s.ackNoDelay); ret != 0 {
+					kcpInErrors++
+				}
+			}
+
+			// FEC decoding
+			// If any packets were recovered by FEC, feed them into KCP.
+			if dec != nil {
+				recovers := dec.decode(f)
+				for _, r := range recovers {
+					if len(r) >= 2 { // Must be at least 2 bytes.
+						sz := binary.LittleEndian.Uint16(r)
+						if int(sz) <= len(r) && sz >= 2 {
+							if ret := s.kcp.Input(r[2:sz], IKCP_PACKET_FEC, s.ackNoDelay); ret != 0 {
+								kcpInErrors++
+							}
+						}
+					}
+					// recycle the buffer
+					defaultBufferPool.Put(r)
+				}
+			}
+
+			if kcpInErrors > 0 {
+				DefaultSnmp.addKCPInErrors(kcpInErrors)
+			}
 		}
-	default: // packet without FEC
+	} else {
+		// packet without FEC
 		if ret := s.kcp.Input(data, IKCP_PACKET_REGULAR, s.ackNoDelay); ret != 0 {
 			DefaultSnmp.addKCPInErrors(1)
 		}
-
 	}
 
 	if s.kcp.PeekSize() > 0 {
@@ -1523,24 +1571,27 @@ func (l *Listener) dispatch(data []byte, laddr libnetip.AddrInterface, localAddr
 	// The 16-bit KCP cmd/frg field (cmd 81-84, frg 0-255) cannot match the FEC
 	// type markers 0x00f1-0x00f3.
 	fecFlag := binary.LittleEndian.Uint16(data[4:])
-	switch fecFlag {
-	case typeData:
-		// data packet of FEC, conversation id inside
-		if len(data) < fecPacketHeaderSize+IKCP_OVERHEAD {
-			break
-		}
+	baseType, _, isFEC := parseFECFlag(fecFlag)
+	if isFEC {
+		switch baseType {
+		case typeData:
+			// data packet of FEC, conversation id inside
+			if len(data) < fecPacketHeaderSize+IKCP_OVERHEAD {
+				break
+			}
 
-		hasConv = true
-		conv = binary.LittleEndian.Uint32(data[fecPacketHeaderSize:])
-		sn = binary.LittleEndian.Uint32(data[fecPacketHeaderSize+IKCP_SN_OFFSET:])
-	case typeParity:
-		// parity packet of FEC, conversation id inside
-	case typeOOB:
-		// OOB packets always carry the conversation ID immediately after the FEC header.
-		hasConv = true
-		// Data layout: | FEC header (fecPacketHeaderSize) | conv (4B) | OOB payload |
-		conv = binary.LittleEndian.Uint32(data[fecPacketHeaderSize:])
-	default:
+			hasConv = true
+			conv = binary.LittleEndian.Uint32(data[fecPacketHeaderSize:])
+			sn = binary.LittleEndian.Uint32(data[fecPacketHeaderSize+IKCP_SN_OFFSET:])
+		case typeParity:
+			// parity packet of FEC, conversation id inside
+		case typeOOB:
+			// OOB packets always carry the conversation ID immediately after the FEC header.
+			hasConv = true
+			// Data layout: | FEC header (fecPacketHeaderSize) | conv (4B) | OOB payload |
+			conv = binary.LittleEndian.Uint32(data[fecPacketHeaderSize:])
+		}
+	} else {
 		// packet without FEC
 		if len(data) < IKCP_OVERHEAD { // basic check for minimum kcp packet size
 			return
