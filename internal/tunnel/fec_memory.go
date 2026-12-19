@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -36,11 +37,16 @@ var (
 	sharedFECMemStores = make(map[string]*FECMemoryStore)
 )
 
-// DefaultFECMemoryPath returns the default cross-platform cache file path for
-// client-side per-node FEC memory.
+// DefaultFECMemoryPath returns the default cross-platform persistent file path
+// for client-side per-node FEC memory. Under Linux systemd services running as
+// root without $HOME/$XDG_CACHE_HOME, uses /var/lib/kcp-over-tcp/fec-memory.json
+// so learned memory survives reboots.
 func DefaultFECMemoryPath() string {
 	if dir, err := os.UserCacheDir(); err == nil && dir != "" {
 		return filepath.Join(dir, "kcp-over-tcp", "fec-memory.json")
+	}
+	if runtime.GOOS == "linux" && os.Geteuid() == 0 {
+		return "/var/lib/kcp-over-tcp/fec-memory.json"
 	}
 	return filepath.Join(os.TempDir(), "kcp-over-tcp-fec-memory.json")
 }
