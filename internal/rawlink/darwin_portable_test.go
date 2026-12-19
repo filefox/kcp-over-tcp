@@ -2,6 +2,7 @@ package rawlink
 
 import (
 	"encoding/binary"
+	"net/netip"
 	"testing"
 
 	"golang.org/x/net/bpf"
@@ -46,7 +47,7 @@ func TestBuildFlowBPFClient(t *testing.T) {
 	local := [4]byte{192, 168, 1, 50}
 	server := [4]byte{203, 0, 113, 7}
 	other := [4]byte{198, 51, 100, 9}
-	prog := buildFlowBPF(FilterSpec{IsServer: false, LocalIP: local, RemoteIP: server, Port: 40443})
+	prog := buildFlowBPF(FilterSpec{IsServer: false, LocalIP: netip.AddrFrom4(local), RemoteIP: netip.AddrFrom4(server), Port: 40443})
 
 	cases := []struct {
 		name  string
@@ -72,7 +73,7 @@ func TestBuildFlowBPFClient(t *testing.T) {
 func TestBuildFlowBPFServer(t *testing.T) {
 	listen := [4]byte{10, 0, 0, 1}
 	client := [4]byte{198, 51, 100, 9}
-	prog := buildFlowBPF(FilterSpec{IsServer: true, LocalIP: listen, Port: 40443})
+	prog := buildFlowBPF(FilterSpec{IsServer: true, LocalIP: netip.AddrFrom4(listen), Port: 40443})
 	if runFilter(t, prog, buildTestFrame(client, listen, 51000, 40443, 0, 0x0800)) == 0 {
 		t.Fatal("server filter rejected matching frame")
 	}
@@ -137,8 +138,19 @@ destination: default
        0         0         0         0         0         0      1500         0
 `
 	iface, gw, hasGW, err := parseDarwinRouteGet(out)
-	if err != nil || iface != "en0" || !hasGW || gw != [4]byte{192, 168, 1, 1} {
+	if err != nil || iface != "en0" || !hasGW || gw != netip.MustParseAddr("192.168.1.1") {
 		t.Fatalf("got iface=%q gw=%v hasGW=%v err=%v", iface, gw, hasGW, err)
+	}
+	v6Out := `   route to: 2001:db8::10
+destination: default
+       mask: default
+    gateway: fe80::1%en0
+  interface: en0
+      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING,GLOBAL>
+`
+	iface, gw, hasGW, err = parseDarwinRouteGet(v6Out)
+	if err != nil || iface != "en0" || !hasGW || gw != netip.MustParseAddr("fe80::1") {
+		t.Fatalf("v6 route get: iface=%q gw=%v hasGW=%v err=%v", iface, gw, hasGW, err)
 	}
 	onlink := `   route to: 192.168.1.20
 destination: 192.168.1.20
@@ -165,7 +177,7 @@ destination: 0.0.0.0
 }
 
 func TestParseDarwinARP(t *testing.T) {
-	ip := [4]byte{192, 168, 1, 1}
+	ip := netip.MustParseAddr("192.168.1.1")
 	mac, ok := parseDarwinARP("? (192.168.1.1) at 0:1c:42:a:0:18 on en0 ifscope [ethernet]\n", ip, "en0")
 	if !ok || mac != [6]byte{0x00, 0x1c, 0x42, 0x0a, 0x00, 0x18} {
 		t.Fatalf("short-form MAC: ok=%v mac=%x", ok, mac)
@@ -183,6 +195,18 @@ func TestParseDarwinARP(t *testing.T) {
 	if !ok || named != [6]byte{0xa4, 0x83, 0xe7, 0x11, 0x22, 0x33} {
 		t.Fatalf("named entry: ok=%v mac=%x", ok, named)
 	}
+
+	ndpOut := `Neighbor                        Linklayer Address  Netif Expire    S Flags
+fe80::1%en0                     0:1c:42:a:0:18     en0   23h59m50s S R
+fe80::2%en1                     aa:bb:cc:dd:ee:ff  en1   23h59m50s S R
+`
+	mac, ok = parseDarwinNDP(ndpOut, netip.MustParseAddr("fe80::1"), "en0")
+	if !ok || mac != [6]byte{0x00, 0x1c, 0x42, 0x0a, 0x00, 0x18} {
+		t.Fatalf("parseDarwinNDP: ok=%v mac=%x", ok, mac)
+	}
+	if _, ok := parseDarwinNDP(ndpOut, netip.MustParseAddr("fe80::1"), "en1"); ok {
+		t.Fatal("parseDarwinNDP should reject wrong interface")
+	}
 }
 
 func TestParseDarwinNetstatDefaults(t *testing.T) {
@@ -195,7 +219,7 @@ default            192.168.1.1        UGScIg                en0
 127                127.0.0.1          UCS                   lo0
 `
 	r := parseDarwinNetstatDefaults(modern)
-	if len(r) != 1 || r[0].iface != "en0" || r[0].gateway != [4]byte{192, 168, 1, 1} {
+	if len(r) != 1 || r[0].iface != "en0" || r[0].gateway != netip.MustParseAddr("192.168.1.1") {
 		t.Fatalf("modern: %+v", r)
 	}
 	legacy := `Internet:
@@ -203,7 +227,15 @@ Destination        Gateway            Flags        Refs      Use   Netif Expire
 default            10.0.0.1           UGSc           58        0     en1
 `
 	r = parseDarwinNetstatDefaults(legacy)
-	if len(r) != 1 || r[0].iface != "en1" || r[0].gateway != [4]byte{10, 0, 0, 1} {
+	if len(r) != 1 || r[0].iface != "en1" || r[0].gateway != netip.MustParseAddr("10.0.0.1") {
 		t.Fatalf("legacy: %+v", r)
+	}
+	v6 := `Internet6:
+Destination                       Gateway                         Flags         Netif Expire
+default                           fe80::1%en0                     UGcIg           en0
+`
+	r = parseDarwinNetstatDefaults(v6)
+	if len(r) != 1 || r[0].iface != "en0" || r[0].gateway != netip.MustParseAddr("fe80::1") {
+		t.Fatalf("v6: %+v", r)
 	}
 }

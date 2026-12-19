@@ -2,16 +2,27 @@ package rawlink
 
 import (
 	"fmt"
-	"net"
+	"net/netip"
 	"strings"
 )
 
-// Parsers for macOS routing/ARP command output. They are platform-neutral so
+// Parsers for macOS routing/ARP/NDP command output. They are platform-neutral so
 // they can be unit-tested on any build host.
 
-// parseDarwinRouteGet parses `route -n get <ip>` output and returns the egress
-// interface and IPv4 gateway (zero when the destination is on-link).
-func parseDarwinRouteGet(out string) (iface string, gateway [4]byte, hasGateway bool, err error) {
+func parseDarwinIPStripZone(s string) (netip.Addr, bool) {
+	if idx := strings.IndexByte(s, '%'); idx >= 0 {
+		s = s[:idx]
+	}
+	ip, err := netip.ParseAddr(s)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return ip.Unmap(), true
+}
+
+// parseDarwinRouteGet parses `route -n get [-inet6] <ip>` output and returns the egress
+// interface and IPv4/IPv6 gateway (invalid Addr when the destination is on-link).
+func parseDarwinRouteGet(out string) (iface string, gateway netip.Addr, hasGateway bool, err error) {
 	for _, line := range strings.Split(out, "\n") {
 		key, val, ok := strings.Cut(strings.TrimSpace(line), ":")
 		if !ok {
@@ -22,14 +33,14 @@ func parseDarwinRouteGet(out string) (iface string, gateway [4]byte, hasGateway 
 		case "interface":
 			iface = val
 		case "gateway":
-			if ip := net.ParseIP(val); ip != nil && ip.To4() != nil {
-				copy(gateway[:], ip.To4())
+			if ip, ok := parseDarwinIPStripZone(val); ok {
+				gateway = ip
 				hasGateway = true
 			}
 		}
 	}
 	if iface == "" {
-		return "", gateway, false, fmt.Errorf("no interface in route output")
+		return "", netip.Addr{}, false, fmt.Errorf("no interface in route output")
 	}
 	return iface, gateway, hasGateway, nil
 }
@@ -51,9 +62,9 @@ func normalizeDarwinMAC(s string) ([6]byte, error) {
 
 // parseDarwinARP parses `arp -n <ip>` output, e.g.
 // "? (192.168.1.1) at 0:11:22:a:b:c on en0 ifscope [ethernet]".
-func parseDarwinARP(out string, ip [4]byte, ifaceName string) ([6]byte, bool) {
+func parseDarwinARP(out string, ip netip.Addr, ifaceName string) ([6]byte, bool) {
 	var zero [6]byte
-	want := "(" + formatIPv4(ip) + ")"
+	want := "(" + formatIP(ip) + ")"
 	for _, line := range strings.Split(out, "\n") {
 		fields := strings.Fields(line)
 		for i := 0; i+3 < len(fields); i++ {
@@ -82,13 +93,39 @@ func parseDarwinARP(out string, ip [4]byte, ifaceName string) ([6]byte, bool) {
 	return zero, false
 }
 
+// parseDarwinNDP parses `ndp -an` output, e.g.
+// "fe80::1%en0  0:1c:42:a:0:18  en0  23h59m  S R".
+func parseDarwinNDP(out string, ip netip.Addr, ifaceName string) ([6]byte, bool) {
+	var zero [6]byte
+	want := ip.Unmap()
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		entryIP, ok := parseDarwinIPStripZone(fields[0])
+		if !ok || entryIP != want {
+			continue
+		}
+		if ifaceName != "" && fields[2] != ifaceName {
+			continue
+		}
+		mac, err := normalizeDarwinMAC(fields[1])
+		if err != nil || mac == zero || mac == [6]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff} {
+			continue
+		}
+		return mac, true
+	}
+	return zero, false
+}
+
 type darwinDefaultRoute struct {
-	gateway [4]byte
+	gateway netip.Addr
 	iface   string
 }
 
-// parseDarwinNetstatDefaults parses `netstat -rn -f inet` and returns default
-// routes that have an IPv4 next hop (skipping link#N utun/VPN defaults).
+// parseDarwinNetstatDefaults parses `netstat -rn -f inet` / `netstat -rn -f inet6`
+// and returns default routes that have an IP next hop (skipping link#N utun/VPN defaults).
 func parseDarwinNetstatDefaults(out string) []darwinDefaultRoute {
 	var res []darwinDefaultRoute
 	for _, line := range strings.Split(out, "\n") {
@@ -96,12 +133,11 @@ func parseDarwinNetstatDefaults(out string) []darwinDefaultRoute {
 		if len(fields) < 4 || fields[0] != "default" {
 			continue
 		}
-		ip := net.ParseIP(fields[1])
-		if ip == nil || ip.To4() == nil {
+		ip, ok := parseDarwinIPStripZone(fields[1])
+		if !ok {
 			continue
 		}
-		var r darwinDefaultRoute
-		copy(r.gateway[:], ip.To4())
+		r := darwinDefaultRoute{gateway: ip}
 		// Columns: Destination Gateway Flags [Refs Use] Netif [Expire]
 		// (older macOS releases include numeric Refs/Use columns).
 		for _, f := range fields[3:] {

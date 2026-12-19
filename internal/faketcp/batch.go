@@ -151,7 +151,8 @@ func (c *ClientConn) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 	maxUsed := 0
 	defer func() { putBatchState(st, maxUsed) }()
 
-	maxPlain := cipher.MaxPlaintextLen()
+	maxPlain := maxPlaintextForTemplate(&c.tpl, cipher)
+	hdrLen := c.tpl.HeaderLen()
 	sentTotal := 0
 	for off := 0; off < len(ms); {
 		end := off + maxFakeTCPBatch
@@ -182,7 +183,7 @@ func (c *ClientConn) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 			}
 			frame := c.pool.Get()
 			st.frames[i] = frame
-			st.dstSlices[i] = frame[packet.FixedHeaderLen:]
+			st.dstSlices[i] = frame[hdrLen:]
 			st.plainSlice[i] = p
 			totalPlain += len(p)
 		}
@@ -317,7 +318,8 @@ func (s *ServerConn) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 				}
 			}
 			runLen := runEnd - runStart
-			maxPlain := peer.cipher.MaxPlaintextLen()
+			maxPlain := maxPlaintextForTemplate(&peer.tpl, peer.cipher)
+			hdrLen := peer.tpl.HeaderLen()
 
 			for i := runStart; i < runEnd; i++ {
 				p, err := flattenMsgPayload(&chunk[i], &st.scratch[i], maxPlain)
@@ -327,7 +329,7 @@ func (s *ServerConn) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 				}
 				frame := s.pool.Get()
 				st.frames[i] = frame
-				st.dstSlices[i] = frame[packet.FixedHeaderLen:]
+				st.dstSlices[i] = frame[hdrLen:]
 				st.plainSlice[i] = p
 				totalPlain += len(p)
 			}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,7 +17,7 @@ import (
 
 type ClientConfig struct {
 	Env               rawlink.NetEnv
-	ServerIP          [4]byte
+	ServerIP          netip.Addr
 	ServerPort        uint16
 	PSK               []byte
 	Cipher            string
@@ -91,6 +92,12 @@ func DialClientOnMux(ctx context.Context, mux *ClientMux, cfg ClientConfig) (*Cl
 }
 
 func dialClientInternal(ctx context.Context, link rawlink.RawLink, mux *ClientMux, cfg ClientConfig) (*ClientConn, error) {
+	if cfg.ServerIP.IsValid() {
+		cfg.ServerIP = cfg.ServerIP.Unmap()
+	}
+	if cfg.Env.LocalIP.IsValid() {
+		cfg.Env.LocalIP = cfg.Env.LocalIP.Unmap()
+	}
 	if cfg.Cipher == "" {
 		cfg.Cipher = "aes-256-gcm"
 	}
@@ -344,7 +351,8 @@ func (c *ClientConn) sendFIN() {
 
 func (c *ClientConn) sendRawPayload(payload []byte, seq, ack uint32) error {
 	buf := c.pool.Get()
-	copy(buf[packet.FixedHeaderLen:], payload)
+	hdrLen := c.tpl.HeaderLen()
+	copy(buf[hdrLen:], payload)
 	n, err := c.tpl.BuildDataFrame(buf[:], len(payload), seq, ack, c.nextIPID())
 	if err != nil {
 		c.pool.Put(buf)
@@ -423,9 +431,11 @@ func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[pac
 			outLen = len(plain)
 		}
 		if err != nil {
+			firstByte := pkt.Payload[0]
+			payloadLen := uint32(len(pkt.Payload))
 			c.pool.Put(outBuf)
-			if c.cfg.TLS.Enabled && pkt.Payload[0] == crypto.TLSRecordAppData {
-				endSeq := pkt.Seq + uint32(len(pkt.Payload))
+			if c.cfg.TLS.Enabled && firstByte == crypto.TLSRecordAppData {
+				endSeq := pkt.Seq + payloadLen
 				c.stateMu.Lock()
 				isTrailingCert := !c.establishedAt.IsZero() && time.Since(c.establishedAt) < 3*time.Second &&
 					(pkt.Seq-c.serverAuthEndSeq) < 4096
@@ -623,12 +633,13 @@ func (c *ClientConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 	if cipher == nil {
 		return 0, ErrConnClosed
 	}
-	if len(p) > cipher.MaxPlaintextLen() {
+	if len(p) > maxPlaintextForTemplate(&c.tpl, cipher) {
 		return 0, packet.ErrPayloadTooLarge
 	}
 
 	frame := c.pool.Get()
-	sealedLen, err := cipher.SealInto(frame[packet.FixedHeaderLen:], p)
+	hdrLen := c.tpl.HeaderLen()
+	sealedLen, err := cipher.SealInto(frame[hdrLen:], p)
 	if err != nil {
 		c.pool.Put(frame)
 		if errors.Is(err, crypto.ErrCounterExhausted) {

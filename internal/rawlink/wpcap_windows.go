@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -59,6 +60,14 @@ type winSockaddrIn struct {
 	Port   uint16
 	Addr   [4]byte
 	Zero   [8]byte
+}
+
+type winSockaddrIn6 struct {
+	Family   uint16
+	Port     uint16
+	Flowinfo uint32
+	Addr     [16]byte
+	ScopeID  uint32
 }
 
 var (
@@ -179,9 +188,13 @@ func winPcapError(handle uintptr) string {
 	return goStringFromPtr((*byte)(unsafe.Pointer(r)))
 }
 
-// resolveWindowsPcapDeviceByIP maps a local IPv4 address to the corresponding
+// resolveWindowsPcapDeviceByIP maps a local IPv4 or IPv6 address to the corresponding
 // Npcap device path (\Device\NPF_{GUID}) via pcap_findalldevs.
-func resolveWindowsPcapDeviceByIP(localIP [4]byte) (string, error) {
+func resolveWindowsPcapDeviceByIP(localIP netip.Addr) (string, error) {
+	if !localIP.IsValid() {
+		return "", errors.New("invalid local IP")
+	}
+	localIP = localIP.Unmap()
 	if err := initWpcap(); err != nil {
 		return "", err
 	}
@@ -198,10 +211,17 @@ func resolveWindowsPcapDeviceByIP(localIP [4]byte) (string, error) {
 
 	for dev := alldevs; dev != nil; dev = dev.Next {
 		for addr := dev.Addresses; addr != nil; addr = addr.Next {
-			if addr.Addr == nil || addr.Addr.Family != 2 { // AF_INET
+			if addr.Addr == nil {
 				continue
 			}
-			if addr.Addr.Addr == localIP {
+			matched := false
+			if localIP.Is4() && addr.Addr.Family == 2 { // AF_INET
+				matched = addr.Addr.Addr == localIP.As4()
+			} else if localIP.Is6() && addr.Addr.Family == 23 { // AF_INET6 on Windows
+				sa6 := (*winSockaddrIn6)(unsafe.Pointer(addr.Addr))
+				matched = sa6.Addr == localIP.As16()
+			}
+			if matched {
 				name := goStringFromPtr(dev.Name)
 				if name != "" {
 					return name, nil
@@ -209,7 +229,7 @@ func resolveWindowsPcapDeviceByIP(localIP [4]byte) (string, error) {
 			}
 		}
 	}
-	return "", fmt.Errorf("no Npcap device found with IPv4 %s", formatIPv4(localIP))
+	return "", fmt.Errorf("no Npcap device found with IP %s", localIP)
 }
 
 type wpcapLink struct {
@@ -222,7 +242,7 @@ type wpcapLink struct {
 // OpenLive opens an Npcap device on Windows using dynamic wpcap.dll loading (zero CGO).
 func OpenLive(ifaceName string, spec FilterSpec) (RawLink, error) {
 	devName := ifaceName
-	if !strings.HasPrefix(strings.ToUpper(devName), `\DEVICE\NPF_`) && spec.LocalIP != ([4]byte{}) {
+	if !strings.HasPrefix(strings.ToUpper(devName), `\DEVICE\NPF_`) && spec.LocalIP.IsValid() && !spec.LocalIP.IsUnspecified() {
 		if resolved, err := resolveWindowsPcapDeviceByIP(spec.LocalIP); err == nil {
 			devName = resolved
 		}

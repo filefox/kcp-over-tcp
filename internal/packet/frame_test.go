@@ -4,13 +4,20 @@ import (
 	"bytes"
 	"encoding/binary"
 	"net"
+	"net/netip"
 	"testing"
 )
 
 func testTemplate() HeaderTemplate {
 	srcMAC := net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x01}
 	dstMAC := net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x02}
-	return NewHeaderTemplate(srcMAC, dstMAC, [4]byte{192, 168, 100, 10}, [4]byte{203, 0, 113, 10}, 45000, 443)
+	return NewHeaderTemplate(srcMAC, dstMAC, netip.MustParseAddr("192.168.100.10"), netip.MustParseAddr("203.0.113.10"), 45000, 443)
+}
+
+func testTemplateV6() HeaderTemplate {
+	srcMAC := net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x01}
+	dstMAC := net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x02}
+	return NewHeaderTemplate(srcMAC, dstMAC, netip.MustParseAddr("2001:db8:1::10"), netip.MustParseAddr("2001:db8:2::20"), 45000, 443)
 }
 
 func TestBuildAndParseControlAndDataFrames(t *testing.T) {
@@ -225,6 +232,117 @@ func TestBuildAndParseZeroAllocs(t *testing.T) {
 	})
 	if allocsParse != 0 {
 		t.Errorf("ParseFrame allocs = %v, want 0", allocsParse)
+	}
+}
+
+func TestIPv6BuildParseVLANExtHdrAndZeroAllocs(t *testing.T) {
+	tpl := testTemplateV6()
+	if !tpl.IsIPv6() || tpl.HeaderLen() != FixedHeaderLenV6 || tpl.MaxTCPPayload() != MaxTCPPayloadV6 {
+		t.Fatalf("unexpected v6 template properties: isV6=%v hdrLen=%d maxPay=%d", tpl.IsIPv6(), tpl.HeaderLen(), tpl.MaxTCPPayload())
+	}
+
+	var buf [MaxFrameSize]byte
+	var parsed ParsedFrame
+
+	// SYN (86 bytes, MSS=1440)
+	n := tpl.BuildSYN(buf[:], 1000, 1)
+	if n != SYNFrameLenV6 {
+		t.Fatalf("BuildSYN(v6) len = %d, want %d", n, SYNFrameLenV6)
+	}
+	if err := ParseFrame(buf[:n], true, &parsed); err != nil {
+		t.Fatalf("ParseFrame(v6 SYN) failed: %v", err)
+	}
+	if parsed.SrcIP != netip.MustParseAddr("2001:db8:1::10") || parsed.DstIP != netip.MustParseAddr("2001:db8:2::20") {
+		t.Errorf("v6 SYN IPs mismatch: %v -> %v", parsed.SrcIP, parsed.DstIP)
+	}
+	if parsed.Flags != FlagSYN || parsed.Seq != 1000 || parsed.SrcPort != 45000 || parsed.DstPort != 443 {
+		t.Errorf("unexpected v6 SYN parsed: %+v", parsed)
+	}
+
+	// SYN-ACK
+	n = tpl.BuildSYNACK(buf[:], 2000, 1001, 2)
+	if n != SYNFrameLenV6 {
+		t.Fatalf("BuildSYNACK(v6) len = %d, want %d", n, SYNFrameLenV6)
+	}
+	if err := ParseFrame(buf[:n], true, &parsed); err != nil {
+		t.Fatalf("ParseFrame(v6 SYNACK) failed: %v", err)
+	}
+
+	// ACK & RST
+	n = tpl.BuildACK(buf[:], 1001, 2001, 3)
+	if n != FixedHeaderLenV6 {
+		t.Fatalf("BuildACK(v6) len = %d, want %d", n, FixedHeaderLenV6)
+	}
+	if err := ParseFrame(buf[:n], true, &parsed); err != nil {
+		t.Fatalf("ParseFrame(v6 ACK) failed: %v", err)
+	}
+
+	// Data frame (zero-copy headroom at FixedHeaderLenV6)
+	payload := []byte("hello ipv6 zero-copy faketcp!")
+	copy(buf[tpl.HeaderLen():], payload)
+	n, err := tpl.BuildDataFrame(buf[:], len(payload), 1001, 2001, 5)
+	if err != nil {
+		t.Fatalf("BuildDataFrame(v6) failed: %v", err)
+	}
+	if n != FixedHeaderLenV6+len(payload) {
+		t.Fatalf("BuildDataFrame(v6) len = %d, want %d", n, FixedHeaderLenV6+len(payload))
+	}
+	if err := ParseFrame(buf[:n], true, &parsed); err != nil {
+		t.Fatalf("ParseFrame(v6 Data) failed: %v", err)
+	}
+	if !bytes.Equal(parsed.Payload, payload) || &parsed.Payload[0] != &buf[FixedHeaderLenV6] {
+		t.Errorf("v6 data payload mismatch or not zero-copy")
+	}
+
+	// Bad TCP checksum must fail ParseFrame, and SYN bad checksum must fail ParseFrameDataFast
+	bad := append([]byte(nil), buf[:n]...)
+	bad[n-1] ^= 0x01
+	if err := ParseFrame(bad, true, &parsed); err == nil {
+		t.Errorf("expected bad IPv6 TCP checksum error")
+	}
+	if err := ParseFrameDataFast(bad, true, &parsed); err != nil {
+		t.Errorf("ParseFrameDataFast should defer data checksum to AEAD: %v", err)
+	}
+	var synBuf [MaxFrameSize]byte
+	synLen := tpl.BuildSYN(synBuf[:], 1000, 1)
+	synBuf[synLen-1] ^= 0x01
+	if err := ParseFrameDataFast(synBuf[:synLen], true, &parsed); err == nil {
+		t.Errorf("ParseFrameDataFast must still verify IPv6 TCP checksum on SYN")
+	}
+
+	// 802.1Q VLAN + IPv6
+	vlanFrame := make([]byte, n+4)
+	copy(vlanFrame[0:12], buf[0:12])
+	binary.BigEndian.PutUint16(vlanFrame[12:14], EtherTypeVLAN)
+	binary.BigEndian.PutUint16(vlanFrame[14:16], 200)
+	copy(vlanFrame[16:], buf[12:n])
+	if err := ParseFrame(vlanFrame, true, &parsed); err != nil || !bytes.Equal(parsed.Payload, payload) {
+		t.Fatalf("ParseFrame(VLAN+IPv6) failed: %v", err)
+	}
+
+	// Oversized IPv6 TCP payload (>1440) rejected
+	if _, err := tpl.BuildDataFrame(buf[:], MaxTCPPayloadV6+1, 1, 1, 1); err == nil {
+		t.Errorf("expected error for oversized IPv6 payload (%d bytes)", MaxTCPPayloadV6+1)
+	}
+
+	// Zero-allocation verification for IPv6 build & parse
+	allocsBuild := testing.AllocsPerRun(1000, func() {
+		_, err := tpl.BuildDataFrame(buf[:], 1350, 100, 200, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocsBuild != 0 {
+		t.Errorf("IPv6 BuildDataFrame allocs = %v, want 0", allocsBuild)
+	}
+	n, _ = tpl.BuildDataFrame(buf[:], 1350, 100, 200, 1)
+	allocsParseV6 := testing.AllocsPerRun(1000, func() {
+		if err := ParseFrame(buf[:n], true, &parsed); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocsParseV6 != 0 {
+		t.Errorf("IPv6 ParseFrame allocs = %v, want 0", allocsParseV6)
 	}
 }
 

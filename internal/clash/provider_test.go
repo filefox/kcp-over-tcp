@@ -141,3 +141,33 @@ endpoints:
 		t.Errorf("unexpected proxy[1]: %+v", doc.Proxies[1])
 	}
 }
+
+func TestRenderFullProfileAndMergeIPv6Server(t *testing.T) {
+	raw := []byte(`
+psk: secret
+endpoints:
+  - name: v6-node
+    server_addr: "[2001:db8::10]:40443"
+    vless:
+      listen: 127.0.0.1:10811
+      uuid: 11111111-2222-3333-4444-555555555555
+`)
+	cfg, err := config.Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	profYML, err := RenderFullProfileYAML(cfg, "")
+	if err != nil {
+		t.Fatalf("RenderFullProfileYAML: %v", err)
+	}
+	if !strings.Contains(profYML, "ipv6: true") || !strings.Contains(profYML, "IP-CIDR6,2001:db8::10/128,DIRECT,no-resolve") {
+		t.Fatalf("expected IPv6 anti-loop rule and ipv6: true in profile:\n%s", profYML)
+	}
+	mergeYML, err := RenderMergeYAML(cfg, "")
+	if err != nil {
+		t.Fatalf("RenderMergeYAML: %v", err)
+	}
+	if !strings.Contains(mergeYML, "IP-CIDR6,2001:db8::10/128,DIRECT,no-resolve") {
+		t.Fatalf("expected IP-CIDR6 rule in merge:\n%s", mergeYML)
+	}
+}

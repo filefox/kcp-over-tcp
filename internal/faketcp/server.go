@@ -16,6 +16,7 @@ import (
 type ServerConfig struct {
 	Env            rawlink.NetEnv
 	ListenPort     uint16
+	DualStack      bool // accept both IPv4 and IPv6 clients on ListenPort and reply from pkt.DstIP
 	PSK            []byte
 	Cipher         string
 	TLS            crypto.TLSOptions
@@ -86,6 +87,9 @@ type ServerConn struct {
 }
 
 func ListenServer(link rawlink.RawLink, cfg ServerConfig) (*ServerConn, error) {
+	if cfg.Env.LocalIP.IsValid() {
+		cfg.Env.LocalIP = cfg.Env.LocalIP.Unmap()
+	}
 	if cfg.Cipher == "" {
 		cfg.Cipher = "aes-256-gcm"
 	}
@@ -193,8 +197,14 @@ func (s *ServerConn) readLoop() {
 		if parsed.DstPort != s.cfg.ListenPort {
 			continue
 		}
-		if s.cfg.Env.LocalIP != ([4]byte{}) && parsed.DstIP != s.cfg.Env.LocalIP {
-			continue
+		if !s.cfg.DualStack && s.cfg.Env.LocalIP.IsValid() {
+			if s.cfg.Env.LocalIP.IsUnspecified() {
+				if parsed.DstIP.Is6() != s.cfg.Env.LocalIP.Is6() {
+					continue
+				}
+			} else if parsed.DstIP != s.cfg.Env.LocalIP {
+				continue
+			}
 		}
 		pktCount++
 		if (pktCount & 63) == 0 {
@@ -299,7 +309,7 @@ func (s *ServerConn) handleSYN(key PeerKey, pkt *packet.ParsedFrame, now time.Ti
 			isnS = *s.cfg.InitialSeq
 		}
 		dstIP := pkt.DstIP
-		if s.cfg.Env.LocalIP != ([4]byte{}) {
+		if !s.cfg.DualStack && s.cfg.Env.LocalIP.IsValid() && !s.cfg.Env.LocalIP.IsUnspecified() {
 			dstIP = s.cfg.Env.LocalIP
 		}
 		pe = &pendingEntry{
@@ -416,9 +426,10 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 func (s *ServerConn) sendAuthFlight(tpl *packet.HeaderTemplate, payload []byte, seq, ack uint32, ipID *atomic.Uint32) {
 	segs := crypto.SplitTLSRecordsForTCP(payload, 1360)
 	curSeq := seq
+	hdrLen := tpl.HeaderLen()
 	for i, seg := range segs {
 		buf := s.pool.Get()
-		copy(buf[packet.FixedHeaderLen:], seg)
+		copy(buf[hdrLen:], seg)
 		flags := packet.FlagACK
 		if i == len(segs)-1 {
 			flags = packet.FlagPSH | packet.FlagACK
@@ -502,7 +513,7 @@ func (s *ServerConn) handleDataPeer(key PeerKey, peer *activePeer, pkt *packet.P
 	// When the shard queue is empty, small packets (<=256B, e.g. KCP ACKs on download
 	// servers) decrypt inline to avoid unnecessary copy + channel futex wakeups.
 	if nWorkers := len(s.rxWorkers); nWorkers > 0 && len(pkt.Payload) > 0 && len(pkt.Payload) <= packet.MaxFrameSize {
-		shard := (uint32(key.Port) ^ uint32(key.IP[3])) % uint32(nWorkers)
+		shard := peerKeyShard(key, nWorkers)
 		ch := s.rxWorkers[shard]
 		if len(pkt.Payload) <= rxInlineFastPathMaxBytes && len(ch) == 0 {
 			s.decryptAndDeliver(peer, pkt.Seq, pkt.Payload, nowNs)
@@ -604,12 +615,13 @@ func (s *ServerConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if peer == nil {
 		return 0, ErrUnknownPeer
 	}
-	if len(p) > peer.cipher.MaxPlaintextLen() {
+	if len(p) > maxPlaintextForTemplate(&peer.tpl, peer.cipher) {
 		return 0, packet.ErrPayloadTooLarge
 	}
 
 	frame := s.pool.Get()
-	sealedLen, err := peer.cipher.SealInto(frame[packet.FixedHeaderLen:], p)
+	hdrLen := peer.tpl.HeaderLen()
+	sealedLen, err := peer.cipher.SealInto(frame[hdrLen:], p)
 	if err != nil {
 		s.pool.Put(frame)
 		if errors.Is(err, crypto.ErrCounterExhausted) {
