@@ -254,11 +254,19 @@ install_binary() {
     if [ -f "$repo_dir/go.mod" ] && command -v go >/dev/null 2>&1; then
         install_pkg_deps "true"
         info "Building kcp-over-tcp from source ($repo_dir)..."
+        local ldflags="-s -w"
+        local build_ver build_commit build_date
+        build_ver="$(git -C "$repo_dir" describe --tags --exact-match 2>/dev/null || true)"
+        [ -n "$build_ver" ] && ldflags+=" -X main.version=${build_ver}"
+        build_commit="$(git -C "$repo_dir" rev-parse --short HEAD 2>/dev/null || true)"
+        [ -n "$build_commit" ] && ldflags+=" -X main.commit=${build_commit}"
+        build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        ldflags+=" -X main.buildDate=${build_date}"
         if [ "$NO_CGO" = "true" ]; then
-            (cd "$repo_dir" && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$INSTALL_BIN" ./cmd/kcp-over-tcp)
+            (cd "$repo_dir" && CGO_ENABLED=0 go build -trimpath -ldflags="${ldflags}" -o "$INSTALL_BIN" ./cmd/kcp-over-tcp)
             ok "Built pure-Go AF_PACKET binary at $INSTALL_BIN"
         else
-            (cd "$repo_dir" && CGO_ENABLED=1 go build -tags pcap -trimpath -ldflags="-s -w" -o "$INSTALL_BIN" ./cmd/kcp-over-tcp)
+            (cd "$repo_dir" && CGO_ENABLED=1 go build -tags pcap -trimpath -ldflags="${ldflags}" -o "$INSTALL_BIN" ./cmd/kcp-over-tcp)
             ok "Built fastcgo + libpcap binary at $INSTALL_BIN"
         fi
         chmod 0755 "$INSTALL_BIN"
@@ -999,6 +1007,10 @@ EOF
 }
 
 show_status() {
+    if [ -x "$INSTALL_BIN" ]; then
+        echo "=== Binary Version ==="
+        "$INSTALL_BIN" --version 2>/dev/null || true
+    fi
     for svc in kcp-over-tcp-server kcp-over-tcp-client; do
         if systemctl list-unit-files | grep -q "^${svc}.service"; then
             echo "=== ${svc} ==="

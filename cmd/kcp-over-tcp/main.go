@@ -35,12 +35,13 @@ func main() {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "Usage: kcp-over-tcp <client|server|firewall-rules|clash-provider> [flags]")
+	fmt.Fprintln(w, "Usage: kcp-over-tcp <client|server|firewall-rules|clash-provider|version> [flags]")
 	fmt.Fprintln(w, "Subcommands:")
 	fmt.Fprintln(w, "  client          Run SOCKS5/HTTP/VLESS/Forward client over KCP-over-FakeTCP")
 	fmt.Fprintln(w, "  server          Run KCP-over-FakeTCP proxy server")
 	fmt.Fprintln(w, "  firewall-rules  Print exact OS firewall rules to suppress kernel RST packets")
 	fmt.Fprintln(w, "  clash-provider  Print OpenClash/Mihomo proxy-providers YAML for configured endpoints")
+	fmt.Fprintln(w, "  version         Print version information (aliases: -v, -V, -version, --version; --short for tag only)")
 }
 
 func runCLI(args []string, stdout, stderr io.Writer) int {
@@ -58,6 +59,8 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return runFirewallRules(args[1:], stdout, stderr)
 	case "clash-provider":
 		return runClashProvider(args[1:], stdout, stderr)
+	case "version", "-v", "-V", "-version", "--version":
+		return runVersion(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		printUsage(stdout)
 		return 0
@@ -198,6 +201,7 @@ func runProxy(mode string, args []string, stdout, stderr io.Writer) int {
 	}
 
 	logger := log.New(stderr, "", log.LstdFlags)
+	logger.Printf("starting %s (%s mode)", formatVersion(false), mode)
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
 		logger.Printf("load config failed: %v", err)
