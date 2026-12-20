@@ -286,6 +286,13 @@ func (dec *fecDecoder) clearAllSlots() {
 	dec.activeCount = 0
 }
 
+func newRSCodec(dataShards, parityShards int) (reedsolomon.Encoder, error) {
+	if dataShards+parityShards > 16 {
+		return reedsolomon.New(dataShards, parityShards, reedsolomon.WithInversionCache(false))
+	}
+	return reedsolomon.New(dataShards, parityShards)
+}
+
 func newFECDecoder(dataShards, parityShards int) *fecDecoder {
 	if dataShards <= 0 || parityShards <= 0 {
 		return nil
@@ -300,7 +307,7 @@ func newFECDecoder(dataShards, parityShards int) *fecDecoder {
 	dec.parityShards = parityShards
 	dec.shardSize = dataShards + parityShards
 	dec.paws = 0xffffffff / uint32(dec.shardSize) * uint32(dec.shardSize)
-	codec, err := reedsolomon.New(dataShards, parityShards)
+	codec, err := newRSCodec(dataShards, parityShards)
 	if err != nil {
 		return nil
 	}
@@ -374,7 +381,7 @@ func (dec *fecDecoder) decode(in fecPacket) [][]byte {
 					dec.shardSize = autoDS + autoPS
 					// recycle old shards before resetting slots
 					dec.clearAllSlots()
-					codec, err := reedsolomon.New(autoDS, autoPS)
+					codec, err := newRSCodec(autoDS, autoPS)
 					if err != nil {
 						return nil
 					}
@@ -724,7 +731,7 @@ func (enc *fecEncoder) switchTierAtBoundary(want uint8) {
 	codec := enc.tierCodecs[want]
 	if codec == nil {
 		var err error
-		codec, err = reedsolomon.New(ds, ps)
+		codec, err = newRSCodec(ds, ps)
 		if err != nil {
 			return
 		}
@@ -765,7 +772,7 @@ func newFECEncoder(dataShards, parityShards, offset int) *fecEncoder {
 	enc.headerOffset = offset
 	enc.payloadOffset = enc.headerOffset + fecHeaderSize
 
-	codec, err := reedsolomon.New(dataShards, parityShards)
+	codec, err := newRSCodec(dataShards, parityShards)
 	if err != nil {
 		return nil
 	}

@@ -3,7 +3,9 @@ package kcp
 import (
 	"bytes"
 	"encoding/binary"
+	"math/rand"
 	"net"
+	"runtime"
 	"testing"
 	"time"
 
@@ -380,3 +382,79 @@ func (c *capturePacketConn) LocalAddr() net.Addr                { return &net.UD
 func (c *capturePacketConn) SetDeadline(time.Time) error        { return nil }
 func (c *capturePacketConn) SetReadDeadline(time.Time) error    { return nil }
 func (c *capturePacketConn) SetWriteDeadline(time.Time) error   { return nil }
+
+func TestFECDecoderLargeTierNoUnboundedInversionCache(t *testing.T) {
+	enc := newFECEncoder(40, 32, 0)
+	dec := newFECDecoderFixed(40, 32)
+	if enc == nil || dec == nil {
+		t.Fatal("failed to allocate 40/32 FEC encoder/decoder")
+	}
+
+	makeDataPkt := func(id int) []byte {
+		b := make([]byte, fecPacketHeaderSize+64)
+		binary.LittleEndian.PutUint32(b[fecPacketHeaderSize:], uint32(id))
+		copy(b[fecPacketHeaderSize+4:], bytes.Repeat([]byte{byte(id)}, 60))
+		return b
+	}
+
+	rng := rand.New(rand.NewSource(42))
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+
+	const blocks = 150
+	for blk := 0; blk < blocks; blk++ {
+		dataPkts := make([][]byte, 40)
+		var parityPkts [][]byte
+		for i := 0; i < 40; i++ {
+			p := makeDataPkt(blk*40 + i)
+			ps := enc.encode(p, 10000)
+			dataPkts[i] = append([]byte(nil), p...)
+			for _, q := range ps {
+				parityPkts = append(parityPkts, append([]byte(nil), q...))
+			}
+		}
+		if len(parityPkts) != 32 {
+			t.Fatalf("block %d parity count=%d, want 32", blk, len(parityPkts))
+		}
+		perm := rng.Perm(40)
+		dropped := make(map[int]bool, 10)
+		for _, idx := range perm[:10] {
+			dropped[idx] = true
+		}
+		recovered := 0
+		for i := 0; i < 40; i++ {
+			if dropped[i] {
+				continue
+			}
+			r := dec.decode(fecPacket(dataPkts[i]))
+			recovered += len(r)
+			defaultBufferPool.Puts(r)
+		}
+		for i := 0; i < 10; i++ {
+			r := dec.decode(fecPacket(parityPkts[i]))
+			recovered += len(r)
+			defaultBufferPool.Puts(r)
+		}
+		if recovered != 10 {
+			t.Fatalf("block %d recovered %d shards, want 10", blk, recovered)
+		}
+	}
+
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	runtime.KeepAlive(dec)
+	runtime.KeepAlive(enc)
+
+	var inuseGrowth, objGrowth int64
+	if after.HeapInuse > before.HeapInuse {
+		inuseGrowth = int64(after.HeapInuse - before.HeapInuse)
+	}
+	if after.HeapObjects > before.HeapObjects {
+		objGrowth = int64(after.HeapObjects - before.HeapObjects)
+	}
+	if inuseGrowth > 5*1024*1024 || objGrowth > 20000 {
+		t.Fatalf("expected bounded heap for 40/32 RS decoder without inversion cache, got HeapInuse+%d B, HeapObjects+%d",
+			inuseGrowth, objGrowth)
+	}
+}
