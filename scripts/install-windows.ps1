@@ -99,6 +99,12 @@ function Ensure-Admin {
 
 function Show-Status {
     Write-Host "================ kcp-over-tcp Windows Status ================" -ForegroundColor Cyan
+    if (Test-Path $BinDst) {
+        $ver = (& $BinDst --version 2>$null | Out-String).Trim()
+        if ($ver -ne "") {
+            Write-Host ("Version    : {0}" -f $ver)
+        }
+    }
     $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     if ($task) {
         $info = Get-ScheduledTaskInfo -TaskName $TaskName

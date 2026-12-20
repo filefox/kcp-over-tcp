@@ -176,6 +176,9 @@ do_status() {
     require_darwin
     print_demo_banner
     echo "================ kcp-over-tcp macOS Status (DEMO) ================"
+    if [ -x "$INSTALL_BIN" ]; then
+        echo "Version      : $("$INSTALL_BIN" --version 2>/dev/null || echo unknown)"
+    fi
     if launchctl print "system/${PLIST_LABEL}" >/dev/null 2>&1; then
         ok "LaunchDaemon : ${PLIST_LABEL} (loaded)"
     elif [ -f "$PLIST_PATH" ]; then
