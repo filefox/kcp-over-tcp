@@ -63,8 +63,15 @@ sudo ./scripts/deploy.sh client \
   --server 203.0.113.10:40443 \
   --psk "<服务端生成的PSK>" \
   --sni www.microsoft.com \
+  --name jp \
   --vless-port 10811 \
   --clash-port 18080
+
+# 后续增量追加新服务端（保留已有节点，自动顺延空闲 VLESS 端口，支持不同 PSK/SNI 与 IPv4/IPv6 混合）
+sudo ./scripts/deploy.sh client --append \
+  --server '[2001:db8::20]:40443' \
+  --psk "<第二个服务端PSK>" \
+  --name hk
 
 # 独立带宽测速 / 查看状态 / 彻底卸载
 ./scripts/deploy.sh bench server
@@ -72,16 +79,21 @@ sudo ./scripts/deploy.sh status
 sudo ./scripts/deploy.sh uninstall
 ```
 
+> **提示（多服务端 / 增量部署与纯本地代理）**：如需接入多个服务端，无需部署多个进程，直接反复执行 `deploy.sh client --append ...` 即可增量追加到 `/etc/kcp-over-tcp/client.yaml`（交互模式下检测到已有配置也会默认提示增量追加）；脚本会自动跳过已占用端口、支持按节点独立覆盖 `psk` / `tls.sni` / `cipher` / `kcp`（省略 `--psk` 时自动继承顶层 PSK），并在预校验通过后自动热重启服务、更新全部节点的防 `RST` 规则与 Clash 订阅汇总（也可手动编辑 `/etc/kcp-over-tcp/client.yaml`，完整示例见 [configs/client.clash-multi.example.yaml](configs/client.clash-multi.example.yaml)）。如只需单节点本地 SOCKS5/HTTP 代理而不用 Clash，部署时传入 `--socks5-port 1080 --http-port 10821 --vless-port "" --clash-port ""` 即可。
+
 ### 3. Windows 桌面端一键部署（无 Linux / 无软路由）+ Clash 接入
 
 从 **GitHub Releases** 下载 `kcp-over-tcp-windows-amd64.zip` 解压，直接双击 **`一键安装.bat`**（交互向导），或在解压目录中打开 PowerShell 直接执行单行命令（自动 UAC 提权并保留参数，支持 `-Hosts` 别名）：
 
 ```powershell
-# 交互式安装向导（自动检查/引导安装 Npcap、注册开机后台任务、唤起 Clash 导入）
+# 交互式安装向导（自动检查/引导安装 Npcap、注册开机后台任务、唤起 Clash 导入；已有配置时默认提示增量追加）
 .\install-windows.ps1
 
 # 非交互多节点一键安装 + 自动唤起 Clash Verge Rev / Mihomo Party 导入
 .\install-windows.ps1 -ServerAddr "jp=203.0.113.10:40443,hk=203.0.113.20:40443" -PSK "<服务端PSK>" -SNI "www.microsoft.com" -OpenClash
+
+# 后续增量追加新节点（保留已有节点，自动顺延空闲 VLESS/HTTP 端口，支持不同 PSK/SNI 或 IPv6）
+.\install-windows.ps1 -Append -ServerAddr "sg=[2001:db8::30]:40443" -PSK "<新服务端PSK>" -SNI "www.bing.com"
 
 # 查看运行状态/日志 或 彻底卸载并清理防火墙规则
 .\install-windows.ps1 -Status

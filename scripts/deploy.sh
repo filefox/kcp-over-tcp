@@ -5,10 +5,10 @@ set -euo pipefail
 
 export PATH="/usr/local/go/bin:/usr/local/bin:/usr/sbin:/sbin:/usr/bin:/bin:$PATH"
 
-INSTALL_BIN="/usr/local/bin/kcp-over-tcp"
-CONFIG_DIR="/etc/kcp-over-tcp"
-SERVER_UNIT="/etc/systemd/system/kcp-over-tcp-server.service"
-CLIENT_UNIT="/etc/systemd/system/kcp-over-tcp-client.service"
+INSTALL_BIN="${KCP_INSTALL_BIN:-/usr/local/bin/kcp-over-tcp}"
+CONFIG_DIR="${KCP_CONFIG_DIR:-/etc/kcp-over-tcp}"
+SERVER_UNIT="${KCP_SERVER_UNIT:-/etc/systemd/system/kcp-over-tcp-server.service}"
+CLIENT_UNIT="${KCP_CLIENT_UNIT:-/etc/systemd/system/kcp-over-tcp-client.service}"
 
 # Defaults
 ACTION=""
@@ -16,15 +16,23 @@ PORT="40443"
 LISTEN_IP=""
 SERVER_ADDR=""
 PSK=""
+PSK_SET="false"
 CIPHER="aes-256-gcm"
+CIPHER_SET="false"
 TLS_ENABLED="true"
+NO_TLS_SET="false"
 SNI="www.microsoft.com"
+SNI_SET="false"
 FINGERPRINT="chrome"
+FINGERPRINT_SET="false"
 KCP_MODE="brutal"
+KCP_MODE_SET="false"
 MTU="1350"
+MTU_SET="false"
 WND="4096"
 WND_SET="false"
 FEC="10/3"
+FEC_EXPLICIT="false"
 BANDWIDTH_MBPS="250"
 BANDWIDTH_SET="false"
 AUTO_BANDWIDTH="false"
@@ -36,16 +44,20 @@ RECOMMENDED_STRIPE="3"
 STRIPE_CONNS="3"
 STRIPE_SET="false"
 VLESS_PORT="10811"
+VLESS_PORT_SET="false"
 VLESS_UUID=""
 SOCKS5_PORT=""
 HTTP_PORT=""
 CLASH_PORT="18080"
+CLASH_PORT_SET="false"
 PUBLIC_HOST=""
 FW_BACKEND="auto"
 BINARY_PATH=""
 NO_CGO="false"
 NON_INTERACTIVE="false"
+APPEND_MODE="false"
 NODE_NAME="kcp-faketcp-vless"
+NODE_NAME_SET="false"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -98,8 +110,9 @@ Server Options:
 
 Client Options:
   --server <ip:port>         Remote Fake-TCP server IPv4:Port or [IPv6]:Port (required for client)
-  --name <node-name>         OpenClash proxy node name (default: kcp-faketcp-vless)
-  --vless-port <port>        VLESS inbound listen port (default: 10811; set "" to disable)
+  --append                   Incrementally append a new server endpoint to existing client.yaml (alias: --add)
+  --name <node-name>         OpenClash proxy node name (default: kcp-faketcp-vless; auto-suffixed on --append)
+  --vless-port <port>        VLESS inbound listen port (default: 10811, auto-incremented on --append; "" disables)
   --uuid <uuid>              VLESS UUID (auto-generated if omitted)
   --socks5-port <port>       Optional SOCKS5 inbound listen port (e.g. 1080)
   --http-port <port>         Optional local HTTP/HTTPS proxy inbound listen port (e.g. 10821)
@@ -116,10 +129,13 @@ Examples:
   # 3. Run standalone bandwidth test (server / probe / sweep)
   ./scripts/deploy.sh bench server
 
-  # 4. Deploy client / OpenClash gateway
-  sudo ./scripts/deploy.sh client --server 203.0.113.10:40443 --psk "<YOUR_PSK>" --vless-port 10811 --clash-port 18080
+  # 4. Deploy client / OpenClash gateway (first server)
+  sudo ./scripts/deploy.sh client --server 203.0.113.10:40443 --psk "<YOUR_PSK>" --name jp --vless-port 10811 --clash-port 18080
 
-  # 5. Uninstall cleanly
+  # 5. Incrementally add another server to existing client (auto-assigns next free VLESS port)
+  sudo ./scripts/deploy.sh client --append --server '[2001:db8::20]:40443' --psk "<SECOND_PSK>" --name hk
+
+  # 6. Uninstall cleanly
   sudo ./scripts/deploy.sh uninstall
 EOF
 }
@@ -425,7 +441,8 @@ WantedBy=multi-user.target
 EOF
 
     systemctl daemon-reload
-    systemctl enable --now kcp-over-tcp-server
+    systemctl enable kcp-over-tcp-server
+    systemctl restart kcp-over-tcp-server
     sleep 1
     systemctl is-active --quiet kcp-over-tcp-server || {
         journalctl -u kcp-over-tcp-server -n 20 --no-pager >&2
@@ -459,10 +476,265 @@ EOF
     fi
 }
 
+yaml_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    printf '%s' "$s"
+}
+
+validate_port_num() {
+    local label="$1" p="$2"
+    if ! [[ "$p" =~ ^[0-9]+$ ]] || [ "$p" -lt 1 ] || [ "$p" -gt 65535 ]; then
+        fatal "Invalid ${label} port '${p}' (must be 1..65535)"
+    fi
+}
+
+extract_used_ports() {
+    local cfg="$1"
+    awk '
+        {
+            line = $0
+            sub(/#.*/, "", line)
+            if (line ~ /^[[:space:]]*listen:[[:space:]]*/) {
+                sub(/^[[:space:]]*listen:[[:space:]]*/, "", line)
+                gsub(/["'"'"'[:space:]]/, "", line)
+                n = split(line, parts, ":")
+                if (n >= 2 && parts[n] ~ /^[0-9]+$/) {
+                    print parts[n]
+                }
+            }
+        }
+    ' "$cfg" | sort -u
+}
+
+port_is_used() {
+    local port="$1" used_ports="$2"
+    [ -n "$used_ports" ] && printf '%s\n' "$used_ports" | grep -qxF "$port"
+}
+
+next_free_port() {
+    local p="$1" used_ports="$2"
+    while port_is_used "$p" "$used_ports"; do
+        p=$((p + 1))
+        if [ "$p" -gt 65535 ]; then
+            fatal "No free TCP port available above ${1}"
+        fi
+    done
+    printf '%s\n' "$p"
+}
+
+extract_endpoint_names() {
+    local cfg="$1"
+    awk '
+        BEGIN { in_ep = 0 }
+        {
+            line = $0
+            sub(/#.*/, "", line)
+            if (in_ep && line ~ /^[^[:space:]]/) {
+                in_ep = 0
+            }
+            if (!in_ep && line ~ /^endpoints:[[:space:]]*$/) {
+                in_ep = 1
+                next
+            }
+            if (in_ep && line ~ /^[[:space:]]*(-[[:space:]]*)?name:[[:space:]]*/) {
+                sub(/^[[:space:]]*(-[[:space:]]*)?name:[[:space:]]*/, "", line)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+                if ((line ~ /^".*"$/) || (line ~ /^'"'"'.*'"'"'$/)) {
+                    line = substr(line, 2, length(line) - 2)
+                }
+                if (length(line) > 0) {
+                    print line
+                }
+            }
+        }
+    ' "$cfg"
+}
+
+name_is_used() {
+    local name="$1" used_names="$2"
+    [ -n "$used_names" ] && printf '%s\n' "$used_names" | grep -qxF "$name"
+}
+
+has_top_level_psk() {
+    local cfg="$1"
+    awk '
+        {
+            line = $0
+            sub(/#.*/, "", line)
+            if (line ~ /^psk:[[:space:]]*/) {
+                sub(/^psk:[[:space:]]*/, "", line)
+                gsub(/["'"'"'[:space:]]/, "", line)
+                if (length(line) > 0) { found = 1; exit 0 }
+            }
+        }
+        END { exit(found ? 0 : 1) }
+    ' "$cfg"
+}
+
+has_endpoints_section() {
+    local cfg="$1"
+    awk '
+        {
+            line = $0
+            sub(/#.*/, "", line)
+            if (line ~ /^endpoints:[[:space:]]*(\[\])?[[:space:]]*$/) {
+                found = 1
+                exit 0
+            }
+        }
+        END { exit(found ? 0 : 1) }
+    ' "$cfg"
+}
+
+extract_clash_provider_field() {
+    local cfg="$1" field="$2"
+    awk -v field="$field" '
+        BEGIN { in_cp = 0 }
+        {
+            line = $0
+            sub(/#.*/, "", line)
+            if (in_cp && line ~ /^[^[:space:]]/) { in_cp = 0 }
+            if (!in_cp && line ~ /^clash_provider:[[:space:]]*$/) { in_cp = 1; next }
+            if (in_cp && line ~ ("^[[:space:]]+" field ":[[:space:]]*")) {
+                sub("^[[:space:]]+" field ":[[:space:]]*", "", line)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+                if ((line ~ /^".*"$/) || (line ~ /^'"'"'.*'"'"'$/)) {
+                    line = substr(line, 2, length(line) - 2)
+                }
+                print line
+                exit 0
+            }
+        }
+    ' "$cfg"
+}
+
+append_endpoint_to_yaml() {
+    local src_cfg="$1" snippet_file="$2" dst_cfg="$3"
+    awk -v snippet_file="$snippet_file" '
+        BEGIN {
+            in_ep = 0
+            inserted = 0
+            snippet = ""
+            while ((getline line < snippet_file) > 0) {
+                snippet = snippet line "\n"
+            }
+            close(snippet_file)
+        }
+        {
+            if (in_ep && $0 ~ /^[^[:space:]#]/) {
+                printf "\n%s\n", snippet
+                inserted = 1
+                in_ep = 0
+            }
+            if (!in_ep && !inserted && $0 ~ /^endpoints:[[:space:]]*(\[\])?[[:space:]]*(#.*)?$/) {
+                in_ep = 1
+                if ($0 ~ /^endpoints:[[:space:]]*\[\]/) {
+                    print "endpoints:"
+                    next
+                }
+            }
+            print $0
+        }
+        END {
+            if (!inserted) {
+                printf "\n%s", snippet
+            }
+        }
+    ' "$src_cfg" > "$dst_cfg"
+}
+
+render_endpoint_yaml() {
+    local eff_conn_num="$1" include_overrides="$2"
+    local esc_name esc_server esc_psk esc_sni
+    esc_name="$(yaml_escape "$NODE_NAME")"
+    esc_server="$(yaml_escape "$SERVER_ADDR")"
+    esc_psk="$(yaml_escape "$PSK")"
+    esc_sni="$(yaml_escape "$SNI")"
+
+    cat <<EOF
+  - name: "${esc_name}"
+    server_addr: "${esc_server}"
+EOF
+    if [ "$include_overrides" = "true" ]; then
+        if [ "$PSK_SET" = "true" ] && [ -n "$PSK" ]; then
+            echo "    psk: \"${esc_psk}\""
+        fi
+        if [ "$CIPHER_SET" = "true" ]; then
+            echo "    cipher: ${CIPHER}"
+        fi
+        if [ "$STRIPE_SET" = "true" ]; then
+            echo "    conn_num: ${eff_conn_num}"
+            echo "    stripe_conns: ${STRIPE_CONNS}"
+        fi
+        if [ "$SNI_SET" = "true" ] || [ "$FINGERPRINT_SET" = "true" ] || [ "$NO_TLS_SET" = "true" ]; then
+            echo "    tls:"
+            echo "      enabled: ${TLS_ENABLED}"
+            [ "$SNI_SET" = "true" ] && echo "      sni: \"${esc_sni}\""
+            [ "$FINGERPRINT_SET" = "true" ] && echo "      fingerprint: ${FINGERPRINT}"
+        fi
+        if [ "$KCP_MODE_SET" = "true" ] || [ "$MTU_SET" = "true" ] || [ "$WND_SET" = "true" ] || [ "$FEC_EXPLICIT" = "true" ] || [ "$BANDWIDTH_SET" = "true" ]; then
+            echo "    kcp:"
+            [ "$KCP_MODE_SET" = "true" ] && echo "      mode: ${KCP_MODE}"
+            [ "$MTU_SET" = "true" ] && echo "      mtu: ${MTU}"
+            if [ "$WND_SET" = "true" ]; then
+                echo "      sndwnd: ${WND}"
+                echo "      rcvwnd: ${WND}"
+            fi
+            if [ "$FEC_EXPLICIT" = "true" ]; then
+                echo "      data_shards: ${DATA_SHARDS}"
+                echo "      parity_shards: ${PARITY_SHARDS}"
+                if [ "$DATA_SHARDS" = "0" ] && [ "$PARITY_SHARDS" = "0" ]; then
+                    echo "      auto_fec: false"
+                fi
+            fi
+            [ "$BANDWIDTH_SET" = "true" ] && echo "      bandwidth_mbps: ${BANDWIDTH_MBPS}"
+        fi
+    fi
+    if [ -n "$VLESS_PORT" ]; then
+        cat <<EOF
+    vless:
+      listen: "0.0.0.0:${VLESS_PORT}"
+      uuid: "${VLESS_UUID}"
+EOF
+    fi
+    if [ -n "$SOCKS5_PORT" ]; then
+        cat <<EOF
+    socks5:
+      listen: "0.0.0.0:${SOCKS5_PORT}"
+EOF
+    fi
+    if [ -n "$HTTP_PORT" ]; then
+        cat <<EOF
+    http:
+      listen: "127.0.0.1:${HTTP_PORT}"
+EOF
+    fi
+}
+
 deploy_client() {
     require_root
     parse_fec
-    install_binary
+
+    local cfg_file="$CONFIG_DIR/client.yaml"
+    if [ "$APPEND_MODE" = "false" ] && [ -f "$cfg_file" ] && [ "$NON_INTERACTIVE" != "true" ] && [ -t 0 ]; then
+        read -rp "Existing client config found at ${cfg_file}. Append new server instead of overwriting? [Y/n]: " append_ans
+        case "${append_ans:-Y}" in
+            [nN]|[nN][oO]) ;;
+            *) APPEND_MODE="true" ;;
+        esac
+    fi
+    if [ "$APPEND_MODE" = "true" ] && [ ! -f "$cfg_file" ]; then
+        info "No existing ${cfg_file} found; creating a new client config."
+        APPEND_MODE="false"
+    fi
+
+    if [ "$APPEND_MODE" = "true" ] && [ -z "$BINARY_PATH" ] && [ "$NO_CGO" = "false" ] && [ -x "$INSTALL_BIN" ]; then
+        ok "Using existing binary at $INSTALL_BIN"
+    else
+        install_binary
+    fi
     local fw
     fw="$(detect_fw_backend)"
 
@@ -472,54 +744,144 @@ deploy_client() {
             fatal "--server <ip:port> is required in client mode"
         fi
         interactive_wizard="true"
-        read -rp "Remote Fake-TCP server (IPv4:Port): " SERVER_ADDR
+        read -rp "Remote Fake-TCP server (IPv4:Port or [IPv6]:Port): " SERVER_ADDR
     fi
     if [ -z "$PSK" ]; then
-        if [ "$NON_INTERACTIVE" = "true" ]; then
-            fatal "--psk <secret> is required in client mode"
+        if [ "$APPEND_MODE" = "true" ] && has_top_level_psk "$cfg_file"; then
+            if [ "$interactive_wizard" = "true" ] && [ -t 0 ]; then
+                read -rp "Pre-shared key (PSK) (Enter to inherit existing top-level PSK): " PSK
+                [ -n "$PSK" ] && PSK_SET="true"
+            else
+                info "No --psk provided; new endpoint will inherit top-level PSK from ${cfg_file}."
+            fi
+        else
+            if [ "$NON_INTERACTIVE" = "true" ]; then
+                fatal "--psk <secret> is required in client mode"
+            fi
+            interactive_wizard="true"
+            read -rp "Pre-shared key (PSK): " PSK
+            [ -n "$PSK" ] && PSK_SET="true"
         fi
-        interactive_wizard="true"
-        read -rp "Pre-shared key (PSK): " PSK
     fi
     [ -n "$SERVER_ADDR" ] || fatal "Server address cannot be empty"
-    [ -n "$PSK" ] || fatal "PSK cannot be empty"
+    if [ "$APPEND_MODE" != "true" ] || ! has_top_level_psk "$cfg_file"; then
+        [ -n "$PSK" ] || fatal "PSK cannot be empty"
+    fi
 
     if [ "$interactive_wizard" = "true" ] && [ "$BANDWIDTH_SET" != "true" ] && [ -t 0 ]; then
         read -rp "Brutal target bandwidth Mbps (Enter to skip, default: ${BANDWIDTH_MBPS}): " bw_in
         if [ -n "$bw_in" ]; then
             BANDWIDTH_MBPS="$bw_in"
+            BANDWIDTH_SET="true"
         fi
     fi
     if [ "$interactive_wizard" = "true" ] && [ "$STRIPE_SET" != "true" ] && [ -t 0 ]; then
         read -rp "Single-stream multi-pipe striping (Enter to skip, default: ${STRIPE_CONNS}): " st_in
         if [ -n "$st_in" ]; then
             STRIPE_CONNS="$st_in"
+            STRIPE_SET="true"
         fi
     fi
     [[ "$BANDWIDTH_MBPS" =~ ^[0-9]+$ ]] || fatal "Invalid --bandwidth-mbps '$BANDWIDTH_MBPS' (must be integer >= 0)"
     [[ "$STRIPE_CONNS" =~ ^[0-9]+$ ]] && [ "$STRIPE_CONNS" -le 8 ] || fatal "Invalid --stripe-conns '$STRIPE_CONNS' (must be 0..8)"
+    if [ -z "$VLESS_PORT" ] && [ -z "$SOCKS5_PORT" ] && [ -z "$HTTP_PORT" ]; then
+        fatal "At least one inbound (--vless-port, --socks5-port, or --http-port) must be enabled"
+    fi
+    [ -n "$VLESS_PORT" ] && validate_port_num "VLESS" "$VLESS_PORT"
+    [ -n "$SOCKS5_PORT" ] && validate_port_num "SOCKS5" "$SOCKS5_PORT"
+    [ -n "$HTTP_PORT" ] && validate_port_num "HTTP" "$HTTP_PORT"
+    [ -n "$CLASH_PORT" ] && validate_port_num "Clash provider" "$CLASH_PORT"
+
     local eff_conn_num=1
     if [ "$STRIPE_CONNS" -gt 1 ]; then
         eff_conn_num="$STRIPE_CONNS"
     fi
 
-    if [ -z "$PUBLIC_HOST" ]; then
-        PUBLIC_HOST="$(detect_local_ipv4)"
-        [ -n "$PUBLIC_HOST" ] || PUBLIC_HOST="127.0.0.1"
-    fi
-    if [ -n "$VLESS_PORT" ] && [ -z "$VLESS_UUID" ]; then
-        VLESS_UUID="$(gen_uuid)"
-    fi
-
     mkdir -p "$CONFIG_DIR"
-    if [ -f "$CONFIG_DIR/client.yaml" ]; then
-        cp "$CONFIG_DIR/client.yaml" "$CONFIG_DIR/client.yaml.bak.$(date +%s)"
-    fi
+    local tmp_cfg="${cfg_file}.tmp.$$"
+    local snippet_file="${cfg_file}.snippet.$$"
+    trap 'rm -f "$tmp_cfg" "$snippet_file"' RETURN
 
-    {
-        cat <<EOF
+    local summary_clash_port="$CLASH_PORT"
+    if [ "$APPEND_MODE" = "true" ]; then
+        if ! has_endpoints_section "$cfg_file"; then
+            fatal "Existing ${cfg_file} has no 'endpoints:' section; migrate it to endpoints list format first (see configs/client.clash-multi.example.yaml) or run without --append to overwrite."
+        fi
+
+        local used_ports used_names
+        used_ports="$(extract_used_ports "$cfg_file")"
+        used_names="$(extract_endpoint_names "$cfg_file")"
+
+        if name_is_used "$NODE_NAME" "$used_names"; then
+            if [ "$NODE_NAME_SET" = "true" ]; then
+                fatal "Endpoint name '${NODE_NAME}' already exists in ${cfg_file}; specify a unique --name."
+            fi
+            local base_name="$NODE_NAME" idx=2
+            while name_is_used "${base_name}-${idx}" "$used_names"; do
+                idx=$((idx + 1))
+            done
+            NODE_NAME="${base_name}-${idx}"
+            info "Auto-assigned unique node name: ${NODE_NAME}"
+        fi
+
+        if [ -n "$VLESS_PORT" ]; then
+            if port_is_used "$VLESS_PORT" "$used_ports"; then
+                if [ "$VLESS_PORT_SET" = "true" ]; then
+                    fatal "VLESS port ${VLESS_PORT} is already in use in ${cfg_file}; specify another --vless-port or omit it to auto-assign."
+                fi
+                VLESS_PORT="$(next_free_port "$VLESS_PORT" "$used_ports")"
+                info "Auto-assigned free VLESS port: ${VLESS_PORT}"
+            fi
+            used_ports="${used_ports}"$'\n'"${VLESS_PORT}"
+        fi
+        if [ -n "$SOCKS5_PORT" ]; then
+            if port_is_used "$SOCKS5_PORT" "$used_ports"; then
+                fatal "SOCKS5 port ${SOCKS5_PORT} is already in use in ${cfg_file}; specify another --socks5-port."
+            fi
+            used_ports="${used_ports}"$'\n'"${SOCKS5_PORT}"
+        fi
+        if [ -n "$HTTP_PORT" ]; then
+            if port_is_used "$HTTP_PORT" "$used_ports"; then
+                fatal "HTTP port ${HTTP_PORT} is already in use in ${cfg_file}; specify another --http-port."
+            fi
+            used_ports="${used_ports}"$'\n'"${HTTP_PORT}"
+        fi
+
+        if [ -n "$VLESS_PORT" ] && [ -z "$VLESS_UUID" ]; then
+            VLESS_UUID="$(gen_uuid)"
+        fi
+
+        render_endpoint_yaml "$eff_conn_num" "true" > "$snippet_file"
+        append_endpoint_to_yaml "$cfg_file" "$snippet_file" "$tmp_cfg"
+
+        local existing_cp_listen existing_cp_host
+        existing_cp_listen="$(extract_clash_provider_field "$cfg_file" "listen")"
+        existing_cp_host="$(extract_clash_provider_field "$cfg_file" "public_host")"
+        if [ -n "$existing_cp_listen" ]; then
+            summary_clash_port="${existing_cp_listen##*:}"
+        else
+            summary_clash_port=""
+        fi
+        if [ -z "$PUBLIC_HOST" ] && [ -n "$existing_cp_host" ]; then
+            PUBLIC_HOST="$existing_cp_host"
+        fi
+    else
+        if [ -z "$PUBLIC_HOST" ]; then
+            PUBLIC_HOST="$(detect_local_ipv4)"
+            [ -n "$PUBLIC_HOST" ] || PUBLIC_HOST="127.0.0.1"
+        fi
+        if [ -n "$VLESS_PORT" ] && [ -z "$VLESS_UUID" ]; then
+            VLESS_UUID="$(gen_uuid)"
+        fi
+
+        local esc_psk esc_sni esc_pub
+        esc_psk="$(yaml_escape "$PSK")"
+        esc_sni="$(yaml_escape "$SNI")"
+        esc_pub="$(yaml_escape "$PUBLIC_HOST")"
+        {
+            cat <<EOF
 mode: client
-psk: "${PSK}"
+psk: "${esc_psk}"
 cipher: ${CIPHER}
 verify_checksum: true
 keepalive_interval: 20s
@@ -528,7 +890,7 @@ stripe_conns: ${STRIPE_CONNS}
 
 tls:
   enabled: ${TLS_ENABLED}
-  sni: "${SNI}"
+  sni: "${esc_sni}"
   alpn: ["h2", "http/1.1"]
   fingerprint: ${FINGERPRINT}
 
@@ -544,43 +906,38 @@ kcp:
   brutal_max_loss: ${BRUTAL_MAX_LOSS}
   brutal_burst_kb: ${BRUTAL_BURST_KB}
 EOF
-        if [ -n "$CLASH_PORT" ]; then
-            cat <<EOF
+            if [ -n "$CLASH_PORT" ]; then
+                cat <<EOF
 
 clash_provider:
   listen: "0.0.0.0:${CLASH_PORT}"
-  public_host: "${PUBLIC_HOST}"
+  public_host: "${esc_pub}"
 EOF
-        fi
-        cat <<EOF
+            fi
+            echo ""
+            echo "endpoints:"
+            render_endpoint_yaml "$eff_conn_num" "false"
+        } > "$tmp_cfg"
+    fi
 
-endpoints:
-  - name: "${NODE_NAME}"
-    server_addr: "${SERVER_ADDR}"
-EOF
-        if [ -n "$VLESS_PORT" ]; then
-            cat <<EOF
-    vless:
-      listen: "0.0.0.0:${VLESS_PORT}"
-      uuid: "${VLESS_UUID}"
-EOF
-        fi
-        if [ -n "$SOCKS5_PORT" ]; then
-            cat <<EOF
-    socks5:
-      listen: "0.0.0.0:${SOCKS5_PORT}"
-EOF
-        fi
-        if [ -n "$HTTP_PORT" ]; then
-            cat <<EOF
-    http:
-      listen: "127.0.0.1:${HTTP_PORT}"
-EOF
-        fi
-    } > "$CONFIG_DIR/client.yaml"
-    chmod 0600 "$CONFIG_DIR/client.yaml"
+    if [ -z "$PUBLIC_HOST" ]; then
+        PUBLIC_HOST="$(detect_local_ipv4)"
+        [ -n "$PUBLIC_HOST" ] || PUBLIC_HOST="127.0.0.1"
+    fi
 
-    cat > "$CLIENT_UNIT" <<EOF
+    # Pre-flight validate the resulting config before touching the live client.yaml
+    if ! val_err="$("$INSTALL_BIN" firewall-rules -c "$tmp_cfg" --mode client --os linux --backend "$fw" 2>&1 >/dev/null)"; then
+        fatal "Generated client config failed validation (existing config untouched): ${val_err}"
+    fi
+
+    if [ -f "$cfg_file" ]; then
+        cp "$cfg_file" "${cfg_file}.bak.$(date +%s)"
+    fi
+    mv "$tmp_cfg" "$cfg_file"
+    chmod 0600 "$cfg_file"
+
+    if [ "$APPEND_MODE" != "true" ] || [ ! -f "$CLIENT_UNIT" ]; then
+        cat > "$CLIENT_UNIT" <<EOF
 [Unit]
 Description=KCP-over-FakeTCP VLESS/SOCKS5 & OpenClash Gateway Client
 After=network-online.target
@@ -588,7 +945,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=${INSTALL_BIN} client -c ${CONFIG_DIR}/client.yaml --auto-firewall --firewall-backend ${fw} --stats-interval 60s
+ExecStart=${INSTALL_BIN} client -c ${cfg_file} --auto-firewall --firewall-backend ${fw} --stats-interval 60s
 Restart=always
 RestartSec=3
 LimitNOFILE=65536
@@ -596,9 +953,11 @@ LimitNOFILE=65536
 [Install]
 WantedBy=multi-user.target
 EOF
+        systemctl daemon-reload
+    fi
 
-    systemctl daemon-reload
-    systemctl enable --now kcp-over-tcp-client
+    systemctl enable kcp-over-tcp-client
+    systemctl restart kcp-over-tcp-client
     sleep 1
     systemctl is-active --quiet kcp-over-tcp-client || {
         journalctl -u kcp-over-tcp-client -n 20 --no-pager >&2
@@ -606,17 +965,24 @@ EOF
     }
 
     echo ""
-    ok "KCP-over-FakeTCP Client deployed and running!"
+    if [ "$APPEND_MODE" = "true" ]; then
+        ok "Appended endpoint '${NODE_NAME}' and restarted kcp-over-tcp-client!"
+    else
+        ok "KCP-over-FakeTCP Client deployed and running!"
+    fi
     echo "------------------------------------------------------------------"
+    echo "  Node Name     : ${NODE_NAME}"
     echo "  Remote Server : ${SERVER_ADDR}"
     [ -n "$VLESS_PORT" ]  && echo "  VLESS Inbound : ${PUBLIC_HOST}:${VLESS_PORT} (UUID: ${VLESS_UUID})"
     [ -n "$SOCKS5_PORT" ] && echo "  SOCKS5 Inbound: ${PUBLIC_HOST}:${SOCKS5_PORT}"
     [ -n "$HTTP_PORT" ]   && echo "  HTTP Inbound  : http://127.0.0.1:${HTTP_PORT}"
-    [ -n "$CLASH_PORT" ]  && echo "  OpenClash URL : http://${PUBLIC_HOST}:${CLASH_PORT}/proxies.yaml"
-    echo "  Config        : ${CONFIG_DIR}/client.yaml"
+    [ -n "$summary_clash_port" ] && echo "  OpenClash URL : http://${PUBLIC_HOST}:${summary_clash_port}/proxies.yaml"
+    echo "  Config        : ${cfg_file}"
     echo "------------------------------------------------------------------"
-    echo "OpenClash proxy-provider YAML:"
-    "$INSTALL_BIN" clash-provider -c "$CONFIG_DIR/client.yaml" --host "$PUBLIC_HOST"
+    if [ -n "$summary_clash_port" ]; then
+        echo "OpenClash proxy-provider YAML:"
+        "$INSTALL_BIN" clash-provider -c "$cfg_file" --host "$PUBLIC_HOST"
+    fi
 }
 
 show_status() {
@@ -672,13 +1038,13 @@ while [ $# -gt 0 ]; do
         --port)           PORT="$2"; shift 2 ;;
         --listen-ip)      LISTEN_IP="$2"; shift 2 ;;
         --server)         SERVER_ADDR="$2"; shift 2 ;;
-        --psk)            PSK="$2"; shift 2 ;;
-        --cipher)         CIPHER="$2"; shift 2 ;;
-        --sni)            SNI="$2"; shift 2 ;;
-        --fingerprint)    FINGERPRINT="$2"; shift 2 ;;
-        --no-tls)         TLS_ENABLED="false"; shift ;;
-        --kcp-mode)       KCP_MODE="$2"; shift 2 ;;
-        --mtu)            MTU="$2"; shift 2 ;;
+        --psk)            PSK="$2"; PSK_SET="true"; shift 2 ;;
+        --cipher)         CIPHER="$2"; CIPHER_SET="true"; shift 2 ;;
+        --sni)            SNI="$2"; SNI_SET="true"; shift 2 ;;
+        --fingerprint)    FINGERPRINT="$2"; FINGERPRINT_SET="true"; shift 2 ;;
+        --no-tls)         TLS_ENABLED="false"; NO_TLS_SET="true"; shift ;;
+        --kcp-mode)       KCP_MODE="$2"; KCP_MODE_SET="true"; shift 2 ;;
+        --mtu)            MTU="$2"; MTU_SET="true"; shift 2 ;;
         --wnd)            WND="$2"; WND_SET="true"; shift 2 ;;
         --fec)            FEC="$2"; FEC_EXPLICIT="true"; shift 2 ;;
         --bandwidth-mbps|--bandwidth)
@@ -693,17 +1059,18 @@ while [ $# -gt 0 ]; do
         --bench-detailed) BENCH_DETAILED="true"; shift ;;
         --no-bench)       SKIP_BENCH="true"; shift ;;
         --stripe-conns|--stripe)      STRIPE_CONNS="$2"; STRIPE_SET="true"; shift 2 ;;
-        --name)           NODE_NAME="$2"; shift 2 ;;
-        --vless-port)     VLESS_PORT="$2"; shift 2 ;;
+        --name)           NODE_NAME="$2"; NODE_NAME_SET="true"; shift 2 ;;
+        --vless-port)     VLESS_PORT="$2"; VLESS_PORT_SET="true"; shift 2 ;;
         --uuid)           VLESS_UUID="$2"; shift 2 ;;
         --socks5-port)    SOCKS5_PORT="$2"; shift 2 ;;
         --http-port)      HTTP_PORT="$2"; shift 2 ;;
-        --clash-port)     CLASH_PORT="$2"; shift 2 ;;
+        --clash-port)     CLASH_PORT="$2"; CLASH_PORT_SET="true"; shift 2 ;;
         --public-host)    PUBLIC_HOST="$2"; shift 2 ;;
         --fw-backend)     FW_BACKEND="$2"; shift 2 ;;
         --binary)         BINARY_PATH="$2"; shift 2 ;;
         --no-cgo)         NO_CGO="true"; shift ;;
         --non-interactive) NON_INTERACTIVE="true"; shift ;;
+        --append|--add)   APPEND_MODE="true"; shift ;;
         -h|--help)        usage; exit 0 ;;
         *)                fatal "Unknown option: $1 (use --help)" ;;
     esac
