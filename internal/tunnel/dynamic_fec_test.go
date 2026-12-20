@@ -347,3 +347,149 @@ kcp:
 		t.Fatalf("FlushFECMemory: %v", err)
 	}
 }
+
+func TestFECProbeRollbackOnColdStartPolicer(t *testing.T) {
+	stub := &stubPacketConn{}
+	autoTuneOn := true
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		BandwidthMbps: 250, // Over-configured above a 200 Mbps bufferless hard policer
+		DataShards:    10,
+		ParityShards:  3,
+		AutoTune:      &autoTuneOn,
+	}
+	pacer := WrapBrutalPacketConn(stub, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 42), Port: 443}
+	pacer.EnableHostDynamicFEC(peer)
+	hp := pacer.getPeer(peer).host
+
+	const mbps = 1_000_000.0 / 8.0
+	now := time.Now()
+	floorBps := overloadFloorMbps * mbps
+
+	// Simulate cold-start hitting a 200 Mbps bufferless hard policer (srttInflated=false, hasCleanBaseline=false):
+	// At 30% FEC, wireBps ~ 351 Mbps -> policer passes ~200 Mbps wire -> ~148 Mbps goodput & ~25% post-FEC loss.
+	hp.mu.Lock()
+	hp.winNew = 256
+	hp.lossEWMA = 0.25
+	hp.deliveryEWMA = 148 * mbps
+	pacer.updateWireBpsLocked(hp)
+	preWire := hp.wireBps
+
+	// 2 consecutive bulk windows escalate FEC from 30% -> 50% (20/12).
+	_ = pacer.updateAutoFECLocked(hp, now, 0.25, true, false, true)
+	chg := pacer.updateAutoFECLocked(hp, now.Add(300*time.Millisecond), 0.25, true, false, true)
+	if chg.newPct != 50 {
+		hp.mu.Unlock()
+		t.Fatalf("expected initial escalation 30%%->50%%, got %+v", chg)
+	}
+	pacer.armFECProbeLocked(hp, now.Add(300*time.Millisecond), chg.oldPct, preWire, 0.25, 148*mbps)
+	pacer.updateWireBpsLocked(hp)
+
+	// While probe is active, further escalation (50%->60%) must be suppressed.
+	hp.lossEWMA = 0.40
+	if stacked := pacer.updateAutoFECLocked(hp, now.Add(400*time.Millisecond), 0.40, true, false, true); stacked.newPct != 0 {
+		hp.mu.Unlock()
+		t.Fatalf("expected escalation to pause while FEC probe is pending, got %+v", stacked)
+	}
+
+	// Post-settle window 1: delivery DROPPED (148 -> 115 Mbps) and loss WORSENED (25% -> 38%) under policer.
+	hp.deliveryEWMA = 128 * mbps
+	rbFEC1, rbTune1 := pacer.verifyFECProbeLocked(hp, now.Add(700*time.Millisecond), 0.38, 115*mbps, 260*mbps, true, floorBps)
+	if rbFEC1.reason != "" || rbTune1.reason != "" {
+		hp.mu.Unlock()
+		t.Fatalf("expected rollback to wait for 2 consecutive failing windows, fired early: %+v %+v", rbFEC1, rbTune1)
+	}
+
+	// Post-settle window 2: confirms bufferless hard policer -> immediate rollback + wire cap lock!
+	hp.deliveryEWMA = 120 * mbps
+	rbFEC2, rbTune2 := pacer.verifyFECProbeLocked(hp, now.Add(1000*time.Millisecond), 0.40, 112*mbps, 260*mbps, true, floorBps)
+	gotFEC := hp.activeFECPct.Load()
+	gotWireMbps := hp.wireBps / mbps
+	gotCapMbps := hp.knownWireCapBps / mbps
+	gotTargetMbps := hp.effectiveTargetBps / mbps
+	// Verify temporary policer cap blocks immediate re-escalation above 20%.
+	hp.lossEWMA = 0.35
+	_ = pacer.updateAutoFECLocked(hp, now.Add(1500*time.Millisecond), 0.35, true, false, true)
+	reEsc := pacer.updateAutoFECLocked(hp, now.Add(1800*time.Millisecond), 0.35, true, false, true)
+	hp.mu.Unlock()
+
+	if rbFEC2.reason != "policer-rollback" || gotFEC != 20 {
+		t.Fatalf("expected policer-rollback to 20%% FEC, got rbFEC=%+v active=%d", rbFEC2, gotFEC)
+	}
+	if rbTune2.reason != "policer-rollback" {
+		t.Fatalf("expected auto-tune policer-rollback, got %+v", rbTune2)
+	}
+	if gotCapMbps <= 100 || gotCapMbps >= 200 {
+		t.Fatalf("learned knownWireCapBps = %.1f Mbps, want strictly below 200 Mbps policer (100..200)", gotCapMbps)
+	}
+	if gotWireMbps > gotCapMbps+0.5 || gotWireMbps >= 200 {
+		t.Fatalf("post-rollback wireBps = %.1f Mbps must be clamped <= knownWireCapBps (%.1f Mbps) and < 200 Mbps", gotWireMbps, gotCapMbps)
+	}
+	if gotTargetMbps >= 200 {
+		t.Fatalf("post-rollback effectiveTargetBps = %.1f Mbps, expected < 200 Mbps", gotTargetMbps)
+	}
+	if reEsc.newPct > 20 {
+		t.Fatalf("re-escalation above policer cap 20%% should be blocked during cooldown, got %+v", reEsc)
+	}
+}
+
+func TestFECProbePassesOnGenuineRandomLoss(t *testing.T) {
+	stub := &stubPacketConn{}
+	autoTuneOn := true
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		BandwidthMbps: 250,
+		DataShards:    10,
+		ParityShards:  3,
+		AutoTune:      &autoTuneOn,
+	}
+	pacer := WrapBrutalPacketConn(stub, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 43), Port: 443}
+	pacer.EnableHostDynamicFEC(peer)
+	hp := pacer.getPeer(peer).host
+
+	const mbps = 1_000_000.0 / 8.0
+	now := time.Now()
+	floorBps := overloadFloorMbps * mbps
+
+	// Genuine 22% random loss on a 600 Mbps link (no policer):
+	// Escalate 30% -> 40% (20/8), then parity drops residual loss from 22% -> 7% and lifts goodput 140 -> 195 Mbps.
+	hp.mu.Lock()
+	hp.winNew = 256
+	hp.lossEWMA = 0.22
+	hp.deliveryEWMA = 140 * mbps
+	pacer.updateWireBpsLocked(hp)
+	preWire := hp.wireBps
+
+	_ = pacer.updateAutoFECLocked(hp, now, 0.22, true, false, true)
+	chg := pacer.updateAutoFECLocked(hp, now.Add(300*time.Millisecond), 0.22, true, false, true)
+	if chg.newPct != 40 {
+		hp.mu.Unlock()
+		t.Fatalf("expected escalation 30%%->40%%, got %+v", chg)
+	}
+	pacer.armFECProbeLocked(hp, now.Add(300*time.Millisecond), chg.oldPct, preWire, 0.22, 140*mbps)
+	pacer.updateWireBpsLocked(hp)
+
+	// Post-settle window: RS 20/8 recovers packets -> loss drops sharply and goodput rises!
+	rbFEC, rbTune := pacer.verifyFECProbeLocked(hp, now.Add(700*time.Millisecond), 0.07, 195*mbps, 250*mbps, true, floorBps)
+	probeActive := hp.fecProbeActive
+	gotFEC := hp.activeFECPct.Load()
+	gotCap := hp.knownWireCapBps
+	gotTargetMbps := hp.effectiveTargetBps / mbps
+	hp.mu.Unlock()
+
+	if rbFEC.reason != "" || rbTune.reason != "" {
+		t.Fatalf("genuine random loss must NOT trigger rollback, got rbFEC=%+v rbTune=%+v", rbFEC, rbTune)
+	}
+	if probeActive {
+		t.Fatal("expected fecProbeActive to clear immediately after delivery/loss improved")
+	}
+	if gotFEC != 40 || gotCap != 0 || gotTargetMbps != 250 {
+		t.Fatalf("unexpected state after passing probe: fec=%d cap=%.1f target=%.1f", gotFEC, gotCap, gotTargetMbps)
+	}
+}
