@@ -55,6 +55,10 @@ func resolvedKCPNoDelay(cfg config.KCPConfig) (nodelay, interval, resend, nc int
 func ApplyKCPConfig(sess *kcp.UDPSession, cfg config.KCPConfig) {
 	nodelay, interval, resend, nc := resolvedKCPNoDelay(cfg)
 	sess.SetNoDelay(nodelay, interval, resend, nc)
+	if cfg.Mode == "brutal" {
+		sess.SetMinRTOMarginPct(100)
+		sess.SetFastAckMaxStep(1)
+	}
 
 	sess.SetStreamMode(true)
 	sess.SetWriteDelay(false)
@@ -78,6 +82,17 @@ func ApplyKCPConfig(sess *kcp.UDPSession, cfg config.KCPConfig) {
 		if rcvWnd > maxSafeKCPWindow {
 			rcvWnd = maxSafeKCPWindow
 		}
+		if cfg.Mode == "brutal" && cfg.AutoTuneEnabled() {
+			if sndWnd > 128 {
+				sndWnd = 128
+			}
+			if rcvWnd < 8192 {
+				rcvWnd = 8192
+			}
+			if rcvWnd > maxSafeKCPWindow {
+				rcvWnd = maxSafeKCPWindow
+			}
+		}
 		sess.SetWindowSize(sndWnd, rcvWnd)
 	}
 
@@ -86,7 +101,8 @@ func ApplyKCPConfig(sess *kcp.UDPSession, cfg config.KCPConfig) {
 	// overflows or induces multi-10ms queueing RTOs.
 	if cfg.BandwidthMbps > 0 {
 		targetBps := float64(cfg.BandwidthMbps) * 1_000_000.0 / 8.0
-		sess.SetBucket(makeKCPBucket(targetBps))
+		sess.SetBucket(makeKCPBucket(targetBps/1.12, false))
+		sess.SetSenderQueueCap(senderQueueCapForWire(targetBps))
 	}
 }
 

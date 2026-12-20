@@ -43,7 +43,7 @@ func FuzzTunnelWireFraming(f *testing.F) {
 	f.Fuzz(func(t *testing.T, data []byte) {
 		// 1. Fuzz control stream handler.
 		c1 := &sliceConn{r: bytes.NewReader(data)}
-		srv.handleCtrlStream(c1, nil)
+		srv.handleCtrlStream(c1, nil, nil)
 
 		// 2. Fuzz stripe pipe header parser.
 		c2 := &sliceConn{r: bytes.NewReader(data)}

@@ -37,6 +37,47 @@ const (
 	DefaultSOCKS5Listen      = "127.0.0.1:1080"
 )
 
+// StripeConnsSetting accepts either "auto"/"" (0, automatic loss-adaptive
+// striping across 1..3 pipes) or an explicit integer pipe count (0..8).
+type StripeConnsSetting int
+
+func (s *StripeConnsSetting) UnmarshalYAML(value *yaml.Node) error {
+	if value == nil {
+		*s = 0
+		return nil
+	}
+	if value.Kind == yaml.ScalarNode && value.Tag == "!!null" {
+		*s = 0
+		return nil
+	}
+	if value.Kind == yaml.ScalarNode && value.Tag == "!!str" {
+		txt := strings.TrimSpace(strings.ToLower(value.Value))
+		if txt == "" || txt == "auto" {
+			*s = 0
+			return nil
+		}
+		n, err := strconv.Atoi(txt)
+		if err != nil {
+			return fmt.Errorf("invalid stripe_conns %q: must be \"auto\" or an integer in [0, 8]", value.Value)
+		}
+		*s = StripeConnsSetting(n)
+		return nil
+	}
+	var n int
+	if err := value.Decode(&n); err != nil {
+		return fmt.Errorf("invalid stripe_conns %q: must be \"auto\" or an integer in [0, 8]", value.Value)
+	}
+	*s = StripeConnsSetting(n)
+	return nil
+}
+
+func (s StripeConnsSetting) MarshalYAML() (any, error) {
+	if s == 0 {
+		return "auto", nil
+	}
+	return int(s), nil
+}
+
 type Config struct {
 	Name              string              `yaml:"name"`
 	Mode              string              `yaml:"mode"`
@@ -53,7 +94,7 @@ type Config struct {
 	PendingLimit      int                 `yaml:"pending_limit"`
 	PendingTimeout    time.Duration       `yaml:"pending_timeout"`
 	ConnNum           int                 `yaml:"conn_num"`
-	StripeConns       int                 `yaml:"stripe_conns,omitempty"`
+	StripeConns       StripeConnsSetting  `yaml:"stripe_conns,omitempty"`
 	TLS               TLSConfig           `yaml:"tls"`
 	KCP               KCPConfig           `yaml:"kcp"`
 	SOCKS5            SOCKS5Config        `yaml:"socks5"`
@@ -153,8 +194,8 @@ type EndpointConfig struct {
 	ServerAddr string         `yaml:"server_addr"`
 	PSK        string         `yaml:"psk"`
 	Cipher     string         `yaml:"cipher"`
-	ConnNum     int            `yaml:"conn_num"`
-	StripeConns int            `yaml:"stripe_conns,omitempty"`
+	ConnNum     int                 `yaml:"conn_num"`
+	StripeConns *StripeConnsSetting `yaml:"stripe_conns,omitempty"`
 	TLS        *TLSConfig     `yaml:"tls"`
 	KCP        *KCPConfig     `yaml:"kcp"`
 	SOCKS5     *SOCKS5Config  `yaml:"socks5"`
@@ -200,8 +241,8 @@ func (c *Config) applyDefaults() {
 	if c.PendingTimeout == 0 {
 		c.PendingTimeout = DefaultPendingTimeout
 	}
-	if c.StripeConns > 1 && c.ConnNum < c.StripeConns {
-		c.ConnNum = c.StripeConns
+	if c.StripeConns > 1 && c.ConnNum < int(c.StripeConns) {
+		c.ConnNum = int(c.StripeConns)
 	}
 	if c.ConnNum == 0 {
 		c.ConnNum = DefaultConnNum
@@ -253,6 +294,10 @@ func (c *Config) applyDefaults() {
 	}
 }
 
+func (c *Config) AutoStripeEnabled() bool {
+	return c.StripeConns == 0
+}
+
 func (c *Config) VerifyChecksumEnabled() bool {
 	if c.VerifyChecksum == nil {
 		return true
@@ -294,10 +339,10 @@ func (c *Config) ResolvedEndpoints() []*Config {
 		if ep.ConnNum > 0 {
 			ec.ConnNum = ep.ConnNum
 		}
-		if ep.StripeConns > 0 {
-			ec.StripeConns = ep.StripeConns
-			if ec.ConnNum < ec.StripeConns {
-				ec.ConnNum = ec.StripeConns
+		if ep.StripeConns != nil {
+			ec.StripeConns = *ep.StripeConns
+			if ec.StripeConns > 1 && ec.ConnNum < int(ec.StripeConns) {
+				ec.ConnNum = int(ec.StripeConns)
 			}
 		}
 		if ep.TLS != nil {

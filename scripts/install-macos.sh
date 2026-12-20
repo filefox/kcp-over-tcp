@@ -21,7 +21,8 @@ HTTP_BASE_PORT="10821"
 CLASH_PORT="18080"
 BANDWIDTH_MBPS="250"
 CONN_NUM="0"
-STRIPE_CONNS="3"
+STRIPE_CONNS="auto"
+STRIPE_SET="false"
 IFACE_OVERRIDE=""
 BINARY_PATH=""
 OPEN_CLASH="false"
@@ -108,7 +109,7 @@ while [ $# -gt 0 ]; do
         --bandwidth|--bandwidth-mbps)
             BANDWIDTH_MBPS="$2"; shift 2 ;;
         --stripe|--stripe-conns)
-            STRIPE_CONNS="$2"; shift 2 ;;
+            STRIPE_CONNS="$2"; STRIPE_SET="true"; shift 2 ;;
         --conn-num)
             CONN_NUM="$2"; shift 2 ;;
         --interface)
@@ -276,9 +277,18 @@ do_install() {
     cp "$src_bin" "$INSTALL_BIN"
     chmod 0755 "$INSTALL_BIN"
 
+    if [ "$STRIPE_CONNS" = "0" ]; then
+        STRIPE_CONNS="auto"
+    fi
+    if [ "$STRIPE_CONNS" != "auto" ]; then
+        [[ "$STRIPE_CONNS" =~ ^[1-8]$ ]] || fatal "Invalid --stripe-conns '$STRIPE_CONNS' (must be auto or 0..8)"
+    fi
     if [ "$CONN_NUM" -le 0 ] 2>/dev/null; then
-        CONN_NUM="$STRIPE_CONNS"
-        [ "$CONN_NUM" -lt 3 ] && CONN_NUM=3
+        if [ "$STRIPE_CONNS" != "auto" ] && [ "$STRIPE_CONNS" -gt 1 ]; then
+            CONN_NUM="$STRIPE_CONNS"
+        else
+            CONN_NUM="1"
+        fi
     fi
 
     info "Writing config to ${CONFIG_FILE}..."
@@ -291,8 +301,10 @@ cipher: aes-256-gcm
 verify_checksum: true
 keepalive_interval: 20s
 conn_num: ${CONN_NUM}
-stripe_conns: ${STRIPE_CONNS}
 EOF
+        if [ "$STRIPE_SET" = "true" ] && [ "$STRIPE_CONNS" != "auto" ]; then
+            echo "stripe_conns: ${STRIPE_CONNS}"
+        fi
         if [ -n "$IFACE_OVERRIDE" ]; then
             echo "interface: \"${IFACE_OVERRIDE}\""
         fi

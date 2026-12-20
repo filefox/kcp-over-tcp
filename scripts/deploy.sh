@@ -40,8 +40,8 @@ BENCH_DETAILED="false"
 SKIP_BENCH="false"
 BRUTAL_MAX_LOSS="0.50"
 BRUTAL_BURST_KB="48"
-RECOMMENDED_STRIPE="3"
-STRIPE_CONNS="3"
+RECOMMENDED_STRIPE="auto"
+STRIPE_CONNS="auto"
 STRIPE_SET="false"
 VLESS_PORT="10811"
 VLESS_PORT_SET="false"
@@ -98,7 +98,7 @@ Common Options:
   --auto-bandwidth           Run lightweight upload test during server deploy to auto-size bandwidth_mbps
   --bench-detailed           With --auto-bandwidth, run extended sustained/speedtest verification
   --no-bench                 Skip interactive bandwidth test prompt (use default 250 Mbps, 0 test traffic)
-  --stripe-conns <N>         Client single-stream multi-pipe count (alias: --stripe; default: 3, 1=off)
+  --stripe-conns <auto|N>    Client single-stream multi-pipe count (alias: --stripe; default: auto [1..3 by loss/cap], 1=off, 2..8=fixed)
   --fw-backend <backend>     auto (default) | nftables | iptables
   --binary <path>            Use a pre-built kcp-over-tcp binary instead of building from source
   --no-cgo                   Build pure-Go zero-CGO AF_PACKET binary instead of fastcgo+libpcap
@@ -343,13 +343,13 @@ maybe_bench_server_bandwidth() {
         fi
         if [[ "${BENCH_REC_BW:-}" =~ ^[0-9]+$ ]]; then
             BANDWIDTH_MBPS="${BENCH_REC_BW}"
-            RECOMMENDED_STRIPE="${BENCH_REC_STRIPE:-3}"
+            RECOMMENDED_STRIPE="${BENCH_REC_STRIPE:-auto}"
             BRUTAL_MAX_LOSS="${BENCH_REC_MAX_LOSS:-0.50}"
             BRUTAL_BURST_KB="${BENCH_REC_BURST_KB:-48}"
             if [ "$WND_SET" != "true" ] && [[ "${BENCH_REC_WND:-}" =~ ^[0-9]+$ ]]; then
                 WND="${BENCH_REC_WND}"
             fi
-            ok "Applied auto-detected parameters: bandwidth_mbps=${BANDWIDTH_MBPS}, wnd=${WND}, max_loss=${BRUTAL_MAX_LOSS}, burst=${BRUTAL_BURST_KB}KB (recommended client --stripe ${RECOMMENDED_STRIPE})"
+            ok "Applied auto-detected parameters: bandwidth_mbps=${BANDWIDTH_MBPS}, wnd=${WND}, max_loss=${BRUTAL_MAX_LOSS}, burst=${BRUTAL_BURST_KB}KB (client stripe_conns=${RECOMMENDED_STRIPE})"
         fi
     else
         warn "Bandwidth test did not complete; keeping bandwidth_mbps=${BANDWIDTH_MBPS}."
@@ -469,10 +469,10 @@ EOF
     echo "  Config      : ${CONFIG_DIR}/server.yaml"
     echo "------------------------------------------------------------------"
     echo "Client deploy command:"
-    echo "  sudo ./scripts/deploy.sh client --server ${advertise_ip}:${PORT} --psk '${PSK}' --sni ${SNI}${cli_fec_arg} --bandwidth ${BANDWIDTH_MBPS} --stripe ${RECOMMENDED_STRIPE}"
+    echo "  sudo ./scripts/deploy.sh client --server ${advertise_ip}:${PORT} --psk '${PSK}' --sni ${SNI}${cli_fec_arg} --bandwidth ${BANDWIDTH_MBPS}"
     if [ -n "$advertise_ip6" ]; then
         echo "  # Or via IPv6:"
-        echo "  sudo ./scripts/deploy.sh client --server '[${advertise_ip6}]:${PORT}' --psk '${PSK}' --sni ${SNI}${cli_fec_arg} --bandwidth ${BANDWIDTH_MBPS} --stripe ${RECOMMENDED_STRIPE}"
+        echo "  sudo ./scripts/deploy.sh client --server '[${advertise_ip6}]:${PORT}' --psk '${PSK}' --sni ${SNI}${cli_fec_arg} --bandwidth ${BANDWIDTH_MBPS}"
     fi
 }
 
@@ -665,8 +665,12 @@ EOF
             echo "    cipher: ${CIPHER}"
         fi
         if [ "$STRIPE_SET" = "true" ]; then
-            echo "    conn_num: ${eff_conn_num}"
-            echo "    stripe_conns: ${STRIPE_CONNS}"
+            if [ "$STRIPE_CONNS" != "auto" ] && [ "$STRIPE_CONNS" != "0" ]; then
+                echo "    conn_num: ${eff_conn_num}"
+                echo "    stripe_conns: ${STRIPE_CONNS}"
+            else
+                echo "    stripe_conns: auto"
+            fi
         fi
         if [ "$SNI_SET" = "true" ] || [ "$FINGERPRINT_SET" = "true" ] || [ "$NO_TLS_SET" = "true" ]; then
             echo "    tls:"
@@ -776,14 +780,19 @@ deploy_client() {
         fi
     fi
     if [ "$interactive_wizard" = "true" ] && [ "$STRIPE_SET" != "true" ] && [ -t 0 ]; then
-        read -rp "Single-stream multi-pipe striping (Enter to skip, default: ${STRIPE_CONNS}): " st_in
+        read -rp "Single-stream multi-pipe striping [auto|1..8] (Enter for default: auto): " st_in
         if [ -n "$st_in" ]; then
             STRIPE_CONNS="$st_in"
             STRIPE_SET="true"
         fi
     fi
     [[ "$BANDWIDTH_MBPS" =~ ^[0-9]+$ ]] || fatal "Invalid --bandwidth-mbps '$BANDWIDTH_MBPS' (must be integer >= 0)"
-    [[ "$STRIPE_CONNS" =~ ^[0-9]+$ ]] && [ "$STRIPE_CONNS" -le 8 ] || fatal "Invalid --stripe-conns '$STRIPE_CONNS' (must be 0..8)"
+    if [ "$STRIPE_CONNS" = "0" ]; then
+        STRIPE_CONNS="auto"
+    fi
+    if [ "$STRIPE_CONNS" != "auto" ]; then
+        [[ "$STRIPE_CONNS" =~ ^[0-9]+$ ]] && [ "$STRIPE_CONNS" -ge 1 ] && [ "$STRIPE_CONNS" -le 8 ] || fatal "Invalid --stripe-conns '$STRIPE_CONNS' (must be auto or 0..8)"
+    fi
     if [ -z "$VLESS_PORT" ] && [ -z "$SOCKS5_PORT" ] && [ -z "$HTTP_PORT" ]; then
         fatal "At least one inbound (--vless-port, --socks5-port, or --http-port) must be enabled"
     fi
@@ -793,7 +802,7 @@ deploy_client() {
     [ -n "$CLASH_PORT" ] && validate_port_num "Clash provider" "$CLASH_PORT"
 
     local eff_conn_num=1
-    if [ "$STRIPE_CONNS" -gt 1 ]; then
+    if [ "$STRIPE_CONNS" != "auto" ] && [ "$STRIPE_CONNS" -gt 1 ]; then
         eff_conn_num="$STRIPE_CONNS"
     fi
 
@@ -886,7 +895,11 @@ cipher: ${CIPHER}
 verify_checksum: true
 keepalive_interval: 20s
 conn_num: ${eff_conn_num}
-stripe_conns: ${STRIPE_CONNS}
+EOF
+            if [ "$STRIPE_SET" = "true" ] && [ "$STRIPE_CONNS" != "auto" ]; then
+                echo "stripe_conns: ${STRIPE_CONNS}"
+            fi
+            cat <<EOF
 
 tls:
   enabled: ${TLS_ENABLED}
