@@ -11,9 +11,9 @@ psk: "replace-with-random-hex-psk"
 cipher: aes-256-gcm
 verify_checksum: true
 keepalive_interval: 20s
-conn_num: 3
-# Optional single-stream multi-pipe striping (set 3 for high-loss links, 1 for low-loss links)
-stripe_conns: 3
+conn_num: 1
+# Adaptive single-stream multi-pipe striping ("auto" scales 1..3 pipes by live loss/capacity; pin 1..8 to override)
+stripe_conns: auto
 
 tls:
   enabled: true

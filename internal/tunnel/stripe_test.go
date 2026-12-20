@@ -408,7 +408,7 @@ func TestWarmStreamUnlocksSmuxWindowE2E(t *testing.T) {
 			defer srvLink.Close()
 
 			cliCfg, _ := config.Parse([]byte("psk: warm-psk\nserver_addr: 203.0.113.20:443\nkcp:\n  mode: brutal\n  bandwidth_mbps: 200\n"))
-			cliCfg.StripeConns = stripeN
+			cliCfg.StripeConns = config.StripeConnsSetting(stripeN)
 			if stripeN > 1 {
 				cliCfg.ConnNum = stripeN
 			}
@@ -467,5 +467,142 @@ func TestWarmStreamUnlocksSmuxWindowE2E(t *testing.T) {
 				t.Fatalf("warm stream echo mismatch: got %d want %d", len(got), len(payload))
 			}
 		})
+	}
+}
+
+func TestStripedConnReinjectPolicyGate(t *testing.T) {
+	a0, b0 := net.Pipe()
+	a1, b1 := net.Pipe()
+	p0Delay := &delayedWriteConn{Conn: a0, delay: 220 * time.Millisecond}
+	p1Fast := &delayedWriteConn{Conn: a1, delay: 1 * time.Millisecond}
+
+	inFlight0 := 0
+	var loadMu sync.Mutex
+	loadFns := []func() int{
+		func() int { loadMu.Lock(); defer loadMu.Unlock(); return inFlight0 },
+		func() int { return 0 },
+	}
+
+	scSend := NewStripedConnWithLoad([]net.Conn{p0Delay, p1Fast}, loadFns)
+	scSend.SetReinject(true)
+	scSend.SetReinjectPolicy(func() (bool, time.Duration) { return false, 120 * time.Millisecond })
+	scRecv := NewStripedConn([]net.Conn{b0, b1})
+	defer scSend.Close()
+	defer scRecv.Close()
+
+	chunk := bytes.Repeat([]byte("POLICY-GATE-"), 512)
+	_, _ = scSend.Write(chunk)
+	time.Sleep(140 * time.Millisecond)
+	loadMu.Lock()
+	inFlight0 = 500
+	loadMu.Unlock()
+	_, _ = scSend.Write(chunk)
+	go func() { _ = scSend.CloseWrite() }()
+	_, _ = io.ReadAll(scRecv)
+	if scSend.ReinjectCount() != 0 {
+		t.Fatalf("expected policy allow=false to block reinject, got ReinjectCount=%d", scSend.ReinjectCount())
+	}
+
+	// Verify RTT-scaled minStallAge blocks reinject before minAge elapses.
+	c0, d0 := net.Pipe()
+	c1, d1 := net.Pipe()
+	sc2 := NewStripedConnWithLoad([]net.Conn{&delayedWriteConn{Conn: c0, delay: 220 * time.Millisecond}, c1}, loadFns)
+	sc2.SetReinject(true)
+	sc2.SetReinjectPolicy(func() (bool, time.Duration) { return true, 400 * time.Millisecond })
+	sc2Recv := NewStripedConn([]net.Conn{d0, d1})
+	defer sc2.Close()
+	defer sc2Recv.Close()
+
+	loadMu.Lock()
+	inFlight0 = 0
+	loadMu.Unlock()
+	_, _ = sc2.Write(chunk)
+	time.Sleep(150 * time.Millisecond)
+	loadMu.Lock()
+	inFlight0 = 500
+	loadMu.Unlock()
+	_, _ = sc2.Write(chunk)
+	go func() { _ = sc2.CloseWrite() }()
+	_, _ = io.ReadAll(sc2Recv)
+	if sc2.ReinjectCount() != 0 {
+		t.Fatalf("expected minStallAge=400ms to suppress reinject at 150ms, got %d", sc2.ReinjectCount())
+	}
+}
+
+func TestClientPoolAutoStripeLossAndCongestion(t *testing.T) {
+	cliCfg, err := config.Parse([]byte(`
+psk: auto-stripe-psk
+server_addr: 203.0.113.55:443
+kcp:
+  mode: brutal
+  bandwidth_mbps: 250
+  data_shards: 10
+  parity_shards: 3
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if !cliCfg.AutoStripeEnabled() {
+		t.Fatal("expected AutoStripeEnabled()==true when stripe_conns omitted")
+	}
+	pool, err := NewClientPool(func(ctx context.Context) (*faketcp.ClientConn, error) {
+		return nil, context.Canceled
+	}, cliCfg, nil)
+	if err != nil {
+		t.Fatalf("NewClientPool: %v", err)
+	}
+	defer pool.Close()
+
+	if len(pool.slots) != autoStripeMax {
+		t.Fatalf("expected %d lazy slots allocated, got %d", autoStripeMax, len(pool.slots))
+	}
+	// No sample -> 1 pipe.
+	if got := pool.activeStripeConns(); got != 1 {
+		t.Fatalf("no sample expected 1 pipe, got %d", got)
+	}
+
+	// Attach a hostPacer in pool.hostPacers and drive transitions.
+	pacer := WrapBrutalPacketConnShared(&stubPacketConn{}, cliCfg.KCP, pool.hostPacers).(*PacedPacketConn)
+	defer pacer.Close()
+	addr := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 55), Port: 443}
+	hp := pacer.getPeer(addr).host
+
+	setState := func(loss float64, capMbps float64, congested bool) {
+		hp.mu.Lock()
+		hp.rxRawLossEWMA = loss
+		hp.rxLossHasSample.Store(true)
+		hp.knownWireCapBps = capMbps * 1_000_000.0 / 8.0
+		hp.congested = congested
+		hp.mu.Unlock()
+	}
+
+	// 1. Clean 0% loss -> 1 pipe.
+	setState(0.0, 250, false)
+	if got := pool.activeStripeConns(); got != 1 {
+		t.Fatalf("0%% loss expected 1 pipe, got %d", got)
+	}
+
+	// 2. 5% loss on 250M -> 2 pipes.
+	setState(0.05, 250, false)
+	if got := pool.activeStripeConns(); got != 2 {
+		t.Fatalf("5%% loss expected 2 pipes, got %d", got)
+	}
+
+	// 3. 10% loss on 250M -> 3 pipes.
+	setState(0.10, 250, false)
+	if got := pool.activeStripeConns(); got != 3 {
+		t.Fatalf("10%% loss on 250M expected 3 pipes, got %d", got)
+	}
+
+	// 4. Congestion -> immediately drops to 1 pipe (bypasses 3s step-down hold).
+	setState(0.10, 250, true)
+	if got := pool.activeStripeConns(); got != 1 {
+		t.Fatalf("congested expected immediate drop to 1 pipe, got %d", got)
+	}
+
+	// 5. Low capacity (<80 Mbps) -> stays at 1 pipe even at 15% loss.
+	setState(0.15, 50, false)
+	if got := pool.activeStripeConns(); got != 1 {
+		t.Fatalf("50M cap with 15%% loss expected 1 pipe, got %d", got)
 	}
 }

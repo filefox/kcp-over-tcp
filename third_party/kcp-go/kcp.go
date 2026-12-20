@@ -253,15 +253,24 @@ type KCP struct {
 	probe_wait uint32 // current probe timeout (ms), increases on each retry
 
 	// Timers and scheduling
-	interval uint32 // flush interval (ms)
-	ts_flush uint32 // next flush timestamp (ms)
-	nodelay  uint32 // 0: normal, 1: no-delay mode (reduces RTO aggressively)
-	updated  uint32 // whether Update() has been called at least once
+	interval        uint32 // flush interval (ms)
+	ts_flush        uint32 // next flush timestamp (ms)
+	nodelay         uint32 // 0: normal, 1: no-delay mode (reduces RTO aggressively)
+	updated         uint32 // whether Update() has been called at least once
+	rtoMinMarginPct uint32 // optional minimum RTO margin over SRTT (%)
+
+	// Per-session telemetry counters (monotonic, read under session mutex)
+	ackedSegs        uint64
+	ackedBytes       uint64
+	lostSegs         uint64
+	fastRetransSegs  uint64
+	earlyRetransSegs uint64
 
 	// Reliability
-	dead_link  uint32 // transmission count at which the link is considered dead
-	fastresend int32  // fast retransmit trigger count, 0 = disabled
-	nocwnd     int32  // 1 = disable congestion control
+	dead_link      uint32 // transmission count at which the link is considered dead
+	fastresend     int32  // fast retransmit trigger count, 0 = disabled
+	fastAckMaxStep uint32 // optional per-packet fastack increment cap (0 = unlimited)
+	nocwnd         int32  // 1 = disable congestion control
 	stream     int32  // 1 = stream mode (no message boundaries), 0 = message mode
 
 	// Logging
@@ -509,6 +518,15 @@ func (kcp *KCP) update_ack(rtt int32) {
 		}
 	}
 	rto = uint32(kcp.rx_srtt) + max(kcp.interval, uint32(kcp.rx_rttvar)<<2)
+	if kcp.rtoMinMarginPct > 0 && kcp.rx_srtt > 0 {
+		margin := (uint32(kcp.rx_srtt) * kcp.rtoMinMarginPct) / 100
+		if margin < 30 {
+			margin = 30
+		}
+		if minRTO := uint32(kcp.rx_srtt) + margin; rto < minRTO {
+			rto = minRTO
+		}
+	}
 	kcp.rx_rto = min(max(kcp.rx_minrto, rto), IKCP_RTO_MAX)
 }
 
@@ -524,14 +542,14 @@ func (kcp *KCP) shrink_buf() {
 // parse_ack marks a segment as acknowledged in snd_buf by sequence number.
 // The segment is not removed immediately; it stays until snd_una advances past it,
 // avoiding expensive shifts in the ring buffer.
-func (kcp *KCP) parse_ack(sn uint32) {
+func (kcp *KCP) parse_ack(sn uint32) bool {
 	if _itimediff(sn, kcp.snd_una) < 0 || _itimediff(sn, kcp.snd_nxt) >= 0 {
-		return
+		return false
 	}
 
 	n := kcp.snd_buf.Len()
 	if n == 0 {
-		return
+		return false
 	}
 	firstSN := kcp.snd_buf.At(0).sn
 	idx := int(_itimediff(sn, firstSN))
@@ -540,9 +558,12 @@ func (kcp *KCP) parse_ack(sn uint32) {
 		if seg.sn == sn {
 			if seg.acked == 0 {
 				seg.acked = 1
+				kcp.ackedSegs++
+				kcp.ackedBytes += uint64(len(seg.data))
 				kcp.recycleSegment(seg)
+				return true
 			}
-			return
+			return false
 		}
 	}
 
@@ -551,14 +572,18 @@ func (kcp *KCP) parse_ack(sn uint32) {
 		if sn == seg.sn {
 			if seg.acked == 0 {
 				seg.acked = 1
+				kcp.ackedSegs++
+				kcp.ackedBytes += uint64(len(seg.data))
 				kcp.recycleSegment(seg)
+				return true
 			}
-			break
+			return false
 		}
 		if _itimediff(sn, seg.sn) < 0 {
 			break
 		}
 	}
+	return false
 }
 
 // parse_fastack increments the fast-ack counter for segments with sn < the given sn.
@@ -707,6 +732,9 @@ func (kcp *KCP) parse_fastack_batch(acks []ackItem) int {
 				}
 			}
 		}
+		if kcp.fastAckMaxStep > 0 && add > kcp.fastAckMaxStep {
+			add = kcp.fastAckMaxStep
+		}
 		if add > 0 {
 			if seg.fastack >= 0xFFFFFFFF-add {
 				seg.fastack = 0xFFFFFFFE
@@ -728,6 +756,10 @@ func (kcp *KCP) parse_una(una uint32) int {
 	for ri := 0; ri < kcp.snd_buf.Len(); ri++ {
 		seg := kcp.snd_buf.At(ri)
 		if _itimediff(una, seg.sn) > 0 {
+			if seg.acked == 0 {
+				kcp.ackedSegs++
+				kcp.ackedBytes += uint64(len(seg.data))
+			}
 			kcp.recycleSegment(seg)
 			count++
 		} else {
@@ -836,8 +868,8 @@ func (kcp *KCP) Input(data []byte, pktType PacketType, ackNoDelay bool) int {
 			if kcpTrace {
 				kcp.debugLog(IKCP_LOG_IN_ACK, "conv", conv, "sn", sn, "una", una, "ts", ts, "rto", kcp.rx_rto)
 			}
-			kcp.parse_ack(sn)
-			if _itimediff(sn, kcp.snd_una) >= 0 && _itimediff(sn, kcp.snd_nxt) < 0 {
+			newlyAcked := kcp.parse_ack(sn)
+			if (newlyAcked || kcp.fastAckMaxStep == 0) && _itimediff(sn, kcp.snd_una) >= 0 && _itimediff(sn, kcp.snd_nxt) < 0 {
 				ackBatch = append(ackBatch, ackItem{sn: sn, ts: ts})
 				if len(ackBatch) == len(ackBuf) {
 					fastAckTriggered |= kcp.parse_fastack_batch(ackBatch)
@@ -1135,7 +1167,8 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 				segment.resendts = current + segment.rto
 				change++
 				fastRetransSegs++
-			} else if segment.fastack > 0 && segment.fastack != 0xFFFFFFFF && newSegsCount == 0 { // early retransmit
+			} else if segment.fastack > 0 && segment.fastack != 0xFFFFFFFF && newSegsCount == 0 &&
+				(kcp.fastAckMaxStep == 0 || bufLen-ri <= int(resent)) { // early retransmit (tail-only when paced/FEC)
 				needsend = true
 				segment.fastack = 0xFFFFFFFF
 				segment.rto = kcp.rx_rto
@@ -1189,13 +1222,16 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 	}
 	sum := lostSegs
 	if lostSegs > 0 {
+		kcp.lostSegs += lostSegs
 		DefaultSnmp.addLostSegs(lostSegs)
 	}
 	if fastRetransSegs > 0 {
+		kcp.fastRetransSegs += fastRetransSegs
 		DefaultSnmp.addFastRetransSegs(fastRetransSegs)
 		sum += fastRetransSegs
 	}
 	if earlyRetransSegs > 0 {
+		kcp.earlyRetransSegs += earlyRetransSegs
 		DefaultSnmp.addEarlyRetransSegs(earlyRetransSegs)
 		sum += earlyRetransSegs
 	}

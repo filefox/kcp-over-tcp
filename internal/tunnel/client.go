@@ -108,34 +108,42 @@ func (s *poolSlot) tryOpenExistingStream() (net.Conn, func() int, *smux.Session,
 }
 
 type ClientPool struct {
-	dialFn         DialFakeTCPFunc
-	cfg            *config.Config
-	onReconnect    func()
-	fecLogf        atomic.Pointer[func(string, ...any)]
-	fecMemoryMu    sync.RWMutex
-	fecMemory      *FECMemoryStore
-	fecNegotiated  atomic.Bool // ensure initial FEC negotiation runs once per pool epoch
-	hostPacers     *HostPacerTable
-	stripeReinject atomic.Bool
-	warmStreamCap  atomic.Bool
-	warmCh         chan warmStreamEntry
-	warmKick       chan struct{}
-	warmerWG       sync.WaitGroup
-	slots          []*poolSlot
-	rr             atomic.Uint64
+	dialFn           DialFakeTCPFunc
+	cfg              *config.Config
+	onReconnect      func()
+	fecLogf          atomic.Pointer[func(string, ...any)]
+	fecMemoryMu      sync.RWMutex
+	fecMemory        *FECMemoryStore
+	fecNegotiated    atomic.Bool // ensure initial FEC negotiation runs once per pool epoch
+	hostPacers       *HostPacerTable
+	stripeReinject   atomic.Bool
+	curAutoStripe    atomic.Int32
+	autoStripeMu     sync.Mutex
+	lastStripeChange time.Time
+	warmStreamCap    atomic.Bool
+	warmCh           chan warmStreamEntry
+	warmKick         chan struct{}
+	warmerWG         sync.WaitGroup
+	slots            []*poolSlot
+	rr               atomic.Uint64
 
 	closeMu sync.Mutex
 	closed  bool
 	doneCh  chan struct{}
 }
 
+const autoStripeMax = 3
+
 func NewClientPool(dialFn DialFakeTCPFunc, cfg *config.Config, onReconnect func()) (*ClientPool, error) {
 	if dialFn == nil || cfg == nil {
 		return nil, errors.New("dialFn and cfg are required")
 	}
 	n := cfg.ConnNum
-	if cfg.StripeConns > n {
-		n = cfg.StripeConns
+	if int(cfg.StripeConns) > n {
+		n = int(cfg.StripeConns)
+	}
+	if cfg.AutoStripeEnabled() && n < autoStripeMax {
+		n = autoStripeMax
 	}
 	if n <= 0 {
 		n = 1
@@ -159,6 +167,7 @@ func NewClientPool(dialFn DialFakeTCPFunc, cfg *config.Config, onReconnect func(
 		slots:       slots,
 		doneCh:      make(chan struct{}),
 	}
+	p.curAutoStripe.Store(1)
 	p.warmerWG.Add(1)
 	go p.warmerLoop()
 	if cfg.KCP.AutoFECEnabled() {
@@ -209,6 +218,7 @@ func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isRecon
 				paced.SetLogf(*fnPtr)
 			}
 			paced.RegisterKCPSession(fakeConn.RemoteAddr(), kcpSess)
+			paced.AttachSessionOOB(fakeConn.RemoteAddr(), kcpSess)
 		}
 
 		smuxSess, err := smux.Client(kcpSess, NewSmuxConfig())
@@ -243,44 +253,57 @@ func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isRecon
 			})
 		}
 		caps := capWarmStream
-		if p.cfg.StripeConns > 1 {
+		if p.cfg.StripeConns > 1 || p.cfg.AutoStripeEnabled() {
 			caps |= capStripeReinject
 		}
 		if p.cfg.KCP.AutoFECEnabled() {
-			caps |= capDynamicFEC
+			caps |= capDynamicFEC | capExtFEC | capTailFEC
 		}
 		remoteAddr := fakeConn.RemoteAddr()
-		go negotiateClientCapabilities(smuxSess, caps, func(agreed byte) {
-			if agreed&capStripeReinject != 0 {
-				p.stripeReinject.Store(true)
-			}
-			if agreed&capDynamicFEC != 0 && paced != nil {
-				paced.EnableHostDynamicFEC(remoteAddr)
-			}
-			if agreed&capWarmStream != 0 {
-				p.warmStreamCap.Store(true)
-				p.kickWarm()
-			}
-		})
-		if p.cfg.KCP.AutoFECEnabled() && paced != nil && p.fecNegotiated.CompareAndSwap(false, true) {
-			memKey := p.fecMemoryKey(remoteAddr)
-			memStore := p.getFECMemoryStore()
-			downPct, upPct, hasMem := memStore.ResolveInitial(memKey, time.Now(), dynamicMaxFECPct)
-			go negotiateClientFEC(smuxSess, true, hasMem, downPct, upPct, func(dynamic bool, effDown, effUp, maxPct int) {
-				if dynamic {
-					paced.EnableHostDynamicFEC(remoteAddr)
+		go func() {
+			negotiateClientCapabilities(smuxSess, caps, func(agreed byte) {
+				if agreed&capStripeReinject != 0 {
+					p.stripeReinject.Store(true)
 				}
-				appliedUp := paced.SetHostInitialFECPct(remoteAddr, effUp, hasMem)
-				if fnPtr := p.fecLogf.Load(); fnPtr != nil && *fnPtr != nil {
-					mode := "cold-start"
-					if hasMem {
-						mode = "memory"
-					}
-					(*fnPtr)("[auto-fec] node=%s negotiated (%s, dynamic=%v, max=%d%%, init down=%d%% up=%d%%)",
-						memKey, mode, dynamic, maxPct, effDown, appliedUp)
+				if paced != nil {
+					paced.EnableSessionFECCaps(remoteAddr, kcpSess,
+						agreed&capDynamicFEC != 0,
+						agreed&capExtFEC != 0,
+						agreed&capTailFEC != 0,
+					)
+				}
+				if agreed&capWarmStream != 0 {
+					p.warmStreamCap.Store(true)
+					p.kickWarm()
 				}
 			})
-		}
+			if p.cfg.KCP.AutoFECEnabled() && paced != nil && p.fecNegotiated.CompareAndSwap(false, true) {
+				memKey := p.fecMemoryKey(remoteAddr)
+				memStore := p.getFECMemoryStore()
+				now := time.Now()
+				if lossRatio, hasLoss := memStore.ResolveInitialLoss(memKey, now); hasLoss {
+					paced.SeedHostRXLoss(remoteAddr, lossRatio)
+				}
+				if bwMbps, minRTTMs, hasResume := memStore.ResolveResume(memKey, now); hasResume {
+					go negotiateClientResume(smuxSess, bwMbps, minRTTMs)
+				}
+				downPct, upPct, hasMem := memStore.ResolveInitial(memKey, now, extMaxFECPct)
+				negotiateClientFEC(smuxSess, true, hasMem, downPct, upPct, func(dynamic bool, effDown, effUp, maxPct int) {
+					if dynamic {
+						paced.EnableSessionFECCaps(remoteAddr, kcpSess, true, false, false)
+					}
+					appliedUp := paced.SetHostInitialFECPct(remoteAddr, effUp, hasMem)
+					if fnPtr := p.fecLogf.Load(); fnPtr != nil && *fnPtr != nil {
+						mode := "cold-start"
+						if hasMem {
+							mode = "memory"
+						}
+						(*fnPtr)("[auto-fec] node=%s negotiated (%s, dynamic=%v, max=%d%%, init down=%d%% up=%d%%)",
+							memKey, mode, dynamic, maxPct, effDown, appliedUp)
+					}
+				})
+			}
+		}()
 
 		// Tear down smux/KCP promptly if underlying Fake-TCP receives valid RST or closes.
 		go func(fc *faketcp.ClientConn, pc *PacedPacketConn, ks *kcp.UDPSession, ss *smux.Session) {
@@ -398,12 +421,108 @@ func (p *ClientPool) warmerLoop() {
 	}
 }
 
+func (p *ClientPool) activeStripeConns() int {
+	if !p.cfg.AutoStripeEnabled() {
+		n := int(p.cfg.StripeConns)
+		if n > len(p.slots) {
+			n = len(p.slots)
+		}
+		if n > stripeMaxPipes {
+			n = stripeMaxPipes
+		}
+		return n
+	}
+	m := p.hostPacers.AutoStripeMetrics(p.cfg.ServerAddr)
+	loss := m.RawLoss
+	if m.TxLoss > loss {
+		loss = m.TxLoss
+	}
+	capMbps := m.WireCapMbps
+	cur := int(p.curAutoStripe.Load())
+	if cur < 1 {
+		cur = 1
+	}
+	want := 1
+	switch {
+	case !m.HasSample || m.Congested || (capMbps > 0 && capMbps < 80):
+		want = 1
+	case (loss >= 0.06 && (capMbps == 0 || capMbps >= 150)) || (loss >= 0.045 && capMbps >= 300):
+		want = 3
+	case loss >= 0.045:
+		if cur == 3 && loss >= 0.055 && (capMbps == 0 || capMbps >= 120) {
+			want = 3
+		} else {
+			want = 2
+		}
+	case loss >= 0.025 && cur >= 2:
+		want = 2
+	default:
+		want = 1
+	}
+	if want > len(p.slots) {
+		want = len(p.slots)
+	}
+	if want > autoStripeMax {
+		want = autoStripeMax
+	}
+	if want != cur {
+		now := time.Now()
+		p.autoStripeMu.Lock()
+		cur = int(p.curAutoStripe.Load())
+		if want != cur {
+			if want < cur && !m.Congested && !p.lastStripeChange.IsZero() && now.Sub(p.lastStripeChange) < 3*time.Second {
+				want = cur
+			} else {
+				p.curAutoStripe.Store(int32(want))
+				p.lastStripeChange = now
+				if fnPtr := p.fecLogf.Load(); fnPtr != nil && *fnPtr != nil {
+					(*fnPtr)("[auto-stripe] node=%s pipes=%d->%d (loss=%.1f%%, cap=%.0f Mbps, congested=%v)",
+						p.cfg.ServerAddr, cur, want, loss*100, capMbps, m.Congested)
+				}
+			}
+		}
+		p.autoStripeMu.Unlock()
+	}
+	return want
+}
+
+func (p *ClientPool) makeReinjectPolicy(slot *poolSlot) func() (bool, time.Duration) {
+	return func() (bool, time.Duration) {
+		slot.mu.Lock()
+		paced := slot.paced
+		var addr net.Addr
+		if slot.fakeConn != nil {
+			addr = slot.fakeConn.RemoteAddr()
+		}
+		slot.mu.Unlock()
+		if paced == nil || addr == nil {
+			return false, stripeReinjectStallAge
+		}
+		return paced.ReinjectPolicy(addr)
+	}
+}
+
+func (p *ClientPool) singleSlotLimit() int {
+	if p.cfg.AutoStripeEnabled() {
+		n := p.cfg.ConnNum
+		if n < 1 {
+			n = 1
+		}
+		if n > len(p.slots) {
+			n = len(p.slots)
+		}
+		return n
+	}
+	return len(p.slots)
+}
+
 func (p *ClientPool) buildWarmEntry() (warmStreamEntry, bool) {
-	stripeN := p.cfg.StripeConns
+	stripeN := p.activeStripeConns()
 	if stripeN < 2 || len(p.slots) < 2 {
-		baseIdx := int(p.rr.Add(1)-1) % len(p.slots)
-		for step := 0; step < len(p.slots); step++ {
-			slot := p.slots[(baseIdx+step)%len(p.slots)]
+		poolLen := p.singleSlotLimit()
+		baseIdx := int(p.rr.Add(1)-1) % poolLen
+		for step := 0; step < poolLen; step++ {
+			slot := p.slots[(baseIdx+step)%poolLen]
 			st, loadFn, ss, fc, ok := slot.tryOpenExistingStream()
 			if !ok {
 				continue
@@ -430,7 +549,10 @@ func (p *ClientPool) buildWarmEntry() (warmStreamEntry, bool) {
 		stripeN = stripeMaxPipes
 	}
 
-	baseIdx := int(p.rr.Add(1)-1) % len(p.slots)
+	baseIdx := 0
+	if !p.cfg.AutoStripeEnabled() {
+		baseIdx = int(p.rr.Add(1)-1) % len(p.slots)
+	}
 	entry := warmStreamEntry{
 		pipes:     make([]net.Conn, stripeN),
 		loadFns:   make([]func() int, stripeN),
@@ -508,6 +630,7 @@ func (p *ClientPool) popWarmStream(wantCount int) (net.Conn, bool) {
 		}
 		sc := NewStripedConnWithLoad(entry.pipes, entry.loadFns)
 		if p.stripeReinject.Load() {
+			sc.SetReinjectPolicy(p.makeReinjectPolicy(p.slots[0]))
 			sc.SetReinject(true)
 		}
 		return sc, true
@@ -515,18 +638,19 @@ func (p *ClientPool) popWarmStream(wantCount int) (net.Conn, bool) {
 }
 
 // OpenStream opens a multiplexed smux stream, dialing or reconnecting Fake-TCP+KCP slot(s) as needed.
-// When cfg.StripeConns >= 2, it opens N parallel pipes across distinct KCP sessions and returns a
-// transparently bonded *StripedConn so a single TCP stream can utilize N tunnels simultaneously.
+// When stripe_conns is "auto" (0) or >= 2, it dynamically or explicitly bonds N parallel pipes across
+// distinct KCP sessions into a transparently ordered *StripedConn.
 func (p *ClientPool) OpenStream(ctx context.Context) (net.Conn, error) {
 	if p.isClosed() {
 		return nil, ErrPoolClosed
 	}
-	stripeN := p.cfg.StripeConns
+	stripeN := p.activeStripeConns()
 	if stripeN < 2 || len(p.slots) < 2 {
 		if st, ok := p.popWarmStream(1); ok {
 			return st, nil
 		}
-		idx := int(p.rr.Add(1)-1) % len(p.slots)
+		poolLen := p.singleSlotLimit()
+		idx := int(p.rr.Add(1)-1) % poolLen
 		st, _, err := p.openSlotStream(ctx, p.slots[idx])
 		if err == nil {
 			p.kickWarm()
@@ -543,7 +667,10 @@ func (p *ClientPool) OpenStream(ctx context.Context) (net.Conn, error) {
 		return st, nil
 	}
 
-	baseIdx := int(p.rr.Add(1)-1) % len(p.slots)
+	baseIdx := 0
+	if !p.cfg.AutoStripeEnabled() {
+		baseIdx = int(p.rr.Add(1)-1) % len(p.slots)
+	}
 	flowID := randomFlowID()
 	pipes := make([]net.Conn, stripeN)
 	loadFns := make([]func() int, stripeN)
@@ -583,6 +710,7 @@ func (p *ClientPool) OpenStream(ctx context.Context) (net.Conn, error) {
 	}
 	sc := NewStripedConnWithLoad(pipes, loadFns)
 	if p.stripeReinject.Load() {
+		sc.SetReinjectPolicy(p.makeReinjectPolicy(p.slots[baseIdx]))
 		sc.SetReinject(true)
 	}
 	p.kickWarm()
@@ -656,8 +784,17 @@ func (p *ClientPool) FlushFECMemory() error {
 			continue
 		}
 		upPct, downPct, hasUp, hasDown := paced.HostFECMemorySample(remoteAddr)
+		key := p.fecMemoryKey(remoteAddr)
 		if hasUp || hasDown {
-			store.Update(p.fecMemoryKey(remoteAddr), downPct, upPct, hasDown, hasUp, now)
+			store.Update(key, downPct, upPct, hasDown, hasUp, now)
+		}
+		if lossPct, hasLoss := paced.HostObservedLossPct(remoteAddr); hasLoss {
+			store.UpdateLoss(key, lossPct, now)
+		}
+		if bwMbps, minRTTMs, hasResume := paced.HostObservedPathResume(remoteAddr); hasResume {
+			store.UpdatePathResume(key, bwMbps, minRTTMs, now)
+		}
+		if hasUp || hasDown {
 			break
 		}
 	}

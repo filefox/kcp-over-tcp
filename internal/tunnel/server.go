@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"time"
 
 	kcp "github.com/xtaci/kcp-go/v5"
 	"github.com/xtaci/smux"
@@ -103,6 +104,7 @@ func (s *Server) serveSession(ctx context.Context, kcpSess *kcp.UDPSession) {
 	peerAddr := kcpSess.RemoteAddr()
 	if s.paced != nil && peerAddr != nil {
 		s.paced.RegisterKCPSession(peerAddr, kcpSess)
+		s.paced.AttachSessionOOB(peerAddr, kcpSess)
 		defer s.paced.UnregisterKCPSession(peerAddr, kcpSess)
 	}
 	smuxSess, err := smux.Server(kcpSess, NewSmuxConfig())
@@ -130,11 +132,11 @@ func (s *Server) serveSession(ctx context.Context, kcpSess *kcp.UDPSession) {
 		if err != nil {
 			return
 		}
-		go s.dispatchStream(stream, peerAddr, loadFn)
+		go s.dispatchStream(stream, peerAddr, kcpSess, loadFn)
 	}
 }
 
-func (s *Server) dispatchStream(stream net.Conn, peerAddr net.Addr, loadFn func() int) {
+func (s *Server) dispatchStream(stream net.Conn, peerAddr net.Addr, kcpSess *kcp.UDPSession, loadFn func() int) {
 	var first [1]byte
 	for {
 		if _, err := io.ReadFull(stream, first[:]); err != nil {
@@ -153,7 +155,7 @@ func (s *Server) dispatchStream(stream net.Conn, peerAddr net.Addr, loadFn func(
 		break
 	}
 	if first[0] == CtrlMagic {
-		s.handleCtrlStream(stream, peerAddr)
+		s.handleCtrlStream(stream, peerAddr, kcpSess)
 		return
 	}
 	if first[0] == StripeMagic {
@@ -164,6 +166,13 @@ func (s *Server) dispatchStream(stream net.Conn, peerAddr net.Addr, loadFn func(
 		}
 		if bonded := s.stripes.addPipe(flowID, count, idx, stream, loadFn); bonded != nil {
 			if s.hostReinjectEnabled(peerAddr) {
+				if s.paced != nil && peerAddr != nil {
+					pa := peerAddr
+					paced := s.paced
+					bonded.SetReinjectPolicy(func() (bool, time.Duration) {
+						return paced.ReinjectPolicy(pa)
+					})
+				}
 				bonded.SetReinject(true)
 			}
 			s.handler(bonded)

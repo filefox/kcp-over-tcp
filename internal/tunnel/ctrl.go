@@ -6,6 +6,7 @@ import (
 	"net"
 	"time"
 
+	kcp "github.com/xtaci/kcp-go/v5"
 	"github.com/xtaci/smux"
 )
 
@@ -18,10 +19,13 @@ const (
 	ctrlOpCaps         byte = 0x02
 	ctrlOpMaxBandwidth byte = 0x03
 	ctrlOpFEC          byte = 0x04
+	ctrlOpResume       byte = 0x05
 	ctrlBWFrameLen          = 6 // [0x03][op][4B payload]
 	capStripeReinject  byte = 0x01
 	capWarmStream      byte = 0x02
 	capDynamicFEC      byte = 0x04
+	capExtFEC          byte = 0x08
+	capTailFEC         byte = 0x10
 
 	fecCtrlFlagHasMem  byte = 0x01
 	fecCtrlFlagDynamic byte = 0x02
@@ -160,7 +164,32 @@ func negotiateClientMaxBandwidth(smuxSess *smux.Session, clientMaxMbps int, onNe
 	}
 }
 
-// negotiateClientFEC exchanges dynamic multi-tier FEC capability (0% <-> 10/3 <-> 20/8 <-> 20/12)
+// negotiateClientResume sends cached path resume hints (bandwidth Mbps, min RTT ms)
+// to the server for Careful Resume during BBR Startup. Older servers ignore op 0x05 safely.
+func negotiateClientResume(smuxSess *smux.Session, downBWMbps, minRTTMs int) {
+	if smuxSess == nil || downBWMbps < 10 || minRTTMs <= 0 {
+		return
+	}
+	stream, err := smuxSess.OpenStream()
+	if err != nil {
+		return
+	}
+	defer stream.Close()
+	_ = stream.SetDeadline(time.Now().Add(3 * time.Second))
+
+	var req [ctrlBWFrameLen]byte
+	req[0] = CtrlMagic
+	req[1] = ctrlOpResume
+	binary.BigEndian.PutUint16(req[2:4], clampUint16Mbps(downBWMbps))
+	binary.BigEndian.PutUint16(req[4:6], clampUint16Mbps(minRTTMs))
+	if _, err := stream.Write(req[:]); err != nil {
+		return
+	}
+	var resp [ctrlBWFrameLen]byte
+	_, _ = io.ReadFull(stream, resp[:])
+}
+
+// negotiateClientFEC exchanges dynamic multi-tier FEC capability (0% <-> 10/3 <-> 20/8 <-> 20/12 <-> 40/x)
 // and optional client-remembered initial (downPct, upPct) FEC percentages on connection startup.
 // Older v1.x servers ignore unknown op 0x04 and close the control stream harmlessly.
 func negotiateClientFEC(
@@ -194,8 +223,8 @@ func negotiateClientFEC(
 		if v < 0 {
 			return 0
 		}
-		if v > dynamicMaxFECPct {
-			return dynamicMaxFECPct
+		if v > extMaxFECPct {
+			return extMaxFECPct
 		}
 		return byte(v)
 	}
@@ -226,7 +255,7 @@ func negotiateClientFEC(
 	}
 }
 
-func (s *Server) handleCtrlStream(stream net.Conn, peerAddr net.Addr) {
+func (s *Server) handleCtrlStream(stream net.Conn, peerAddr net.Addr, kcpSess *kcp.UDPSession) {
 	defer stream.Close()
 	_ = stream.SetDeadline(time.Now().Add(3 * time.Second))
 
@@ -254,14 +283,14 @@ func (s *Server) handleCtrlStream(stream net.Conn, peerAddr net.Addr) {
 	case ctrlOpCaps:
 		supported := capStripeReinject | capWarmStream
 		if s.cfg.KCP.AutoFECEnabled() {
-			supported |= capDynamicFEC
+			supported |= capDynamicFEC | capExtFEC | capTailFEC
 		}
 		agreed := rest[1] & supported
 		if agreed&capStripeReinject != 0 && peerAddr != nil {
 			s.setHostReinject(peerAddr, true)
 		}
-		if agreed&capDynamicFEC != 0 && s.paced != nil && peerAddr != nil {
-			s.paced.EnableHostDynamicFEC(peerAddr)
+		if s.paced != nil && peerAddr != nil {
+			s.paced.EnableSessionFECCaps(peerAddr, kcpSess, agreed&capDynamicFEC != 0, agreed&capExtFEC != 0, agreed&capTailFEC != 0)
 		}
 		var resp [ctrlBWFrameLen]byte
 		resp[0] = CtrlMagic
@@ -282,10 +311,10 @@ func (s *Server) handleCtrlStream(stream net.Conn, peerAddr net.Addr) {
 
 		if s.paced != nil && peerAddr != nil && s.cfg.KCP.AutoFECEnabled() {
 			if wantDyn {
-				s.paced.EnableHostDynamicFEC(peerAddr)
+				s.paced.EnableSessionFECCaps(peerAddr, kcpSess, true, false, false)
 				respFlags |= fecCtrlFlagDynamic
 			}
-			maxPct = s.paced.HostMaxFECPct(peerAddr)
+			maxPct = s.paced.SessionMaxFECPct(peerAddr, kcpSess)
 			if hasMem && reqDown != fecPctUnknown {
 				effDown = s.paced.SetHostInitialFECPct(peerAddr, int(reqDown), true)
 				respFlags |= fecCtrlFlagHasMem
@@ -325,6 +354,17 @@ func (s *Server) handleCtrlStream(stream net.Conn, peerAddr net.Addr) {
 		resp[1] = ctrlOpMaxBandwidth
 		binary.BigEndian.PutUint16(resp[2:4], clampUint16Mbps(effMax))
 		binary.BigEndian.PutUint16(resp[4:6], clampUint16Mbps(effMax))
+		_, _ = stream.Write(resp[:])
+	case ctrlOpResume:
+		downBWMbps := int(binary.BigEndian.Uint16(rest[1:3]))
+		minRTTMs := int(binary.BigEndian.Uint16(rest[3:5]))
+		if s.paced != nil && peerAddr != nil && downBWMbps >= 10 && minRTTMs > 0 {
+			s.paced.SeedHostResume(peerAddr, downBWMbps, minRTTMs)
+		}
+		var resp [ctrlBWFrameLen]byte
+		resp[0] = CtrlMagic
+		resp[1] = ctrlOpResume
+		resp[2] = 1
 		_, _ = stream.Write(resp[:])
 	}
 }

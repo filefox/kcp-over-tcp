@@ -134,6 +134,7 @@ func (timeoutError) Temporary() bool { return true }
 type sendRequest struct {
 	buffer []byte
 	oob    bool
+	enqMs  uint32
 }
 
 // OOB callback function
@@ -185,6 +186,12 @@ type (
 		// outgoing packet sender
 		sender sender
 
+		// 2ms silent tail-closing FEC timer state
+		tailFlushDue     atomic.Int64
+		tailFlushPending atomic.Bool
+		tailTimerMu      sync.Mutex
+		tailTimer        *time.Timer
+
 		// updaterSuspended reports whether the periodic update() loop is suspended because
 		// there are no outstanding KCP segments, the remote window is open, and
 		// no probes or ACKs are pending. resumeUpdate() clears the flag and schedules
@@ -193,7 +200,9 @@ type (
 		updaterSuspended atomic.Bool
 
 		// ratelimit buckets
-		bucket atomic.Pointer[ratelimit.Bucket]
+		bucket         atomic.Pointer[ratelimit.Bucket]
+		senderQueueCap atomic.Int32 // optional max queued packets before Write blocks (0 = unlimited)
+		queueWaitMs    atomic.Int32 // smoothed local sender.queue + pacing wait (ms)
 
 		mutex     sync.Mutex    // protects KCP and related session state
 		shutdown  chan struct{} // signals session shutdown
@@ -233,7 +242,7 @@ func (s *UDPSession) output(buf []byte, size int) {
 	// copy the data to a new buffer, and reserve header space
 	copy(bts[s.headerSize:], buf)
 
-	if s.sender.queue.push(sendRequest{buffer: bts, oob: false}) {
+	if s.sender.queue.push(sendRequest{buffer: bts, oob: false, enqMs: currentMs()}) {
 		s.kickSender()
 		return
 	}
@@ -347,7 +356,12 @@ func (s *UDPSession) readLocked(b []byte) (int, bool) {
 		return 0, false
 	}
 	// Recv can schedule a window update; resume after either KCP read path.
-	defer s.resumeUpdate()
+	ackOnly := !s.ackNoDelay && s.kcp.WaitSnd() == 0
+	var iv uint32
+	if ackOnly {
+		iv = s.kcp.interval
+	}
+	defer s.resumeUpdateMode(ackOnly, iv)
 
 	// If b is large enough, read directly from KCP into b without an
 	// intermediate buffer.
@@ -449,6 +463,9 @@ func (s *UDPSession) writeBuffersLocked(v [][]byte) (int, bool) {
 	// make sure write do not overflow the max sliding window on both side
 	waitsnd := s.kcp.WaitSnd()
 	if waitsnd >= int(s.kcp.snd_wnd) {
+		return 0, false
+	}
+	if qcap := int(s.senderQueueCap.Load()); qcap > 0 && s.sender.queue.len() >= qcap {
 		return 0, false
 	}
 
@@ -619,6 +636,14 @@ func (s *UDPSession) isClosed() bool {
 // doClose stops producers and senders, then discards queued packets.
 func (s *UDPSession) doClose() {
 	close(s.shutdown)
+	s.tailTimerMu.Lock()
+	if s.tailTimer != nil {
+		s.tailTimer.Stop()
+		s.tailTimer = nil
+	}
+	s.tailTimerMu.Unlock()
+	s.tailFlushDue.Store(0)
+	s.tailFlushPending.Store(false)
 	freeDeadline(s.readDeadline)
 	freeDeadline(s.writeDeadline)
 
@@ -798,11 +823,81 @@ func (s *UDPSession) SetFECIdleReset(d time.Duration) {
 }
 
 // SetDynamicFECTier switches the outgoing FEC encoder between tier 0 (base configured
-// shards, e.g. 10/3), tier 1 (20/8 = 40%), and tier 2 (20/12 = 60%) cleanly at the
-// next shard-group boundary. Only call with tier > 0 when the peer supports dynamic FEC.
+// shards, e.g. 10/3), 1 (20/8), 2 (20/12), and 4..7 (40/10, 40/18, 40/28, 40/38) cleanly
+// at the next shard-group boundary. Only call with tier > 0 when the peer supports it.
 func (s *UDPSession) SetDynamicFECTier(tier uint8) {
 	if s.fecEncoder != nil {
 		s.fecEncoder.SetTier(tier)
+	}
+}
+
+// SetFECTailFlush enables 2ms silent tail-closing shortened-RS parity emission.
+func (s *UDPSession) SetFECTailFlush(enable bool) {
+	if s.fecEncoder != nil {
+		s.fecEncoder.SetTailFlush(enable)
+	}
+}
+
+// SetFECTailLossPermille sets the estimated physical loss (0..750 permille) for tail parity sizing.
+func (s *UDPSession) SetFECTailLossPermille(permille uint32) {
+	if s.fecEncoder != nil {
+		s.fecEncoder.SetTailLossPermille(permille)
+	}
+}
+
+func (s *UDPSession) armTailTimer(d time.Duration) {
+	if d <= 0 {
+		d = 2 * time.Millisecond
+	}
+	s.tailTimerMu.Lock()
+	if s.isClosed() {
+		s.tailTimerMu.Unlock()
+		return
+	}
+	if s.tailTimer == nil {
+		s.tailTimer = time.AfterFunc(d, s.onTailTimer)
+	} else {
+		s.tailTimer.Reset(d)
+	}
+	s.tailTimerMu.Unlock()
+}
+
+func (s *UDPSession) onTailTimer() {
+	if s.isClosed() {
+		return
+	}
+	due := s.tailFlushDue.Load()
+	if due <= 0 {
+		return
+	}
+	nowNs := time.Now().UnixNano()
+	if nowNs < due {
+		s.armTailTimer(time.Duration(due - nowNs))
+		return
+	}
+	s.tailFlushPending.Store(true)
+	s.kickSender()
+}
+
+func (s *UDPSession) encryptECC(ecc [][]byte) {
+	switch block := s.block.(type) {
+	case nil:
+	case *aeadCrypt:
+		nonceSize := block.NonceSize()
+		for k := range ecc {
+			dst := ecc[k][:nonceSize]
+			nonce := ecc[k][:nonceSize]
+			plaintext := ecc[k][nonceSize:]
+			fillRand(nonce)
+			ecc[k] = block.Seal(dst, nonce, plaintext, nil)
+		}
+	default:
+		for k := range ecc {
+			fillRand(ecc[k][:nonceSize])
+			checksum := crc32.ChecksumIEEE(ecc[k][cryptHeaderSize:])
+			binary.LittleEndian.PutUint32(ecc[k][nonceSize:], checksum)
+			block.Encrypt(ecc[k], ecc[k])
+		}
 	}
 }
 
@@ -943,6 +1038,28 @@ func (s *UDPSession) Control(f func(conn net.PacketConn) error) error {
 // It returns once the queue is empty or after senderBudget packets.
 func (s *UDPSession) postProcess(w *txWorker) (more bool) {
 	bytesToSend := 0
+	var batchEnqMs uint32
+	processedAny := false
+	recordBatchWait := func() {
+		if batchEnqMs == 0 {
+			return
+		}
+		wait := int32(currentMs() - batchEnqMs)
+		batchEnqMs = 0
+		if wait < 0 {
+			wait = 0
+		} else if wait > 2000 {
+			wait = 2000
+		}
+		prev := s.queueWaitMs.Load()
+		var next int32
+		if wait > prev {
+			next = prev + (wait-prev+3)/4 // fast rise when local queue builds
+		} else {
+			next = prev + (wait-prev)/8 // matches kcp.rx_srtt 1/8 decay
+		}
+		s.queueWaitMs.Store(next)
+	}
 	for range senderBudget {
 		if s.isClosed() {
 			w.recycle()
@@ -950,10 +1067,64 @@ func (s *UDPSession) postProcess(w *txWorker) (more bool) {
 		}
 		req, ok := s.sender.queue.pop()
 		if !ok {
+			if qcap := int(s.senderQueueCap.Load()); qcap > 0 && s.sender.queue.len() < qcap {
+				s.notifyWriteEvent()
+			}
+			if s.fecEncoder != nil {
+				flushedTail := false
+				if s.tailFlushPending.Swap(false) && s.fecEncoder.HasPendingTail() {
+					if due := s.tailFlushDue.Load(); due > 0 && time.Now().UnixNano() >= due {
+						s.tailFlushDue.Store(0)
+						flushedTail = true
+						maxOut := maxPacketSize
+						if ac, ok := s.block.(*aeadCrypt); ok {
+							maxOut -= ac.Overhead()
+						}
+						if ecc := s.fecEncoder.flushTail(maxOut); len(ecc) > 0 {
+							s.encryptECC(ecc)
+							for k := range ecc {
+								bts := defaultBufferPool.Get()[:len(ecc[k])]
+								copy(bts, ecc[k])
+								var msg ipv4.Message
+								msg.Addr = s.remoteAddr
+								if s.cmsg != nil {
+									msg.OOB = *s.cmsg
+								}
+								msg.Buffers = w.append(bts)
+								bytesToSend += len(bts)
+								w.txqueue = append(w.txqueue, msg)
+							}
+							s.sendTx(w, bytesToSend)
+							bytesToSend = 0
+						}
+					}
+				}
+				if !flushedTail {
+					if processedAny && s.fecEncoder.TailFlushEnabled() && s.fecEncoder.HasPendingTail() {
+						nowNs := time.Now().UnixNano()
+						newDue := nowNs + int64(2*time.Millisecond)
+						oldDue := s.tailFlushDue.Load()
+						s.tailFlushDue.Store(newDue)
+						if oldDue == 0 || newDue-oldDue > 500_000 {
+							s.armTailTimer(2 * time.Millisecond)
+						}
+					} else if !s.fecEncoder.HasPendingTail() {
+						s.tailFlushDue.Store(0)
+					} else if due := s.tailFlushDue.Load(); due > 0 {
+						if rem := time.Duration(due - time.Now().UnixNano()); rem > 0 {
+							s.armTailTimer(rem)
+						}
+					}
+				}
+			}
 			return false
 		}
+		processedAny = true
 		buf := req.buffer
 		oob := req.oob
+		if !oob && batchEnqMs == 0 && req.enqMs != 0 {
+			batchEnqMs = req.enqMs
+		}
 
 		var ecc [][]byte
 
@@ -981,27 +1152,14 @@ func (s *UDPSession) postProcess(w *txWorker) (more bool) {
 
 			fillRand(nonce)
 			buf = block.Seal(dst, nonce, plaintext, nil)
-
-			for k := range ecc {
-				dst := ecc[k][:nonceSize]
-				nonce := ecc[k][:nonceSize]
-				plaintext := ecc[k][nonceSize:]
-
-				fillRand(nonce)
-				ecc[k] = block.Seal(dst, nonce, plaintext, nil)
-			}
 		default: // Cipher Feedback (CFB) mode
 			fillRand(buf[:nonceSize])
 			checksum := crc32.ChecksumIEEE(buf[cryptHeaderSize:])
 			binary.LittleEndian.PutUint32(buf[nonceSize:], checksum)
 			block.Encrypt(buf, buf)
-
-			for k := range ecc {
-				fillRand(ecc[k][:nonceSize])
-				checksum := crc32.ChecksumIEEE(ecc[k][cryptHeaderSize:])
-				binary.LittleEndian.PutUint32(ecc[k][nonceSize:], checksum)
-				block.Encrypt(ecc[k], ecc[k])
-			}
+		}
+		if len(ecc) > 0 {
+			s.encryptECC(ecc)
 		}
 
 		// --- Stage 3: TX batching ---
@@ -1040,11 +1198,19 @@ func (s *UDPSession) postProcess(w *txWorker) (more bool) {
 		// transmit when sender.queue is empty or we've reached max batch size
 		if s.sender.queue.len() == 0 || len(w.txqueue) >= maxBatchSize {
 			s.sendTx(w, bytesToSend)
+			recordBatchWait()
 			bytesToSend = 0
+			if qcap := int(s.senderQueueCap.Load()); qcap > 0 && s.sender.queue.len() < qcap {
+				s.notifyWriteEvent()
+			}
 		}
 	}
 	if len(w.txqueue) > 0 {
 		s.sendTx(w, bytesToSend)
+		recordBatchWait()
+		if qcap := int(s.senderQueueCap.Load()); qcap > 0 && s.sender.queue.len() < qcap {
+			s.notifyWriteEvent()
+		}
 	}
 	return s.sender.queue.len() > 0
 }
@@ -1059,17 +1225,24 @@ func (s *UDPSession) update() {
 			s.mutex.Unlock()
 			return
 		}
-		interval := s.kcp.flush(IKCP_FLUSH_FULL)
-		waitsnd := s.kcp.WaitSnd()
-		if waitsnd < int(s.kcp.snd_wnd) {
-			s.notifyWriteEvent()
-		}
-		// A full flush clears pending ACKs and probes. Keep updating when the
-		// remote window is closed so window probing continues.
-		if waitsnd == 0 && s.kcp.rmt_wnd > 0 {
-			s.updaterSuspended.Store(true)
-			s.mutex.Unlock()
-			return
+		qcap := int(s.senderQueueCap.Load())
+		var interval uint32
+		if qcap > 0 && s.sender.queue.len() >= max(qcap*2, 64) {
+			s.kcp.flush(IKCP_FLUSH_ACKONLY)
+			interval = s.kcp.interval
+		} else {
+			interval = s.kcp.flush(IKCP_FLUSH_FULL)
+			waitsnd := s.kcp.WaitSnd()
+			if waitsnd < int(s.kcp.snd_wnd) && (qcap == 0 || s.sender.queue.len() < qcap) {
+				s.notifyWriteEvent()
+			}
+			// A full flush clears pending ACKs and probes. Keep updating when the
+			// remote window is closed so window probing continues.
+			if waitsnd == 0 && s.kcp.rmt_wnd > 0 {
+				s.updaterSuspended.Store(true)
+				s.mutex.Unlock()
+				return
+			}
 		}
 		s.mutex.Unlock()
 		// self-synchronized timed scheduling
@@ -1081,15 +1254,26 @@ func (s *UDPSession) update() {
 	}
 }
 
-// resumeUpdate re-arms the periodic update loop if it is suspended. The
-// compare-and-swap ensures that only one caller schedules the loop.
+// resumeUpdate re-arms the periodic update loop immediately if it is suspended.
 func (s *UDPSession) resumeUpdate() {
+	s.resumeUpdateMode(false, 0)
+}
+
+// resumeUpdateMode re-arms the periodic update loop if it is suspended.
+// When ackOnly is true (no pending outbound data and !ackNoDelay), delay wakeup
+// by min(max(iv, 5), 10)ms so pure ACK receivers coalesce ~50 ACKs per
+// packet instead of emitting one 38B ACK packet per received data packet.
+func (s *UDPSession) resumeUpdateMode(ackOnly bool, iv uint32) {
 	if s.updaterSuspended.CompareAndSwap(true, false) {
 		fn := s.updateFn
 		if fn == nil {
 			fn = s.update
 		}
-		SystemTimedSched.Put(fn, time.Now())
+		when := time.Now()
+		if ackOnly {
+			when = when.Add(5 * time.Millisecond)
+		}
+		SystemTimedSched.Put(fn, when)
 	}
 }
 
@@ -1116,6 +1300,67 @@ func (s *UDPSession) GetSRTTVar() int32 {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	return s.kcp.rx_rttvar
+}
+
+// SessionTelemetry is a point-in-time snapshot of per-session KCP delivery,
+// retransmission breakdown, and RTT state.
+type SessionTelemetry struct {
+	SRTTMs           int32
+	RTTVarMs         int32
+	AckedSegs        uint64
+	AckedBytes       uint64
+	LostSegs         uint64
+	FastRetransSegs  uint64
+	EarlyRetransSegs uint64
+	InFlight         int
+	SenderQueueLen   int
+	QueueWaitMs      int32
+}
+
+// GetTelemetry returns a consistent snapshot of the session's KCP telemetry.
+func (s *UDPSession) GetTelemetry() SessionTelemetry {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return SessionTelemetry{
+		SRTTMs:           s.kcp.rx_srtt,
+		RTTVarMs:         s.kcp.rx_rttvar,
+		AckedSegs:        s.kcp.ackedSegs,
+		AckedBytes:       s.kcp.ackedBytes,
+		LostSegs:         s.kcp.lostSegs,
+		FastRetransSegs:  s.kcp.fastRetransSegs,
+		EarlyRetransSegs: s.kcp.earlyRetransSegs,
+		InFlight:         s.kcp.snd_buf.Len(),
+		SenderQueueLen:   s.sender.queue.len(),
+		QueueWaitMs:      s.queueWaitMs.Load(),
+	}
+}
+
+// SetSenderQueueCap limits the number of packets buffered in sender.queue before
+// Write/WriteBuffers applies backpressure. Passing <= 0 disables the cap.
+func (s *UDPSession) SetSenderQueueCap(cap int) {
+	if cap < 0 {
+		cap = 0
+	}
+	s.senderQueueCap.Store(int32(cap))
+	if cap == 0 {
+		s.notifyWriteEvent()
+	}
+}
+
+// SetFastAckMaxStep caps the per-ACK-packet increment applied to seg.fastack in
+// parse_fastack_batch. Passing 0 restores unlimited counting.
+func (s *UDPSession) SetFastAckMaxStep(step uint32) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.kcp.fastAckMaxStep = step
+}
+
+// SetMinRTOMarginPct enforces a minimum RTO headroom percentage over SRTT
+// (with a 30ms floor) so small transient queues do not trigger mass RTO storms.
+func (s *UDPSession) SetMinRTOMarginPct(pct uint32) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.kcp.rtoMinMarginPct = pct
 }
 
 // SetOOBHandler registers a callback for receiving out-of-band (OOB) data.
@@ -1331,20 +1576,26 @@ func (s *UDPSession) kcpInput(data []byte) {
 		}
 		return
 	}
-	if isFEC && (baseType == typeData || baseType == typeParity) && len(data) < fecPacketHeaderSize {
+	if isFEC && (baseType == typeData || baseType == typeParity || baseType == typeTailParity) && len(data) < fecPacketHeaderSize {
 		DefaultSnmp.increaseInErrs()
 		return
 	}
 
 	// Unlock before waking the updater.
-	defer s.resumeUpdate()
 	s.mutex.Lock()
-	defer s.mutex.Unlock()
 	if s.isClosed() {
+		s.mutex.Unlock()
 		return
 	}
+	ackOnly := !s.ackNoDelay && s.kcp.WaitSnd() == 0
+	var iv uint32
+	if ackOnly {
+		iv = s.kcp.interval
+	}
+	defer s.resumeUpdateMode(ackOnly, iv)
+	defer s.mutex.Unlock()
 
-	if isFEC && (baseType == typeData || baseType == typeParity) {
+	if isFEC && (baseType == typeData || baseType == typeParity || baseType == typeTailParity) {
 		// Explicit 0% FEC bypass packet (0x03f1): feed directly into KCP without
 		// touching fecDecoder (zero buffer-pool copy and zero ring-slot churn).
 		if baseType == typeData && tier == fecTierBypass {
@@ -1583,7 +1834,7 @@ func (l *Listener) dispatch(data []byte, laddr libnetip.AddrInterface, localAddr
 			hasConv = true
 			conv = binary.LittleEndian.Uint32(data[fecPacketHeaderSize:])
 			sn = binary.LittleEndian.Uint32(data[fecPacketHeaderSize+IKCP_SN_OFFSET:])
-		case typeParity:
+		case typeParity, typeTailParity:
 			// parity packet of FEC, conversation id inside
 		case typeOOB:
 			// OOB packets always carry the conversation ID immediately after the FEC header.

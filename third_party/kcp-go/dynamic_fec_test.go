@@ -3,7 +3,11 @@ package kcp
 import (
 	"bytes"
 	"encoding/binary"
+	"net"
 	"testing"
+	"time"
+
+	libnetip "github.com/xtaci/xlib-go/net/netip"
 )
 
 func TestDynamicFECTierSwitchingAndBurstRecovery(t *testing.T) {
@@ -144,3 +148,235 @@ func TestDynamicFECBypassMarker0x03F1(t *testing.T) {
 		t.Fatalf("re-enabled 10/3 flag = 0x%04x, want 0x%04x", got, typeData)
 	}
 }
+
+func TestExtendedFECTiers40Shards(t *testing.T) {
+	// Verify MinFECParityForConfidence checkpoints.
+	for _, tc := range []struct {
+		k    int
+		loss float64
+		conf float64
+		maxP int
+		want int
+	}{
+		{40, 0.01, 0.95, 38, 2},
+		{40, 0.05, 0.95, 38, 5},
+		{40, 0.10, 0.95, 38, 8},
+		{40, 0.20, 0.95, 38, 16},
+		{40, 0.30, 0.95, 38, 26},
+		{40, 0.40, 0.95, 38, 38},
+		{1, 0.10, 0.999, 38, 2},
+		{1, 0.20, 0.999, 38, 4},
+		{1, 0.30, 0.999, 38, 5},
+		{1, 0.40, 0.999, 38, 7},
+	} {
+		if got := MinFECParityForConfidence(tc.k, tc.loss, tc.conf, tc.maxP); got != tc.want {
+			t.Fatalf("MinFECParityForConfidence(k=%d, loss=%.2f, conf=%.3f) = %d, want %d", tc.k, tc.loss, tc.conf, got, tc.want)
+		}
+	}
+
+	// Ensure tier ID 3 (fecTierBypass) is rejected as parity/tailParity.
+	if _, _, ok := parseFECFlag(uint16(fecTierBypass)<<8 | typeParity); ok {
+		t.Fatal("parseFECFlag must reject 0x03f2")
+	}
+	if _, _, ok := parseFECFlag(uint16(fecTierBypass)<<8 | typeTailParity); ok {
+		t.Fatal("parseFECFlag must reject 0x03f4")
+	}
+
+	enc := newFECEncoder(10, 3, 0)
+	decs := map[uint8]*fecDecoder{
+		4: newFECDecoderFixed(40, 10),
+		5: newFECDecoderFixed(40, 18),
+		6: newFECDecoderFixed(40, 28),
+		7: newFECDecoderFixed(40, 38),
+	}
+	wantParity := map[uint8]int{4: 10, 5: 18, 6: 28, 7: 38}
+	makeData := func(id int) []byte {
+		b := make([]byte, fecPacketHeaderSize+64)
+		binary.LittleEndian.PutUint32(b[fecPacketHeaderSize:], uint32(id))
+		copy(b[fecPacketHeaderSize+4:], bytes.Repeat([]byte{byte(id)}, 60))
+		return b
+	}
+	groups := make(map[uint8]struct{ data, parity [][]byte })
+	for _, tier := range []uint8{4, 5, 6, 7} {
+		enc.SetTier(tier)
+		var dp, pp [][]byte
+		for i := 0; i < 40; i++ {
+			p := makeData(int(tier)*100 + i)
+			ps := enc.encode(p, 10000)
+			dp = append(dp, append([]byte(nil), p...))
+			for _, parity := range ps {
+				pp = append(pp, append([]byte(nil), parity...))
+			}
+		}
+		if len(pp) != wantParity[tier] {
+			t.Fatalf("tier %d parity count = %d, want %d", tier, len(pp), wantParity[tier])
+		}
+		groups[tier] = struct{ data, parity [][]byte }{dp, pp}
+	}
+
+	// Cross-tier out-of-order decoding including a 37-packet burst drop on Tier 7.
+	drops := map[uint8]int{4: 10, 5: 18, 6: 28, 7: 37}
+	for _, tier := range []uint8{7, 5, 6, 4} {
+		g := groups[tier]
+		dec := decs[tier]
+		rec := 0
+		for i := drops[tier]; i < len(g.data); i++ {
+			r := dec.decode(fecPacket(g.data[i]))
+			rec += len(r)
+			defaultBufferPool.Puts(r)
+		}
+		for _, p := range g.parity {
+			r := dec.decode(fecPacket(p))
+			rec += len(r)
+			defaultBufferPool.Puts(r)
+		}
+		if rec != drops[tier] {
+			t.Fatalf("tier %d recovered %d, want %d", tier, rec, drops[tier])
+		}
+	}
+}
+
+func TestTailParityShortBlockAndSinglePacketRecovery(t *testing.T) {
+	makePushPkt := func(id uint32, payloadLen int) []byte {
+		b := make([]byte, fecPacketHeaderSize+IKCP_OVERHEAD+payloadLen)
+		// KCP header starts immediately after fecPacketHeaderSize (6B FEC hdr + 2B size).
+		kcpOff := fecPacketHeaderSize
+		binary.LittleEndian.PutUint32(b[kcpOff:], 42)
+		b[kcpOff+4] = IKCP_CMD_PUSH
+		binary.LittleEndian.PutUint32(b[kcpOff+12:], id)
+		binary.LittleEndian.PutUint32(b[kcpOff+20:], uint32(payloadLen))
+		for i := 0; i < payloadLen; i++ {
+			b[kcpOff+IKCP_OVERHEAD+i] = byte(id + uint32(i))
+		}
+		return b
+	}
+	makeACKPkt := func() []byte {
+		b := make([]byte, fecPacketHeaderSize+IKCP_OVERHEAD)
+		kcpOff := fecPacketHeaderSize
+		binary.LittleEndian.PutUint32(b[kcpOff:], 42)
+		b[kcpOff+4] = IKCP_CMD_ACK
+		binary.LittleEndian.PutUint32(b[kcpOff+20:], 0)
+		return b
+	}
+
+	// 1. Pure ACK bypasses RS block when tailFlush + bypassMarker are enabled.
+	enc := newFECEncoder(10, 3, 0)
+	enc.SetBypassMarker(true)
+	enc.SetTailFlush(true)
+	enc.SetTailLossPermille(400) // 40%
+	ack := makeACKPkt()
+	if ps := enc.encode(ack, 10000); ps != nil {
+		t.Fatalf("expected nil parity for pure ACK")
+	}
+	if got := binary.LittleEndian.Uint16(ack[4:]); got != (uint16(fecTierBypass)<<8 | typeData) {
+		t.Fatalf("pure ACK flag = 0x%04x, want 0x03f1", got)
+	}
+	if enc.HasPendingTail() {
+		t.Fatal("pure ACK must not leave pending tail")
+	}
+
+	// 2. Single-packet drop (m=1) recovery on Tier 0 (!fixedTier) without triggering shouldTune.
+	p1 := makePushPkt(1, 48)
+	_ = enc.encode(p1, 10000)
+	tail1 := enc.flushTail(maxPacketSize)
+	if len(tail1) < 2 {
+		t.Fatalf("expected >=2 tail parity shards for m=1 @40%% loss, got %d", len(tail1))
+	}
+	dec0 := newFECDecoder(10, 3)
+	// Deliver ONLY the tail parity packet (simulate data shard 0 lost!).
+	rec := dec0.decode(fecPacket(tail1[0]))
+	if dec0.shouldTune {
+		t.Fatal("tail parity must not trigger shouldTune on Tier 0 decoder")
+	}
+	if len(rec) != 1 {
+		t.Fatalf("m=1 tail recovery produced %d shards, want 1", len(rec))
+	}
+	wantPayload := p1[fecHeaderSize:]
+	if !bytes.Equal(rec[0][:len(wantPayload)], wantPayload) {
+		t.Fatalf("m=1 recovered payload mismatch")
+	}
+	defaultBufferPool.Puts(rec)
+	// Duplicate tail parity must be ignored (no double-decode).
+	if dup := dec0.decode(fecPacket(tail1[1])); len(dup) != 0 {
+		defaultBufferPool.Puts(dup)
+		t.Fatalf("duplicate tail parity re-triggered recovery: %d shards", len(dup))
+	}
+
+	// 3. Partial-block (m=9) recovery on Tier 7 (40/38) with 4 dropped data shards!
+	enc.SetTier(7)
+	enc.SetTailLossPermille(400)
+	data9 := make([][]byte, 9)
+	for i := 0; i < 9; i++ {
+		p := makePushPkt(uint32(100+i), 30+i*5)
+		_ = enc.encode(p, 10000)
+		data9[i] = append([]byte(nil), p...)
+	}
+	tail9 := enc.flushTail(maxPacketSize)
+	if len(tail9) < 4 {
+		t.Fatalf("expected >=4 tail parity shards for m=9 @40%% loss, got %d", len(tail9))
+	}
+	dec7 := newFECDecoderFixed(40, 38)
+	gotRec := 0
+	for i := 4; i < 9; i++ {
+		r := dec7.decode(fecPacket(data9[i]))
+		gotRec += len(r)
+		defaultBufferPool.Puts(r)
+	}
+	for _, tp := range tail9 {
+		r := dec7.decode(fecPacket(tp))
+		gotRec += len(r)
+		defaultBufferPool.Puts(r)
+	}
+	if gotRec != 4 {
+		t.Fatalf("m=9 on 40/38 recovered %d shards, want 4", gotRec)
+	}
+
+	// 4. End-to-end 2ms UDPSession tail flush emits typeTailParity automatically.
+	c := &capturePacketConn{txCh: make(chan []byte, 32)}
+	raddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 41000}
+	s := newUDPSession(77, 10, 3, nil, c, false, libnetip.AddrInterface{}, nil, raddr, nil)
+	defer s.Close()
+	s.SetFECBypassMarker(true)
+	s.SetFECTailFlush(true)
+	s.SetFECTailLossPermille(400)
+	s.SetWriteDelay(false)
+	if _, err := s.Write([]byte("tiny-http-get-request")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	sawTail := false
+	deadline := time.After(250 * time.Millisecond)
+	for !sawTail {
+		select {
+		case pkt := <-c.txCh:
+			if len(pkt) >= fecHeaderSize+1 {
+				base, _, ok := parseFECFlag(binary.LittleEndian.Uint16(pkt[4:6]))
+				if ok && base == typeTailParity {
+					sawTail = true
+				}
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for 2ms automatic typeTailParity flush")
+		}
+	}
+}
+
+type capturePacketConn struct {
+	txCh chan []byte
+}
+
+func (c *capturePacketConn) ReadFrom([]byte) (int, net.Addr, error) {
+	select {}
+}
+func (c *capturePacketConn) WriteTo(b []byte, _ net.Addr) (int, error) {
+	cp := append([]byte(nil), b...)
+	select {
+	case c.txCh <- cp:
+	default:
+	}
+	return len(b), nil
+}
+func (c *capturePacketConn) Close() error                       { return nil }
+func (c *capturePacketConn) LocalAddr() net.Addr                { return &net.UDPAddr{} }
+func (c *capturePacketConn) SetDeadline(time.Time) error        { return nil }
+func (c *capturePacketConn) SetReadDeadline(time.Time) error    { return nil }
+func (c *capturePacketConn) SetWriteDeadline(time.Time) error   { return nil }

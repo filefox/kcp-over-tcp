@@ -21,7 +21,7 @@
 
 - **IPv4 / IPv6 双栈有状态 Fake-TCP 与 L3/L4 拟真**：完整模拟 TCP 三次握手（`SYN`/`SYN-ACK`/`ACK`）、RFC 1982 序列号推进、动态 `PSH` 与接收窗口、随机化 IPv4 ID / 稳定 IPv6 Flow Label、抖动 NAT 保活及优雅 `FIN|ACK` 挥手。原生支持 IPv6 隧道传输（`listen_addr: "[::]:443"`、`server_addr: "[2001:db8::10]:443"`）、全平台 IPv6 路由与 NDP 网关 MAC 自动发现（Linux Netlink `RTM_GETNEIGH`、Windows `netsh`、macOS `ndp`）、IPv6 cBPF/libpcap 过滤及 `ip6tables` / `nftables` / `pf inet6` / `netsh` 防 `RST` 规则，且单进程多节点客户端支持 IPv4 与 IPv6 混合配置。
 - **Xray REALITY 风格 TLS 1.3 深度伪装与主动探测回落**：Chrome 125+ `ClientHello` 指纹（1-RTT X25519 + PSK 鉴权）、~3–4 KB 多段真实体量 `ServerHello`、虚拟多段 `17 03 03` 分帧、8128 包防重放窗口，以及主动探测真实站点透明回落（`tls.fallback_addr`，对外返回真站 X.509 证书链与 HTTP/2，合法流量 0 开销）。
-- **Brutal 线速平滑、动态多档自适应 FEC（0%–60%）与客户端记忆**：客户端全槽位共享按 IP 聚合 Brutal 令牌桶 + 纯 ACK 零延迟直通、交付率感知过载自保护、加密通道双向带宽与初始 FEC 自动协商、**零空算多档自适应 FEC（`kcp.auto_fec` 默认开启：低丢包降至 0% 时下沉跳过 RS 编码省算力与流量，常规丢包使用 `10/3` 细粒度动态调节，中高丢包自动无缝升档至 `20/8 (40%)` / `20/12 (60%)` 抗突发与极端丢包，客户端持久化按节点记忆历史最优初始值并带时间衰减，且 100% 向后兼容旧版 `10/3` 节点）**、`64 KiB` 对齐多管道条带化（`stripe_conns`），以及 **MPTCP 风格慢管道队头重投（`ctrlOpCaps`）**。
+- **Brutal 线速平滑、动态多档自适应 FEC（0%–60%）与自动条带化（`stripe_conns: auto`）**：客户端全槽位共享按 IP 聚合的 Brutal **以太网线速**令牌桶（计入 L2/L3/L4/TLS 头 + FEC + 重传）+ 纯 ACK 零延迟直通、拥塞/队列 RTO 感知退避（支持冷启动自动下探低于 `bandwidth_mbps`）、加密通道双向带宽与初始 FEC 自动协商、**零空算多档自适应 FEC（`kcp.auto_fec` 默认开启：低丢包降至 0% 时跳过 RS 编码，拥塞排队不误升档）**、**默认全自动 `stripe_conns: auto`（按实时预 FEC 丢包率、瓶颈带宽与拥塞状态自动在 `1..3` 管道间切换，按需懒拨号）**，以及受丢包与 RTT 门控的 **MPTCP 风格慢管道队头重投（`ctrlOpCaps`）**。
 - **低 CPU、低内存零分配热路径（`0 B/op, 0 allocs/op`）**：定制优化 `kcp-go`（`O(1)` `parse_ack`、`O(K+N)` 批量 `parse_fastack_batch`、`IKCP_FLUSH_NEW` 队尾快发与 8 槽位零 map `fecDecoder`）；Linux `SYS_SENDMMSG` 批量发包 + `PACKET_QDISC_BYPASS`；64-bit 硬件进位链 IPv4/IPv6/TCP 校验和；`aes-128-gcm` / `aes-256-gcm` / `chacha20-poly1305` 批量封包、原地 AEAD 解密与 RX 无锁热路径；多端点网关按网卡共享单 `RawLink` + `ClientMux` 与小内存主机自适应 `GOMEMLIMIT`；支持 `fastcgo` 汇编调用、纯 Go `TPACKET_V3` 静态版、零 CGO Windows Npcap 单文件版及纯 Go macOS `/dev/bpf` + `pf` **Demo** 客户端。
 - **原生 VLESS / HTTP / SOCKS5 / Clash 生态集成**：单进程多节点汇聚，支持为每个节点独立暴露 VLESS、本地 HTTP/HTTPS（`CONNECT`）、SOCKS5 与 TCP 转发端口（均支持访问 IPv4/IPv6 目标），并内置 `/clash.yaml`、`/merge.yaml`、`/proxies.yaml` 订阅接口与自动 `IP-CIDR` / `IP-CIDR6` 防环路规则，无缝对接 OpenClash、Clash Verge Rev 与 Mihomo Party。
 
@@ -57,7 +57,7 @@ sudo ./scripts/deploy.sh server --no-cgo --port 40443 --sni www.microsoft.com
 同样从 Releases 下载解压对应架构的 Linux 发布包后执行：
 
 ```bash
-# 默认内置 --bandwidth 250、--stripe 3 与全自动动态多档 FEC（含本地按节点记忆，均无需手配）
+# 默认内置 --bandwidth 250（线速预算）、全自动 stripe_conns（1..3 按丢包/带宽动态优化）与动态多档 FEC（含本地按节点记忆，均无需手配）
 # --server 支持 IPv4（203.0.113.10:40443）或方括号 IPv6（[2001:db8::10]:443）
 sudo ./scripts/deploy.sh client \
   --server 203.0.113.10:40443 \
@@ -123,7 +123,7 @@ sudo ./install-macos.sh uninstall
 
 | 文档 | 内容说明 |
 | :--- | :--- |
-| **[性能基准测试（对比直连 TCP+TLS）](docs/benchmarks.zh-CN.md)** | 单线程（`1-stream`）受控 `netns` 与现网（IPv4/IPv6）对比直连 TCP+TLS 实测、弱核 CPU/内存与零分配微基准 |
+| **[性能基准测试与历史演进](docs/benchmarks.zh-CN.md)** | `kcp-over-tcp` 各版本 `0%–40%` 丢包扫频、无上限极限带宽、CPU/内存占用与 `20M–500M` 带宽缩放基线，附 `v1.3` 单核、现网 IPv4/IPv6 与零分配微基准 |
 | **[系统架构、协议原理与源码编译](docs/architecture.zh-CN.md)** | 架构图、Fake-TCP / REALITY TLS 1.3 / Brutal / 自适应 FEC 技术细节及各平台从源码编译命令 |
 | **[带宽参数推荐算法与调优指南](docs/bandwidth-tuning.zh-CN.md)** | `kcp.bandwidth_mbps` 换算公式、`scripts/bench-bandwidth.sh`（`server` / `probe` / `sweep`）用法及 20M 小带宽/按流量计费机器调优 |
 | **[Clash / OpenClash 集成与防火墙](docs/clash-and-firewall.zh-CN.md)** | OpenClash / Mihomo 订阅与链式加速配置、Windows Clash 接入地址、以及 Linux/Windows 防内核 `RST` 规则 |

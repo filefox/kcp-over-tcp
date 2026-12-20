@@ -21,7 +21,7 @@
 
 - **Dual-Stack IPv4 & IPv6 Fake-TCP Transport**: Full 3-way TCP handshake (`SYN`/`SYN-ACK`/`ACK`), RFC 1982 wrap-around `seq`/`ack`, dynamic `PSH` flags & receive window, randomized IPv4 ID / stable IPv6 Flow Label, jittered NAT keepalive, and graceful `FIN|ACK` teardown. Supports native IPv6 tunnels (`listen_addr: "[::]:443"`, `server_addr: "[2001:db8::10]:443"`), automatic IPv6 route & NDP gateway MAC discovery (Linux Netlink `RTM_GETNEIGH`, Windows `netsh`, macOS `ndp`), IPv6 cBPF/libpcap filtering, and `ip6tables` / `nftables` / `pf inet6` / `netsh` RST suppression — plus mixed IPv4 & IPv6 endpoints in a single client process.
 - **Xray REALITY-Style TLS 1.3 Camouflage & Active-Probe Fallback**: Chrome 125+ `ClientHello` fingerprint (1-RTT X25519 + PSK auth), realistic 3-segment ~3–4 KB `ServerHello` flight, virtual multi-segment `17 03 03` TLS record framing, 8128-packet anti-replay window, and transparent active-probe fallback (`tls.fallback_addr`, returning real X.509 cert chains & HTTP/2 responses to scanners with 0% hot-path overhead).
-- **Brutal Pacing, Adaptive FEC & Multi-Pipe Striping**: Shared host-level Brutal wire pacer across all client stripe slots with zero-delay ACK bypass, delivery-rate-aware overload self-protection, encrypted bandwidth auto-negotiation, **Zero-Compute Adaptive FEC Parity Skip (`kcp.auto_fec`, default on — skips Reed-Solomon encoding entirely when pruned to 0% while auto-restoring full 30% protection after 12s idle)**, `64 KiB`-aligned multi-pipe striping (`stripe_conns`), and **MPTCP-style opportunistic head-of-line reinjection (`ctrlOpCaps`)**.
+- **Wire-Rate Brutal Pacing, Dynamic Auto-FEC & Loss-Adaptive Striping**: Shared host-level Brutal Ethernet wire-rate pacer (accounting for L2/L3/L4/TLS framing + FEC + retransmits) with zero-delay ACK bypass, queue-bloat/RTO-aware congestion backoff, encrypted bandwidth auto-negotiation, **Zero-Compute Adaptive FEC (`kcp.auto_fec`, default on — skips Reed-Solomon encoding at 0% and suppresses false escalation on queueing RTOs)**, **automatic loss-adaptive `stripe_conns` (default `auto`: scales `1..3` pipes by live pre-FEC packet loss & bottleneck capacity with lazy slot dialing)**, and **RTT/loss-gated MPTCP-style head-of-line reinjection (`ctrlOpCaps`)**.
 - **Low-CPU, Low-RAM Zero-Allocation Pipeline (`0 B/op, 0 allocs/op`)**: Patched `O(1)` `parse_ack` / `O(K+N)` batched `parse_fastack` + `IKCP_FLUSH_NEW` fast send path + zero-map fixed-ring `fecDecoder`; Linux `SYS_SENDMMSG` batch TX + `PACKET_QDISC_BYPASS`; 64-bit hardware-carry IPv4/IPv6/TCP checksums; `aes-128-gcm` / `aes-256-gcm` / `chacha20-poly1305` with batched sealing, in-place AEAD decryption, and lock-free RX hot path; per-interface shared `RawLink` + `ClientMux` across multi-endpoint gateways with adaptive `GOMEMLIMIT`; assembly `fastcgo`, pure-Go Linux `TPACKET_V3` static binary, zero-CGO Windows Npcap binary, and pure-Go macOS `/dev/bpf` + `pf` **Demo** client.
 - **Native VLESS / HTTP / SOCKS5 / Clash Integration**: Single-process multi-endpoint gateway supporting per-node VLESS, local HTTP/HTTPS (`CONNECT`), SOCKS5, and TCP forward inbounds (all supporting IPv4 & IPv6 targets), plus `/clash.yaml`, `/merge.yaml`, and `/proxies.yaml` with automatic `IP-CIDR` / `IP-CIDR6` loop-prevention rules for OpenClash, Clash Verge Rev, and Mihomo Party.
 
@@ -57,7 +57,7 @@ sudo ./scripts/deploy.sh server --no-cgo --port 40443 --sni www.microsoft.com
 After extracting the matching Linux release archive on your client or soft-router host:
 
 ```bash
-# Built-in defaults: --bandwidth 250, --stripe 3, and automatic dynamic multi-tier FEC with per-node memory
+# Built-in defaults: --bandwidth 250 (wire-rate budget), automatic stripe_conns (1..3 by loss/capacity), and dynamic multi-tier FEC with per-node memory
 # Supports IPv4 (203.0.113.10:40443) or bracketed IPv6 ([2001:db8::10]:40443)
 sudo ./scripts/deploy.sh client \
   --server 203.0.113.10:40443 \
@@ -123,7 +123,7 @@ sudo ./install-macos.sh uninstall
 
 | Document | Contents |
 | :--- | :--- |
-| **[Benchmarks (vs Direct TCP+TLS)](docs/benchmarks.md)** | Single-thread (`1-stream`) `netns` & live WAN (IPv4/IPv6) benchmarks vs Direct TCP+TLS, CPU/RAM metrics, and zero-alloc micro-benchmarks |
+| **[Benchmarks & Version History](docs/benchmarks.md)** | `0%–40%` loss sweep, unlimited peak bandwidth, CPU/RAM & `20M–500M` scaling baselines across `kcp-over-tcp` revisions — plus `v1.3` single-core, live WAN (IPv4/IPv6) & zero-alloc micro-benchmarks |
 | **[Architecture & Build Guide](docs/architecture.md)** | System architecture diagram, Fake-TCP / REALITY TLS 1.3 / Brutal / Adaptive FEC protocol deep-dive, and source compilation instructions |
 | **[Bandwidth Sizing & Tuning](docs/bandwidth-tuning.md)** | `kcp.bandwidth_mbps` sizing formula, `scripts/bench-bandwidth.sh` (`server` / `probe` / `sweep`), and 20M–50M metered/lossy VPS tuning |
 | **[Clash Integration & Firewall](docs/clash-and-firewall.md)** | OpenClash / Mihomo `proxy-providers` & `dialer-proxy` setup, Windows Clash URLs, and Linux/Windows `RST` suppression firewall rules |

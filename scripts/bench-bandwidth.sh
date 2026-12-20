@@ -331,24 +331,24 @@ cmd_server() {
   fi
   echo ""
 
-  local tier final_bw final_stripe="3" final_wnd="4096" final_max_loss="0.50" final_burst_kb="48"
+  local tier final_bw final_stripe="auto" final_wnd="4096" final_max_loss="0.50" final_burst_kb="48"
   tier=$(awk -v u="$eff_port" 'BEGIN { if (u <= 50) print "tiny"; else if (u <= 350) print "medium"; else print "large" }')
 
   if [[ "$tier" == "tiny" ]]; then
     # Small-bandwidth VPS (e.g. 10M-50M, such as 20M lossy VPS)
     local safe_bw nofec_bw
-    safe_bw=$(round_bw "$(awk -v p="$eff_port" -v f="$fec_factor" 'BEGIN { printf "%.1f", p / (f * 1.08) }')")
-    nofec_bw=$(round_bw "$(awk -v p="$eff_port" 'BEGIN { printf "%.1f", p * 0.85 }')")
+    safe_bw=$(round_bw "$(awk -v p="$eff_port" 'BEGIN { printf "%.1f", p * 0.90 }')")
+    nofec_bw=$(round_bw "$(awk -v p="$eff_port" 'BEGIN { printf "%.1f", p * 0.90 }')")
     final_bw="$safe_bw"
-    final_stripe="1"
+    final_stripe="auto"
     final_wnd="1024"
     final_max_loss="0.30"
     final_burst_kb="16"
-    ok "Detected small-bandwidth VPS (<= 50 Mbps). Using tight anti-policer tuning:"
-    echo -e "  ${GREEN}Recommended (high-loss link with FEC ${ds}/${ps}, avoids 20M policer collapse):${NC}"
-    echo -e "    bandwidth_mbps: ${BOLD}${safe_bw}${NC} | stripe_conns: ${BOLD}1${NC} | brutal_max_loss: ${BOLD}0.30${NC} | brutal_burst_kb: ${BOLD}16${NC}"
-    echo -e "  ${CYAN}Metered-traffic / ultra-tight port tip (FEC 0/0 saves ~30% traffic overhead):${NC}"
-    echo -e "    bandwidth_mbps: ${BOLD}${nofec_bw}${NC} | stripe_conns: ${BOLD}1${NC} | FEC: 0/0 (or 10/2 for mild loss)"
+    ok "Detected small-bandwidth VPS (<= 50 Mbps). Using tight anti-policer wire-rate tuning:"
+    echo -e "  ${GREEN}Recommended (wire-rate budget ~90% of port; auto_fec + auto stripe_conns adapt to loss):${NC}"
+    echo -e "    bandwidth_mbps: ${BOLD}${safe_bw}${NC} | stripe_conns: ${BOLD}auto${NC} | brutal_max_loss: ${BOLD}0.30${NC} | brutal_burst_kb: ${BOLD}16${NC}"
+    echo -e "  ${CYAN}Metered-traffic / ultra-tight port tip (FEC 0/0 disables parity overhead):${NC}"
+    echo -e "    bandwidth_mbps: ${BOLD}${nofec_bw}${NC} | stripe_conns: ${BOLD}auto${NC} | FEC: 0/0 (or 10/2 for mild loss)"
     echo ""
     echo "  Suggested deploy command:"
     echo "    sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec ${ds}/${ps} --bandwidth ${safe_bw}"
@@ -358,27 +358,26 @@ cmd_server() {
     echo "    sudo ./scripts/bench-bandwidth.sh sweep --proxy socks5h://127.0.0.1:1080 --preset small"
   elif [[ "$tier" == "medium" ]]; then
     local safe_bw clean_bw
-    safe_bw=$(round_bw "$(awk -v p="$eff_port" -v f="$fec_factor" 'BEGIN { printf "%.1f", p / (f * 1.08) }')")
-    clean_bw=$(round_bw "$(awk -v p="$eff_port" 'BEGIN { printf "%.1f", p * 0.90 }')")
+    safe_bw=$(round_bw "$(awk -v p="$eff_port" 'BEGIN { printf "%.1f", p * 0.90 }')")
+    clean_bw=$(round_bw "$(awk -v p="$eff_port" 'BEGIN { printf "%.1f", p * 0.95 }')")
     final_bw="$safe_bw"
-    final_stripe="3"
+    final_stripe="auto"
     ok "Detected medium / hard-capped port VPS (50-350 Mbps)."
-    echo -e "  ${GREEN}Recommended (high-loss / strict hard-cap port, prevents policer collapse):${NC}"
-    echo -e "    bandwidth_mbps: ${BOLD}${safe_bw}${NC}   |   stripe_conns: ${BOLD}3${NC}   |   FEC: ${ds}/${ps}"
+    echo -e "  ${GREEN}Recommended (wire-rate budget ~90% of port; auto_fec + auto stripe_conns adapt to loss):${NC}"
+    echo -e "    bandwidth_mbps: ${BOLD}${safe_bw}${NC}   |   stripe_conns: ${BOLD}auto${NC}   |   FEC: ${ds}/${ps}"
     echo -e "  ${CYAN}Alternative (clean low-loss line, e.g. <5% loss):${NC}"
-    echo -e "    bandwidth_mbps: ${BOLD}${clean_bw}${NC}   |   stripe_conns: ${BOLD}1${NC}   |   FEC: ${ds}/${ps}"
+    echo -e "    bandwidth_mbps: ${BOLD}${clean_bw}${NC}   |   stripe_conns: ${BOLD}auto${NC}   |   FEC: ${ds}/${ps}"
     echo ""
     echo "  Suggested deploy command:"
     echo "    sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec ${ds}/${ps} --bandwidth ${safe_bw}"
   else
-    # Large-port VPS (> 350 Mbps): set recommended server ceiling to the sweep high value
-    # (~90% of measured steady-state port) so server headroom matches the top of the sweep
-    # ladder without requiring manual server edits before running client sweep.
+    # Large-port VPS (> 350 Mbps): set recommended server wire-rate ceiling to ~90% of
+    # measured steady-state port capacity.
     local rec_bw cons_bw
     rec_bw=$(round_bw "$(awk -v p="$eff_port" 'BEGIN { printf "%.1f", p * 0.90 }')")
-    cons_bw=$(round_bw "$(awk -v p="$eff_port" -v f="$fec_factor" 'BEGIN { printf "%.1f", p / (f * 1.08) }')")
+    cons_bw=$(round_bw "$(awk -v p="$eff_port" 'BEGIN { printf "%.1f", p * 0.80 }')")
     final_bw="$rec_bw"
-    final_stripe="3"
+    final_stripe="auto"
 
     local s1 s2 s3 s4
     s1=$(round_bw "$(awk -v b="$rec_bw" 'BEGIN { printf "%.1f", b * 0.40 }')")
@@ -387,10 +386,10 @@ cmd_server() {
     s4="$rec_bw"
 
     ok "Detected large-port VPS (steady-state ${vps_up} Mbps). Derived from steady-state port:"
-    echo -e "  ${GREEN}Recommended (sweep high ceiling, ~90% of steady-state ${eff_port} Mbps):${NC}"
-    echo -e "    bandwidth_mbps: ${BOLD}${rec_bw}${NC}   |   stripe_conns: ${BOLD}3${NC}   |   FEC: ${ds}/${ps}"
-    echo -e "  ${CYAN}Conservative alternative (FEC ${ds}/${ps} wire-overhead safe baseline):${NC}"
-    echo -e "    bandwidth_mbps: ${BOLD}${cons_bw}${NC}   |   stripe_conns: ${BOLD}3${NC}   |   FEC: ${ds}/${ps}"
+    echo -e "  ${GREEN}Recommended (wire-rate budget ~90% of steady-state ${eff_port} Mbps):${NC}"
+    echo -e "    bandwidth_mbps: ${BOLD}${rec_bw}${NC}   |   stripe_conns: ${BOLD}auto${NC}   |   FEC: ${ds}/${ps}"
+    echo -e "  ${CYAN}Conservative alternative (~80% wire-rate baseline):${NC}"
+    echo -e "    bandwidth_mbps: ${BOLD}${cons_bw}${NC}   |   stripe_conns: ${BOLD}auto${NC}   |   FEC: ${ds}/${ps}"
     echo ""
     echo "  Suggested deploy command:"
     echo "    sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec ${ds}/${ps} --bandwidth ${rec_bw}"

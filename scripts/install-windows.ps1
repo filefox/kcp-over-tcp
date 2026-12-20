@@ -39,7 +39,7 @@ param(
     [int]$BandwidthMbps = 250,
     [int]$ConnNum = 0,
     [Alias("Stripe")]
-    [int]$StripeConns = 3,
+    [string]$StripeConns = "auto",
     [string]$ConfigFile = "",
     [string]$BinaryPath = "",
     [string]$DownloadUrl = "",
@@ -518,8 +518,8 @@ function Write-ClientConfig {
             if ($sniIn -ne "") { $SNI = $sniIn; $sniExplicit = $true }
             $bwIn = Read-Host "Brutal target bandwidth Mbps (Enter to inherit existing)"
             if ($bwIn -match "^\d+$") { $BandwidthMbps = [int]$bwIn; $bwExplicit = $true }
-            $stIn = Read-Host "Single-stream stripe pipes 3=high-loss / 1=low-loss (Enter to inherit existing)"
-            if ($stIn -match "^\d+$") { $StripeConns = [int]$stIn; $stripeExplicit = $true }
+            $stIn = Read-Host "Single-stream stripe pipes [auto|1..8] (Enter to inherit existing)"
+            if ($stIn -ne "") { $StripeConns = $stIn.Trim().ToLower(); $stripeExplicit = $true }
         } else {
             Write-Host "=== Configure FakeTCP Server Endpoint(s) ===" -ForegroundColor Cyan
             $PSK = Read-Host "Pre-Shared Key (PSK, must match server)"
@@ -528,8 +528,8 @@ function Write-ClientConfig {
             if ($sniIn -ne "") { $SNI = $sniIn }
             $bwIn = Read-Host "Brutal target bandwidth Mbps (optional, Enter for default: $BandwidthMbps)"
             if ($bwIn -match "^\d+$") { $BandwidthMbps = [int]$bwIn }
-            $stIn = Read-Host "Single-stream stripe pipes 3=high-loss / 1=low-loss (optional, Enter for default: $StripeConns)"
-            if ($stIn -match "^\d+$") { $StripeConns = [int]$stIn }
+            $stIn = Read-Host "Single-stream stripe pipes [auto|1..8] (optional, Enter for default: auto)"
+            if ($stIn -ne "") { $StripeConns = $stIn.Trim().ToLower(); $stripeExplicit = $true }
         }
 
         $idx = 0
@@ -618,11 +618,21 @@ function Write-ClientConfig {
         $idx++
     }
 
+    $stripeVal = $StripeConns.Trim().ToLower()
+    if ($stripeVal -eq "" -or $stripeVal -eq "0") { $stripeVal = "auto" }
+    $stripeNum = 0
+    if ($stripeVal -ne "auto") {
+        if (-not ($stripeVal -match "^[1-8]$")) {
+            throw "Invalid -StripeConns '$StripeConns' (expected 'auto' or 0..8)."
+        }
+        $stripeNum = [int]$stripeVal
+    }
+
     $effConnNum = $ConnNum
     if ($effConnNum -le 0) {
-        $effConnNum = if ($StripeConns -gt 1) { $StripeConns } else { 1 }
-    } elseif ($StripeConns -gt $effConnNum) {
-        $effConnNum = $StripeConns
+        $effConnNum = if ($stripeNum -gt 1) { $stripeNum } else { 1 }
+    } elseif ($stripeNum -gt $effConnNum) {
+        $effConnNum = $stripeNum
     }
 
     $escPSK = ConvertTo-YamlString $PSK
@@ -642,9 +652,11 @@ function Write-ClientConfig {
                 [void]$epSnippet.AppendLine("    cipher: $Cipher")
             }
             if ($stripeExplicit) {
-                [void]$epSnippet.AppendLine("    conn_num: $effConnNum")
-                if ($StripeConns -gt 0) {
-                    [void]$epSnippet.AppendLine("    stripe_conns: $StripeConns")
+                if ($stripeVal -eq "auto") {
+                    [void]$epSnippet.AppendLine("    stripe_conns: auto")
+                } else {
+                    [void]$epSnippet.AppendLine("    conn_num: $effConnNum")
+                    [void]$epSnippet.AppendLine("    stripe_conns: $stripeNum")
                 }
             }
             if ($sniExplicit) {
@@ -678,8 +690,8 @@ function Write-ClientConfig {
         [void]$sb.AppendLine("verify_checksum: true")
         [void]$sb.AppendLine("keepalive_interval: 20s")
         [void]$sb.AppendLine("conn_num: $effConnNum")
-        if ($StripeConns -gt 1) {
-            [void]$sb.AppendLine("stripe_conns: $StripeConns")
+        if ($stripeExplicit -and $stripeVal -ne "auto") {
+            [void]$sb.AppendLine("stripe_conns: $stripeNum")
         }
         [void]$sb.AppendLine("")
         [void]$sb.AppendLine("tls:")

@@ -41,6 +41,7 @@ package kcp
 
 import (
 	"encoding/binary"
+	"math"
 	"sync/atomic"
 	"time"
 
@@ -53,7 +54,8 @@ const (
 	typeData          = 0xf1 // FEC packet type: data shard
 	typeParity        = 0xf2 // FEC packet type: parity shard
 	typeOOB           = 0xf3 // FEC packet type: out-of-band (unreliable)
-	maxDynamicFECTier = 2    // 0 = base (e.g. 10/3), 1 = 20/8 (40%), 2 = 20/12 (60%)
+	typeTailParity    = 0xf4 // FEC packet type: shortened-RS tail-closing parity shard (byte 6 = actualData)
+	maxDynamicFECTier = 7    // 0=base, 1=20/8, 2=20/12, 3=bypass(0x03f1), 4=40/10, 5=40/18, 6=40/28, 7=40/38
 	fecTierBypass     = 3    // 0x03f1: explicit 0% FEC data packet (receiver skips fecDecoder completely)
 	maxShardSets      = 3    // discard sets more than this many shard-set intervals behind the newest
 	fecRingSlots      = 8    // fixed power-of-2 ring slots (covers maxShardSets+1=4 active groups with zero map hashing)
@@ -61,20 +63,92 @@ const (
 )
 
 // DynamicFECTierShards returns the (dataShards, parityShards) geometry for a
-// dynamic FEC tier ID (1 = 20/8 [40%], 2 = 20/12 [60%]). Tier 0 uses the
-// session's base configured shards (typically 10/3 [30%]).
+// dynamic FEC tier ID:
+//   - 1 = 20/8 (40%), 2 = 20/12 (60%)
+//   - 4 = 40/10 (25%), 5 = 40/18 (45%), 6 = 40/28 (70%), 7 = 40/38 (95%)
+//
+// Tier 0 uses the session's base configured shards (typically 10/3 [30%]).
+// Tier ID 3 is reserved for explicit 0% bypass packets (0x03f1).
 func DynamicFECTierShards(tier uint8) (dataShards, parityShards int, ok bool) {
 	switch tier {
 	case 1:
 		return 20, 8, true
 	case 2:
 		return 20, 12, true
+	case 4:
+		return 40, 10, true
+	case 5:
+		return 40, 18, true
+	case 6:
+		return 40, 28, true
+	case 7:
+		return 40, 38, true
 	default:
 		return 0, 0, false
 	}
 }
 
-// parseFECFlag extracts the base FEC packet type (typeData/typeParity/typeOOB)
+// MinFECParityForConfidence returns the smallest parity shard count p in [0, maxP]
+// such that P(Binomial(k+p, 1-loss) >= k) >= conf, using exact log-space binomial probabilities.
+func MinFECParityForConfidence(k int, loss float64, conf float64, maxP int) int {
+	if k <= 0 || maxP <= 0 || loss < 0.005 {
+		return 0
+	}
+	if loss > 0.75 {
+		loss = 0.75
+	}
+	if conf < 0.5 {
+		conf = 0.5
+	} else if conf > 0.9999 {
+		conf = 0.9999
+	}
+	q := 1.0 - loss
+	logP := math.Log(loss)
+	logQ := math.Log(q)
+	for p := 1; p <= maxP; p++ {
+		n := k + p
+		lgN1, _ := math.Lgamma(float64(n) + 1.0)
+		// Sum P(X = j) for j = k..n (or 1 - sum for j = 0..k-1 when shorter).
+		var surv float64
+		if p < k {
+			for j := k; j <= n; j++ {
+				lgJ1, _ := math.Lgamma(float64(j) + 1.0)
+				lgNJ1, _ := math.Lgamma(float64(n-j) + 1.0)
+				surv += math.Exp(lgN1 - lgJ1 - lgNJ1 + float64(j)*logQ + float64(n-j)*logP)
+			}
+		} else {
+			var fail float64
+			for j := 0; j < k; j++ {
+				lgJ1, _ := math.Lgamma(float64(j) + 1.0)
+				lgNJ1, _ := math.Lgamma(float64(n-j) + 1.0)
+				fail += math.Exp(lgN1 - lgJ1 - lgNJ1 + float64(j)*logQ + float64(n-j)*logP)
+			}
+			surv = 1.0 - fail
+		}
+		if surv >= conf {
+			return p
+		}
+	}
+	return maxP
+}
+
+// kcpFrameHasPush reports whether a raw KCP payload frame contains at least one PUSH segment.
+func kcpFrameHasPush(frame []byte) bool {
+	for len(frame) >= IKCP_OVERHEAD {
+		cmd := frame[4]
+		if cmd == IKCP_CMD_PUSH {
+			return true
+		}
+		length := int(binary.LittleEndian.Uint32(frame[20:24]))
+		if length < 0 || IKCP_OVERHEAD+length > len(frame) {
+			return false
+		}
+		frame = frame[IKCP_OVERHEAD+length:]
+	}
+	return false
+}
+
+// parseFECFlag extracts the base FEC packet type (typeData/typeParity/typeTailParity/typeOOB)
 // and dynamic tier ID (encoded in the high byte of the 16-bit FEC flag).
 // Tier 0 uses exact legacy wire markers 0x00f1/0x00f2/0x00f3.
 func parseFECFlag(raw uint16) (baseType uint16, tier uint8, ok bool) {
@@ -86,7 +160,7 @@ func parseFECFlag(raw uint16) (baseType uint16, tier uint8, ok bool) {
 	if b == typeData && t == fecTierBypass {
 		return typeData, fecTierBypass, true
 	}
-	if (b == typeData || b == typeParity) && t <= maxDynamicFECTier {
+	if (b == typeData || b == typeParity || b == typeTailParity) && t <= maxDynamicFECTier && t != fecTierBypass {
 		return b, t, true
 	}
 	return 0, 0, false
@@ -104,7 +178,12 @@ type fecPacket []byte
 func (bts fecPacket) seqid() uint32 { return binary.LittleEndian.Uint32(bts) }
 func (bts fecPacket) flag() uint16  { return binary.LittleEndian.Uint16(bts[4:]) & 0x00ff }
 func (bts fecPacket) tier() uint8   { return uint8(binary.LittleEndian.Uint16(bts[4:]) >> 8) }
-func (bts fecPacket) data() []byte  { return bts[6:] }
+func (bts fecPacket) data() []byte {
+	if bts.flag() == typeTailParity {
+		return bts[fecHeaderSize+1:]
+	}
+	return bts[fecHeaderSize:]
+}
 
 // shardGroup holds the deduplicated FEC shards belonging to one shard set.
 // Ordering is unnecessary because shards are placed into decodeCache slots by
@@ -113,7 +192,9 @@ type shardGroup struct {
 	elements []fecPacket
 	// A group spans at most 256 consecutive sequence IDs, so their low
 	// 8 bits uniquely identify its shards.
-	marks [32]byte
+	marks    [32]byte
+	tailData int
+	tailDone bool
 }
 
 func newShardGroup() *shardGroup {
@@ -171,6 +252,7 @@ type fecDecoder struct {
 	decodeCache [][]byte
 	flagCache   []bool
 	freeShards  []*shardGroup // cleared groups available for reuse
+	zeroBuf     [maxPacketSize]byte
 
 	// RS decoder
 	codec reedsolomon.Encoder
@@ -249,12 +331,21 @@ func (dec *fecDecoder) decode(in fecPacket) [][]byte {
 		return nil
 	}
 
+	isTailPkt := in.flag() == typeTailParity
+	if isTailPkt {
+		if len(in) <= fecHeaderSize+1 || in.seqid()%uint32(dec.shardSize) < uint32(dec.dataShards) {
+			return nil
+		}
+	}
+
 	if !dec.fixedTier {
-		// Sample the packet type for auto-tuning
-		if in.flag() == typeData {
-			dec.autoTune.Sample(true, in.seqid())
-		} else {
-			dec.autoTune.Sample(false, in.seqid())
+		// Sample the packet type for auto-tuning (skip tail parity so it never confuses period detection).
+		if !isTailPkt {
+			if in.flag() == typeData {
+				dec.autoTune.Sample(true, in.seqid())
+			} else {
+				dec.autoTune.Sample(false, in.seqid())
+			}
 		}
 
 		// check if the packet type matches the current FEC parameters
@@ -263,7 +354,7 @@ func (dec *fecDecoder) decode(in fecPacket) [][]byte {
 				dec.shouldTune = true
 			}
 		} else {
-			if in.flag() != typeParity {
+			if in.flag() != typeParity && !isTailPkt {
 				dec.shouldTune = true
 			}
 		}
@@ -307,7 +398,7 @@ func (dec *fecDecoder) decode(in fecPacket) [][]byte {
 			if in.flag() != typeData {
 				return nil
 			}
-		} else if in.flag() != typeParity {
+		} else if in.flag() != typeParity && !isTailPkt {
 			return nil
 		}
 	}
@@ -349,13 +440,25 @@ func (dec *fecDecoder) decode(in fecPacket) [][]byte {
 		DefaultSnmp.increaseFECShardSet()
 	}
 
-	// ignore duplicate packets
-	if shard.Has(in.seqid()) {
+	// ignore completed tail groups or duplicate packets
+	if shard.tailDone || shard.Has(in.seqid()) {
 		return nil
 	}
 
+	if isTailPkt {
+		m := int(in[fecHeaderSize])
+		if m < 1 || m >= dec.dataShards {
+			return nil
+		}
+		if shard.tailData == 0 {
+			shard.tailData = m
+		} else if shard.tailData != m {
+			return nil
+		}
+	}
+
 	// update statistics for parity shards
-	if in.flag() == typeParity {
+	if in.flag() == typeParity || isTailPkt {
 		DefaultSnmp.increaseFECParityShards()
 	}
 
@@ -373,7 +476,12 @@ func (dec *fecDecoder) decode(in fecPacket) [][]byte {
 	}
 
 	// try to recover data if we have enough shards
-	if shard.Len() < dec.dataShards {
+	needShards := dec.dataShards
+	isTail := shard.tailData > 0
+	if isTail {
+		needShards = shard.tailData
+	}
+	if shard.Len() < needShards {
 		return nil
 	}
 
@@ -389,26 +497,31 @@ func (dec *fecDecoder) decode(in fecPacket) [][]byte {
 
 	for _, pkt := range shard.elements {
 		seqid := pkt.seqid()
-		shards[seqid%uint32(dec.shardSize)] = pkt.data()
-		shardsflag[seqid%uint32(dec.shardSize)] = true
-		if pkt.flag() == typeData {
+		idx := int(seqid % uint32(dec.shardSize))
+		pdata := pkt.data()
+		shards[idx] = pdata
+		shardsflag[idx] = true
+		if pkt.flag() == typeData && idx < needShards {
 			numDataShard++
 		}
-		if len(pkt.data()) > maxlen {
-			maxlen = len(pkt.data())
+		if len(pdata) > maxlen {
+			maxlen = len(pdata)
 		}
 	}
-	// case 1: all data shards are present
-	if numDataShard == dec.dataShards {
+	// case 1: all required data shards are present
+	if numDataShard == needShards {
 		DefaultSnmp.increaseFECFullShardSet()
 		clear(shards)
 		shard.clear()
+		if isTail {
+			shard.tailDone = true
+		}
 		return nil
 	}
 
 	// case 2: some data shards are missing, try to recover
 	// fill '0' into the tail of each shard to make them equal-sized
-	recovered := make([][]byte, 0, dec.dataShards-numDataShard)
+	recovered := make([][]byte, 0, needShards-numDataShard)
 	for k := range shards {
 		if shards[k] != nil {
 			dlen := len(shards[k])
@@ -417,11 +530,15 @@ func (dec *fecDecoder) decode(in fecPacket) [][]byte {
 			continue
 		}
 
-		if k < dec.dataShards {
+		if k < needShards {
 			// prepare memory for the data recovery
 			shards[k] = defaultBufferPool.Get()[:0]
 			recovered = append(recovered, shards[k])
 			continue
+		}
+		if k < dec.dataShards {
+			// virtual zero-padded data shard for shortened-RS tail decoding
+			shards[k] = dec.zeroBuf[:maxlen]
 		}
 	}
 
@@ -435,11 +552,14 @@ func (dec *fecDecoder) decode(in fecPacket) [][]byte {
 		defaultBufferPool.Puts(recovered)
 		clear(shards)
 		shard.clear()
+		if isTail {
+			shard.tailDone = true
+		}
 		return nil
 	}
 
 	n := 0
-	for k := range shards[:dec.dataShards] {
+	for k := range shards[:needShards] {
 		if !shardsflag[k] {
 			recovered[n] = shards[k]
 			n++
@@ -450,11 +570,16 @@ func (dec *fecDecoder) decode(in fecPacket) [][]byte {
 	DefaultSnmp.addFECRecovered(len(recovered))
 	clear(shards)
 	shard.clear()
+	if isTail {
+		shard.tailDone = true
+	}
 	return recovered
 }
 
 func (dec *fecDecoder) recycleShard(shard *shardGroup) {
 	shard.clear()
+	shard.tailData = 0
+	shard.tailDone = false
 	// Keep only a bounded number of empty groups for subsequent shard sets.
 	if len(dec.freeShards) < cap(dec.freeShards) {
 		dec.freeShards = append(dec.freeShards, shard)
@@ -514,9 +639,11 @@ type (
 		// at group boundaries while advancing seqid cleanly so decoder stays synced.
 		// When bypassMarker is enabled (dynamic-FEC peers), 0% data packets are tagged
 		// with 0x03f1 so the receiver also bypasses fecDecoder (zero-copy RX).
-		paritySkip    atomic.Bool
-		bypassMarker  atomic.Bool
-		idleResetMs   atomic.Int64
+		paritySkip       atomic.Bool
+		bypassMarker     atomic.Bool
+		tailFlushEnabled atomic.Bool
+		tailLossPermille atomic.Uint32
+		idleResetMs      atomic.Int64
 		lastGroupMs   uint32
 		hasLastGroup  bool
 		skippingGroup bool
@@ -545,11 +672,35 @@ func (enc *fecEncoder) SetIdleReset(d time.Duration) {
 	enc.idleResetMs.Store(d.Milliseconds())
 }
 
-// SetTier requests a dynamic FEC tier transition (0=base, 1=20/8, 2=20/12).
+// SetTailFlush enables 2ms silent tail-closing shortened-RS parity emission and
+// bypass tagging (0x03f1) for pure ACK/control packets.
+func (enc *fecEncoder) SetTailFlush(enable bool) {
+	enc.tailFlushEnabled.Store(enable)
+}
+
+func (enc *fecEncoder) TailFlushEnabled() bool {
+	return enc.tailFlushEnabled.Load()
+}
+
+// SetTailLossPermille updates the estimated physical packet loss (0..750 permille)
+// used to size shortened-RS tail parity shards.
+func (enc *fecEncoder) SetTailLossPermille(permille uint32) {
+	if permille > 750 {
+		permille = 750
+	}
+	enc.tailLossPermille.Store(permille)
+}
+
+// HasPendingTail reports whether an open non-skipped shard group holds 1..dataShards-1 packets.
+func (enc *fecEncoder) HasPendingTail() bool {
+	return enc.shardCount > 0 && !enc.skippingGroup
+}
+
+// SetTier requests a dynamic FEC tier transition (0=base, 1=20/8, 2=20/12, 4=40/10, 5=40/18, 6=40/28, 7=40/38).
 // Applied cleanly on the next shard-group boundary (shardCount == 0).
 func (enc *fecEncoder) SetTier(tier uint8) {
-	if tier > maxDynamicFECTier {
-		tier = maxDynamicFECTier
+	if tier > maxDynamicFECTier || tier == fecTierBypass {
+		return
 	}
 	enc.desiredTier.Store(uint32(tier))
 }
@@ -559,7 +710,7 @@ func (enc *fecEncoder) ActiveTier() uint8 {
 }
 
 func (enc *fecEncoder) switchTierAtBoundary(want uint8) {
-	if want == enc.activeTier || want > maxDynamicFECTier {
+	if want == enc.activeTier || want > maxDynamicFECTier || want == fecTierBypass {
 		return
 	}
 	ds, ps := enc.baseDataShards, enc.baseParityShards
@@ -633,6 +784,15 @@ func newFECEncoder(dataShards, parityShards, offset int) *fecEncoder {
 // encode encodes a packet and may output parity shards once enough data shards
 // have been collected. The contents of ps are overwritten on subsequent calls.
 func (enc *fecEncoder) encode(b []byte, rto uint32) [][]byte {
+	// Pure ACK/WASK/WINS frames bypass RS encoding when tail-flush + bypassMarker
+	// are negotiated so control packets never pollute data shard groups or trigger tail flushes.
+	if enc.tailFlushEnabled.Load() && enc.bypassMarker.Load() &&
+		len(b) >= enc.payloadOffset+2+IKCP_OVERHEAD && !kcpFrameHasPush(b[enc.payloadOffset+2:]) {
+		enc.sealBypassData(b[enc.headerOffset:])
+		binary.LittleEndian.PutUint16(b[enc.payloadOffset:], uint16(len(b[enc.payloadOffset:])))
+		return nil
+	}
+
 	// At shard group boundary, apply any requested dynamic tier switch and decide
 	// whether to skip Reed-Solomon encoding for this group.
 	if enc.shardCount == 0 {
@@ -763,9 +923,79 @@ func (enc *fecEncoder) sealBypassData(data []byte) {
 	binary.LittleEndian.PutUint16(data[4:], uint16(fecTierBypass)<<8|typeData)
 }
 
+// flushTail seals an open partial shard group (1 <= shardCount < dataShards)
+// by zero-padding virtual data shards and emitting only enough shortened-RS
+// tail parity shards (typeTailParity 0xf4 with actualData=m at payloadOffset)
+// to meet target confidence (98% normal, 99.9% for small <=3 packet tails).
+func (enc *fecEncoder) flushTail(maxOutSize int) [][]byte {
+	if enc.shardCount <= 0 || enc.shardCount >= enc.dataShards || enc.skippingGroup {
+		return nil
+	}
+	m := enc.shardCount
+	maxSize := enc.maxSize
+	loss := float64(enc.tailLossPermille.Load()) / 1000.0
+	conf := 0.98
+	if m <= 3 {
+		conf = 0.999
+	}
+	nParity := MinFECParityForConfidence(m, loss, conf, enc.parityShards)
+	enc.shardCount = 0
+	enc.maxSize = 0
+
+	if nParity <= 0 || maxSize <= enc.payloadOffset || maxSize+1 > maxOutSize {
+		enc.next = (enc.next + uint32(enc.shardSize-m)) % enc.paws
+		return nil
+	}
+
+	for i := 0; i < m; i++ {
+		shard := enc.shardCache[i]
+		slen := len(shard)
+		shard = shard[:maxSize]
+		clear(shard[slen:maxSize])
+		enc.shardCache[i] = shard
+	}
+	for i := m; i < enc.dataShards; i++ {
+		shard := enc.shardCache[i][:maxSize]
+		clear(shard[enc.payloadOffset:maxSize])
+		enc.shardCache[i] = shard
+	}
+
+	cache := enc.encodeCache[:enc.shardSize]
+	for k := range cache {
+		cache[k] = enc.shardCache[k][enc.payloadOffset:maxSize]
+	}
+	if err := enc.codec.Encode(cache); err != nil {
+		DefaultSnmp.increaseFECErrs()
+		enc.next = (enc.next + uint32(enc.shardSize-m)) % enc.paws
+		return nil
+	}
+
+	// Advance seqid over unused virtual data shards to the parity start index.
+	enc.next = (enc.next + uint32(enc.dataShards-m)) % enc.paws
+
+	ps := enc.shardCache[enc.dataShards:enc.shardSize]
+	for k := 0; k < nParity; k++ {
+		p := ps[k][:maxSize+1]
+		copy(p[enc.payloadOffset+1:maxSize+1], p[enc.payloadOffset:maxSize])
+		p[enc.payloadOffset] = byte(m)
+		enc.sealTailParity(p[enc.headerOffset:])
+		ps[k] = p
+	}
+	if rem := enc.parityShards - nParity; rem > 0 {
+		enc.next = (enc.next + uint32(rem)) % enc.paws
+	}
+	return ps[:nParity]
+}
+
 func (enc *fecEncoder) sealParity(data []byte) {
 	binary.LittleEndian.PutUint32(data, enc.next)
 	binary.LittleEndian.PutUint16(data[4:], uint16(enc.activeTier)<<8|typeParity)
+	enc.next = (enc.next + 1) % enc.paws
+}
+
+func (enc *fecEncoder) sealTailParity(data []byte) {
+	binary.LittleEndian.PutUint32(data, enc.next)
+	binary.LittleEndian.PutUint16(data[4:], uint16(enc.activeTier)<<8|typeTailParity)
 	enc.next = (enc.next + 1) % enc.paws
 }
 

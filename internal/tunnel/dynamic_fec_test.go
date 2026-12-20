@@ -292,11 +292,11 @@ kcp:
 		t.Fatalf("server did not apply remembered down_fec_pct=0%% via ctrlOpFEC: got %d%%", got)
 	}
 
-	// Verify server unlocked dynamic 60% ceiling for this client.
+	// Verify server unlocked extended K=40 95% ceiling for this client.
 	cliPaced := pool.slots[0].paced
 	remoteAddr := pool.slots[0].fakeConn.RemoteAddr()
-	if got := cliPaced.HostMaxFECPct(remoteAddr); got != 60 {
-		t.Fatalf("client HostMaxFECPct = %d, want 60 after negotiation", got)
+	if got := cliPaced.HostMaxFECPct(remoteAddr); got != extMaxFECPct {
+		t.Fatalf("client HostMaxFECPct = %d, want %d after negotiation", got, extMaxFECPct)
 	}
 
 	// Exchange a small burst at 0% FEC -> server emits 0x03f1 bypass packets and
@@ -397,7 +397,7 @@ func TestFECProbeRollbackOnColdStartPolicer(t *testing.T) {
 
 	// Post-settle window 1: delivery DROPPED (148 -> 115 Mbps) and loss WORSENED (25% -> 38%) under policer.
 	hp.deliveryEWMA = 128 * mbps
-	rbFEC1, rbTune1 := pacer.verifyFECProbeLocked(hp, now.Add(700*time.Millisecond), 0.38, 115*mbps, 260*mbps, true, floorBps)
+	rbFEC1, rbTune1 := pacer.verifyFECProbeLocked(hp, now.Add(700*time.Millisecond), 0.38, 115*mbps, 260*mbps, true, floorBps, false)
 	if rbFEC1.reason != "" || rbTune1.reason != "" {
 		hp.mu.Unlock()
 		t.Fatalf("expected rollback to wait for 2 consecutive failing windows, fired early: %+v %+v", rbFEC1, rbTune1)
@@ -405,7 +405,7 @@ func TestFECProbeRollbackOnColdStartPolicer(t *testing.T) {
 
 	// Post-settle window 2: confirms bufferless hard policer -> immediate rollback + wire cap lock!
 	hp.deliveryEWMA = 120 * mbps
-	rbFEC2, rbTune2 := pacer.verifyFECProbeLocked(hp, now.Add(1000*time.Millisecond), 0.40, 112*mbps, 260*mbps, true, floorBps)
+	rbFEC2, rbTune2 := pacer.verifyFECProbeLocked(hp, now.Add(1000*time.Millisecond), 0.40, 112*mbps, 260*mbps, true, floorBps, false)
 	gotFEC := hp.activeFECPct.Load()
 	gotWireMbps := hp.wireBps / mbps
 	gotCapMbps := hp.knownWireCapBps / mbps
@@ -476,7 +476,7 @@ func TestFECProbePassesOnGenuineRandomLoss(t *testing.T) {
 	pacer.updateWireBpsLocked(hp)
 
 	// Post-settle window: RS 20/8 recovers packets -> loss drops sharply and goodput rises!
-	rbFEC, rbTune := pacer.verifyFECProbeLocked(hp, now.Add(700*time.Millisecond), 0.07, 195*mbps, 250*mbps, true, floorBps)
+	rbFEC, rbTune := pacer.verifyFECProbeLocked(hp, now.Add(700*time.Millisecond), 0.07, 195*mbps, 250*mbps, true, floorBps, false)
 	probeActive := hp.fecProbeActive
 	gotFEC := hp.activeFECPct.Load()
 	gotCap := hp.knownWireCapBps

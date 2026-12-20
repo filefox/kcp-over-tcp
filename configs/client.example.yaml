@@ -16,12 +16,12 @@ gateway_mac: ""
 # Verify incoming IPv4/IPv6/TCP checksums (set false only when testing NIC checksum offload quirks)
 verify_checksum: true
 
-# NAT keepalive interval, tunnel pool size, and optional single-stream multi-pipe striping
+# NAT keepalive interval, tunnel pool size, and adaptive single-stream multi-pipe striping
 keepalive_interval: 20s
-conn_num: 3
-# Bond N parallel KCP sessions into a single TCP stream (2-8) to eliminate HoL stalls on high-loss links.
-# Use 1 (or omit) on low-loss links; 3 is recommended for high-loss evening-peak WAN links.
-stripe_conns: 3
+conn_num: 1
+# stripe_conns defaults to "auto" (1..3 parallel KCP pipes selected automatically from live packet loss,
+# bottleneck capacity, and congestion state; pin 1 to disable or 2-8 for a fixed pipe count).
+stripe_conns: auto
 
 # Xray-style TLS 1.3 camouflage (ClientHello with SNI/ALPN/KeyShare + SessionID auth + TLS AppData records)
 tls:
@@ -42,7 +42,7 @@ kcp:
   data_shards: 10
   parity_shards: 3
   auto_fec: true
-  # Brutal target goodput in Mbps (shared per remote IP across striped pipes; 0 disables wire pacing)
+  # Brutal Ethernet wire-rate budget in Mbps (shared per remote IP across striped pipes; 0 disables wire pacing)
   bandwidth_mbps: 250
   # Hybrid BBR/Brutal auto-tuning (default true in brutal mode): probes upward from bandwidth_mbps up to max_bandwidth_mbps
   # on clean high-BDP routes and backs off monotonically at policer knees; set false to pin bandwidth_mbps

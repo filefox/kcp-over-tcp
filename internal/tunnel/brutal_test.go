@@ -833,6 +833,7 @@ func TestAutoTuneCleanRouteProbeAndPolicerKnee(t *testing.T) {
 	preKnee := hp.effectiveTargetBps
 	hp.maxDeliveredBps = preKnee * 1.6
 	hp.probingUp = true
+	hp.cruiseUntil = time.Time{}
 	hp.mu.Unlock()
 	if !keptClean {
 		t.Fatalf("expected immediate post-knee drain window to preserve hasCleanBaseline")
@@ -1148,8 +1149,846 @@ func TestAutoTuneHighRTTWindowAndIntervalE2E(t *testing.T) {
 	if gotInt < 25 || gotInt > 90 {
 		t.Fatalf("expected SRTT-tuned bulk KCP interval in [25, 90], got %d", gotInt)
 	}
-	if gotWnd < 4096 || gotWnd > maxSafeKCPWindow {
-		t.Fatalf("expected valid KCP window in [4096, %d], got %d", maxSafeKCPWindow, gotWnd)
+	if gotWnd < 256 || gotWnd > maxSafeKCPWindow {
+		t.Fatalf("expected valid KCP window in [256, %d], got %d", maxSafeKCPWindow, gotWnd)
+	}
+}
+
+func TestWireRatePacingAndQueueCongestionBackoff(t *testing.T) {
+	stub := &stubPacketConn{}
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		MTU:           1350,
+		DataShards:    10,
+		ParityShards:  3,
+		BandwidthMbps: 100, // true wire-rate budget
+		BrutalMaxLoss: 0.50,
+		BrutalBurstKB: 48,
+	}
+	pacer := WrapBrutalPacketConn(stub, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 60), Port: 40443}
+	hp := pacer.getPeer(peer).host
+
+	// 1. Wire-rate initialization: wireBps == 100 Mbps and kcpBucketBps scaled strictly below wireBps.
+	hp.mu.Lock()
+	initWireMbps := hp.wireBps * 8.0 / 1_000_000.0
+	initAdmitMbps := hp.kcpBucketBps * 8.0 / 1_000_000.0
+	hp.mu.Unlock()
+	if initWireMbps < 99.5 || initWireMbps > 100.5 {
+		t.Fatalf("expected wireBps=100 Mbps, got %.2f Mbps", initWireMbps)
+	}
+	if initAdmitMbps >= 80.0 || initAdmitMbps <= 60.0 {
+		t.Fatalf("expected kcpBucketBps ~69 Mbps inside 100 Mbps wire budget at 30%% FEC, got %.2f Mbps", initAdmitMbps)
+	}
+
+	// 2. Verify WriteTo debits wireBytes (payload + 84B IPv4 framing overhead).
+	pkt := makeKCPPkt(true, kcpCmdPush, 1, 1200)
+	hp.mu.Lock()
+	hp.tokens = 10000
+	hp.lastRefill = time.Now().Add(time.Second) // prevent refill from changing delta
+	hp.mu.Unlock()
+	_, _ = pacer.WriteTo(pkt, peer)
+	hp.mu.Lock()
+	debited := 10000 - hp.tokens
+	hp.mu.Unlock()
+	wantDebit := float64(len(pkt) + wireOverheadIPv4)
+	if debited != wantDebit {
+		t.Fatalf("expected wire byte debit %.0f, got %.0f", wantDebit, debited)
+	}
+
+	// 3. Verify cold-start queue-bloat backoff steps BELOW ceilingTargetBps down to <20 Mbps
+	//    and suppresses auto_fec escalation when SRTT is severely inflated.
+	stub2 := &stubPacketConn{}
+	cfg2 := config.KCPConfig{
+		Mode:          "brutal",
+		MTU:           1350,
+		DataShards:    10,
+		ParityShards:  3,
+		BandwidthMbps: 250,
+		BrutalMaxLoss: 0.50,
+		BrutalBurstKB: 48,
+	}
+	pacer2 := WrapBrutalPacketConn(stub2, cfg2).(*PacedPacketConn)
+	defer pacer2.Close()
+	peer2 := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 61), Port: 40443}
+	// Register a real KCP session so hasSessTelemetry==true path runs, then seed SRTT bloat.
+	sess, err := kcp.NewConn2(peer2, nil, 10, 3, stub2)
+	if err != nil {
+		t.Fatalf("NewConn2: %v", err)
+	}
+	defer sess.Close()
+	pacer2.RegisterKCPSession(peer2, sess)
+	hp2 := pacer2.getPeer(peer2).host
+
+	// Under congested SRTT, updateAutoFECLocked must never escalate FEC.
+	hp2.mu.Lock()
+	hp2.activeFECPct.Store(20)
+	hp2.congested = true
+	hp2.lossEWMA = 0.40
+	hp2.winNew = 256
+	chg := pacer2.updateAutoFECLocked(hp2, time.Now(), 0.40, true, true, true)
+	hp2.mu.Unlock()
+	if chg.newPct != 0 || hp2.activeFECPct.Load() != 20 {
+		t.Fatalf("expected congested SRTT to suppress auto_fec escalation, got chg=%+v active=%d", chg, hp2.activeFECPct.Load())
+	}
+
+	// Verify updateWireBpsLocked suppresses 1/(1-loss) inflation while congested.
+	hp2.mu.Lock()
+	hp2.effectiveTargetBps = 18 * 1_000_000.0 / 8.0
+	hp2.lossEWMA = 0.40
+	hp2.congested = true
+	pacer2.updateWireBpsLocked(hp2)
+	congestedWireMbps := hp2.wireBps * 8.0 / 1_000_000.0
+	hp2.mu.Unlock()
+	if congestedWireMbps > 18.5 {
+		t.Fatalf("expected congested wireBps <= 18 Mbps without 1/(1-loss) blowup, got %.2f Mbps", congestedWireMbps)
+	}
+}
+
+func TestRXRawLossEstimator(t *testing.T) {
+	stub := &stubPacketConn{}
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		MTU:           1350,
+		DataShards:    10,
+		ParityShards:  3,
+		BandwidthMbps: 100,
+	}
+	pacer := WrapBrutalPacketConn(stub, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+
+	feed := func(peer *net.UDPAddr, sns []uint32) (int, bool) {
+		ps := pacer.getPeer(peer)
+		for _, sn := range sns {
+			pkt := makeKCPPkt(true, kcpCmdPush, sn, 200)
+			una, hasUNA, isFECData, isFECParity, isBypass, isPush, pushSN := pacer.inspectIncoming(pkt)
+			pacer.recordIncomingPacketForPeer(ps, una, len(pkt), hasUNA, isFECData, isFECParity, isBypass, isPush, pushSN)
+		}
+		return pacer.HostObservedLossPct(peer)
+	}
+
+	// 1. Clean 0% stream.
+	p1 := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 70), Port: 443}
+	sns := make([]uint32, 0, 200)
+	for i := uint32(1); i <= 200; i++ {
+		sns = append(sns, i)
+	}
+	if pct, ok := feed(p1, sns); !ok || pct != 0 {
+		t.Fatalf("clean stream: got (%d%%, %v), want (0%%, true)", pct, ok)
+	}
+
+	// 2. Clean stream with local reorder (swap pairs every 20) and late RTO duplicates (diff < -8).
+	p2 := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 71), Port: 443}
+	reord := make([]uint32, 0, 220)
+	for i := uint32(1); i <= 200; i++ {
+		if i%20 == 5 {
+			reord = append(reord, i+1, i)
+			i++
+			continue
+		}
+		reord = append(reord, i)
+		if i > 40 && i%40 == 0 {
+			reord = append(reord, i-30) // late RTO duplicate
+		}
+	}
+	if pct, ok := feed(p2, reord); !ok || pct != 0 {
+		t.Fatalf("reordered+dup stream: got (%d%%, %v), want (0%%, true)", pct, ok)
+	}
+
+	// 3. 10% random drops (drop every 10th packet).
+	p3 := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 72), Port: 443}
+	drop10 := make([]uint32, 0, 400)
+	for i := uint32(1); i <= 400; i++ {
+		if i%10 != 0 {
+			drop10 = append(drop10, i)
+		}
+	}
+	if pct, ok := feed(p3, drop10); !ok || pct < 7 || pct > 13 {
+		t.Fatalf("10%% drop stream: got (%d%%, %v), want ~10%%", pct, ok)
+	}
+
+	// 4. 20% random drops (drop every 5th packet).
+	p4 := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 73), Port: 443}
+	drop20 := make([]uint32, 0, 400)
+	for i := uint32(1); i <= 400; i++ {
+		if i%5 != 0 {
+			drop20 = append(drop20, i)
+		}
+	}
+	if pct, ok := feed(p4, drop20); !ok || pct < 16 || pct > 24 {
+		t.Fatalf("20%% drop stream: got (%d%%, %v), want ~20%%", pct, ok)
+	}
+}
+
+type fakeAckPacketConn struct {
+	mu     sync.Mutex
+	raddr  net.Addr
+	rxCh   chan []byte
+	txCh   chan []byte
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newFakeAckPacketConn(raddr net.Addr) *fakeAckPacketConn {
+	return &fakeAckPacketConn{
+		raddr:  raddr,
+		rxCh:   make(chan []byte, 64),
+		txCh:   make(chan []byte, 64),
+		closed: make(chan struct{}),
+	}
+}
+
+func (f *fakeAckPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	select {
+	case pkt := <-f.rxCh:
+		n := copy(p, pkt)
+		return n, f.raddr, nil
+	case <-f.closed:
+		return 0, nil, net.ErrClosed
+	}
+}
+
+func (f *fakeAckPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	cp := append([]byte(nil), p...)
+	select {
+	case f.txCh <- cp:
+	default:
+	}
+	return len(p), nil
+}
+
+func (f *fakeAckPacketConn) Close() error {
+	f.once.Do(func() { close(f.closed) })
+	return nil
+}
+func (f *fakeAckPacketConn) LocalAddr() net.Addr                { return &net.UDPAddr{} }
+func (f *fakeAckPacketConn) SetDeadline(time.Time) error        { return nil }
+func (f *fakeAckPacketConn) SetReadDeadline(time.Time) error    { return nil }
+func (f *fakeAckPacketConn) SetWriteDeadline(time.Time) error   { return nil }
+
+func makeFECACKPkt(conv, ts, sn, una uint32) []byte {
+	pkt := make([]byte, 8+kcpMinHeader)
+	binary.LittleEndian.PutUint32(pkt[0:4], 1)
+	binary.LittleEndian.PutUint16(pkt[4:6], fecTypeData)
+	binary.LittleEndian.PutUint16(pkt[6:8], uint16(kcpMinHeader+2))
+	binary.LittleEndian.PutUint32(pkt[8:12], conv)
+	pkt[12] = 82 // IKCP_CMD_ACK
+	binary.LittleEndian.PutUint16(pkt[14:16], 1024)
+	binary.LittleEndian.PutUint32(pkt[16:20], ts)
+	binary.LittleEndian.PutUint32(pkt[20:24], sn)
+	binary.LittleEndian.PutUint32(pkt[24:28], una)
+	return pkt
+}
+
+func TestAutoFECNoScaleDownDuringCongestion(t *testing.T) {
+	stub := &stubPacketConn{}
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		MTU:           1350,
+		DataShards:    10,
+		ParityShards:  3,
+		BandwidthMbps: 100,
+	}
+	pacer := WrapBrutalPacketConn(stub, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 81), Port: 40443}
+	hp := pacer.getPeer(peer).host
+
+	hp.mu.Lock()
+	hp.activeFECPct.Store(30)
+	hp.fecColdFastConverge = true
+	hp.fecWarmupDone = true
+	hp.fecDownSince = time.Now().Add(-5 * time.Second)
+	hp.lossEWMA = 0.0
+	hp.winNew = 256
+	// allowScaleDown=false (congestion / drain active) must block cold-converge scale-down.
+	chg := pacer.updateAutoFECLocked(hp, time.Now(), 0.0, false, true, true)
+	hp.mu.Unlock()
+	if chg.newPct != 0 || hp.activeFECPct.Load() != 30 {
+		t.Fatalf("expected congestion to hold FEC at 30%%, got chg=%+v active=%d%%", chg, hp.activeFECPct.Load())
+	}
+
+	// Verify lossEWMA does not decay toward 0% during isQueueCongested windows.
+	mc := newFakeAckPacketConn(peer)
+	defer mc.Close()
+	sess, err := kcp.NewConn2(peer, nil, 10, 3, mc)
+	if err != nil {
+		t.Fatalf("NewConn2: %v", err)
+	}
+	defer sess.Close()
+	pacer.RegisterKCPSession(peer, sess)
+	if _, err := sess.Write([]byte("seed")); err != nil {
+		t.Fatalf("sess.Write: %v", err)
+	}
+	var outPkt []byte
+	select {
+	case outPkt = <-mc.txCh:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for initial KCP packet")
+	}
+	baseTS := binary.LittleEndian.Uint32(outPkt[16:20])
+	// First ACK initializes rx_srtt=260ms directly, while hp.minSRTTMs=120ms -> srttInflated=true.
+	hp.mu.Lock()
+	hp.minSRTTMs = 120
+	hp.lossEWMA = 0.20
+	hp.activeFECPct.Store(30)
+	hp.fecColdFastConverge = true
+	hp.fecWarmupDone = true
+	hp.fecDownSince = time.Now().Add(-5 * time.Second)
+	hp.mu.Unlock()
+	mc.rxCh <- makeFECACKPkt(sess.GetConv(), baseTS-260, 0, 1)
+	deadline := time.Now().Add(time.Second)
+	for sess.GetSRTT() < 200 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if sess.GetSRTT() < 200 {
+		t.Fatalf("expected seeded SRTT >= 200ms, got %dms", sess.GetSRTT())
+	}
+	hp.mu.Lock()
+	hp.winStart = time.Now().Add(-300 * time.Millisecond)
+	hp.mu.Unlock()
+	for i := uint32(1); i <= 20; i++ {
+		_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, i, 200), peer)
+	}
+	hp.mu.Lock()
+	gotLoss := hp.lossEWMA
+	gotFEC := hp.activeFECPct.Load()
+	hp.mu.Unlock()
+	if gotLoss < 0.19 {
+		t.Fatalf("expected lossEWMA preserved during queue congestion, got %.3f", gotLoss)
+	}
+	if gotFEC != 30 {
+		t.Fatalf("expected FEC held at 30%% during queue congestion, got %d%%", gotFEC)
+	}
+}
+
+func TestBBRDrainAndNonSpiralBackoff(t *testing.T) {
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 82), Port: 40443}
+	mc := newFakeAckPacketConn(peer)
+	defer mc.Close()
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		MTU:           1350,
+		DataShards:    10,
+		ParityShards:  3,
+		BandwidthMbps: 250,
+	}
+	pacer := WrapBrutalPacketConn(mc, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+	sess, err := kcp.NewConn2(peer, nil, 10, 3, mc)
+	if err != nil {
+		t.Fatalf("NewConn2: %v", err)
+	}
+	defer sess.Close()
+	pacer.RegisterKCPSession(peer, sess)
+
+	if _, err := sess.Write([]byte("seed")); err != nil {
+		t.Fatalf("sess.Write: %v", err)
+	}
+	var outPkt []byte
+	select {
+	case outPkt = <-mc.txCh:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for KCP packet")
+	}
+	baseTS := binary.LittleEndian.Uint32(outPkt[16:20])
+	seedAt := time.Now()
+	// Inject high SRTT (260ms vs minSRTTMs=120ms -> srttSevere=true).
+	mc.rxCh <- makeFECACKPkt(sess.GetConv(), baseTS-260, 0, 1)
+	deadline := time.Now().Add(time.Second)
+	for sess.GetSRTT() < 200 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	hp := pacer.getPeer(peer).host
+	bottleWire := 100.0 * 1_000_000.0 / 8.0
+	hp.mu.Lock()
+	hp.minSRTTMs = 120
+	hp.minSRTTAt = time.Now()
+	hp.peakDelivWireBps = bottleWire
+	hp.peakDelivAt = time.Now()
+	hp.effectiveTargetBps = 250.0 * 1_000_000.0 / 8.0
+	hp.rttBloatStreak = 1 // 2nd consecutive severely bloated window triggers hystartExit into Drain
+	pacer.updateWireBpsLocked(hp)
+	hp.winStart = time.Now()
+	hp.mu.Unlock()
+
+	for i := uint32(1); i < 1300; i++ {
+		_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, i, 64), peer)
+	}
+	hp.mu.Lock()
+	hp.winStart = time.Now().Add(-300 * time.Millisecond)
+	hp.mu.Unlock()
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, 1300, 64), peer)
+
+	hp.mu.Lock()
+	effMbps := hp.effectiveTargetBps * 8.0 / 1_000_000.0
+	capMbps := hp.knownWireCapBps * 8.0 / 1_000_000.0
+	drainWireMbps := hp.wireBps * 8.0 / 1_000_000.0
+	gain := hp.drainGain
+	inDrain := !hp.drainUntil.IsZero()
+	lastSRTT := hp.lastSRTTMs
+	minSRTT := hp.minSRTTMs
+	hp.mu.Unlock()
+	if !inDrain || gain != 0.50 {
+		t.Fatalf("expected severity-scaled Drain gain 0.50 (260ms > 2x120ms), got inDrain=%v gain=%.2f lastSRTT=%d minSRTT=%d sessSRTT=%d", inDrain, gain, lastSRTT, minSRTT, sess.GetSRTT())
+	}
+	if effMbps < 90.0 || effMbps > 100.0 {
+		t.Fatalf("expected steady target locked near 96%% of 100M peak, got %.1f Mbps", effMbps)
+	}
+	if capMbps < 95.0 || capMbps > 102.0 {
+		t.Fatalf("expected knownWireCapBps near 98 Mbps, got %.1f Mbps", capMbps)
+	}
+	if drainWireMbps >= 55.0 || drainWireMbps < 40.0 {
+		t.Fatalf("expected temporary Drain wire rate ~48 Mbps, got %.1f Mbps", drainWireMbps)
+	}
+
+	// Verify escalating SRTT while already in Drain deepens drainGain to 0.25 WITHOUT re-slashing effectiveTargetBps.
+	for range 24 {
+		mc.rxCh <- makeFECACKPkt(sess.GetConv(), baseTS-420, 0, 1)
+		time.Sleep(1 * time.Millisecond)
+	}
+	deadline = time.Now().Add(time.Second)
+	for sess.GetSRTT() <= 320 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	for i := uint32(1301); i < 2000; i++ {
+		_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, i, 64), peer)
+	}
+	hp.mu.Lock()
+	hp.winStart = time.Now().Add(-300 * time.Millisecond)
+	hp.mu.Unlock()
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, 2000, 64), peer)
+	hp.mu.Lock()
+	deepGain := hp.drainGain
+	deepEffMbps := hp.effectiveTargetBps * 8.0 / 1_000_000.0
+	hp.mu.Unlock()
+	if deepGain != 0.25 {
+		t.Fatalf("expected deep Drain gain 0.25 on rising SRTT during Drain, got %.2f", deepGain)
+	}
+	if deepEffMbps != effMbps {
+		t.Fatalf("expected deep Drain to preserve effectiveTargetBps=%.1f Mbps, got %.1f Mbps", effMbps, deepEffMbps)
+	}
+
+	// Verify draining SRTT back to ~120ms exits Drain and restores ~96 Mbps cruising rate.
+	for range 40 {
+		curTS := baseTS + uint32(time.Since(seedAt).Milliseconds())
+		mc.rxCh <- makeFECACKPkt(sess.GetConv(), curTS-120, 0, 1)
+		time.Sleep(1 * time.Millisecond)
+	}
+	deadline = time.Now().Add(time.Second)
+	for sess.GetSRTT() > 138 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	hp.mu.Lock()
+	hp.winStart = time.Now().Add(-300 * time.Millisecond)
+	hp.drainStartAt = time.Now().Add(-200 * time.Millisecond)
+	hp.mu.Unlock()
+	for i := uint32(2001); i <= 2020; i++ {
+		_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, i, 64), peer)
+	}
+	hp.mu.Lock()
+	afterDrain := !hp.drainUntil.IsZero()
+	restoredWireMbps := hp.wireBps * 8.0 / 1_000_000.0
+	hp.mu.Unlock()
+	if afterDrain {
+		t.Fatal("expected Drain to exit once netSRTT recovered near minSRTT")
+	}
+	if restoredWireMbps < 90.0 {
+		t.Fatalf("expected wire rate restored near ~96 Mbps after Drain exit, got %.1f Mbps", restoredWireMbps)
+	}
+}
+
+func TestRXLossBootstrapAndAckOnlyFEC(t *testing.T) {
+	stub := &stubPacketConn{}
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		MTU:           1350,
+		DataShards:    10,
+		ParityShards:  3,
+		BandwidthMbps: 100,
+	}
+	pacer := WrapBrutalPacketConn(stub, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+
+	// 1. Unbiased bootstrap: 50 packets with 10% loss (drop every 10th) reports >=8% immediately.
+	p1 := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 90), Port: 443}
+	ps1 := pacer.getPeer(p1)
+	for i := uint32(1); i <= 50; i++ {
+		if i%10 == 0 {
+			continue
+		}
+		pkt := makeKCPPkt(true, kcpCmdPush, i, 200)
+		una, hasUNA, isFECData, isFECParity, isBypass, isPush, pushSN := pacer.inspectIncoming(pkt)
+		pacer.recordIncomingPacketForPeer(ps1, una, len(pkt), hasUNA, isFECData, isFECParity, isBypass, isPush, pushSN)
+	}
+	if pct, ok := pacer.HostObservedLossPct(p1); !ok || pct < 8 || pct > 13 {
+		t.Fatalf("bootstrap 50 pkts @10%% loss: got (%d%%, %v), want [8%%,13%%]", pct, ok)
+	}
+
+	// 2. ACK-only dynamic-FEC receiver upgrades uplink FEC tier when downlink sees 40% loss.
+	p2 := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 91), Port: 443}
+	pacer.EnableHostDynamicFEC(p2)
+	ps2 := pacer.getPeer(p2)
+	ps2.host.activeFECPct.Store(0)
+	for i := uint32(1); i <= 60; i++ {
+		if i%5 == 1 || i%5 == 3 {
+			continue // 40% drop
+		}
+		pkt := makeKCPPkt(true, kcpCmdPush, i, 200)
+		una, hasUNA, isFECData, isFECParity, isBypass, isPush, pushSN := pacer.inspectIncoming(pkt)
+		pacer.recordIncomingPacketForPeer(ps2, una, len(pkt), hasUNA, isFECData, isFECParity, isBypass, isPush, pushSN)
+	}
+	if got := ps2.host.activeFECPct.Load(); got < 40 {
+		t.Fatalf("ACK-only receiver at 40%% loss expected uplink FEC >= 40%%, got %d%%", got)
+	}
+
+	// 3. ReinjectPolicy denies reinjection below 150 Mbps and allows at >=150 Mbps with loss >=2%.
+	hp := ps1.host
+	hp.mu.Lock()
+	hp.knownWireCapBps = 100.0 * 1_000_000.0 / 8.0
+	hp.congested = false
+	hp.mu.Unlock()
+	if allow, _ := pacer.ReinjectPolicy(p1); allow {
+		t.Fatal("expected ReinjectPolicy=false when cap < 150 Mbps")
+	}
+	hp.mu.Lock()
+	hp.knownWireCapBps = 200.0 * 1_000_000.0 / 8.0
+	hp.mu.Unlock()
+	if allow, _ := pacer.ReinjectPolicy(p1); !allow {
+		t.Fatal("expected ReinjectPolicy=true when cap=200 Mbps and loss>=2%%")
+	}
+}
+
+func TestHighLossPureACKRedundancy(t *testing.T) {
+	stub := &stubPacketConn{}
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		MTU:           1350,
+		DataShards:    10,
+		ParityShards:  3,
+		BandwidthMbps: 100,
+	}
+	pacer := WrapBrutalPacketConn(stub, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 95), Port: 443}
+	hp := pacer.getPeer(peer).host
+	ackPkt := makeKCPPkt(true, 82, 1, 0) // IKCP_CMD_ACK = 82
+
+	check := func(name string, loss float64, hasRX bool, congested bool, wantDup int32, wantPkts int) {
+		t.Helper()
+		stub.written = 0
+		hp.mu.Lock()
+		hp.lossEWMA = loss
+		hp.rxLossHasSample.Store(hasRX)
+		if hasRX {
+			hp.rxRawLossEWMA = loss
+		} else {
+			hp.rxRawLossEWMA = 0
+		}
+		hp.randomLossProven = false
+		hp.congested = congested
+		pacer.updateAckDupLocked(hp)
+		gotDup := hp.ackDupCount.Load()
+		hp.mu.Unlock()
+		if gotDup != wantDup {
+			t.Fatalf("%s: ackDupCount=%d, want %d", name, gotDup, wantDup)
+		}
+		if _, err := pacer.WriteTo(ackPkt, peer); err != nil {
+			t.Fatalf("%s: WriteTo: %v", name, err)
+		}
+		gotSent := stub.written / len(ackPkt)
+		if stub.written != wantPkts*len(ackPkt) {
+			t.Fatalf("%s: WriteTo emitted %d packets (%d bytes), want %d", name, gotSent, stub.written, wantPkts)
+		}
+	}
+
+	check("0pct", 0.00, true, false, 0, 1)
+	check("10pct", 0.10, true, false, 0, 1)
+	check("20pct", 0.20, true, false, 1, 2)
+	check("40pct", 0.40, true, false, 2, 3)
+	// Receiver-measured physical loss keeps pure-ACK redundancy active even while congested.
+	check("40pct-congested-rx", 0.40, true, true, 2, 3)
+	// Sender-side loss alone stays suppressed during congestion.
+	check("40pct-congested-tx-only", 0.40, false, true, 0, 1)
+}
+
+func TestStartupJitterDoesNotCollapseToFloor(t *testing.T) {
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 96), Port: 443}
+	mc := newFakeAckPacketConn(peer)
+	defer mc.Close()
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		MTU:           1350,
+		DataShards:    10,
+		ParityShards:  3,
+		BandwidthMbps: 700,
+	}
+	pacer := WrapBrutalPacketConn(mc, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+	sess, err := kcp.NewConn2(peer, nil, 10, 3, mc)
+	if err != nil {
+		t.Fatalf("NewConn2: %v", err)
+	}
+	defer sess.Close()
+	pacer.RegisterKCPSession(peer, sess)
+
+	// Seed a low minSRTT then spike SRTT severely (120ms -> 260ms) with ~0 delivery.
+	baseTS := uint32(time.Now().UnixMilli())
+	mc.rxCh <- makeFECACKPkt(sess.GetConv(), baseTS-260, 0, 1)
+	deadline := time.Now().Add(time.Second)
+	for sess.GetSRTT() < 200 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	hp := pacer.getPeer(peer).host
+	hp.mu.Lock()
+	hp.minSRTTMs = 120
+	hp.minSRTTAt = time.Now()
+	hp.effectiveTargetBps = 700.0 * 1_000_000.0 / 8.0
+	hp.bbrState = bbrStartup
+	hp.startupCapBps = 64.0 * 1_000_000.0 / 8.0
+	hp.startupBestDeliv = 0
+	hp.peakDelivWireBps = 0
+	hp.knownWireCapBps = 0
+	// Simulate tiny 0.2 Mbps delivery sample (enough to be >0, far below 4 Mbps floor).
+	hp.winAckedSegs.Store(5)
+	hp.winStart = time.Now().Add(-300 * time.Millisecond)
+	hp.mu.Unlock()
+
+	for i := uint32(1); i <= 40; i++ {
+		_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, i, 64), peer)
+	}
+
+	hp.mu.Lock()
+	effMbps := hp.effectiveTargetBps * 8.0 / 1_000_000.0
+	knownCap := hp.knownWireCapBps
+	state := hp.bbrState
+	hp.mu.Unlock()
+
+	if effMbps < 100.0 {
+		t.Fatalf("transient startup jitter with near-zero delivery collapsed effectiveTargetBps to %.1f Mbps (want >= 100 Mbps)", effMbps)
+	}
+	if knownCap != 0 {
+		t.Fatalf("transient startup jitter pinned knownWireCapBps=%.1f Mbps, want 0", knownCap*8.0/1_000_000.0)
+	}
+	if state != bbrStartup {
+		t.Fatalf("expected to stay in bbrStartup on near-zero delivery jitter, got state=%d", state)
+	}
+}
+
+func TestMixedVersionClientsSameIPNoExtFECLeak(t *testing.T) {
+	stub := &stubPacketConn{}
+	autoTuneOff := false
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		MTU:           1350,
+		DataShards:    10,
+		ParityShards:  3,
+		BandwidthMbps: 200,
+		AutoTune:      &autoTuneOff,
+	}
+	pacer := WrapBrutalPacketConn(stub, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 97), Port: 443}
+	v150Sess, err := kcp.NewConn2(peer, nil, 10, 3, stub)
+	if err != nil {
+		t.Fatalf("NewConn2 v150: %v", err)
+	}
+	defer v150Sess.Close()
+	v141Sess, err := kcp.NewConn2(peer, nil, 10, 3, stub)
+	if err != nil {
+		t.Fatalf("NewConn2 v141: %v", err)
+	}
+	defer v141Sess.Close()
+
+	pacer.RegisterKCPSession(peer, v150Sess)
+	pacer.EnableSessionFECCaps(peer, v150Sess, true, true, true)
+	pacer.RegisterKCPSession(peer, v141Sess)
+	pacer.EnableSessionFECCaps(peer, v141Sess, true, false, false)
+
+	if got := pacer.SessionMaxFECPct(peer, v150Sess); got != extMaxFECPct {
+		t.Fatalf("v150 SessionMaxFECPct=%d, want %d", got, extMaxFECPct)
+	}
+	if got := pacer.SessionMaxFECPct(peer, v141Sess); got != dynamicMaxFECPct {
+		t.Fatalf("v141 SessionMaxFECPct=%d, want %d", got, dynamicMaxFECPct)
+	}
+
+	hp := pacer.getPeer(peer).host
+	for _, pct := range []int{45, 80} {
+		hp.mu.Lock()
+		pacer.setActiveFECLocked(hp, pct)
+		v141Caps := hp.sessCaps[v141Sess]
+		v150Caps := hp.sessCaps[v150Sess]
+		hp.mu.Unlock()
+
+		if got := v150Sess.DynamicFECTier(); got < 4 {
+			t.Fatalf("pct=%d: v150 tier=%d, want >= 4 (K=40)", pct, got)
+		}
+		if got := v141Sess.DynamicFECTier(); got > 2 {
+			t.Fatalf("pct=%d: v141 leaked tier=%d, want <= 2", pct, got)
+		}
+		if v141Caps&sessCapTail != 0 || v141Caps&sessCapExt != 0 {
+			t.Fatalf("pct=%d: v141 leaked caps=%#x", pct, v141Caps)
+		}
+		if v150Caps&(sessCapTail|sessCapExt) != (sessCapTail | sessCapExt) {
+			t.Fatalf("pct=%d: v150 missing caps=%#x", pct, v150Caps)
+		}
+	}
+
+	// Unregistering the v1.5.0 session must clear host extFEC/tailFEC and clamp activeFECPct.
+	pacer.UnregisterKCPSession(peer, v150Sess)
+	hp.mu.Lock()
+	extOn := hp.extFEC.Load()
+	tailOn := hp.tailFEC.Load()
+	actPct := hp.activeFECPct.Load()
+	hp.mu.Unlock()
+	if extOn || tailOn {
+		t.Fatalf("expected extFEC=false tailFEC=false after v150 unregistered, got ext=%v tail=%v", extOn, tailOn)
+	}
+	if actPct > dynamicMaxFECPct {
+		t.Fatalf("expected activeFECPct clamped <= %d, got %d", dynamicMaxFECPct, actPct)
+	}
+
+	// Newly registered legacy session must start safely at tier 0.
+	legacySess, err := kcp.NewConn2(peer, nil, 10, 3, stub)
+	if err != nil {
+		t.Fatalf("NewConn2 legacy: %v", err)
+	}
+	defer legacySess.Close()
+	pacer.RegisterKCPSession(peer, legacySess)
+	if got := legacySess.DynamicFECTier(); got != 0 {
+		t.Fatalf("new session inherited tier=%d, want 0", got)
+	}
+}
+
+func TestRealWANJitterAndLossDoesNotCollapse(t *testing.T) {
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 98), Port: 443}
+	mc := newFakeAckPacketConn(peer)
+	defer mc.Close()
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		MTU:           1350,
+		DataShards:    10,
+		ParityShards:  3,
+		BandwidthMbps: 700,
+	}
+	pacer := WrapBrutalPacketConn(mc, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+	var sessions [3]*kcp.UDPSession
+	for i := range sessions {
+		s, err := kcp.NewConn2(peer, nil, 10, 3, mc)
+		if err != nil {
+			t.Fatalf("NewConn2[%d]: %v", i, err)
+		}
+		defer s.Close()
+		sessions[i] = s
+		pacer.RegisterKCPSession(peer, s)
+	}
+
+	// Single 250ms RTT spike on a 100ms base RTT link with low cold-start delivery (5 Mbps).
+	baseTS := uint32(time.Now().UnixMilli())
+	for _, s := range sessions {
+		mc.rxCh <- makeFECACKPkt(s.GetConv(), baseTS-250, 0, 1)
+	}
+	deadline := time.Now().Add(time.Second)
+	for sessions[0].GetSRTT() < 200 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	hp := pacer.getPeer(peer).host
+	hp.mu.Lock()
+	hp.minSRTTMs = 100
+	hp.minSRTTAt = time.Now()
+	hp.effectiveTargetBps = 700.0 * 1_000_000.0 / 8.0
+	hp.bbrState = bbrStartup
+	hp.startupCapBps = 64.0 * 1_000_000.0 / 8.0
+	hp.startupBestDeliv = 0
+	hp.peakDelivWireBps = 0
+	hp.knownWireCapBps = 0
+	hp.rttBloatStreak = 0
+	hp.winAckedSegs.Store(140) // ~5 Mbps over 300ms
+	hp.winStart = time.Now().Add(-300 * time.Millisecond)
+	hp.mu.Unlock()
+
+	for i := uint32(1); i <= 40; i++ {
+		_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, i, 64), peer)
+	}
+
+	hp.mu.Lock()
+	effMbps := hp.effectiveTargetBps * 8.0 / 1_000_000.0
+	knownCap := hp.knownWireCapBps
+	state := hp.bbrState
+	hp.mu.Unlock()
+	if effMbps < 100.0 {
+		t.Fatalf("single WAN jitter spike collapsed effectiveTargetBps to %.1f Mbps (want >= 100 Mbps)", effMbps)
+	}
+	if knownCap != 0 {
+		t.Fatalf("single WAN jitter spike pinned knownWireCapBps=%.1f Mbps, want 0", knownCap*8.0/1_000_000.0)
+	}
+	if state != bbrStartup {
+		t.Fatalf("expected to remain in bbrStartup on single WAN jitter spike, got state=%d", state)
+	}
+}
+
+func TestBaseRTTShiftRebasesMinSRTT(t *testing.T) {
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 99), Port: 443}
+	mc := newFakeAckPacketConn(peer)
+	defer mc.Close()
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		MTU:           1350,
+		DataShards:    10,
+		ParityShards:  3,
+		BandwidthMbps: 300,
+	}
+	pacer := WrapBrutalPacketConn(mc, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+	sess, err := kcp.NewConn2(peer, nil, 10, 3, mc)
+	if err != nil {
+		t.Fatalf("NewConn2: %v", err)
+	}
+	defer sess.Close()
+	pacer.RegisterKCPSession(peer, sess)
+
+	baseTS := uint32(time.Now().UnixMilli())
+	for range 20 {
+		mc.rxCh <- makeFECACKPkt(sess.GetConv(), baseTS-145, 0, 1)
+		time.Sleep(1 * time.Millisecond)
+	}
+	deadline := time.Now().Add(time.Second)
+	for sess.GetSRTT() < 135 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	hp := pacer.getPeer(peer).host
+	hp.mu.Lock()
+	hp.minSRTTMs = 95
+	hp.minSRTTAt = time.Now().Add(-20 * time.Second)
+	hp.bbrState = bbrProbeBW
+	hp.srttElevatedSince = time.Now().Add(-13 * time.Second)
+	hp.srttElevatedMinMs = 140
+	hp.winStart = time.Now().Add(-300 * time.Millisecond)
+	hp.mu.Unlock()
+
+	for i := uint32(1); i <= 40; i++ {
+		_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, i, 64), peer)
+	}
+
+	hp.mu.Lock()
+	gotMin := hp.minSRTTMs
+	elevatedSince := hp.srttElevatedSince
+	hp.mu.Unlock()
+	if gotMin < 135 {
+		t.Fatalf("expected minSRTTMs to rebase to ~140ms after 12s elevated unloaded RTT, got %dms", gotMin)
+	}
+	if !elevatedSince.IsZero() {
+		t.Fatalf("expected srttElevatedSince reset after rebase, got %v", elevatedSince)
 	}
 }
 

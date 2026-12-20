@@ -439,3 +439,80 @@ kcp:
 		t.Fatalf("Validate IPv6 server failed: %v", err)
 	}
 }
+
+func TestStripeConnsSettingAutoAndOverrides(t *testing.T) {
+	// Omitted, 0, and "auto" all enable AutoStripeEnabled() with ConnNum defaulting to 1.
+	for _, snippet := range []string{
+		"",
+		"stripe_conns: 0\n",
+		"stripe_conns: auto\n",
+		"stripe_conns: \"AUTO\"\n",
+	} {
+		cfg, err := Parse([]byte("psk: s\nserver_addr: 203.0.113.10:443\n" + snippet))
+		if err != nil {
+			t.Fatalf("Parse(%q): %v", snippet, err)
+		}
+		if err := cfg.Validate("client"); err != nil {
+			t.Fatalf("Validate(%q): %v", snippet, err)
+		}
+		if !cfg.AutoStripeEnabled() || cfg.StripeConns != 0 || cfg.ConnNum != 1 {
+			t.Fatalf("snippet %q got Auto=%v Stripe=%d ConnNum=%d, want (true, 0, 1)",
+				snippet, cfg.AutoStripeEnabled(), cfg.StripeConns, cfg.ConnNum)
+		}
+	}
+
+	// Explicit pinned counts.
+	cfgPin, err := Parse([]byte("psk: s\nserver_addr: 203.0.113.10:443\nstripe_conns: 3\n"))
+	if err != nil {
+		t.Fatalf("Parse pinned: %v", err)
+	}
+	if cfgPin.AutoStripeEnabled() || cfgPin.StripeConns != 3 || cfgPin.ConnNum != 3 {
+		t.Fatalf("pinned got Auto=%v Stripe=%d ConnNum=%d, want (false, 3, 3)",
+			cfgPin.AutoStripeEnabled(), cfgPin.StripeConns, cfgPin.ConnNum)
+	}
+
+	// Multi-endpoint overrides from top-level stripe_conns: 3 to auto and 1.
+	multi, err := Parse([]byte(`
+psk: shared
+stripe_conns: 3
+endpoints:
+  - name: inherit
+    server_addr: 203.0.113.10:443
+    socks5: { listen: "127.0.0.1:1081" }
+  - name: opt-auto
+    server_addr: 203.0.113.11:443
+    stripe_conns: auto
+    socks5: { listen: "127.0.0.1:1082" }
+  - name: opt-one
+    server_addr: 203.0.113.12:443
+    stripe_conns: 1
+    socks5: { listen: "127.0.0.1:1083" }
+`))
+	if err != nil {
+		t.Fatalf("Parse multi: %v", err)
+	}
+	if err := multi.Validate("client"); err != nil {
+		t.Fatalf("Validate multi: %v", err)
+	}
+	eps := multi.ResolvedEndpoints()
+	if eps[0].AutoStripeEnabled() || eps[0].StripeConns != 3 {
+		t.Fatalf("inherit expected pinned 3, got Auto=%v Stripe=%d", eps[0].AutoStripeEnabled(), eps[0].StripeConns)
+	}
+	if !eps[1].AutoStripeEnabled() || eps[1].StripeConns != 0 {
+		t.Fatalf("opt-auto expected auto (0), got Auto=%v Stripe=%d", eps[1].AutoStripeEnabled(), eps[1].StripeConns)
+	}
+	if eps[2].AutoStripeEnabled() || eps[2].StripeConns != 1 {
+		t.Fatalf("opt-one expected pinned 1, got Auto=%v Stripe=%d", eps[2].AutoStripeEnabled(), eps[2].StripeConns)
+	}
+
+	// Invalid values rejected.
+	for _, bad := range []string{"stripe_conns: bogus\n", "stripe_conns: 9\n", "stripe_conns: -1\n"} {
+		cfg, err := Parse([]byte("psk: s\nserver_addr: 203.0.113.10:443\n" + bad))
+		if err == nil {
+			err = cfg.Validate("client")
+		}
+		if err == nil {
+			t.Fatalf("expected error for %q, got nil", bad)
+		}
+	}
+}

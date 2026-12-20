@@ -148,9 +148,10 @@ func randomFlowID() uint64 {
 type StripedConn struct {
 	pipes    []net.Conn
 	loadFns  []func() int
-	txChs    []chan stripeChunk
-	txReady  chan struct{}
-	reinject atomic.Bool
+	txChs          []chan stripeChunk
+	txReady        chan struct{}
+	reinject       atomic.Bool
+	reinjectPolicy atomic.Pointer[func() (bool, time.Duration)]
 
 	headMu     sync.Mutex
 	pipeHeads  []*stripeFrameRef // latest non-FIN chunk dispatched on each pipe (for MPTCP-style stall reinject)
@@ -217,6 +218,16 @@ func NewStripedConnWithLoad(pipes []net.Conn, loadFns []func() int) *StripedConn
 // Only enable when the remote peer supports stale-duplicate seq discard.
 func (sc *StripedConn) SetReinject(enable bool) {
 	sc.reinject.Store(enable)
+}
+
+// SetReinjectPolicy attaches an optional dynamic gate returning whether
+// opportunistic reinjection is allowed right now and the RTT-scaled minimum stall age.
+func (sc *StripedConn) SetReinjectPolicy(fn func() (allow bool, minStallAge time.Duration)) {
+	if fn == nil {
+		sc.reinjectPolicy.Store(nil)
+		return
+	}
+	sc.reinjectPolicy.Store(&fn)
 }
 
 // ReinjectCount returns how many stalled chunks were opportunistically reinjected.
@@ -331,6 +342,16 @@ func (sc *StripedConn) maybeReinjectStalledPipe(bestIdx int, bestInFlight int) {
 	if !sc.reinject.Load() || sc.loadFns == nil || len(sc.pipes) < 2 {
 		return
 	}
+	stallAge := stripeReinjectStallAge
+	if fnPtr := sc.reinjectPolicy.Load(); fnPtr != nil && *fnPtr != nil {
+		allow, minAge := (*fnPtr)()
+		if !allow {
+			return
+		}
+		if minAge > stallAge {
+			stallAge = minAge
+		}
+	}
 	if len(sc.txChs[bestIdx]) >= stripePipeQueueLen/2 {
 		return
 	}
@@ -344,7 +365,7 @@ func (sc *StripedConn) maybeReinjectStalledPipe(bestIdx int, bestInFlight int) {
 	}
 
 	// Find any sibling pipe whose KCP in-flight backlog has spiked sharply above the
-	// healthiest pipe while its head chunk has remained un-advanced for >= 120ms.
+	// healthiest pipe while its head chunk has remained un-advanced for >= stallAge.
 	for i := range sc.pipes {
 		if i == bestIdx || i >= len(sc.loadFns) || sc.loadFns[i] == nil {
 			continue
@@ -355,7 +376,7 @@ func (sc *StripedConn) maybeReinjectStalledPipe(bestIdx int, bestInFlight int) {
 		}
 		sc.headMu.Lock()
 		ref := sc.pipeHeads[i]
-		if ref != nil && !ref.reinjected.Load() && (nowNs-ref.sentAtNs) >= int64(stripeReinjectStallAge) {
+		if ref != nil && !ref.reinjected.Load() && (nowNs-ref.sentAtNs) >= int64(stallAge) {
 			if ref.reinjected.CompareAndSwap(false, true) {
 				// Transfer pipeHeads[i]'s ownership reference directly to txChs[bestIdx].
 				sc.pipeHeads[i] = nil

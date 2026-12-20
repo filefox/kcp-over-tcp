@@ -17,10 +17,14 @@ const (
 )
 
 // NodeFECMemory persists the last observed steady-state downlink (server->client)
-// and uplink (client->server) FEC percentages for a remote server endpoint.
+// and uplink (client->server) FEC percentages and optional downlink loss percentage
+// for a remote server endpoint.
 type NodeFECMemory struct {
 	DownFECPct int   `json:"down_fec_pct"`
 	UpFECPct   int   `json:"up_fec_pct"`
+	LossPct    *int  `json:"loss_pct,omitempty"`
+	DownBWMbps int   `json:"down_bw_mbps,omitempty"`
+	MinRTTMs   int   `json:"min_rtt_ms,omitempty"`
 	UpdatedAt  int64 `json:"updated_at"`
 }
 
@@ -164,8 +168,8 @@ func (s *FECMemoryStore) Update(serverAddr string, downPct, upPct int, hasDown, 
 		if v < 0 {
 			return 0
 		}
-		if v > dynamicMaxFECPct {
-			return dynamicMaxFECPct
+		if v > extMaxFECPct {
+			return extMaxFECPct
 		}
 		return v
 	}
@@ -188,6 +192,111 @@ func (s *FECMemoryStore) Update(serverAddr string, downPct, upPct int, hasDown, 
 		s.nodes[serverAddr] = next
 		s.dirty = true
 	}
+}
+
+// ResolveInitialLoss returns a recently remembered pre-FEC downlink loss ratio
+// (only for fresh entries <= fecMemFreshAge so stale peak-hour loss never mis-stripes).
+func (s *FECMemoryStore) ResolveInitialLoss(serverAddr string, now time.Time) (float64, bool) {
+	if s == nil || serverAddr == "" {
+		return 0, false
+	}
+	s.mu.Lock()
+	entry, ok := s.nodes[serverAddr]
+	s.mu.Unlock()
+	if !ok || entry.UpdatedAt <= 0 || entry.LossPct == nil {
+		return 0, false
+	}
+	age := now.Sub(time.Unix(entry.UpdatedAt, 0))
+	if age < 0 {
+		age = 0
+	}
+	if age > fecMemFreshAge {
+		return 0, false
+	}
+	pct := *entry.LossPct
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 80 {
+		pct = 80
+	}
+	return float64(pct) / 100.0, true
+}
+
+// UpdateLoss records an observed pre-FEC downlink loss percentage (0..100) for serverAddr.
+func (s *FECMemoryStore) UpdateLoss(serverAddr string, lossPct int, now time.Time) {
+	if s == nil || serverAddr == "" {
+		return
+	}
+	if lossPct < 0 {
+		lossPct = 0
+	}
+	if lossPct > 100 {
+		lossPct = 100
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prev, exists := s.nodes[serverAddr]
+	next := prev
+	val := lossPct
+	changed := !exists || prev.LossPct == nil || *prev.LossPct != val
+	nowUnix := now.Unix()
+	staleTs := !exists || nowUnix-prev.UpdatedAt >= 300
+	if changed || staleTs {
+		next.LossPct = &val
+		next.UpdatedAt = nowUnix
+		s.nodes[serverAddr] = next
+		s.dirty = true
+	}
+}
+
+// UpdatePathResume records observed downlink bandwidth (Mbps) and minimum RTT (ms)
+// for Careful Resume on subsequent connections.
+func (s *FECMemoryStore) UpdatePathResume(serverAddr string, downBWMbps, minRTTMs int, now time.Time) {
+	if s == nil || serverAddr == "" || downBWMbps < 10 || minRTTMs <= 0 {
+		return
+	}
+	if downBWMbps > 10000 {
+		downBWMbps = 10000
+	}
+	if minRTTMs > 5000 {
+		minRTTMs = 5000
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prev, exists := s.nodes[serverAddr]
+	next := prev
+	changed := !exists || prev.DownBWMbps != downBWMbps || prev.MinRTTMs != minRTTMs
+	nowUnix := now.Unix()
+	staleTs := !exists || nowUnix-prev.UpdatedAt >= 300
+	if changed || staleTs {
+		next.DownBWMbps = downBWMbps
+		next.MinRTTMs = minRTTMs
+		next.UpdatedAt = nowUnix
+		s.nodes[serverAddr] = next
+		s.dirty = true
+	}
+}
+
+// ResolveResume returns cached (downBWMbps, minRTTMs) if fresh (<= fecMemFreshAge).
+func (s *FECMemoryStore) ResolveResume(serverAddr string, now time.Time) (downBWMbps, minRTTMs int, ok bool) {
+	if s == nil || serverAddr == "" {
+		return 0, 0, false
+	}
+	s.mu.Lock()
+	entry, exists := s.nodes[serverAddr]
+	s.mu.Unlock()
+	if !exists || entry.UpdatedAt <= 0 || entry.DownBWMbps < 10 || entry.MinRTTMs <= 0 {
+		return 0, 0, false
+	}
+	age := now.Sub(time.Unix(entry.UpdatedAt, 0))
+	if age < 0 {
+		age = 0
+	}
+	if age > fecMemFreshAge {
+		return 0, 0, false
+	}
+	return entry.DownBWMbps, entry.MinRTTMs, true
 }
 
 // Save atomically persists dirty memory entries to disk.

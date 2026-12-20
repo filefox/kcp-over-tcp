@@ -220,8 +220,9 @@ func (c *ClientConn) performHandshake(ctx context.Context) error {
 			timer.Stop()
 			return fmt.Errorf("%w: SYN-ACK timeout: %v", ErrHandshakeFail, ctx.Err())
 		case <-timer.C:
-			if backoff < 1500*time.Millisecond {
-				backoff *= 2
+			backoff += 100 * time.Millisecond
+			if backoff > 400*time.Millisecond {
+				backoff = 400 * time.Millisecond
 			}
 		}
 	}
@@ -290,8 +291,9 @@ synDone:
 			timer.Stop()
 			return fmt.Errorf("%w: ServerAuth timeout: %v", ErrHandshakeFail, ctx.Err())
 		case <-timer.C:
-			if backoff < 1500*time.Millisecond {
-				backoff *= 2
+			backoff += 100 * time.Millisecond
+			if backoff > 400*time.Millisecond {
+				backoff = 400 * time.Millisecond
 			}
 		}
 	}

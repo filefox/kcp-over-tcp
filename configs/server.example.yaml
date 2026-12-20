@@ -39,7 +39,7 @@ kcp:
   # Dynamic multi-tier auto_fec (0% zero-compute skip <-> 10/3 <-> 20/8 [40%] <-> 20/12 [60%]):
   # Negotiates initial FEC from client memory on connect and adapts automatically; omit data_shards/parity_shards or set 0/0 to disable.
   auto_fec: true
-  # Optional Brutal target goodput in Mbps (0 disables wire pacing)
+  # Optional Brutal Ethernet wire-rate budget in Mbps (framing + FEC + retransmits; 0 disables wire pacing)
   bandwidth_mbps: 250
   # Hybrid BBR/Brutal auto-tuning (default true in brutal mode): probes upward from bandwidth_mbps up to max_bandwidth_mbps
   # on clean high-BDP routes and backs off monotonically at policer knees; set false to pin bandwidth_mbps
