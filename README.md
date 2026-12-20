@@ -63,8 +63,15 @@ sudo ./scripts/deploy.sh client \
   --server 203.0.113.10:40443 \
   --psk "<PSK_FROM_SERVER>" \
   --sni www.microsoft.com \
+  --name jp \
   --vless-port 10811 \
   --clash-port 18080
+
+# Incrementally add another server later (keeps existing nodes, auto-assigns next free VLESS port, supports different PSK/SNI & mixed IPv4/IPv6)
+sudo ./scripts/deploy.sh client --append \
+  --server '[2001:db8::20]:40443' \
+  --psk "<SECOND_SERVER_PSK>" \
+  --name hk
 
 # Standalone bandwidth test / status / clean uninstall
 ./scripts/deploy.sh bench server
@@ -72,16 +79,21 @@ sudo ./scripts/deploy.sh status
 sudo ./scripts/deploy.sh uninstall
 ```
 
+> **Tip (Multi-Server / Incremental Deployment & Local-Only Proxy)**: To connect to multiple servers from a single Linux client process, do **not** run multiple instances — simply run `deploy.sh client --append ...` for each additional server (interactive runs also prompt to append when `/etc/kcp-over-tcp/client.yaml` already exists). The script automatically avoids port/name collisions, supports per-endpoint overrides for `psk` / `tls.sni` / `cipher` / `kcp` (inheriting the top-level PSK when `--psk` is omitted), validates the config before touching the live file, and restarts the service so `--auto-firewall` and the Clash subscription URLs update automatically (manual multi-endpoint example: [configs/client.clash-multi.example.yaml](configs/client.clash-multi.example.yaml)). If you only need a local single-server SOCKS5/HTTP proxy without Clash, pass `--socks5-port 1080 --http-port 10821 --vless-port "" --clash-port ""`.
+
 ### 3. Deploy Client on Windows (No Linux / No Soft Router) + Clash
 
 Download and extract `kcp-over-tcp-windows-amd64.zip` from **GitHub Releases**, double-click **`一键安装.bat`** (interactive wizard), or run PowerShell inside the extracted directory (auto-elevates via UAC while preserving parameters; supports `-Hosts` alias):
 
 ```powershell
-# Interactive wizard (checks/installs Npcap, registers background task, launches Clash import)
+# Interactive wizard (checks/installs Npcap, registers background task, launches Clash import; prompts to append if config exists)
 .\install-windows.ps1
 
 # Non-interactive multi-node install + one-click Clash Verge Rev / Mihomo Party import
 .\install-windows.ps1 -ServerAddr "jp=203.0.113.10:40443,hk=203.0.113.20:40443" -PSK "<PSK_FROM_SERVER>" -SNI "www.microsoft.com" -OpenClash
+
+# Incrementally append new server(s) later (keeps existing nodes, auto-assigns free VLESS/HTTP ports, supports different PSK/SNI & IPv6)
+.\install-windows.ps1 -Append -ServerAddr "sg=[2001:db8::30]:40443" -PSK "<SECOND_PSK>" -SNI "www.bing.com"
 
 # Status & logs / clean uninstall
 .\install-windows.ps1 -Status

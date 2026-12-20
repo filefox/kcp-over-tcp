@@ -16,6 +16,8 @@
 .EXAMPLE
     .\scripts\install-windows.ps1 -ServerAddr "203.0.113.10:40443" -PSK "your-psk" -Name "jp-faketcp" -OpenClash
 .EXAMPLE
+    .\scripts\install-windows.ps1 -Append -ServerAddr "hk=[2001:db8::20]:40443" -PSK "second-psk"
+.EXAMPLE
     .\scripts\install-windows.ps1 -Status
 .EXAMPLE
     .\scripts\install-windows.ps1 -Uninstall
@@ -26,6 +28,7 @@ param(
     [Alias("Hosts", "Servers", "Endpoints")]
     [string[]]$ServerAddr = @(),
     [string]$PSK = "",
+    [string]$Cipher = "aes-256-gcm",
     [string]$UUID = "",
     [string]$SNI = "www.microsoft.com",
     [string]$Name = "faketcp-vless",
@@ -40,6 +43,8 @@ param(
     [string]$ConfigFile = "",
     [string]$BinaryPath = "",
     [string]$DownloadUrl = "",
+    [Alias("Add")]
+    [switch]$Append,
     [switch]$OpenClash,
     [switch]$NoPrompt,
     [switch]$Status,
@@ -200,8 +205,160 @@ function Ensure-Npcap {
     Write-Ok "Npcap verified ($NpcapDll)."
 }
 
+$script:UseAppend = [bool]$Append.IsPresent
+
+function Resolve-AppendMode {
+    if ($ConfigFile -ne "") {
+        if ($script:UseAppend) {
+            throw "-Append cannot be combined with -ConfigFile."
+        }
+        return
+    }
+    if (-not $script:UseAppend -and (Test-Path $CfgDst) -and (-not $NoPrompt)) {
+        $ans = Read-Host "Existing client config found at $CfgDst. Append new server(s) instead of overwriting? [Y/n]"
+        if ($ans -eq "" -or $ans -match "^[Yy]") {
+            $script:UseAppend = $true
+        }
+    }
+    if ($script:UseAppend -and (-not (Test-Path $CfgDst))) {
+        Write-Info "No existing $CfgDst found; creating a new client config."
+        $script:UseAppend = $false
+    }
+}
+
+function ConvertTo-YamlString([string]$s) {
+    if ($null -eq $s) { return "" }
+    return ($s -replace '\\', '\\' -replace '"', '\"')
+}
+
+function Get-YamlUsedPorts([string]$content) {
+    $set = New-Object 'System.Collections.Generic.HashSet[int]'
+    foreach ($rawLine in ($content -split "`r?`n")) {
+        $line = $rawLine -replace '#.*$', ''
+        if ($line -match '^\s*listen:\s*(.+)$') {
+            $val = $Matches[1].Trim().Trim('"').Trim("'")
+            if ($val -match ':(\d+)$') {
+                [void]$set.Add([int]$Matches[1])
+            }
+        }
+    }
+    return ,$set
+}
+
+function Get-NextFreePort([int]$startPort, [System.Collections.Generic.HashSet[int]]$usedPorts) {
+    $p = $startPort
+    while ($usedPorts.Contains($p)) {
+        $p++
+        if ($p -gt 65535) {
+            throw "No free TCP port available above $startPort."
+        }
+    }
+    [void]$usedPorts.Add($p)
+    return $p
+}
+
+function Get-YamlEndpointNames([string]$content) {
+    $set = New-Object 'System.Collections.Generic.HashSet[string]'
+    $inEp = $false
+    foreach ($rawLine in ($content -split "`r?`n")) {
+        $line = $rawLine -replace '#.*$', ''
+        if ($inEp -and ($line -match '^[^\s]')) {
+            $inEp = $false
+        }
+        if ((-not $inEp) -and ($line -match '^endpoints:\s*$')) {
+            $inEp = $true
+            continue
+        }
+        if ($inEp -and ($line -match '^\s*(?:-\s*)?name:\s*(.+)$')) {
+            $val = $Matches[1].Trim()
+            if (($val.StartsWith('"') -and $val.EndsWith('"')) -or ($val.StartsWith("'") -and $val.EndsWith("'"))) {
+                $val = $val.Substring(1, $val.Length - 2)
+            }
+            if ($val -ne "") {
+                [void]$set.Add($val)
+            }
+        }
+    }
+    return ,$set
+}
+
+function Test-YamlTopLevelPSK([string]$content) {
+    foreach ($rawLine in ($content -split "`r?`n")) {
+        $line = $rawLine -replace '#.*$', ''
+        if ($line -match '^psk:\s*(.+)$') {
+            $val = $Matches[1].Trim().Trim('"').Trim("'")
+            if ($val -ne "") { return $true }
+        }
+    }
+    return $false
+}
+
+function Test-YamlHasEndpoints([string]$content) {
+    foreach ($rawLine in ($content -split "`r?`n")) {
+        $line = $rawLine -replace '#.*$', ''
+        if ($line -match '^endpoints:\s*(\[\])?\s*$') {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Get-YamlClashPort([string]$content) {
+    $inCp = $false
+    foreach ($rawLine in ($content -split "`r?`n")) {
+        $line = $rawLine -replace '#.*$', ''
+        if ($inCp -and ($line -match '^[^\s]')) {
+            $inCp = $false
+        }
+        if ((-not $inCp) -and ($line -match '^clash_provider:\s*$')) {
+            $inCp = $true
+            continue
+        }
+        if ($inCp -and ($line -match '^\s+listen:\s*(.+)$')) {
+            $val = $Matches[1].Trim().Trim('"').Trim("'")
+            if ($val -match ':(\d+)$') {
+                return [int]$Matches[1]
+            }
+        }
+    }
+    return 0
+}
+
+function Insert-EndpointsIntoYaml([string]$existingYaml, [string]$snippet) {
+    $lines = $existingYaml.TrimEnd("`r", "`n") -split "`r?`n"
+    $out = New-Object System.Text.StringBuilder
+    $inEp = $false
+    $inserted = $false
+    foreach ($line in $lines) {
+        if ($inEp -and ($line -match '^[^\s#]')) {
+            [void]$out.AppendLine("")
+            [void]$out.Append($snippet)
+            $inserted = $true
+            $inEp = $false
+        }
+        if ((-not $inEp) -and (-not $inserted) -and ($line -match '^endpoints:\s*(\[\])?\s*(#.*)?$')) {
+            $inEp = $true
+            if ($line -match '^endpoints:\s*\[\]') {
+                [void]$out.AppendLine("endpoints:")
+                continue
+            }
+        }
+        [void]$out.AppendLine($line)
+    }
+    if (-not $inserted) {
+        [void]$out.AppendLine("")
+        [void]$out.Append($snippet)
+    }
+    return $out.ToString()
+}
+
 function Install-Binary {
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+
+    if ($script:UseAppend -and ($BinaryPath -eq "") -and ($DownloadUrl -eq "") -and (Test-Path $BinDst)) {
+        Write-Ok "Using existing binary at $BinDst"
+        return
+    }
 
     # Stop existing process before replacing binary
     $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
@@ -280,63 +437,185 @@ function Write-ClientConfig {
         $UUID = [guid]::NewGuid().ToString()
     }
 
-    $endpoints = @()
+    $existingYaml = ""
+    $usedPorts = New-Object 'System.Collections.Generic.HashSet[int]'
+    $usedNames = New-Object 'System.Collections.Generic.HashSet[string]'
+    $hasTopPSK = $false
+
+    if ($script:UseAppend) {
+        $existingYaml = [System.IO.File]::ReadAllText($CfgDst, (New-Object System.Text.UTF8Encoding($false)))
+        if (-not (Test-YamlHasEndpoints $existingYaml)) {
+            throw "Existing $CfgDst has no 'endpoints:' section; migrate it to endpoints list format first or run without -Append to overwrite."
+        }
+        $usedPorts = Get-YamlUsedPorts $existingYaml
+        $usedNames = Get-YamlEndpointNames $existingYaml
+        $hasTopPSK = Test-YamlTopLevelPSK $existingYaml
+
+        $existingClashPort = Get-YamlClashPort $existingYaml
+        if ($existingClashPort -gt 0) {
+            $script:ClashPort = $existingClashPort
+        }
+    }
+
+    $pskExplicit    = $ScriptBoundParams.ContainsKey("PSK")
+    $cipherExplicit = $ScriptBoundParams.ContainsKey("Cipher")
+    $sniExplicit    = $ScriptBoundParams.ContainsKey("SNI")
+    $nameExplicit   = $ScriptBoundParams.ContainsKey("Name")
+    $bwExplicit     = $ScriptBoundParams.ContainsKey("BandwidthMbps")
+    $stripeExplicit = $ScriptBoundParams.ContainsKey("StripeConns") -or $ScriptBoundParams.ContainsKey("ConnNum")
+    $basePortExplicit     = $ScriptBoundParams.ContainsKey("BasePort")
+    $httpBasePortExplicit = $ScriptBoundParams.ContainsKey("HTTPBasePort")
+
+    $rawEndpoints = @()
     $serverAddrJoined = ($ServerAddr -join ",").Trim()
     if ($serverAddrJoined -ne "") {
         if ($PSK -eq "") {
-            $PSK = Read-Host "Enter Pre-Shared Key (PSK, must match server)"
+            if ($script:UseAppend -and $hasTopPSK) {
+                Write-Info "No -PSK provided; new endpoint(s) will inherit top-level PSK from $CfgDst."
+            } elseif ($NoPrompt) {
+                throw "-PSK is required."
+            } else {
+                $PSK = Read-Host "Enter Pre-Shared Key (PSK, must match server)"
+                if ($PSK -ne "") { $pskExplicit = $true }
+            }
+        }
+        if ((-not $script:UseAppend -or (-not $hasTopPSK)) -and ($PSK -eq "")) {
+            throw "PSK cannot be empty."
         }
         $idx = 0
         foreach ($entry in ($serverAddrJoined -split "[,;\s]+")) {
             $e = $entry.Trim()
             if ($e -eq "") { continue }
             if ($e -match "^([^=]+)=(.+)$") {
-                $epName = $Matches[1].Trim()
-                $epAddr = $Matches[2].Trim()
+                $rawEndpoints += [PSCustomObject]@{
+                    Name        = $Matches[1].Trim()
+                    Addr        = $Matches[2].Trim()
+                    ExplicitName = $true
+                }
             } else {
-                $epName = if ($idx -eq 0) { $Name } else { "$Name-$($idx+1)" }
-                $epAddr = $e
-            }
-            $endpoints += [PSCustomObject]@{
-                Name     = $epName
-                Addr     = $epAddr
-                Port     = $BasePort + $idx
-                HTTPPort = if ($HTTPBasePort -gt 0) { $HTTPBasePort + $idx } else { 0 }
+                $autoName = if ($idx -eq 0) { $Name } else { "$Name-$($idx+1)" }
+                $rawEndpoints += [PSCustomObject]@{
+                    Name        = $autoName
+                    Addr        = $e
+                    ExplicitName = ($nameExplicit -and ($idx -eq 0))
+                }
             }
             $idx++
         }
     } else {
         Write-Host ""
-        Write-Host "=== Configure FakeTCP Server Endpoint(s) ===" -ForegroundColor Cyan
-        $PSK = Read-Host "Pre-Shared Key (PSK, must match server)"
-        if ($PSK -eq "") { throw "PSK cannot be empty." }
-        $sniIn = Read-Host "TLS 1.3 Camouflage SNI (Enter for default: $SNI)"
-        if ($sniIn -ne "") { $SNI = $sniIn }
-        $bwIn = Read-Host "Brutal target bandwidth Mbps (optional, Enter for default: $BandwidthMbps)"
-        if ($bwIn -match "^\d+$") { $BandwidthMbps = [int]$bwIn }
-        $stIn = Read-Host "Single-stream stripe pipes 3=high-loss / 1=low-loss (optional, Enter for default: $StripeConns)"
-        if ($stIn -match "^\d+$") { $StripeConns = [int]$stIn }
+        if ($script:UseAppend) {
+            Write-Host "=== Append FakeTCP Server Endpoint(s) ===" -ForegroundColor Cyan
+            if ($hasTopPSK) {
+                $PSK = Read-Host "Pre-Shared Key (PSK, Enter to inherit existing top-level PSK)"
+                if ($PSK -ne "") { $pskExplicit = $true }
+            } else {
+                $PSK = Read-Host "Pre-Shared Key (PSK, must match server)"
+                if ($PSK -eq "") { throw "PSK cannot be empty." }
+                $pskExplicit = $true
+            }
+            $sniIn = Read-Host "TLS 1.3 Camouflage SNI (Enter to inherit existing)"
+            if ($sniIn -ne "") { $SNI = $sniIn; $sniExplicit = $true }
+            $bwIn = Read-Host "Brutal target bandwidth Mbps (Enter to inherit existing)"
+            if ($bwIn -match "^\d+$") { $BandwidthMbps = [int]$bwIn; $bwExplicit = $true }
+            $stIn = Read-Host "Single-stream stripe pipes 3=high-loss / 1=low-loss (Enter to inherit existing)"
+            if ($stIn -match "^\d+$") { $StripeConns = [int]$stIn; $stripeExplicit = $true }
+        } else {
+            Write-Host "=== Configure FakeTCP Server Endpoint(s) ===" -ForegroundColor Cyan
+            $PSK = Read-Host "Pre-Shared Key (PSK, must match server)"
+            if ($PSK -eq "") { throw "PSK cannot be empty." }
+            $sniIn = Read-Host "TLS 1.3 Camouflage SNI (Enter for default: $SNI)"
+            if ($sniIn -ne "") { $SNI = $sniIn }
+            $bwIn = Read-Host "Brutal target bandwidth Mbps (optional, Enter for default: $BandwidthMbps)"
+            if ($bwIn -match "^\d+$") { $BandwidthMbps = [int]$bwIn }
+            $stIn = Read-Host "Single-stream stripe pipes 3=high-loss / 1=low-loss (optional, Enter for default: $StripeConns)"
+            if ($stIn -match "^\d+$") { $StripeConns = [int]$stIn }
+        }
 
         $idx = 0
         while ($true) {
-            $addr = Read-Host "Server IP:Port (e.g. 203.0.113.10:40443; leave blank to finish)"
+            $addr = Read-Host "Server IP:Port (e.g. 203.0.113.10:40443 or [2001:db8::10]:40443; leave blank to finish)"
             if ($addr -eq "") {
-                if ($endpoints.Count -eq 0) { Write-Warn "At least one server endpoint is required."; continue }
+                if ($rawEndpoints.Count -eq 0) { Write-Warn "At least one server endpoint is required."; continue }
                 break
             }
             $defName = if ($idx -eq 0) { "faketcp-vless" } else { "faketcp-vless-$($idx+1)" }
+            if ($script:UseAppend) {
+                $nIdx = 2
+                while ($usedNames.Contains($defName) -or ($rawEndpoints | Where-Object { $_.Name -eq $defName })) {
+                    $defName = "faketcp-vless-$nIdx"
+                    $nIdx++
+                }
+            }
             $epName = Read-Host "Clash Node Name [default: $defName]"
+            $isExplicit = ($epName -ne "")
             if ($epName -eq "") { $epName = $defName }
-            $endpoints += [PSCustomObject]@{
-                Name     = $epName
-                Addr     = $addr.Trim()
-                Port     = $BasePort + $idx
-                HTTPPort = if ($HTTPBasePort -gt 0) { $HTTPBasePort + $idx } else { 0 }
+            $rawEndpoints += [PSCustomObject]@{
+                Name         = $epName.Trim()
+                Addr         = $addr.Trim()
+                ExplicitName = $isExplicit
             }
             $idx++
             $more = Read-Host "Add another server endpoint? [y/N]"
             if ($more -notmatch "^[Yy]") { break }
         }
+    }
+
+    if ($rawEndpoints.Count -eq 0) {
+        throw "At least one server endpoint is required."
+    }
+
+    $endpoints = @()
+    $idx = 0
+    foreach ($raw in $rawEndpoints) {
+        $epName = $raw.Name
+        if ($usedNames.Contains($epName)) {
+            if ($raw.ExplicitName) {
+                throw "Endpoint name '$epName' already exists in $CfgDst; specify a unique name."
+            }
+            $base = $epName
+            $suffix = 2
+            while ($usedNames.Contains("$base-$suffix")) { $suffix++ }
+            $epName = "$base-$suffix"
+            Write-Info "Auto-assigned unique node name: $epName"
+        }
+        [void]$usedNames.Add($epName)
+
+        if ($script:UseAppend) {
+            if ($basePortExplicit) {
+                $vlessPort = $BasePort + $idx
+                if ($usedPorts.Contains($vlessPort)) {
+                    throw "VLESS port $vlessPort is already in use in $CfgDst; specify another -BasePort or omit it to auto-assign."
+                }
+                [void]$usedPorts.Add($vlessPort)
+            } else {
+                $vlessPort = Get-NextFreePort $BasePort $usedPorts
+            }
+
+            $httpPort = 0
+            if ($HTTPBasePort -gt 0) {
+                if ($httpBasePortExplicit) {
+                    $httpPort = $HTTPBasePort + $idx
+                    if ($usedPorts.Contains($httpPort)) {
+                        throw "HTTP port $httpPort is already in use in $CfgDst; specify another -HTTPBasePort or omit it to auto-assign."
+                    }
+                    [void]$usedPorts.Add($httpPort)
+                } else {
+                    $httpPort = Get-NextFreePort $HTTPBasePort $usedPorts
+                }
+            }
+        } else {
+            $vlessPort = $BasePort + $idx
+            $httpPort = if ($HTTPBasePort -gt 0) { $HTTPBasePort + $idx } else { 0 }
+        }
+
+        $endpoints += [PSCustomObject]@{
+            Name     = $epName
+            Addr     = $raw.Addr
+            Port     = $vlessPort
+            HTTPPort = $httpPort
+        }
+        $idx++
     }
 
     $effConnNum = $ConnNum
@@ -346,55 +625,113 @@ function Write-ClientConfig {
         $effConnNum = $StripeConns
     }
 
-    $sb = New-Object System.Text.StringBuilder
-    [void]$sb.AppendLine("mode: client")
-    [void]$sb.AppendLine("psk: `"$PSK`"")
-    [void]$sb.AppendLine("cipher: aes-256-gcm")
-    [void]$sb.AppendLine("verify_checksum: true")
-    [void]$sb.AppendLine("keepalive_interval: 20s")
-    [void]$sb.AppendLine("conn_num: $effConnNum")
-    if ($StripeConns -gt 1) {
-        [void]$sb.AppendLine("stripe_conns: $StripeConns")
-    }
-    [void]$sb.AppendLine("")
-    [void]$sb.AppendLine("tls:")
-    [void]$sb.AppendLine("  enabled: true")
-    [void]$sb.AppendLine("  sni: `"$SNI`"")
-    [void]$sb.AppendLine("  alpn: [`"h2`", `"http/1.1`"]")
-    [void]$sb.AppendLine("  fingerprint: chrome")
-    [void]$sb.AppendLine("")
-    [void]$sb.AppendLine("kcp:")
-    [void]$sb.AppendLine("  mode: brutal")
-    [void]$sb.AppendLine("  mtu: 1350")
-    [void]$sb.AppendLine("  sndwnd: 4096")
-    [void]$sb.AppendLine("  rcvwnd: 4096")
-    [void]$sb.AppendLine("  data_shards: 10")
-    [void]$sb.AppendLine("  parity_shards: 3")
-    [void]$sb.AppendLine("  bandwidth_mbps: $BandwidthMbps")
-    [void]$sb.AppendLine("  brutal_max_loss: 0.50")
-    [void]$sb.AppendLine("  brutal_burst_kb: 48")
-    [void]$sb.AppendLine("")
-    [void]$sb.AppendLine("clash_provider:")
-    [void]$sb.AppendLine("  listen: `"127.0.0.1:$ClashPort`"")
-    [void]$sb.AppendLine("  public_host: `"127.0.0.1`"")
-    [void]$sb.AppendLine("")
-    [void]$sb.AppendLine("endpoints:")
+    $escPSK = ConvertTo-YamlString $PSK
+    $escSNI = ConvertTo-YamlString $SNI
+
+    $epSnippet = New-Object System.Text.StringBuilder
     foreach ($ep in $endpoints) {
-        [void]$sb.AppendLine("  - name: `"$($ep.Name)`"")
-        [void]$sb.AppendLine("    server_addr: `"$($ep.Addr)`"")
-        [void]$sb.AppendLine("    vless:")
-        [void]$sb.AppendLine("      listen: `"127.0.0.1:$($ep.Port)`"")
-        [void]$sb.AppendLine("      uuid: `"$UUID`"")
+        $escName = ConvertTo-YamlString $ep.Name
+        $escAddr = ConvertTo-YamlString $ep.Addr
+        [void]$epSnippet.AppendLine("  - name: `"$escName`"")
+        [void]$epSnippet.AppendLine("    server_addr: `"$escAddr`"")
+        if ($script:UseAppend) {
+            if ($pskExplicit -and ($PSK -ne "")) {
+                [void]$epSnippet.AppendLine("    psk: `"$escPSK`"")
+            }
+            if ($cipherExplicit -and ($Cipher -ne "")) {
+                [void]$epSnippet.AppendLine("    cipher: $Cipher")
+            }
+            if ($stripeExplicit) {
+                [void]$epSnippet.AppendLine("    conn_num: $effConnNum")
+                if ($StripeConns -gt 0) {
+                    [void]$epSnippet.AppendLine("    stripe_conns: $StripeConns")
+                }
+            }
+            if ($sniExplicit) {
+                [void]$epSnippet.AppendLine("    tls:")
+                [void]$epSnippet.AppendLine("      enabled: true")
+                [void]$epSnippet.AppendLine("      sni: `"$escSNI`"")
+            }
+            if ($bwExplicit) {
+                [void]$epSnippet.AppendLine("    kcp:")
+                [void]$epSnippet.AppendLine("      bandwidth_mbps: $BandwidthMbps")
+            }
+        }
+        [void]$epSnippet.AppendLine("    vless:")
+        [void]$epSnippet.AppendLine("      listen: `"127.0.0.1:$($ep.Port)`"")
+        [void]$epSnippet.AppendLine("      uuid: `"$UUID`"")
         if ($ep.HTTPPort -gt 0) {
-            [void]$sb.AppendLine("    http:")
-            [void]$sb.AppendLine("      listen: `"127.0.0.1:$($ep.HTTPPort)`"")
+            [void]$epSnippet.AppendLine("    http:")
+            [void]$epSnippet.AppendLine("      listen: `"127.0.0.1:$($ep.HTTPPort)`"")
+        }
+        [void]$epSnippet.AppendLine("")
+    }
+
+    $finalYaml = ""
+    if ($script:UseAppend) {
+        $finalYaml = Insert-EndpointsIntoYaml $existingYaml $epSnippet.ToString()
+    } else {
+        $sb = New-Object System.Text.StringBuilder
+        [void]$sb.AppendLine("mode: client")
+        [void]$sb.AppendLine("psk: `"$escPSK`"")
+        [void]$sb.AppendLine("cipher: $Cipher")
+        [void]$sb.AppendLine("verify_checksum: true")
+        [void]$sb.AppendLine("keepalive_interval: 20s")
+        [void]$sb.AppendLine("conn_num: $effConnNum")
+        if ($StripeConns -gt 1) {
+            [void]$sb.AppendLine("stripe_conns: $StripeConns")
         }
         [void]$sb.AppendLine("")
+        [void]$sb.AppendLine("tls:")
+        [void]$sb.AppendLine("  enabled: true")
+        [void]$sb.AppendLine("  sni: `"$escSNI`"")
+        [void]$sb.AppendLine("  alpn: [`"h2`", `"http/1.1`"]")
+        [void]$sb.AppendLine("  fingerprint: chrome")
+        [void]$sb.AppendLine("")
+        [void]$sb.AppendLine("kcp:")
+        [void]$sb.AppendLine("  mode: brutal")
+        [void]$sb.AppendLine("  mtu: 1350")
+        [void]$sb.AppendLine("  sndwnd: 4096")
+        [void]$sb.AppendLine("  rcvwnd: 4096")
+        [void]$sb.AppendLine("  data_shards: 10")
+        [void]$sb.AppendLine("  parity_shards: 3")
+        [void]$sb.AppendLine("  auto_fec: true")
+        [void]$sb.AppendLine("  bandwidth_mbps: $BandwidthMbps")
+        [void]$sb.AppendLine("  brutal_max_loss: 0.50")
+        [void]$sb.AppendLine("  brutal_burst_kb: 48")
+        [void]$sb.AppendLine("")
+        [void]$sb.AppendLine("clash_provider:")
+        [void]$sb.AppendLine("  listen: `"127.0.0.1:$ClashPort`"")
+        [void]$sb.AppendLine("  public_host: `"127.0.0.1`"")
+        [void]$sb.AppendLine("")
+        [void]$sb.AppendLine("endpoints:")
+        [void]$sb.Append($epSnippet.ToString())
+        $finalYaml = $sb.ToString()
+    }
+
+    $tmpCfg = "$CfgDst.tmp.$PID"
+    [System.IO.File]::WriteAllText($tmpCfg, $finalYaml, (New-Object System.Text.UTF8Encoding($false)))
+    try {
+        $valOut = & $BinDst firewall-rules -c $tmpCfg --mode client --os windows --backend netsh 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            throw "Generated client config failed validation (existing config untouched): $($valOut -join ' ')"
+        }
+        if (Test-Path $CfgDst) {
+            $bakPath = "$CfgDst.bak.$(Get-Date -Format 'yyyyMMddHHmmss')"
+            Copy-Item -Path $CfgDst -Destination $bakPath -Force
+        }
+        Move-Item -Path $tmpCfg -Destination $CfgDst -Force
+    } catch {
+        if (Test-Path $tmpCfg) { Remove-Item -Path $tmpCfg -Force -ErrorAction SilentlyContinue }
+        throw
     }
 
     $script:GeneratedEndpoints = $endpoints
-    [System.IO.File]::WriteAllText($CfgDst, $sb.ToString(), (New-Object System.Text.UTF8Encoding($false)))
-    Write-Ok "Generated $CfgDst ($($endpoints.Count) endpoint(s))."
+    if ($script:UseAppend) {
+        Write-Ok "Appended $($endpoints.Count) endpoint(s) to $CfgDst."
+    } else {
+        Write-Ok "Generated $CfgDst ($($endpoints.Count) endpoint(s))."
+    }
 }
 
 function Register-BackgroundTask {
@@ -406,6 +743,9 @@ function Register-BackgroundTask {
         Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
     }
+    Get-Process -Name "kcp-over-tcp" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 500
+    Get-NetFirewallRule -DisplayName "kcp-over-tcp*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
 
     $action    = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c `"$RunnerCmd`"" -WorkingDirectory $InstallDir
     $trigger   = New-ScheduledTaskTrigger -AtStartup
@@ -450,6 +790,7 @@ if ($Status)    { Show-Status; exit 0 }
 if ($Uninstall) { Do-Uninstall }
 
 Ensure-Admin
+Resolve-AppendMode
 Ensure-Firewall
 Ensure-Npcap
 Install-Binary
