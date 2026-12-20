@@ -86,11 +86,13 @@ func (m *ClientMux) publishHandlersLocked() {
 
 func (m *ClientMux) rxWorkerLoop(ch chan muxRXJob) {
 	defer m.workerWG.Done()
+	var parsed packet.ParsedFrame
 	for job := range ch {
+		parsed = job.parsed
 		if job.onOwned != nil {
-			job.onOwned(&job.parsed, job.buf)
+			job.onOwned(&parsed, job.buf)
 		} else {
-			job.onFrame(&job.parsed)
+			job.onFrame(&parsed)
 			m.pool.Put(job.buf)
 		}
 	}
