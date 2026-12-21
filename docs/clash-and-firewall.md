@@ -88,7 +88,7 @@ endpoints:
 
 Because `kcp-over-tcp` injects raw TCP frames below the OS network stack, the host OS firewall **must** drop incoming Fake-TCP packets before the kernel stack sees them (otherwise the kernel emits `RST` and tears down NAT state).
 
-By default, `kcp-over-tcp` **never mutates host firewall rules** unless `--auto-firewall` is explicitly passed (which installs scoped rules on startup and cleans them up on `SIGINT`/`SIGTERM`). You can print exact rules for manual inspection or installation:
+Since `v1.5.4`, `kcp-over-tcp` **automatically installs scoped RST-suppression firewall rules on startup and cleans them up on `SIGINT`/`SIGTERM`** (`--auto-firewall=true --firewall-backend=auto` by default; on Linux it prefers `nftables`, falls back to `iptables`/`ip6tables`, and uses idempotent `iptables -C || -I`). Pass `--auto-firewall=false` to disable. You can print exact rules for manual inspection or installation:
 
 ```bash
 ./kcp-over-tcp firewall-rules -c configs/server.example.yaml --os linux --backend nftables
