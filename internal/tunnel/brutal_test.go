@@ -620,7 +620,41 @@ func TestPeerSteadyLossResetsOnSessionRestartAndIdle(t *testing.T) {
 		t.Fatalf("resetIdleFECLocked did not clear peer raw/steady state: valid=%v init=%v has=%v loss=%v",
 			hp.peerRawLossValid, hp.peerSteadyInit, hp.peerSteadyHasSample, hp.peerSteadyLoss)
 	}
+
+	// ext-down must step down smoothly (at most 15% per confirmed cycle).
+	hp.activeFECPct.Store(80)
+	hp.peerRawLoss = 0.02
+	hp.peerRawLossValid = true
+	hp.peerRawLastAt = now
+	hp.peerSteadyInit = true
+	hp.peerSteadyHasSample = true
+	hp.peerSteadyLoss = 0.02 // wantPct ~ 10%
+	hp.winNew = 128
+	var lastChg fecChange
+	for i := 0; i < 3; i++ {
+		lastChg = pacer.updateAutoFECLocked(hp, now, 0.02, true, false, true)
+	}
+	if lastChg.reason != "ext-down" || lastChg.newPct != 65 {
+		hp.mu.Unlock()
+		t.Fatalf("expected ext-down smooth step 80->65, got chg=%+v", lastChg)
+	}
 	hp.mu.Unlock()
+}
+
+func TestFECMemoryCapsInitialSeedAndIgnoresStallResume(t *testing.T) {
+	st := OpenFECMemoryStore(t.TempDir() + "/fec.json")
+	now := time.Now()
+	st.Update("203.0.113.99:40443", 95, 85, true, true, now)
+	d, u, ok := st.ResolveInitial("203.0.113.99:40443", now.Add(time.Minute), 95)
+	if !ok || d != fecMemMaxInitPct || u != fecMemMaxInitPct {
+		t.Fatalf("ResolveInitial should cap init FEC to %d%%, got (%d, %d, %v)", fecMemMaxInitPct, d, u, ok)
+	}
+	// Heavy-loss stall bandwidth (<30 Mbps at >=50% loss) must not poison DownBWMbps.
+	st.UpdateLoss("203.0.113.99:40443", 55, now)
+	st.UpdatePathResume("203.0.113.99:40443", 14, 45, now)
+	if got, _, ok := st.ResolveResume("203.0.113.99:40443", now.Add(time.Minute)); ok || got != 0 {
+		t.Fatalf("stall down_bw_mbps should not be persisted under >=50%% loss, got (%d, %v)", got, ok)
+	}
 }
 
 func TestAutoFECIdleRestoreAndSparseProtection(t *testing.T) {
@@ -2494,6 +2528,110 @@ func TestImprovingSRTTDoesNotTriggerFalseQueueBloat(t *testing.T) {
 	}
 	if gotState != bbrStartup {
 		t.Fatalf("expected bbrStartup to remain active when SRTT improves, got bbrState=%d", gotState)
+	}
+}
+
+func TestProbeAcceptHeadroomCapAndCleanRouteBurst(t *testing.T) {
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 214), Port: 40443}
+	mc := newFakeAckPacketConn(peer)
+	defer mc.Close()
+	autoTune := true
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		MTU:           1350,
+		DataShards:    10,
+		ParityShards:  3,
+		BandwidthMbps: 600,
+		AutoTune:      &autoTune,
+		BrutalBurstKB: 64,
+	}
+	pacer := WrapBrutalPacketConn(mc, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+	hp := pacer.getPeer(peer).host
+
+	// 1. Clean non-congested route tightens token burst to <= 24 KiB (vs 300 KiB raw burstFor).
+	wire600 := 600.0 * 1_000_000.0 / 8.0
+	hp.mu.Lock()
+	hp.congested = false
+	hp.lossEWMA = 0.005
+	hp.peerRawLossValid = true
+	hp.peerRawLoss = 0.004
+	cleanBurst := pacer.hostBurstForLocked(hp, wire600)
+	fullBurst := pacer.burstFor(wire600)
+	if cleanBurst != 24*1024 {
+		hp.mu.Unlock()
+		t.Fatalf("expected clean 600M burst clamped to 24 KiB, got %.0f (full=%.0f)", cleanBurst, fullBurst)
+	}
+	if cleanBurst >= fullBurst {
+		hp.mu.Unlock()
+		t.Fatalf("expected clean burst (%.0f) < full burst (%.0f)", cleanBurst, fullBurst)
+	}
+	// Lossy route (>= 3%) preserves full configured burstFor.
+	hp.lossEWMA = 0.05
+	lossyBurst := pacer.hostBurstForLocked(hp, wire600)
+	if lossyBurst != fullBurst {
+		hp.mu.Unlock()
+		t.Fatalf("expected lossy route burst %.0f == fullBurst %.0f", lossyBurst, fullBurst)
+	}
+	// Also test congested clean route preserves full burst.
+	hp.lossEWMA = 0.005
+	hp.peerRawLoss = 0.004
+	hp.congested = true
+	if congBurst := pacer.hostBurstForLocked(hp, wire600); congBurst != fullBurst {
+		hp.mu.Unlock()
+		t.Fatalf("expected congested route burst %.0f == fullBurst %.0f", congBurst, fullBurst)
+	}
+	hp.mu.Unlock()
+
+	// 2. probe-accept stops ramping when effectiveTargetBps > 1.4 * avgUp.
+	sess, err := kcp.NewConn2(peer, nil, 10, 3, mc)
+	if err != nil {
+		t.Fatalf("NewConn2: %v", err)
+	}
+	defer sess.Close()
+	pacer.RegisterKCPSession(peer, sess)
+
+	hp.mu.Lock()
+	hp.congested = false
+	hp.lossEWMA = 0.003
+	hp.peerRawLossValid = false
+	hp.bbrStarted = true
+	hp.bbrState = bbrProbeBW
+	hp.probeSubState = probeUp
+	hp.probingUp = true
+	hp.probeGain = 1.20
+	hp.probeAcceptStreak = 3
+	hp.effectiveTargetBps = 917.0 * 1_000_000.0 / 8.0
+	hp.knownWireCapBps = 0
+	hp.probeMaxBps = 1200.0 * 1_000_000.0 / 8.0
+	hp.probeStartAt = time.Now().Add(-800 * time.Millisecond)
+	hp.probeUpDelivSum = 163.0 * 1_000_000.0 / 8.0
+	hp.probeUpDelivCnt = 1
+	hp.probeCruiseDelivEWMA = 130.0 * 1_000_000.0 / 8.0 // JudgeProbe accepts (163 >= 130*1.09)
+	hp.minSRTTMs = 166
+	hp.lastSRTTMs = 166
+	hp.minSRTTAt = time.Now()
+	hp.winStart = time.Now().Add(-400 * time.Millisecond)
+	hp.winNew = 64
+	hp.winAckedSegs.Store(64)
+	pacer.updateWireBpsLocked(hp)
+	hp.mu.Unlock()
+
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, 1, 1200), peer)
+
+	hp.mu.Lock()
+	gotEffMbps := hp.effectiveTargetBps * 8.0 / 1_000_000.0
+	gotStreak := hp.probeAcceptStreak
+	gotSub := hp.probeSubState
+	hp.mu.Unlock()
+	if gotSub != probeCruise {
+		t.Fatalf("expected probeSubState to return to probeCruise, got %d", gotSub)
+	}
+	if gotEffMbps > 917.5 {
+		t.Fatalf("expected probe-accept headroom cap to hold target at 917 Mbps when deliv=163 Mbps, got %.1f Mbps", gotEffMbps)
+	}
+	if gotStreak != 0 {
+		t.Fatalf("expected probeAcceptStreak reset to 0 when headroom-capped, got %d", gotStreak)
 	}
 }
 

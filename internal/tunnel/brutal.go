@@ -1207,11 +1207,17 @@ func (p *PacedPacketConn) updateAutoFECLocked(hp *hostPacer, now time.Time, samp
 		if !congestedGate && wantPct < cur-5 && allowScaleDown {
 			hp.fecExtDownStreak++
 			if hp.fecExtDownStreak >= 3 {
-				p.setActiveFECLocked(hp, wantPct)
+				// Step down smoothly (at most 15% per confirmed ext-down cycle) to
+				// avoid wild swings like 80% -> 5% -> 45% across consecutive bursts.
+				nextPct := wantPct
+				if cur-nextPct > 15 {
+					nextPct = cur - 15
+				}
+				p.setActiveFECLocked(hp, nextPct)
 				hp.fecExtDownStreak = 0
 				hp.fecDownSince = now
 				hp.fecWarmupDone = true
-				return fecChange{oldPct: cur, newPct: wantPct, reason: "ext-down", loss: pPhys}
+				return fecChange{oldPct: cur, newPct: nextPct, reason: "ext-down", loss: pPhys}
 			}
 			return chg
 		}
@@ -2245,7 +2251,7 @@ func (p *PacedPacketConn) SetHostMaxTargetMbps(addr net.Addr, maxMbps int) {
 		reduced = true
 	}
 	p.updateWireBpsLocked(hp)
-	if maxBurst := p.burstFor(hp.wireBps); hp.tokens > maxBurst {
+	if maxBurst := p.hostBurstForLocked(hp, hp.wireBps); hp.tokens > maxBurst {
 		hp.tokens = maxBurst
 	}
 	if reduced {
@@ -2319,6 +2325,34 @@ func (p *PacedPacketConn) burstFor(wireBps float64) float64 {
 		b = maxCap
 	}
 	return b
+}
+
+// hostBurstForLocked tightens the token-bucket burst on clean, non-congested links
+// (16-24 KiB, ~0.5ms of wire rate) to mimic kernel qdisc fq pacing and avoid micro-burst
+// drops on shallow-queue optimized routes, while preserving full burstFor on lossy links.
+func (p *PacedPacketConn) hostBurstForLocked(hp *hostPacer, wireBps float64) float64 {
+	base := p.burstFor(wireBps)
+	if hp == nil {
+		return base
+	}
+	clean := !hp.congested &&
+		hp.lossEWMA < 0.03 &&
+		(!hp.peerRawLossValid || hp.peerRawLoss < 0.03) &&
+		(!hp.rxLossHasSample.Load() || hp.rxRawLossEWMA < 0.03)
+	if !clean {
+		return base
+	}
+	cleanCap := wireBps * 0.0005 // ~0.5ms of wire rate
+	if cleanCap < 16*1024 {
+		cleanCap = 16 * 1024
+	}
+	if cleanCap > 24*1024 {
+		cleanCap = 24 * 1024
+	}
+	if base > cleanCap {
+		return cleanCap
+	}
+	return base
 }
 
 // inspectOutgoing classifies a KCP/FEC packet:
@@ -3042,6 +3076,13 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 						if validBottle && hp.peakDelivWireBps >= floorBps && bottle < hp.peakDelivWireBps*0.70 {
 							bottle = hp.peakDelivWireBps * 0.90
 						}
+						// During cold startup, never let a single low early delivery sample
+						// (loss < 5%) collapse a high-capacity host 20x down to ~10-35 Mbps in one step.
+						if fromStartup && sampleLoss < 0.05 && hp.effectiveTargetBps > floorBps {
+							if startFloor := hp.effectiveTargetBps * 0.25; bottle < startFloor {
+								bottle = startFloor
+							}
+						}
 						pinCap := validBottle && !(fromStartup && hp.ceilingTargetBps > 0 && bottle < hp.ceilingTargetBps*0.25)
 						if pinCap {
 							if hp.knownWireCapBps > 0 && bottle >= hp.knownWireCapBps*0.85 && bottle <= hp.knownWireCapBps*1.15 {
@@ -3427,35 +3468,52 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 								hp.probeSubState = probeCruise
 								hp.probeGain = 1.0
 								if accepted {
-									hp.probeAcceptStreak++
-									oldMbps := hp.effectiveTargetBps * 8.0 / 1_000_000.0
+									oldEff := hp.effectiveTargetBps
+									oldMbps := oldEff * 8.0 / 1_000_000.0
 									if hp.knownWireCapBps > 0 && avgUp > hp.knownWireCapBps*1.04 {
 										hp.knownWireCapBps = 0
 									}
-									grow := 1.12
+									nextEff := oldEff
 									cruiseGap := 1500 * time.Millisecond
-									if hp.knownWireCapBps == 0 {
-										if hp.probeAcceptStreak >= 3 {
-											grow = 1.60
-											cruiseGap = 750 * time.Millisecond
-										} else if hp.probeAcceptStreak >= 2 {
-											grow = 1.35
-											cruiseGap = 750 * time.Millisecond
+									if avgUp > 0 && oldEff > avgUp*1.4 {
+										// Delivery lags far behind offered rate (e.g. app/window-limited or
+										// shallow-queue route): stop multiplying target upward.
+										hp.probeAcceptStreak = 0
+										cruiseGap = 2500 * time.Millisecond
+									} else {
+										hp.probeAcceptStreak++
+										grow := 1.12
+										if hp.knownWireCapBps == 0 {
+											if hp.probeAcceptStreak >= 3 {
+												grow = 1.60
+												cruiseGap = 750 * time.Millisecond
+											} else if hp.probeAcceptStreak >= 2 {
+												grow = 1.35
+												cruiseGap = 750 * time.Millisecond
+											}
 										}
-									}
-									nextEff := hp.effectiveTargetBps * grow
-									if avgUp > nextEff {
-										nextEff = avgUp
-									}
-									if nextEff > probeMax {
-										nextEff = probeMax
+										nextEff = oldEff * grow
+										if avgUp > nextEff {
+											nextEff = avgUp
+										}
+										if avgUp > 0 {
+											if capByDeliv := avgUp * 1.5; nextEff > capByDeliv {
+												nextEff = capByDeliv
+											}
+										}
+										if nextEff < oldEff {
+											nextEff = oldEff
+										}
+										if nextEff > probeMax {
+											nextEff = probeMax
+										}
 									}
 									hp.effectiveTargetBps = nextEff
 									hp.capConfirmCount = 0
 									hp.policerCapActive = false
 									hp.cruiseUntil = now.Add(cruiseGap)
 									newMbps := nextEff * 8.0 / 1_000_000.0
-									if newMbps-oldMbps >= 20.0 || nextEff >= probeMax*0.999 {
+									if nextEff > oldEff && (newMbps-oldMbps >= 20.0 || nextEff >= probeMax*0.999) {
 										hp.lastLoggedTargetMbps = newMbps
 										tuneChg = autoTuneChange{
 											oldMbps: oldMbps, newMbps: newMbps, reason: "probe-accept",
@@ -4105,7 +4163,7 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 		return 0
 	}
 	dt := now.Sub(hp.lastRefill).Seconds()
-	maxBurst := p.burstFor(hp.wireBps)
+	maxBurst := p.hostBurstForLocked(hp, hp.wireBps)
 	if dt > 0 {
 		hp.tokens += dt * hp.wireBps
 		if hp.tokens > maxBurst {

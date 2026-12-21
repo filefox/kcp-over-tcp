@@ -449,13 +449,17 @@ func (p *ClientPool) activeStripeConns() int {
 	switch {
 	case !m.HasSample || m.Congested || (capMbps > 0 && capMbps < 80):
 		want = 1
-	case loss >= 0.18 && capMbps >= 600:
+	case (loss >= 0.18 || (cur >= 8 && loss >= 0.155)) && capMbps >= 600:
 		want = 8
-	case loss >= 0.14 && capMbps >= 450:
+	case (loss >= 0.14 || (cur >= 6 && loss >= 0.12)) && capMbps >= 450:
 		want = 6
-	case (loss >= 0.10 && capMbps >= 300) || (loss >= 0.03 && capMbps >= 400 && srttMs >= 100):
+	case ((loss >= 0.10 || (cur >= 4 && loss >= 0.08)) && capMbps >= 300) ||
+		((loss >= 0.03 || (cur >= 4 && loss >= 0.02)) && capMbps >= 400 && srttMs >= 100):
 		want = 4
-	case (loss >= 0.06 && (capMbps == 0 || capMbps >= 150)) || (loss >= 0.045 && capMbps >= 300) || (loss >= 0.015 && capMbps >= 300 && srttMs >= 100):
+	case (loss >= 0.06 && (capMbps == 0 || capMbps >= 150)) ||
+		(loss >= 0.045 && capMbps >= 300) ||
+		(loss >= 0.015 && capMbps >= 300 && srttMs >= 100) ||
+		((loss >= 0.003 || (cur >= 3 && loss >= 0.001)) && capMbps >= 400 && srttMs >= 100):
 		want = 3
 	case loss >= 0.045:
 		if cur >= 3 && loss >= 0.055 && (capMbps == 0 || capMbps >= 120) {
@@ -479,7 +483,7 @@ func (p *ClientPool) activeStripeConns() int {
 		p.autoStripeMu.Lock()
 		cur = int(p.curAutoStripe.Load())
 		if want != cur {
-			if want < cur && !m.Congested && !p.lastStripeChange.IsZero() && now.Sub(p.lastStripeChange) < 3*time.Second {
+			if want < cur && !m.Congested && !p.lastStripeChange.IsZero() && now.Sub(p.lastStripeChange) < 8*time.Second {
 				want = cur
 			} else {
 				p.curAutoStripe.Store(int32(want))
