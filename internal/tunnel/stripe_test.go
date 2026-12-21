@@ -567,41 +567,70 @@ kcp:
 	addr := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 55), Port: 443}
 	hp := pacer.getPeer(addr).host
 
-	setState := func(loss float64, capMbps float64, congested bool) {
+	setState := func(loss float64, capMbps float64, srttMs int32, congested bool) {
 		hp.mu.Lock()
 		hp.rxRawLossEWMA = loss
 		hp.rxLossHasSample.Store(true)
 		hp.knownWireCapBps = capMbps * 1_000_000.0 / 8.0
+		hp.lastSRTTMs = srttMs
 		hp.congested = congested
 		hp.mu.Unlock()
 	}
 
 	// 1. Clean 0% loss -> 1 pipe.
-	setState(0.0, 250, false)
+	setState(0.0, 250, 0, false)
 	if got := pool.activeStripeConns(); got != 1 {
 		t.Fatalf("0%% loss expected 1 pipe, got %d", got)
 	}
 
 	// 2. 5% loss on 250M -> 2 pipes.
-	setState(0.05, 250, false)
+	setState(0.05, 250, 0, false)
 	if got := pool.activeStripeConns(); got != 2 {
 		t.Fatalf("5%% loss expected 2 pipes, got %d", got)
 	}
 
 	// 3. 10% loss on 250M -> 3 pipes.
-	setState(0.10, 250, false)
+	setState(0.10, 250, 0, false)
 	if got := pool.activeStripeConns(); got != 3 {
 		t.Fatalf("10%% loss on 250M expected 3 pipes, got %d", got)
 	}
 
-	// 4. Congestion -> immediately drops to 1 pipe (bypasses 3s step-down hold).
-	setState(0.10, 250, true)
+	// 4. Expanded autoStripeMax (up to 8 pipes) on high-capacity lossy routes.
+	setState(0.10, 400, 120, false)
+	if got := pool.activeStripeConns(); got != 4 {
+		t.Fatalf("10%% loss on 400M expected 4 pipes, got %d", got)
+	}
+	setState(0.15, 500, 120, false)
+	if got := pool.activeStripeConns(); got != 6 {
+		t.Fatalf("15%% loss on 500M expected 6 pipes, got %d", got)
+	}
+	setState(0.20, 600, 120, false)
+	if got := pool.activeStripeConns(); got != 8 {
+		t.Fatalf("20%% loss on 600M expected 8 pipes, got %d", got)
+	}
+
+	// 5. High-RTT high-BDP route with light loss (e.g. trans-Pacific 170ms, 600M).
+	setState(0.0, 600, 170, true) // reset cur to 1 via congestion
+	if got := pool.activeStripeConns(); got != 1 {
+		t.Fatalf("congested expected immediate drop to 1 pipe, got %d", got)
+	}
+	setState(0.02, 600, 170, false)
+	if got := pool.activeStripeConns(); got != 3 {
+		t.Fatalf("2%% loss on 600M/170ms expected 3 pipes, got %d", got)
+	}
+	setState(0.032, 600, 170, false)
+	if got := pool.activeStripeConns(); got != 4 {
+		t.Fatalf("3.2%% loss on 600M/170ms expected 4 pipes, got %d", got)
+	}
+
+	// 6. Congestion -> immediately drops to 1 pipe (bypasses 3s step-down hold).
+	setState(0.10, 250, 0, true)
 	if got := pool.activeStripeConns(); got != 1 {
 		t.Fatalf("congested expected immediate drop to 1 pipe, got %d", got)
 	}
 
-	// 5. Low capacity (<80 Mbps) -> stays at 1 pipe even at 15% loss.
-	setState(0.15, 50, false)
+	// 7. Low capacity (<80 Mbps) -> stays at 1 pipe even at 15% loss.
+	setState(0.15, 50, 0, false)
 	if got := pool.activeStripeConns(); got != 1 {
 		t.Fatalf("50M cap with 15%% loss expected 1 pipe, got %d", got)
 	}

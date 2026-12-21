@@ -572,6 +572,57 @@ func TestAutoFECEndToEndKCPCompat(t *testing.T) {
 	}
 }
 
+func TestPeerSteadyLossResetsOnSessionRestartAndIdle(t *testing.T) {
+	stub := &stubPacketConn{}
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		DataShards:    10,
+		ParityShards:  3,
+		BandwidthMbps: 300,
+		BrutalMaxLoss: 0.50,
+		BrutalBurstKB: 64,
+	}
+	pacer := WrapBrutalPacketConn(stub, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+	pacer.fecIdleReset = 50 * time.Millisecond
+
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 42), Port: 40443}
+	hp := pacer.getPeer(peer).host
+
+	// Simulate an old client session with 3.1% steady loss at rxExp=5000.
+	now := time.Now()
+	hp.mu.Lock()
+	hp.extFEC.Store(true)
+	hp.peerRawLoss = 0.031
+	hp.peerRawLossValid = true
+	hp.peerRawExp = 5000
+	hp.peerRawLost = 155
+	hp.peerRawLastAt = now.Add(-10 * time.Second) // stale!
+	hp.peerSteadyInit = true
+	hp.peerSteadyHasSample = true
+	hp.peerSteadyLoss = 0.031
+	hp.peerSteadyExp = 5000
+	hp.peerSteadyLost = 155
+	hp.winNew = 128
+	hp.activeFECPct.Store(0)
+	// Stale OOB report (>5s) must NOT escalate 0% -> 10%.
+	chg := pacer.updateAutoFECLocked(hp, now, 0.0, true, false, true)
+	if chg.newPct != 0 || hp.activeFECPct.Load() != 0 {
+		hp.mu.Unlock()
+		t.Fatalf("stale OOB loss should not escalate FEC: chg=%+v pct=%d", chg, hp.activeFECPct.Load())
+	}
+
+	// Idle reset clears stale peer raw/steady loss state completely.
+	hp.lastFlowAt = now.Add(-100 * time.Millisecond)
+	pacer.resetIdleFECLocked(hp, now)
+	if hp.peerRawLossValid || hp.peerSteadyInit || hp.peerSteadyHasSample || hp.peerSteadyLoss != 0 {
+		hp.mu.Unlock()
+		t.Fatalf("resetIdleFECLocked did not clear peer raw/steady state: valid=%v init=%v has=%v loss=%v",
+			hp.peerRawLossValid, hp.peerSteadyInit, hp.peerSteadyHasSample, hp.peerSteadyLoss)
+	}
+	hp.mu.Unlock()
+}
+
 func TestAutoFECIdleRestoreAndSparseProtection(t *testing.T) {
 	stub := &stubPacketConn{}
 	cfg := config.KCPConfig{

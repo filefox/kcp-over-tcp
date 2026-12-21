@@ -132,7 +132,9 @@ type ClientPool struct {
 	doneCh  chan struct{}
 }
 
-const autoStripeMax = 3
+// autoStripeMax matches stripeMaxPipes (8). Slots are allocated lazily so idle
+// endpoints keep only 1 active pipe until live loss / high-BDP metrics warrant scaling up.
+const autoStripeMax = stripeMaxPipes
 
 func NewClientPool(dialFn DialFakeTCPFunc, cfg *config.Config, onReconnect func()) (*ClientPool, error) {
 	if dialFn == nil || cfg == nil {
@@ -438,6 +440,7 @@ func (p *ClientPool) activeStripeConns() int {
 		loss = m.TxLoss
 	}
 	capMbps := m.WireCapMbps
+	srttMs := m.SRTTMs
 	cur := int(p.curAutoStripe.Load())
 	if cur < 1 {
 		cur = 1
@@ -446,10 +449,16 @@ func (p *ClientPool) activeStripeConns() int {
 	switch {
 	case !m.HasSample || m.Congested || (capMbps > 0 && capMbps < 80):
 		want = 1
-	case (loss >= 0.06 && (capMbps == 0 || capMbps >= 150)) || (loss >= 0.045 && capMbps >= 300):
+	case loss >= 0.18 && capMbps >= 600:
+		want = 8
+	case loss >= 0.14 && capMbps >= 450:
+		want = 6
+	case (loss >= 0.10 && capMbps >= 300) || (loss >= 0.03 && capMbps >= 400 && srttMs >= 100):
+		want = 4
+	case (loss >= 0.06 && (capMbps == 0 || capMbps >= 150)) || (loss >= 0.045 && capMbps >= 300) || (loss >= 0.015 && capMbps >= 300 && srttMs >= 100):
 		want = 3
 	case loss >= 0.045:
-		if cur == 3 && loss >= 0.055 && (capMbps == 0 || capMbps >= 120) {
+		if cur >= 3 && loss >= 0.055 && (capMbps == 0 || capMbps >= 120) {
 			want = 3
 		} else {
 			want = 2

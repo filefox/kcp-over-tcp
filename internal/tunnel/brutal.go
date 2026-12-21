@@ -1127,8 +1127,9 @@ func (p *PacedPacketConn) updateAutoFECLocked(hp *hostPacer, now time.Time, samp
 	if !hp.fecPolicerCapUntil.IsZero() && now.Before(hp.fecPolicerCapUntil) && maxPct > hp.fecPolicerCapPct {
 		maxPct = hp.fecPolicerCapPct
 	}
-	// Extended K=40 binomial-confidence FEC path when peer negotiated capExtFEC and sends OOB raw loss.
-	if hp.extFEC.Load() && hp.peerRawLossValid && !hp.policerCapActive && !hp.fecProbeActive && isBulkWindow && hp.winNew >= 16 {
+	// Extended K=40 binomial-confidence FEC path when peer negotiated capExtFEC and sends fresh OOB raw loss.
+	if hp.extFEC.Load() && hp.peerRawLossValid && !hp.peerRawLastAt.IsZero() && now.Sub(hp.peerRawLastAt) <= 5*time.Second &&
+		!hp.policerCapActive && !hp.fecProbeActive && isBulkWindow && hp.winNew >= 16 {
 		pPhys := hp.peerRawLoss
 		if hp.peerSteadyHasSample {
 			pPhys = hp.peerSteadyLoss
@@ -1463,12 +1464,20 @@ func (p *PacedPacketConn) resetIdleFECLocked(hp *hostPacer, now time.Time) (chg 
 		p.setActiveFECLocked(hp, p.maxFECPct)
 	}
 	hp.fecUpStreak = 0
+	hp.fecExtUpStreak = 0
+	hp.fecExtDownStreak = 0
 	hp.cleanBulkStreak = 0
 	hp.fecProbeActive = false
 	hp.fecProbeWindows = 0
 	hp.fecProbeBadWindows = 0
 	hp.fecDownSince = time.Time{}
 	hp.fecWarmupDone = false
+	hp.peerRawLossValid = false
+	hp.peerRawLastAt = time.Time{}
+	hp.peerWinInit = false
+	hp.peerSteadyInit = false
+	hp.peerSteadyHasSample = false
+	hp.peerSteadyLoss = 0
 	hp.lastFlowAt = time.Time{}
 	hp.lastFlowNs.Store(0)
 	hp.winNew = 0
@@ -1704,6 +1713,16 @@ func (p *PacedPacketConn) AttachSessionOOB(addr net.Addr, sess *kcp.UDPSession) 
 		var sessBuf [8]*kcp.UDPSession
 		nSess := 0
 		hp.mu.Lock()
+		// Detect peer session restart (counter reset) or long silence so stale
+		// peerSteadyLoss never freezes onto a previous session's loss rate.
+		if hp.peerRawLossValid && (rxExp < hp.peerRawExp || (!hp.peerRawLastAt.IsZero() && now.Sub(hp.peerRawLastAt) > 10*time.Second)) {
+			hp.peerWinInit = false
+			hp.peerSteadyInit = false
+			hp.peerSteadyHasSample = false
+			hp.peerSteadyLoss = 0
+			hp.fecExtUpStreak = 0
+			hp.fecExtDownStreak = 0
+		}
 		hp.peerRawLoss = float64(permille) / 1000.0
 		hp.peerRawLossValid = true
 		hp.peerRawExp = rxExp
@@ -2892,7 +2911,13 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 			if hp.peerRawLossValid && hp.peerSteadyInit {
 				dExp := hp.peerRawExp - hp.peerSteadyExp
 				dLost := hp.peerRawLost - hp.peerSteadyLost
-				if dExp >= 64 && dExp < 1_000_000 {
+				if dExp >= 1_000_000 {
+					// Unsigned wrap indicates peer counter reset; rebase cleanly.
+					hp.peerSteadyExp = hp.peerRawExp
+					hp.peerSteadyLost = hp.peerRawLost
+					hp.peerSteadyHasSample = false
+					hp.peerSteadyLoss = 0
+				} else if dExp >= 64 {
 					if dLost > dExp {
 						dLost = dExp
 					}
