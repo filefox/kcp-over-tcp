@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	DefaultCipher            = "aes-256-gcm"
+	DefaultCipher            = "auto"
 	DefaultKCPMode           = "fast2"
 	DefaultKCPMTU            = 1350
 	MinKCPMTU                = 256
@@ -222,6 +222,7 @@ func Parse(data []byte) (*Config, error) {
 }
 
 func (c *Config) applyDefaults() {
+	c.Cipher = strings.ToLower(strings.TrimSpace(c.Cipher))
 	if c.Cipher == "" {
 		c.Cipher = DefaultCipher
 	}
@@ -334,7 +335,7 @@ func (c *Config) ResolvedEndpoints() []*Config {
 			ec.PSK = ep.PSK
 		}
 		if ep.Cipher != "" {
-			ec.Cipher = ep.Cipher
+			ec.Cipher = strings.ToLower(strings.TrimSpace(ep.Cipher))
 		}
 		if ep.ConnNum > 0 {
 			ec.ConnNum = ep.ConnNum
@@ -494,9 +495,9 @@ func (c *Config) validateSingle(mode string) error {
 		return errors.New("psk is required")
 	}
 	switch c.Cipher {
-	case "aes-128-gcm", "aes-256-gcm", "chacha20-poly1305":
+	case "auto", "aes-128-gcm", "aes-256-gcm", "chacha20-poly1305":
 	default:
-		return fmt.Errorf("unsupported cipher %q: must be aes-128-gcm, aes-256-gcm, or chacha20-poly1305", c.Cipher)
+		return fmt.Errorf("unsupported cipher %q: must be auto, aes-128-gcm, aes-256-gcm, or chacha20-poly1305", c.Cipher)
 	}
 	switch c.KCP.Mode {
 	case "fast", "fast2", "fast3", "normal", "brutal":

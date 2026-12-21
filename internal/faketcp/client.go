@@ -102,7 +102,10 @@ func dialClientInternal(ctx context.Context, link rawlink.RawLink, mux *ClientMu
 		cfg.Env.LocalIP = cfg.Env.LocalIP.Unmap()
 	}
 	if cfg.Cipher == "" {
-		cfg.Cipher = "aes-256-gcm"
+		cfg.Cipher = crypto.CipherAuto
+	}
+	if cfg.TLS.Cipher == "" {
+		cfg.TLS.Cipher = cfg.Cipher
 	}
 	if cfg.KeepaliveInterval <= 0 {
 		cfg.KeepaliveInterval = 20 * time.Second
@@ -578,6 +581,9 @@ func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[pac
 				c.phaseAtomic.Store(clientPhaseEstablished)
 			}
 			c.stateMu.Unlock()
+			if c.cfg.Hooks.OnCipher != nil {
+				c.cfg.Hooks.OnCipher(c.cfg.Cipher, sessCipher.Name())
+			}
 			c.authDoneOnce.Do(func() { close(c.authDoneCh) })
 		}
 		return
@@ -634,6 +640,14 @@ func (c *ClientConn) fail(err error) {
 // Done returns a channel closed when the Fake-TCP connection is closed or reset.
 func (c *ClientConn) Done() <-chan struct{} {
 	return c.doneCh
+}
+
+// NegotiatedCipher returns the active AEAD cipher name selected during handshake.
+func (c *ClientConn) NegotiatedCipher() string {
+	if sc := c.cipherAtomic.Load(); sc != nil {
+		return sc.Name()
+	}
+	return c.cfg.Cipher
 }
 
 func (c *ClientConn) ReadFrom(p []byte) (int, net.Addr, error) {

@@ -34,6 +34,7 @@ type Hooks struct {
 	OnRx       func(bytes int)
 	OnAuthDrop func()
 	OnClose    func(err error)
+	OnCipher   func(local, negotiated string)
 }
 
 type PeerKey struct {

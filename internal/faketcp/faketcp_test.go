@@ -1128,3 +1128,76 @@ func TestDualStackServerSimultaneousIPv4AndIPv6(t *testing.T) {
 		t.Fatalf("cli6 got (%q, %v)", buf[:n6], err)
 	}
 }
+
+func TestFakeTCPTLSCipherAutoNegotiation(t *testing.T) {
+	cliLink, srvLink := rawlink.NewMockPair()
+	defer cliLink.Close()
+	defer srvLink.Close()
+	cliEnv, srvEnv := testEnvs()
+
+	srv, err := ListenServer(srvLink, ServerConfig{
+		Env:            srvEnv,
+		ListenPort:     443,
+		PSK:            []byte("cipher-auto-psk"),
+		Cipher:         "aes-128-gcm",
+		TLS:            crypto.TLSOptions{Enabled: true, ServerNames: []string{"www.microsoft.com"}},
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("ListenServer: %v", err)
+	}
+	defer srv.Close()
+
+	mux := NewClientMux(cliLink, true)
+	defer mux.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	var hookLocal, hookNeg string
+	// Reproduce the exact mismatch scenario: client configured aes-256-gcm, server aes-128-gcm.
+	cli, err := DialClientOnMux(ctx, mux, ClientConfig{
+		Env:            cliEnv,
+		ServerIP:       srvEnv.LocalIP,
+		ServerPort:     443,
+		PSK:            []byte("cipher-auto-psk"),
+		Cipher:         "aes-256-gcm",
+		TLS:            crypto.TLSOptions{Enabled: true, SNI: "www.microsoft.com", Fingerprint: "chrome"},
+		VerifyChecksum: true,
+		Hooks: Hooks{
+			OnCipher: func(local, negotiated string) {
+				hookLocal = local
+				hookNeg = negotiated
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("DialClientOnMux: %v", err)
+	}
+	defer cli.Close()
+
+	if cli.NegotiatedCipher() != "aes-128-gcm" {
+		t.Fatalf("NegotiatedCipher = %q, want aes-128-gcm", cli.NegotiatedCipher())
+	}
+	if hookLocal != "aes-256-gcm" || hookNeg != "aes-128-gcm" {
+		t.Fatalf("OnCipher = (%q, %q), want (aes-256-gcm, aes-128-gcm)", hookLocal, hookNeg)
+	}
+
+	msg := []byte("auto-negotiated-ok")
+	if _, err := cli.WriteTo(msg, cli.RemoteAddr()); err != nil {
+		t.Fatalf("cli.WriteTo: %v", err)
+	}
+	buf := make([]byte, 1600)
+	_ = srv.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, from, err := srv.ReadFrom(buf)
+	if err != nil || !bytes.Equal(buf[:n], msg) {
+		t.Fatalf("srv.ReadFrom = (%q, %v), want %q", buf[:n], err, msg)
+	}
+	if _, err := srv.WriteTo([]byte("pong"), from); err != nil {
+		t.Fatalf("srv.WriteTo: %v", err)
+	}
+	_ = cli.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, _, err = cli.ReadFrom(buf)
+	if err != nil || string(buf[:n]) != "pong" {
+		t.Fatalf("cli.ReadFrom = (%q, %v), want pong", buf[:n], err)
+	}
+}

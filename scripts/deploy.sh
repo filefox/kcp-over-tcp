@@ -17,7 +17,7 @@ LISTEN_IP=""
 SERVER_ADDR=""
 PSK=""
 PSK_SET="false"
-CIPHER="aes-256-gcm"
+CIPHER="auto"
 CIPHER_SET="false"
 TLS_ENABLED="true"
 NO_TLS_SET="false"
@@ -86,7 +86,7 @@ Commands:
 
 Common Options:
   --psk <secret>             Pre-shared key (server auto-generates if omitted)
-  --cipher <name>            aes-256-gcm (default) | chacha20-poly1305
+  --cipher <name>            auto (default) | aes-128-gcm | aes-256-gcm | chacha20-poly1305
   --sni <domain>             Spoofed TLS 1.3 SNI (default: www.microsoft.com)
   --fingerprint <fp>         chrome (default) | firefox | safari
   --no-tls                   Disable TLS 1.3 camouflage (use compact native framing)

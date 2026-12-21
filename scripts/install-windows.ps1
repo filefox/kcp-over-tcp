@@ -28,7 +28,7 @@ param(
     [Alias("Hosts", "Servers", "Endpoints")]
     [string[]]$ServerAddr = @(),
     [string]$PSK = "",
-    [string]$Cipher = "aes-256-gcm",
+    [string]$Cipher = "auto",
     [string]$UUID = "",
     [string]$SNI = "www.microsoft.com",
     [string]$Name = "faketcp-vless",
@@ -109,6 +109,8 @@ function Show-Status {
     if ($task) {
         $info = Get-ScheduledTaskInfo -TaskName $TaskName
         Write-Host ("Task       : {0} (State={1}, LastResult={2})" -f $TaskName, $task.State, $info.LastTaskResult)
+    } elseif (-not (Test-IsAdmin)) {
+        Write-Warn "Scheduled Task '$TaskName' requires Administrator privileges to inspect (re-run in Admin PowerShell)."
     } else {
         Write-Warn "Scheduled Task '$TaskName' is not installed."
     }
@@ -472,6 +474,12 @@ function Write-ClientConfig {
     $basePortExplicit     = $ScriptBoundParams.ContainsKey("BasePort")
     $httpBasePortExplicit = $ScriptBoundParams.ContainsKey("HTTPBasePort")
 
+    $Cipher = $Cipher.Trim().ToLower()
+    if ($Cipher -eq "") { $Cipher = "auto" }
+    if ($Cipher -notin @("auto", "aes-128-gcm", "aes-256-gcm", "chacha20-poly1305")) {
+        throw "Invalid -Cipher '$Cipher' (must be auto, aes-128-gcm, aes-256-gcm, or chacha20-poly1305)."
+    }
+
     $rawEndpoints = @()
     $serverAddrJoined = ($ServerAddr -join ",").Trim()
     if ($serverAddrJoined -ne "") {
@@ -522,6 +530,14 @@ function Write-ClientConfig {
             }
             $sniIn = Read-Host "TLS 1.3 Camouflage SNI (Enter to inherit existing)"
             if ($sniIn -ne "") { $SNI = $sniIn; $sniExplicit = $true }
+            $cipherIn = Read-Host "AEAD cipher [auto|aes-128-gcm|aes-256-gcm|chacha20-poly1305] (Enter to inherit existing)"
+            if ($cipherIn -ne "") {
+                $Cipher = $cipherIn.Trim().ToLower()
+                if ($Cipher -notin @("auto", "aes-128-gcm", "aes-256-gcm", "chacha20-poly1305")) {
+                    throw "Invalid cipher '$Cipher' (must be auto, aes-128-gcm, aes-256-gcm, or chacha20-poly1305)."
+                }
+                $cipherExplicit = $true
+            }
             $bwIn = Read-Host "Brutal target bandwidth Mbps (Enter to inherit existing)"
             if ($bwIn -match "^\d+$") { $BandwidthMbps = [int]$bwIn; $bwExplicit = $true }
             $stIn = Read-Host "Single-stream stripe pipes [auto|1..8] (Enter to inherit existing)"
@@ -530,6 +546,11 @@ function Write-ClientConfig {
             Write-Host "=== Configure FakeTCP Server Endpoint(s) ===" -ForegroundColor Cyan
             $PSK = Read-Host "Pre-Shared Key (PSK, must match server)"
             if ($PSK -eq "") { throw "PSK cannot be empty." }
+            $cipherIn = Read-Host "AEAD cipher [auto|aes-128-gcm|aes-256-gcm|chacha20-poly1305] (Enter for default: $Cipher)"
+            if ($cipherIn -ne "") { $Cipher = $cipherIn.Trim().ToLower() }
+            if ($Cipher -notin @("auto", "aes-128-gcm", "aes-256-gcm", "chacha20-poly1305")) {
+                throw "Invalid cipher '$Cipher' (must be auto, aes-128-gcm, aes-256-gcm, or chacha20-poly1305)."
+            }
             $sniIn = Read-Host "TLS 1.3 Camouflage SNI (Enter for default: $SNI)"
             if ($sniIn -ne "") { $SNI = $sniIn }
             $bwIn = Read-Host "Brutal target bandwidth Mbps (optional, Enter for default: $BandwidthMbps)"

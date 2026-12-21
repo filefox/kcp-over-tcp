@@ -17,8 +17,8 @@ server_addr: "203.0.113.10:443"
 	if err := cfg.Validate("client"); err != nil {
 		t.Fatalf("Validate(client) failed: %v", err)
 	}
-	if cfg.Cipher != "aes-256-gcm" {
-		t.Errorf("Cipher = %q, want aes-256-gcm", cfg.Cipher)
+	if cfg.Cipher != "auto" {
+		t.Errorf("Cipher = %q, want auto", cfg.Cipher)
 	}
 	if cfg.KCP.Mode != "fast2" {
 		t.Errorf("KCP.Mode = %q, want fast2", cfg.KCP.Mode)

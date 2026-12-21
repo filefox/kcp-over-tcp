@@ -54,6 +54,15 @@ const (
 	tlsClientAuthDomain = "kcp-tcp-v1-tls-cauth"
 	tlsServerAuthDomain = "kcp-tcp-v1-tls-sauth"
 	tlsKeyDeriveInfo    = "kcp-tcp-v1-tls-keys"
+
+	cipherNegVersion         byte = 0x01
+	cipherCodeAuto           byte = 0x00
+	cipherCodeAES128GCM      byte = 0x01
+	cipherCodeAES256GCM      byte = 0x02
+	cipherCodeChaCha20       byte = 0x03
+	tlsCipherNegClientDomain      = "kcp-tcp-v1-tls-cneg-c"
+	tlsCipherNegServerDomain      = "kcp-tcp-v1-tls-cneg-s"
+	tlsServerAuthCipherDom        = "kcp-tcp-v1-tls-sauth-c"
 )
 
 // RFC 8701 GREASE values used by Chrome/Safari ClientHello fingerprints.
@@ -73,6 +82,7 @@ type TLSOptions struct {
 	ServerNames []string
 	ALPN        []string
 	Fingerprint string          // chrome, firefox, safari
+	Cipher      string          // auto, aes-128-gcm, aes-256-gcm, chacha20-poly1305
 	Flights     *TLSFlightStore // optional sampled real-site ServerHello flight profiles
 }
 
@@ -128,6 +138,149 @@ func computeTLSServerTag(psk []byte, isnC, isnS uint32, clientPub, clientNonce, 
 	var out [AuthTagLen]byte
 	mac.Sum(out[:0])
 	return out
+}
+
+func computeTLSServerTagWithCipher(psk []byte, isnC, isnS uint32, clientPub, clientNonce, serverPub, serverNonce []byte, sni, cipherName string) [AuthTagLen]byte {
+	mac := hmac.New(sha256.New, psk)
+	mac.Write([]byte(tlsServerAuthCipherDom))
+	var isns [8]byte
+	binary.BigEndian.PutUint32(isns[0:4], isnC)
+	binary.BigEndian.PutUint32(isns[4:8], isnS)
+	mac.Write(isns[:])
+	mac.Write(clientPub)
+	mac.Write(clientNonce)
+	mac.Write(serverPub)
+	mac.Write(serverNonce)
+	mac.Write([]byte(strings.ToLower(sni)))
+	mac.Write([]byte(NormalizeCipher(cipherName)))
+	var out [AuthTagLen]byte
+	mac.Sum(out[:0])
+	return out
+}
+
+func cipherToCode(name string) (byte, bool) {
+	switch NormalizeCipher(name) {
+	case CipherAuto:
+		return cipherCodeAuto, true
+	case CipherAES128GCM:
+		return cipherCodeAES128GCM, true
+	case CipherAES256GCM:
+		return cipherCodeAES256GCM, true
+	case CipherChaCha20Poly1305:
+		return cipherCodeChaCha20, true
+	default:
+		return 0, false
+	}
+}
+
+func codeToCipher(code byte, allowAuto bool) (string, bool) {
+	switch code {
+	case cipherCodeAuto:
+		if !allowAuto {
+			return "", false
+		}
+		return CipherAuto, true
+	case cipherCodeAES128GCM:
+		return CipherAES128GCM, true
+	case cipherCodeAES256GCM:
+		return CipherAES256GCM, true
+	case cipherCodeChaCha20:
+		return CipherChaCha20Poly1305, true
+	default:
+		return "", false
+	}
+}
+
+// NegotiateTLSCipher selects the session AEAD cipher from server config and client preference.
+//   - Legacy client (no negotiation token): server uses explicit cipher, or aes-256-gcm if server is auto.
+//   - Negotiation-capable client:
+//     1) Explicit server cipher always wins (ensures server-pinned configs work even with mismatched client defaults).
+//     2) Otherwise (server is auto), client's explicit cipher wins.
+//     3) Both auto -> aes-128-gcm (fastest hardware-accelerated AEAD across AES-NI/ARMv8).
+func NegotiateTLSCipher(serverCfg, clientPref string, clientSupportsNeg bool) string {
+	srv := NormalizeCipher(serverCfg)
+	cli := NormalizeCipher(clientPref)
+	if !clientSupportsNeg {
+		if srv == CipherAuto {
+			return CipherAES256GCM
+		}
+		return srv
+	}
+	if srv != CipherAuto {
+		return srv
+	}
+	if cli != CipherAuto {
+		return cli
+	}
+	return CipherAES128GCM
+}
+
+func writeCipherNegMask(macHash func(extra []byte) [32]byte, cipherName string, dst *[16]byte) {
+	code, ok := cipherToCode(cipherName)
+	if !ok {
+		code = cipherCodeAuto
+	}
+	mask := macHash(nil)
+	dst[0] = cipherNegVersion ^ mask[0]
+	dst[1] = code ^ mask[1]
+	tag := macHash(dst[0:2])
+	copy(dst[2:16], tag[:14])
+}
+
+func readCipherNegMask(macHash func(extra []byte) [32]byte, tail [16]byte, allowAuto bool) (string, bool) {
+	tag := macHash(tail[0:2])
+	if !hmac.Equal(tail[2:16], tag[:14]) {
+		return "", false
+	}
+	mask := macHash(nil)
+	if (tail[0] ^ mask[0]) != cipherNegVersion {
+		return "", false
+	}
+	return codeToCipher(tail[1]^mask[1], allowAuto)
+}
+
+func tlsClientNegMACHash(psk []byte, isnC, isnS uint32, clientPub, clientNonce []byte, sni string) func([]byte) [32]byte {
+	lowerSNI := []byte(strings.ToLower(sni))
+	var isns [8]byte
+	binary.BigEndian.PutUint32(isns[0:4], isnC)
+	binary.BigEndian.PutUint32(isns[4:8], isnS)
+	return func(extra []byte) [32]byte {
+		mac := hmac.New(sha256.New, psk)
+		mac.Write([]byte(tlsCipherNegClientDomain))
+		mac.Write(isns[:])
+		mac.Write(clientPub)
+		mac.Write(clientNonce)
+		mac.Write(lowerSNI)
+		if len(extra) > 0 {
+			mac.Write(extra)
+		}
+		var out [32]byte
+		mac.Sum(out[:0])
+		return out
+	}
+}
+
+func tlsServerNegMACHash(psk []byte, isnC, isnS uint32, clientPub, clientNonce, serverPub, serverNonce []byte, sni string) func([]byte) [32]byte {
+	lowerSNI := []byte(strings.ToLower(sni))
+	var isns [8]byte
+	binary.BigEndian.PutUint32(isns[0:4], isnC)
+	binary.BigEndian.PutUint32(isns[4:8], isnS)
+	return func(extra []byte) [32]byte {
+		mac := hmac.New(sha256.New, psk)
+		mac.Write([]byte(tlsCipherNegServerDomain))
+		mac.Write(isns[:])
+		mac.Write(clientPub)
+		mac.Write(clientNonce)
+		mac.Write(serverPub)
+		mac.Write(serverNonce)
+		mac.Write(lowerSNI)
+		if len(extra) > 0 {
+			mac.Write(extra)
+		}
+		var out [32]byte
+		mac.Sum(out[:0])
+		return out
+	}
 }
 
 func deriveTLSKeyMaterial(sharedSecret, psk, clientNonce, serverNonce []byte) (
@@ -362,10 +515,11 @@ func buildClientHelloRecord(clientRandom [32]byte, sessionID [32]byte, clientPub
 }
 
 type parsedClientHello struct {
-	sni         string
-	clientNonce [NonceLen]byte
-	sessionID   [AuthTagLen]byte
-	clientPub   [PubKeyLen]byte
+	sni            string
+	clientNonce    [NonceLen]byte
+	clientRandTail [16]byte
+	sessionID      [AuthTagLen]byte
+	clientPub      [PubKeyLen]byte
 }
 
 func parseClientHelloRecord(raw []byte) (*parsedClientHello, error) {
@@ -400,6 +554,7 @@ func parseClientHelloRecord(raw []byte) (*parsedClientHello, error) {
 	off := 2 // skip legacy_version
 	out := &parsedClientHello{}
 	copy(out.clientNonce[:], body[off:off+NonceLen])
+	copy(out.clientRandTail[:], body[off+NonceLen:off+32])
 	off += 32
 
 	sidLen := int(body[off])
@@ -622,10 +777,11 @@ func SplitTLSRecordsForTCP(flight []byte, maxSeg int) [][]byte {
 }
 
 type parsedServerHelloFlight struct {
-	serverNonce [NonceLen]byte
-	sessionID   [AuthTagLen]byte
-	serverPub   [PubKeyLen]byte
-	serverTag   [AuthTagLen]byte
+	serverNonce    [NonceLen]byte
+	serverRandTail [16]byte
+	sessionID      [AuthTagLen]byte
+	serverPub      [PubKeyLen]byte
+	serverTag      [AuthTagLen]byte
 }
 
 func parseServerHelloFlight(raw []byte) (*parsedServerHelloFlight, error) {
@@ -658,6 +814,7 @@ func parseServerHelloFlight(raw []byte) (*parsedServerHelloFlight, error) {
 			}
 			off := 2
 			copy(out.serverNonce[:], body[off:off+NonceLen])
+			copy(out.serverRandTail[:], body[off+NonceLen:off+32])
 			off += 32
 			sidLen := int(body[off])
 			off++
@@ -744,6 +901,9 @@ func NewTLSClientHandshake(psk []byte, isnC, isnS uint32, opts TLSOptions) (*TLS
 		return nil, nil, fmt.Errorf("random rand: %w", err)
 	}
 	copy(h.clientNonce[:], clientRandom[:NonceLen])
+	var tail [16]byte
+	writeCipherNegMask(tlsClientNegMACHash(h.psk, isnC, isnS, h.clientPub[:], h.clientNonce[:], sni), opts.Cipher, &tail)
+	copy(clientRandom[NonceLen:32], tail[:])
 	h.clientTag = computeTLSClientTag(h.psk, isnC, isnS, h.clientPub[:], h.clientNonce[:], sni)
 
 	record := buildClientHelloRecord(clientRandom, h.clientTag, h.clientPub, opts)
@@ -759,9 +919,19 @@ func (h *TLSClientHandshake) Complete(serverFlight []byte, cipherName string) (*
 	if !hmac.Equal(parsed.sessionID[:], h.clientTag[:]) {
 		return nil, ErrAuthFailed
 	}
-	wantTag := computeTLSServerTag(h.psk, h.isnC, h.isnS, h.clientPub[:], h.clientNonce[:], parsed.serverPub[:], parsed.serverNonce[:], h.sni)
-	if !hmac.Equal(parsed.serverTag[:], wantTag[:]) {
-		return nil, ErrAuthFailed
+	selectedCipher := ResolveAutoClientFallback(cipherName)
+	negHash := tlsServerNegMACHash(h.psk, h.isnC, h.isnS, h.clientPub[:], h.clientNonce[:], parsed.serverPub[:], parsed.serverNonce[:], h.sni)
+	if negCipher, hasNeg := readCipherNegMask(negHash, parsed.serverRandTail, false); hasNeg {
+		wantTag := computeTLSServerTagWithCipher(h.psk, h.isnC, h.isnS, h.clientPub[:], h.clientNonce[:], parsed.serverPub[:], parsed.serverNonce[:], h.sni, negCipher)
+		if !hmac.Equal(parsed.serverTag[:], wantTag[:]) {
+			return nil, ErrAuthFailed
+		}
+		selectedCipher = negCipher
+	} else {
+		wantTag := computeTLSServerTag(h.psk, h.isnC, h.isnS, h.clientPub[:], h.clientNonce[:], parsed.serverPub[:], parsed.serverNonce[:], h.sni)
+		if !hmac.Equal(parsed.serverTag[:], wantTag[:]) {
+			return nil, ErrAuthFailed
+		}
 	}
 
 	serverPub, err := ecdh.X25519().NewPublicKey(parsed.serverPub[:])
@@ -777,7 +947,7 @@ func (h *TLSClientHandshake) Complete(serverFlight []byte, cipherName string) (*
 	if err != nil {
 		return nil, err
 	}
-	return NewTLSSessionCipher(cipherName, keyC2S, ivC2S, hpC2S, keyS2C, ivS2C, hpS2C)
+	return NewTLSSessionCipher(selectedCipher, keyC2S, ivC2S, hpC2S, keyS2C, ivS2C, hpS2C)
 }
 
 func sniAllowed(sni string, allowlist []string) bool {
@@ -832,23 +1002,42 @@ func ServerHandleTLSClientHello(psk []byte, isnC, isnS uint32, clientHello []byt
 	var serverPub [PubKeyLen]byte
 	copy(serverPub[:], priv.PublicKey().Bytes())
 
+	clientPref, clientSupportsNeg := readCipherNegMask(
+		tlsClientNegMACHash(psk, isnC, isnS, parsed.clientPub[:], parsed.clientNonce[:], parsed.sni),
+		parsed.clientRandTail,
+		true,
+	)
+	chosenCipher := NegotiateTLSCipher(cipherName, clientPref, clientSupportsNeg)
+
 	keyC2S, ivC2S, hpC2S, keyS2C, ivS2C, hpS2C, err := deriveTLSKeyMaterial(shared, psk, parsed.clientNonce[:], serverNonce[:])
 	if err != nil {
 		return nil, nil, err
 	}
 	// Server TX uses s2c, Server RX uses c2s.
-	sessCipher, err := NewTLSSessionCipher(cipherName, keyS2C, ivS2C, hpS2C, keyC2S, ivC2S, hpC2S)
+	sessCipher, err := NewTLSSessionCipher(chosenCipher, keyS2C, ivS2C, hpS2C, keyC2S, ivC2S, hpC2S)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	serverTag := computeTLSServerTag(psk, isnC, isnS, parsed.clientPub[:], parsed.clientNonce[:], serverPub[:], serverNonce[:], parsed.sni)
+	var serverTag [AuthTagLen]byte
+	if clientSupportsNeg {
+		var tail [16]byte
+		writeCipherNegMask(
+			tlsServerNegMACHash(psk, isnC, isnS, parsed.clientPub[:], parsed.clientNonce[:], serverPub[:], serverNonce[:], parsed.sni),
+			chosenCipher,
+			&tail,
+		)
+		copy(serverRandom[NonceLen:32], tail[:])
+		serverTag = computeTLSServerTagWithCipher(psk, isnC, isnS, parsed.clientPub[:], parsed.clientNonce[:], serverPub[:], serverNonce[:], parsed.sni, chosenCipher)
+	} else {
+		serverTag = computeTLSServerTag(psk, isnC, isnS, parsed.clientPub[:], parsed.clientNonce[:], serverPub[:], serverNonce[:], parsed.sni)
+	}
 	var prof *TLSFlightProfile
 	if opts.Flights != nil {
 		if p, ok := opts.Flights.Pick(); ok {
 			prof = &p
 		}
 	}
-	flight := buildServerHelloFlight(serverRandom, parsed.sessionID, serverPub, serverTag, cipherName, prof)
+	flight := buildServerHelloFlight(serverRandom, parsed.sessionID, serverPub, serverTag, chosenCipher, prof)
 	return flight, sessCipher, nil
 }
