@@ -167,6 +167,12 @@ type hostPacer struct {
 	appliedInterval      int
 	intBootstrapped      bool
 	lowTxStreak          int
+	appliedACKNoDelay    bool
+	lowACKStreak         int
+	lastTxBps            float64
+	lastTxAt             time.Time
+	lastRxBps            float64
+	lastRxAt             time.Time
 	lastProbeAt          time.Time
 	lastLoggedTargetMbps float64
 	wireBps              float64
@@ -267,6 +273,7 @@ type PacedPacketConn struct {
 	baseSndWnd      int
 	baseRcvWnd      int
 	fixedInterval   bool
+	fixedACKNoDelay bool
 	baseInterval    int
 	baseResend      int
 	dataShards      int
@@ -429,6 +436,7 @@ func WrapBrutalPacketConnShared(base net.PacketConn, cfg config.KCPConfig, share
 		baseSndWnd:      baseSnd,
 		baseRcvWnd:      baseRcv,
 		fixedInterval:   cfg.Interval > 0,
+		fixedACKNoDelay: cfg.ACKNoDelay != nil,
 		baseInterval:    baseInt,
 		baseResend:      baseResend,
 		dataShards:      cfg.DataShards,
@@ -1530,6 +1538,7 @@ func (p *PacedPacketConn) newHostPacerLocked(hk string, now time.Time) *hostPace
 		appliedWnd:         initAppliedWnd,
 		appliedRcvWnd:      p.baseRcvWnd,
 		appliedInterval:    p.baseInterval,
+		appliedACKNoDelay:  !p.fixedACKNoDelay && p.autoTune,
 		wireBps:            initWire,
 		kcpBucket:          kcpBucket,
 		kcpBucketBps:       kcpBucketBps,
@@ -2050,6 +2059,7 @@ func (p *PacedPacketConn) RegisterKCPSession(addr net.Addr, sess *kcp.UDPSession
 	wireBps := hp.wireBps
 	appliedWnd := hp.appliedWnd
 	appliedInt := hp.appliedInterval
+	appliedACKNoDelay := hp.appliedACKNoDelay
 	sessionCount := len(hp.sessions)
 	fecPct := int(hp.activeFECPct.Load())
 	tailPermille := p.tailLossPermilleLocked(hp)
@@ -2108,6 +2118,9 @@ func (p *PacedPacketConn) RegisterKCPSession(addr net.Addr, sess *kcp.UDPSession
 		}
 		if !p.fixedInterval && appliedInt > 0 && appliedInt != p.baseInterval {
 			sess.SetNoDelay(1, appliedInt, p.baseResend, 1)
+		}
+		if !p.fixedACKNoDelay {
+			sess.SetACKNoDelay(appliedACKNoDelay)
 		}
 	}
 }
@@ -3226,7 +3239,7 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 						}
 						hasDelivForExit := estBottleWireBps >= floorBps || hp.startupBestDeliv >= floorBps || hp.peakDelivWireBps >= floorBps || (curSentWireBps >= hp.wireBps*0.25 && hp.rttBloatStreak >= 2)
 						startupSaturated := curSentWireBps >= hp.wireBps*0.45 && (estBottleWireBps >= floorBps || hp.startupBestDeliv >= floorBps)
-						hystartExit := hasDelivForExit && hp.minSRTTMs > 0 && isBulkWindow &&
+						hystartExit := hasDelivForExit && hp.minSRTTMs > 0 && isBulkWindow && continuousFlow &&
 							((startupSaturated && (srttSevere || resumeBloat || srttTrigger)) ||
 								(hp.rttBloatStreak >= 2 && (srttSevere || resumeBloat || srttTrigger)))
 						var obsLossFrac float64
@@ -3371,7 +3384,8 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 						srttFalling := hp.prevNetSRTTMs > 0 && netSRTT > 0 && netSRTT < hp.prevNetSRTTMs-10
 						alreadyBelowBottle := curSentWireBps > 0 && estBottleWireBps > 0 && curSentWireBps <= estBottleWireBps*0.95
 						canBackoff := !srttFalling && !alreadyBelowBottle
-						if isBulkWindow && canBackoff &&
+						hasLoadForBackoff := continuousFlow && (estBottleWireBps > 0 || curSentWireBps >= floorBps)
+						if isBulkWindow && hasLoadForBackoff && canBackoff &&
 							((srttSevere && (estBottleWireBps == 0 || curSentWireBps > estBottleSendBps*1.12)) ||
 								(hp.rttBloatStreak >= 2 && (estBottleWireBps == 0 || curSentWireBps > estBottleSendBps*1.04))) {
 							bottle := estBottleWireBps
@@ -4314,7 +4328,10 @@ func (p *PacedPacketConn) applyKCPWindowAndInterval(hp *hostPacer, sessions []*k
 	}
 	needWnd := curAppliedWnd == 0 || diffWnd >= wndThresh
 
+	now := time.Now()
 	hp.mu.Lock()
+	hp.lastTxBps = txBps
+	hp.lastTxAt = now
 	curAppliedInt = hp.appliedInterval
 	stayBulk := curAppliedInt > 10 && stayBulkCond
 	wantInt := curAppliedInt
@@ -4324,7 +4341,9 @@ func (p *PacedPacketConn) applyKCPWindowAndInterval(hp *hostPacer, sessions []*k
 			hp.lowTxStreak = 0
 			wantInt = bulkInt
 		case stayBulk:
-			if txBps < 1024*1024 {
+			if txBps < 256*1024 {
+				hp.lowTxStreak = 2
+			} else if txBps < 1024*1024 {
 				hp.lowTxStreak++
 			} else {
 				hp.lowTxStreak = 0
@@ -4346,9 +4365,37 @@ func (p *PacedPacketConn) applyKCPWindowAndInterval(hp *hostPacer, sessions []*k
 	if needInt {
 		hp.appliedInterval = wantInt
 	}
+	needACK := false
+	wantACKNoDelay := hp.appliedACKNoDelay
+	if !p.fixedACKNoDelay && p.autoTune {
+		recentRxBps := 0.0
+		if !hp.lastRxAt.IsZero() && now.Sub(hp.lastRxAt) <= 1500*time.Millisecond {
+			recentRxBps = hp.lastRxBps
+		}
+		if wantInt > 10 || txBps >= 512*1024 || recentRxBps >= 512*1024 {
+			hp.lowACKStreak = 0
+			wantACKNoDelay = false
+		} else if txBps < 128*1024 && recentRxBps < 128*1024 {
+			if txBps < 32*1024 {
+				hp.lowACKStreak = 2
+			} else {
+				hp.lowACKStreak++
+			}
+			if hp.lowACKStreak >= 2 {
+				wantACKNoDelay = true
+				hp.lowACKStreak = 0
+			}
+		} else {
+			hp.lowACKStreak = 0
+		}
+		if wantACKNoDelay != hp.appliedACKNoDelay {
+			hp.appliedACKNoDelay = wantACKNoDelay
+			needACK = true
+		}
+	}
 	hp.mu.Unlock()
 
-	if !needWnd && !needInt {
+	if !needWnd && !needInt && !needACK {
 		return
 	}
 	for _, s := range sessions {
@@ -4357,6 +4404,9 @@ func (p *PacedPacketConn) applyKCPWindowAndInterval(hp *hostPacer, sessions []*k
 		}
 		if needInt {
 			s.SetNoDelay(1, wantInt, p.baseResend, 1)
+		}
+		if needACK {
+			s.SetACKNoDelay(wantACKNoDelay)
 		}
 	}
 }
@@ -5038,7 +5088,47 @@ func (p *PacedPacketConn) recordIncomingPacketForPeer(ps *peerSession, una uint3
 				if rxBps > ps.host.rxPeakBps {
 					ps.host.rxPeakBps = rxBps
 				}
+				ps.host.lastRxBps = rxBps
+				ps.host.lastRxAt = time.Now()
+				needRxACK := false
+				wantRxACK := ps.host.appliedACKNoDelay
+				var rxSessBuf [8]*kcp.UDPSession
+				rxNSess := 0
+				if !p.fixedACKNoDelay && p.autoTune {
+					recentTxBps := 0.0
+					if !ps.host.lastTxAt.IsZero() && time.Since(ps.host.lastTxAt) <= 1500*time.Millisecond {
+						recentTxBps = ps.host.lastTxBps
+					}
+					if rxBps >= 512*1024 || ps.host.appliedInterval > 10 {
+						ps.host.lowACKStreak = 0
+						wantRxACK = false
+					} else if rxBps < 128*1024 && recentTxBps < 128*1024 {
+						ps.host.lowACKStreak++
+						if ps.host.lowACKStreak >= 2 {
+							wantRxACK = true
+							ps.host.lowACKStreak = 0
+						}
+					} else {
+						ps.host.lowACKStreak = 0
+					}
+					if wantRxACK != ps.host.appliedACKNoDelay {
+						ps.host.appliedACKNoDelay = wantRxACK
+						needRxACK = true
+						for s := range ps.host.sessions {
+							rxSessBuf[rxNSess] = s
+							rxNSess++
+							if rxNSess == len(rxSessBuf) {
+								break
+							}
+						}
+					}
+				}
 				ps.host.mu.Unlock()
+				if needRxACK {
+					for i := 0; i < rxNSess; i++ {
+						rxSessBuf[i].SetACKNoDelay(wantRxACK)
+					}
+				}
 				p.maybeExpandRxWindow(ps.host, rxBps)
 			}
 		}

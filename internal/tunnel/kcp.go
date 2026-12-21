@@ -62,9 +62,10 @@ func ApplyKCPConfig(sess *kcp.UDPSession, cfg config.KCPConfig) {
 
 	sess.SetStreamMode(true)
 	sess.SetWriteDelay(false)
-	// In brutal mode, coalesce ACKs per 10ms tick by default (packing ~55 ACKs per packet,
-	// cutting reverse-path PPS by ~40x while adding <=5ms avg ACK latency).
-	ackNoDelay := cfg.Mode != "brutal"
+	// In brutal mode with auto_tune enabled, start with immediate ACKs for snappy
+	// interactive web/TLS latency; PacedPacketConn dynamically coalesces ACKs under
+	// sustained bulk load (>=512 KB/s) to preserve reverse-path PPS savings.
+	ackNoDelay := cfg.Mode != "brutal" || cfg.AutoTuneEnabled()
 	if cfg.ACKNoDelay != nil {
 		ackNoDelay = *cfg.ACKNoDelay
 	}

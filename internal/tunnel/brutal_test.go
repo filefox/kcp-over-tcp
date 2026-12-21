@@ -2635,4 +2635,82 @@ func TestProbeAcceptHeadroomCapAndCleanRouteBurst(t *testing.T) {
 	}
 }
 
+func TestAdaptiveACKNoDelayAndLowRateQueueBloatGuard(t *testing.T) {
+	mc := &stubPacketConn{}
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		MTU:           1350,
+		DataShards:    10,
+		ParityShards:  3,
+		BandwidthMbps: 250,
+		BrutalMaxLoss: 0.50,
+		BrutalBurstKB: 48,
+	}
+	pacer := WrapBrutalPacketConn(mc, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 99), Port: 40443}
+	sess, err := kcp.NewConn2(peer, nil, 10, 3, mc)
+	if err != nil {
+		t.Fatalf("NewConn2: %v", err)
+	}
+	defer sess.Close()
+	ApplyKCPConfig(sess, cfg)
+	pacer.RegisterKCPSession(peer, sess)
+	hp := pacer.getPeer(peer).host
+
+	// 1. Starts with immediate ACKs enabled in brutal+auto_tune mode for low web latency.
+	hp.mu.Lock()
+	if !hp.appliedACKNoDelay {
+		hp.mu.Unlock()
+		t.Fatal("expected initial appliedACKNoDelay=true in brutal+auto_tune mode")
+	}
+	hp.mu.Unlock()
+
+	// 2. Sustained bulk TX (>=512 KB/s) switches to ACK coalescing (false).
+	pacer.applyKCPWindowAndInterval(hp, []*kcp.UDPSession{sess}, 120, 5, 250_000_000/8, 2*1024*1024, 0.0, 120, 0, 10, false, false)
+	hp.mu.Lock()
+	if hp.appliedACKNoDelay {
+		hp.mu.Unlock()
+		t.Fatal("expected appliedACKNoDelay=false under 2 MB/s bulk TX")
+	}
+	hp.mu.Unlock()
+
+	// 3. Returning to low interactive TX (<32 KB/s) flips immediately back to true.
+	pacer.applyKCPWindowAndInterval(hp, []*kcp.UDPSession{sess}, 120, 5, 250_000_000/8, 16*1024, 0.0, 120, 0, 10, false, false)
+	hp.mu.Lock()
+	if !hp.appliedACKNoDelay {
+		hp.mu.Unlock()
+		t.Fatal("expected appliedACKNoDelay=true after returning to 16 KB/s interactive TX")
+	}
+	hp.mu.Unlock()
+
+	// 4. Low-rate (!continuousFlow, elapsedWin > 1s) SRTT jitter spike in bbrProbeBW
+	//    must NOT trigger false queue-bloat collapse down to ~11 Mbps.
+	hp.mu.Lock()
+	hp.bbrStarted = true
+	hp.bbrState = bbrProbeBW
+	hp.effectiveTargetBps = 250.0 * 1_000_000.0 / 8.0
+	hp.ceilingTargetBps = hp.effectiveTargetBps
+	hp.minSRTTMs = 128
+	hp.lastSRTTMs = 350
+	hp.minSRTTAt = time.Now()
+	hp.rttBloatStreak = 3
+	hp.winStart = time.Now().Add(-2 * time.Second) // < 16 pkt/s -> !continuousFlow
+	hp.winNew = 16
+	hp.winWireBytes = 20000
+	hp.winAckedSegs.Store(0)
+	pacer.updateWireBpsLocked(hp)
+	hp.mu.Unlock()
+
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, 2, 1200), peer)
+
+	hp.mu.Lock()
+	gotState := hp.bbrState
+	gotTargetMbps := hp.effectiveTargetBps * 8.0 / 1_000_000.0
+	hp.mu.Unlock()
+	if gotState == bbrDrain || gotTargetMbps < 240.0 {
+		t.Fatalf("expected low-rate window to skip queue-bloat drain, got state=%d target=%.1f Mbps", gotState, gotTargetMbps)
+	}
+}
+
 var _ = kcp.DefaultSnmp
