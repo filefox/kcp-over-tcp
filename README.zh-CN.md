@@ -15,7 +15,7 @@
 
 ---
 
-`kcp-over-tcp` 将 **KCP**（快速 ARQ + 自适应 Reed-Solomon FEC）封装在**有状态伪造 TCP（Fake-TCP）**传输层中，原生支持 **IPv4 与 IPv6 隧道传输**并结合 **Xray REALITY 风格 TLS 1.3 伪装**，在高丢包跨国宽带与 UDP 限速/QoS 网络环境下实现低延迟、高单线程吞吐代理，彻底规避 TCP-over-TCP 熔断与内核 `RST` 风暴。
+`kcp-over-tcp` 将 **KCP**（快速 ARQ + 自适应 Reed-Solomon FEC）封装在 **有状态伪造 TCP（Fake-TCP）** 传输层中，原生支持 **IPv4 与 IPv6 隧道传输**并结合 **Xray REALITY 风格 TLS 1.3 伪装**，在高丢包跨国宽带与 UDP 限速/QoS 网络环境下实现低延迟、高单线程吞吐代理，彻底规避 TCP-over-TCP 熔断与内核 `RST` 风暴。
 
 ## 核心特性
 
