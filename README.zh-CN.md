@@ -20,7 +20,7 @@
 ## 核心特性
 
 - **IPv4 / IPv6 双栈有状态 Fake-TCP 与 L3/L4 拟真**：完整模拟 TCP 三次握手（`SYN`/`SYN-ACK`/`ACK`）、RFC 1982 序列号推进、动态 `PSH` 与接收窗口、随机化 IPv4 ID / 稳定 IPv6 Flow Label、抖动 NAT 保活及优雅 `FIN|ACK` 挥手。原生支持 IPv6 隧道传输（`listen_addr: "[::]:443"`、`server_addr: "[2001:db8::10]:443"`）、全平台 IPv6 路由与 NDP 网关 MAC 自动发现（Linux Netlink `RTM_GETNEIGH`、Windows `netsh`、macOS `ndp`）、IPv6 cBPF/libpcap 过滤及 `ip6tables` / `nftables` / `pf inet6` / `netsh` 防 `RST` 规则，且单进程多节点客户端支持 IPv4 与 IPv6 混合配置。
-- **Xray REALITY 风格 TLS 1.3 深度伪装与主动探测回落**：Chrome 125+ `ClientHello` 指纹（1-RTT X25519 + PSK 鉴权）、~3–4 KB 多段真实体量 `ServerHello`、虚拟多段 `17 03 03` 分帧、8128 包防重放窗口，以及主动探测真实站点透明回落（`tls.fallback_addr`，对外返回真站 X.509 证书链与 HTTP/2，合法流量 0 开销）。
+- **Xray REALITY 风格 TLS 1.3 深度伪装与主动探测回落**：Chrome 155 `ClientHello` 指纹（对齐 `refraction-networking/utls` `HelloChrome_155` 与 Xray `hellochrome_155`，JA4 `t13d1517h2_8daaf6152771_cb7bf5808d99`：含 `X25519MLKEM768`、`ML-DSA-44/65/87`、新版 ALPS `0x44cd`、`trust_anchors`、`GREASE ECH`、多段乱序重组与 1-RTT X25519 + PSK 鉴权）、~3–4 KB 多段真实体量 `ServerHello`、虚拟多段 `17 03 03` 分帧、8128 包防重放窗口，以及主动探测真实站点透明回落（`tls.fallback_addr`，对外返回真站 X.509 证书链与 HTTP/2，合法流量 0 开销）。
 - **Brutal 线速平滑、动态多档自适应 FEC（0%–60%）与自动条带化（`stripe_conns: auto`）**：客户端全槽位共享按 IP 聚合的 Brutal **以太网线速**令牌桶（计入 L2/L3/L4/TLS 头 + FEC + 重传）+ 纯 ACK 零延迟直通、拥塞/队列 RTO 感知退避（支持冷启动自动下探低于 `bandwidth_mbps`）、加密通道双向带宽与初始 FEC 自动协商、**零空算多档自适应 FEC（`kcp.auto_fec` 默认开启：低丢包降至 0% 时跳过 RS 编码，拥塞排队不误升档）**、**默认全自动 `stripe_conns: auto`（按实时预 FEC 丢包率、瓶颈带宽与拥塞状态自动在 `1..3` 管道间切换，按需懒拨号）**，以及受丢包与 RTT 门控的 **MPTCP 风格慢管道队头重投（`ctrlOpCaps`）**。
 - **低 CPU、低内存零分配热路径（`0 B/op, 0 allocs/op`）**：定制优化 `kcp-go`（`O(1)` `parse_ack`、`O(K+N)` 批量 `parse_fastack_batch`、`IKCP_FLUSH_NEW` 队尾快发与 8 槽位零 map `fecDecoder`）；Linux `SYS_SENDMMSG` 批量发包 + `PACKET_QDISC_BYPASS`；64-bit 硬件进位链 IPv4/IPv6/TCP 校验和；`aes-128-gcm` / `aes-256-gcm` / `chacha20-poly1305` 批量封包、原地 AEAD 解密与 RX 无锁热路径；多端点网关按网卡共享单 `RawLink` + `ClientMux` 与小内存主机自适应 `GOMEMLIMIT`；支持 `fastcgo` 汇编调用、纯 Go `TPACKET_V3` 静态版、零 CGO Windows Npcap 单文件版及纯 Go macOS `/dev/bpf` + `pf` **Demo** 客户端。
 - **原生 VLESS / HTTP / SOCKS5 / Clash 生态集成**：单进程多节点汇聚，支持为每个节点独立暴露 VLESS、本地 HTTP/HTTPS（`CONNECT`）、SOCKS5 与 TCP 转发端口（均支持访问 IPv4/IPv6 目标），并内置 `/clash.yaml`、`/merge.yaml`、`/proxies.yaml` 订阅接口与自动 `IP-CIDR` / `IP-CIDR6` 防环路规则，无缝对接 OpenClash、Clash Verge Rev 与 Mihomo Party。
@@ -50,7 +50,7 @@ sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --auto-band
 sudo ./scripts/deploy.sh server --no-cgo --port 40443 --sni www.microsoft.com
 ```
 
-> **默认 IPv4 + IPv6 双栈监听**：服务端默认使用 `listen_addr: "[::]:443"`（`deploy.sh` 与 `server.example.yaml` 默认值），单进程同端口即可同时接收 IPv4 与 IPv6 客户端连接，`--auto-firewall` 自动下发双栈 `nftables`（`table inet`）或 `iptables` + `ip6tables` 防 `RST` 规则。
+> **默认 IPv4 + IPv6 双栈监听与二进制内置自动防火墙**：服务端默认使用 `listen_addr: "[::]:443"`（`deploy.sh` 与 `server.example.yaml` 默认值），单进程同端口即可同时接收 IPv4 与 IPv6 客户端连接。自 `v1.5.4` 起，二进制默认内置启用自动防火墙（`--auto-firewall=true --firewall-backend=auto`，Linux 下优先 `nftables` 并支持自动回退 `iptables` + `ip6tables`；传 `--auto-firewall=false` 可关闭）。
 
 ### 2. 部署 Linux 客户端 / OpenClash 局域网网关
 

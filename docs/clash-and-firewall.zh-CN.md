@@ -89,7 +89,7 @@ endpoints:
 
 由于 `kcp-over-tcp` 在操作系统协议栈之下直接收发原始二层 TCP 帧，宿主机防火墙**必须**拦截入站 Fake-TCP 数据包，避免内核协议栈将其误判为未知连接并回发 `RST` 导致 NAT 状态中断。
 
-默认情况下程序**不会主动修改系统防火墙**，仅在显式传入 `--auto-firewall` 时于启动时自动下发精确规则并在退出时自动清理。也可手动打印各平台规则：
+自 `v1.5.4` 起，程序**默认内置自动防火墙**（`--auto-firewall=true --firewall-backend=auto`），启动时自动探测并幂等下发防 `RST` 规则（Linux 下优先 `nftables`，失败自动回退 `iptables`/`ip6tables`；`iptables` 采用 `-C || -I` 防重复），并在收到 `SIGINT`/`SIGTERM` 优雅退出时自动清理；传 `--auto-firewall=false` 可手动关闭。也可手动打印各平台规则：
 
 ```bash
 ./kcp-over-tcp firewall-rules -c configs/server.example.yaml --os linux --backend nftables
