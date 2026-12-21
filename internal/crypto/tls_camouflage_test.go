@@ -232,3 +232,176 @@ func BenchmarkTLSSealOpenAESGCM(b *testing.B) {
 		_, _ = rx.OpenInto(plain[:], wire[:n])
 	}
 }
+
+func TestTLSCipherNegotiationMatrix(t *testing.T) {
+	psk := []byte("cipher-neg-psk")
+	cases := []struct {
+		name     string
+		cliCfg   string
+		srvCfg   string
+		want     string
+		withProf bool
+	}{
+		{"auto_auto", CipherAuto, CipherAuto, CipherAES128GCM, false},
+		{"auto_srv128", CipherAuto, CipherAES128GCM, CipherAES128GCM, false},
+		{"auto_srv256", CipherAuto, CipherAES256GCM, CipherAES256GCM, false},
+		{"auto_srvChaCha", CipherAuto, CipherChaCha20Poly1305, CipherChaCha20Poly1305, false},
+		{"cli256_srvAuto", CipherAES256GCM, CipherAuto, CipherAES256GCM, false},
+		{"cliChaCha_srvAuto", CipherChaCha20Poly1305, CipherAuto, CipherChaCha20Poly1305, false},
+		{"cli256_srv128_serverWins", CipherAES256GCM, CipherAES128GCM, CipherAES128GCM, false},
+		{"cliChaCha_srv128_withProfile256", CipherChaCha20Poly1305, CipherAES128GCM, CipherAES128GCM, true},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			isnC := uint32(1000 + i)
+			isnS := uint32(2000 + i)
+			cliOpts := TLSOptions{
+				Enabled:     true,
+				SNI:         "www.microsoft.com",
+				ALPN:        []string{"h2", "http/1.1"},
+				Fingerprint: "chrome",
+				Cipher:      tc.cliCfg,
+			}
+			srvOpts := TLSOptions{
+				Enabled:     true,
+				ServerNames: []string{"www.microsoft.com"},
+				Cipher:      tc.srvCfg,
+			}
+			if tc.withProf {
+				// Simulate a real-site profile advertising a DIFFERENT TLS cipher suite (AES-256-GCM)
+				// than the tunnel's negotiated cipher (AES-128-GCM).
+				store := NewTLSFlightStore()
+				store.Set([]TLSFlightProfile{{
+					CipherSuite: tlsCipherAES256GCM,
+					HasCCS:      true,
+					RecordSizes: []int{950, 1200, 600},
+				}})
+				srvOpts.Flights = store
+			}
+
+			ch, chBytes, err := NewTLSClientHandshake(psk, isnC, isnS, cliOpts)
+			if err != nil {
+				t.Fatalf("NewTLSClientHandshake: %v", err)
+			}
+			flight, srvCipher, err := ServerHandleTLSClientHello(psk, isnC, isnS, chBytes, tc.srvCfg, srvOpts)
+			if err != nil {
+				t.Fatalf("ServerHandleTLSClientHello: %v", err)
+			}
+			segs := SplitTLSRecordsForTCP(flight, 1360)
+			cliCipher, err := ch.Complete(segs[0], tc.cliCfg)
+			if err != nil {
+				t.Fatalf("Complete: %v", err)
+			}
+			if srvCipher.Name() != tc.want {
+				t.Fatalf("server negotiated cipher = %q, want %q", srvCipher.Name(), tc.want)
+			}
+			if cliCipher.Name() != tc.want {
+				t.Fatalf("client negotiated cipher = %q, want %q", cliCipher.Name(), tc.want)
+			}
+
+			// Verify bidirectional SealInto/OpenInto roundtrip with the negotiated cipher.
+			msg := []byte("negotiated-cipher-payload")
+			var wire, plain [256]byte
+			n, err := cliCipher.SealInto(wire[:], msg)
+			if err != nil {
+				t.Fatalf("cli SealInto: %v", err)
+			}
+			got, err := srvCipher.OpenInto(plain[:], wire[:n])
+			if err != nil || !bytes.Equal(got, msg) {
+				t.Fatalf("srv OpenInto: got=%q err=%v", got, err)
+			}
+			n, err = srvCipher.SealInto(wire[:], msg)
+			if err != nil {
+				t.Fatalf("srv SealInto: %v", err)
+			}
+			got, err = cliCipher.OpenInto(plain[:], wire[:n])
+			if err != nil || !bytes.Equal(got, msg) {
+				t.Fatalf("cli OpenInto: got=%q err=%v", got, err)
+			}
+		})
+	}
+}
+
+func TestTLSCipherNegotiationLegacyAndTamper(t *testing.T) {
+	psk := []byte("legacy-compat-psk")
+	isnC, isnS := uint32(0x1111), uint32(0x2222)
+	sni := "www.microsoft.com"
+
+	// 1. Legacy client (random clientRandom[16:32], no cneg token) -> new server (auto -> aes-256-gcm, explicit -> explicit).
+	for _, tc := range []struct {
+		srvCfg string
+		want   string
+	}{
+		{CipherAuto, CipherAES256GCM},
+		{CipherAES128GCM, CipherAES128GCM},
+		{CipherChaCha20Poly1305, CipherChaCha20Poly1305},
+	} {
+		cliOpts := TLSOptions{Enabled: true, SNI: sni, Fingerprint: "chrome", Cipher: CipherAuto}
+		ch, chBytes, err := NewTLSClientHandshake(psk, isnC, isnS, cliOpts)
+		if err != nil {
+			t.Fatalf("NewTLSClientHandshake: %v", err)
+		}
+		// Overwrite clientRandom[16:32] (record[5+4+2+16 : 5+4+2+32] = bytes [27:43]) to simulate <= v1.5.2 client.
+		legacyCH := append([]byte(nil), chBytes...)
+		for i := 27; i < 43; i++ {
+			legacyCH[i] = byte(i ^ 0xA5)
+		}
+		flight, srvCipher, err := ServerHandleTLSClientHello(psk, isnC, isnS, legacyCH, tc.srvCfg, TLSOptions{Enabled: true, ServerNames: []string{sni}})
+		if err != nil {
+			t.Fatalf("ServerHandleTLSClientHello(legacy %s): %v", tc.srvCfg, err)
+		}
+		if srvCipher.Name() != tc.want {
+			t.Fatalf("legacy client -> server(%s) got %q, want %q", tc.srvCfg, srvCipher.Name(), tc.want)
+		}
+		// Client must still authenticate the legacy ServerTag response.
+		cliCipher, err := ch.Complete(SplitTLSRecordsForTCP(flight, 1360)[0], tc.want)
+		if err != nil {
+			t.Fatalf("legacy ServerTag Complete failed: %v", err)
+		}
+		if cliCipher.Name() != tc.want {
+			t.Fatalf("legacy fallback cipher = %q, want %q", cliCipher.Name(), tc.want)
+		}
+	}
+
+	// 2. New client -> legacy server (random serverRandom[16:32], legacy serverTag) falls back cleanly.
+	ch, chBytes, err := NewTLSClientHandshake(psk, isnC, isnS, TLSOptions{Enabled: true, SNI: sni, Fingerprint: "chrome", Cipher: CipherAuto})
+	if err != nil {
+		t.Fatalf("NewTLSClientHandshake: %v", err)
+	}
+	parsedCH, err := parseClientHelloRecord(chBytes)
+	if err != nil {
+		t.Fatalf("parseClientHelloRecord: %v", err)
+	}
+	var srvRandom [32]byte
+	for i := range srvRandom {
+		srvRandom[i] = byte(0x50 + i)
+	}
+	var srvPub [32]byte
+	srvPub[0] = 0x42
+	legacyTag := computeTLSServerTag(psk, isnC, isnS, parsedCH.clientPub[:], parsedCH.clientNonce[:], srvPub[:], srvRandom[:NonceLen], sni)
+	legacyFlight := buildServerHelloFlight(srvRandom, parsedCH.sessionID, srvPub, legacyTag, CipherAES128GCM, nil)
+	cliFallback, err := ch.Complete(SplitTLSRecordsForTCP(legacyFlight, 1360)[0], CipherAuto)
+	if err != nil {
+		t.Fatalf("new client -> legacy server Complete failed: %v", err)
+	}
+	if cliFallback.Name() != CipherAES128GCM {
+		t.Fatalf("new client auto legacy fallback = %q, want aes-128-gcm", cliFallback.Name())
+	}
+
+	// 3. Tampering/stripping serverRandom[16:32] on a new server's reply must fail authentication.
+	ch2, chBytes2, err := NewTLSClientHandshake(psk, isnC+5, isnS+5, TLSOptions{Enabled: true, SNI: sni, Fingerprint: "chrome", Cipher: CipherAuto})
+	if err != nil {
+		t.Fatalf("NewTLSClientHandshake 2: %v", err)
+	}
+	flight2, _, err := ServerHandleTLSClientHello(psk, isnC+5, isnS+5, chBytes2, CipherAES128GCM, TLSOptions{Enabled: true, ServerNames: []string{sni}})
+	if err != nil {
+		t.Fatalf("ServerHandleTLSClientHello 2: %v", err)
+	}
+	tampered := append([]byte(nil), SplitTLSRecordsForTCP(flight2, 1360)[0]...)
+	// Flip a byte inside ServerHello serverRandom[16:32] (record[5+4+2+16 : 5+4+2+32]).
+	tampered[30] ^= 0xFF
+	if _, err := ch2.Complete(tampered, CipherAuto); !errors.Is(err, ErrAuthFailed) {
+		t.Fatalf("expected ErrAuthFailed on tampered serverRandom tail, got %v", err)
+	}
+}

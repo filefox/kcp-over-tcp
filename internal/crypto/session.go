@@ -7,12 +7,49 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 
 	"golang.org/x/crypto/chacha20poly1305"
 
 	"kcp-over-tcp/internal/packet"
 )
+
+const (
+	CipherAuto             = "auto"
+	CipherAES128GCM        = "aes-128-gcm"
+	CipherAES256GCM        = "aes-256-gcm"
+	CipherChaCha20Poly1305 = "chacha20-poly1305"
+)
+
+// NormalizeCipher lowercases and trims a cipher name, mapping empty string to "auto".
+func NormalizeCipher(name string) string {
+	s := strings.ToLower(strings.TrimSpace(name))
+	if s == "" {
+		return CipherAuto
+	}
+	return s
+}
+
+// ResolveLegacyCipher resolves "auto" to "aes-256-gcm" (the pre-negotiation default)
+// for legacy (<= v1.5.2) clients or non-TLS native framing.
+func ResolveLegacyCipher(name string) string {
+	n := NormalizeCipher(name)
+	if n == CipherAuto {
+		return CipherAES256GCM
+	}
+	return n
+}
+
+// ResolveAutoClientFallback resolves "auto" to "aes-128-gcm" when a negotiation-capable
+// client connects to a legacy (<= v1.5.2) server that does not send a cipher token.
+func ResolveAutoClientFallback(name string) string {
+	n := NormalizeCipher(name)
+	if n == CipherAuto {
+		return CipherAES128GCM
+	}
+	return n
+}
 
 var (
 	ErrCounterExhausted = errors.New("aead tx counter exhausted")
@@ -22,7 +59,8 @@ var (
 )
 
 type SessionCipher struct {
-	tlsMode bool
+	cipherName string
+	tlsMode    bool
 
 	txMu      sync.Mutex
 	txAEAD    cipher.AEAD
@@ -46,19 +84,19 @@ type SessionCipher struct {
 
 func makeAEAD(cipherName string, key [32]byte) (cipher.AEAD, error) {
 	switch cipherName {
-	case "aes-128-gcm":
+	case CipherAES128GCM:
 		blk, err := aes.NewCipher(key[:16])
 		if err != nil {
 			return nil, err
 		}
 		return cipher.NewGCM(blk)
-	case "aes-256-gcm":
+	case CipherAES256GCM:
 		blk, err := aes.NewCipher(key[:])
 		if err != nil {
 			return nil, err
 		}
 		return cipher.NewGCM(blk)
-	case "chacha20-poly1305":
+	case CipherChaCha20Poly1305:
 		return chacha20poly1305.New(key[:])
 	default:
 		return nil, fmt.Errorf("unsupported cipher %q", cipherName)
@@ -66,6 +104,7 @@ func makeAEAD(cipherName string, key [32]byte) (cipher.AEAD, error) {
 }
 
 func NewSessionCipher(cipherName string, txKey [32]byte, txIV [12]byte, rxKey [32]byte, rxIV [12]byte) (*SessionCipher, error) {
+	cipherName = NormalizeCipher(cipherName)
 	txAEAD, err := makeAEAD(cipherName, txKey)
 	if err != nil {
 		return nil, err
@@ -75,12 +114,16 @@ func NewSessionCipher(cipherName string, txKey [32]byte, txIV [12]byte, rxKey [3
 		return nil, err
 	}
 	return &SessionCipher{
-		txAEAD: txAEAD,
-		txIV:   txIV,
-		rxAEAD: rxAEAD,
-		rxIV:   rxIV,
+		cipherName: cipherName,
+		txAEAD:     txAEAD,
+		txIV:       txIV,
+		rxAEAD:     rxAEAD,
+		rxIV:       rxIV,
 	}, nil
 }
+
+// Name returns the active AEAD cipher name (e.g. "aes-128-gcm").
+func (s *SessionCipher) Name() string { return s.cipherName }
 
 // NewTLSSessionCipher creates a SessionCipher that wraps every packet in a standard
 // TLS 1.3 Application Data record (0x17 0x03 0x03 <len>) and masks the 8-byte counter

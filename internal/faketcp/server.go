@@ -93,7 +93,10 @@ func ListenServer(link rawlink.RawLink, cfg ServerConfig) (*ServerConn, error) {
 		cfg.Env.LocalIP = cfg.Env.LocalIP.Unmap()
 	}
 	if cfg.Cipher == "" {
-		cfg.Cipher = "aes-256-gcm"
+		cfg.Cipher = crypto.CipherAuto
+	}
+	if cfg.TLS.Cipher == "" {
+		cfg.TLS.Cipher = cfg.Cipher
 	}
 	if cfg.PendingLimit <= 0 {
 		cfg.PendingLimit = 4096

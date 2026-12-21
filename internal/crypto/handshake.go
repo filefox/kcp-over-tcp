@@ -147,7 +147,7 @@ func (h *ClientHandshake) Complete(serverAuth []byte, cipherName string) (*Sessi
 	if err != nil {
 		return nil, err
 	}
-	return NewSessionCipher(cipherName, keyC2S, ivC2S, keyS2C, ivS2C)
+	return NewSessionCipher(ResolveLegacyCipher(cipherName), keyC2S, ivC2S, keyS2C, ivS2C)
 }
 
 // ServerHandleClientAuth verifies ClientAuth against (psk, isnC, isnS), generates
@@ -189,7 +189,7 @@ func ServerHandleClientAuth(psk []byte, isnC, isnS uint32, clientAuth []byte, ci
 		return nil, nil, err
 	}
 	// Server TX uses s2c, Server RX uses c2s.
-	sessCipher, err := NewSessionCipher(cipherName, keyS2C, ivS2C, keyC2S, ivC2S)
+	sessCipher, err := NewSessionCipher(ResolveLegacyCipher(cipherName), keyS2C, ivS2C, keyC2S, ivC2S)
 	if err != nil {
 		return nil, nil, err
 	}

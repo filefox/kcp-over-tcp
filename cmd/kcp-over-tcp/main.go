@@ -435,6 +435,8 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 			ep.Name, env.InterfaceName, env.LocalIP, net.HardwareAddr(env.LocalMAC[:]),
 			net.HardwareAddr(env.GatewayMAC[:]), netip.AddrPortFrom(serverIP, serverPort))
 
+		var lastCipherMu sync.Mutex
+		var lastCipher string
 		hooks := faketcp.Hooks{
 			OnTx:       counters.AddTx,
 			OnRx:       counters.AddRx,
@@ -444,12 +446,27 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 					logger.Printf("[%s][faketcp] client conn closed: %v", ep.Name, err)
 				}
 			},
+			OnCipher: func(local, negotiated string) {
+				lastCipherMu.Lock()
+				changed := lastCipher != negotiated
+				lastCipher = negotiated
+				lastCipherMu.Unlock()
+				if !changed {
+					return
+				}
+				if local == "auto" || local == "" {
+					logger.Printf("[%s][faketcp] negotiated cipher=%s (local=auto)", ep.Name, negotiated)
+				} else if local != negotiated {
+					logger.Printf("[%s][faketcp] WARNING: local cipher=%s overridden by server negotiated cipher=%s", ep.Name, local, negotiated)
+				}
+			},
 		}
 		tlsOpts := crypto.TLSOptions{
 			Enabled:     ep.TLS.Enabled,
 			SNI:         ep.TLS.SNI,
 			ALPN:        ep.TLS.ALPN,
 			Fingerprint: ep.TLS.Fingerprint,
+			Cipher:      ep.Cipher,
 		}
 
 		pool, err := tunnel.NewClientPool(func(dctx context.Context) (*faketcp.ClientConn, error) {
@@ -653,6 +670,7 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 		TLS: crypto.TLSOptions{
 			Enabled:     cfg.TLS.Enabled,
 			ServerNames: cfg.TLS.ServerNames,
+			Cipher:      cfg.Cipher,
 		},
 		FallbackAddr:   fallbackAddr,
 		VerifyChecksum: cfg.VerifyChecksumEnabled(),
