@@ -608,10 +608,15 @@ kcp:
 	if got := pool.activeStripeConns(); got != 8 {
 		t.Fatalf("20%% loss on 600M expected 8 pipes, got %d", got)
 	}
-	// Step-down hysteresis holds 8 pipes inside the 15.5%..18% band.
-	setState(0.16, 600, 120, false)
+	// Step-down hysteresis holds 8 pipes inside the 13%..18% band.
+	setState(0.14, 600, 120, false)
 	if got := pool.activeStripeConns(); got != 8 {
-		t.Fatalf("16%% loss on 600M should hold 8 pipes (hysteresis), got %d", got)
+		t.Fatalf("14%% loss on 600M should hold 8 pipes (hysteresis), got %d", got)
+	}
+	// Hold timer blocks non-congested step-down for 15s even below 13%.
+	setState(0.11, 600, 120, false)
+	if got := pool.activeStripeConns(); got != 8 {
+		t.Fatalf("11%% loss within 15s hold should stay at 8 pipes, got %d", got)
 	}
 
 	// 5. High-RTT high-BDP route with light loss (e.g. trans-Pacific 170ms, 600M).
