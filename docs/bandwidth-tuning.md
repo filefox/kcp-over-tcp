@@ -73,4 +73,4 @@ sudo ./scripts/bench-bandwidth.sh sweep \
 | **1G / 10G Port (Severe Evening Loss)** | `≥ 1000 Mbps` | **`300 – 450`** | `3` |
 | **1G / 10G Port (Good Cross-Border Route)** | `≥ 1000 Mbps` | **`500 – 700`** | `3` |
 
-> **Rule of Thumb**: On the **server**, set `bandwidth_mbps` to the node's own sweet spot (`min(VPS_Upload_Port, Cross_Border_Route)`); on the **client**, set it to your local broadband downlink (or leave default `250`). Both ends automatically negotiate `min(server, client)` per IP.
+> **Rule of Thumb**: On the **server**, set `bandwidth_mbps` to the node's own sweet spot (`min(VPS_Upload_Port, Cross_Border_Route)`); on the **client**, set it to your local broadband downlink (or leave default `250`). Both ends automatically negotiate `min(server, client)` per IP. Also set **`max_bandwidth_mbps`** explicitly on both ends (e.g. `200`, `300`, `1000`, `2500`) to cap `auto_tune` probing at the true port ceiling instead of defaulting to `min(2500, max(1000, 2 × bandwidth_mbps))`.

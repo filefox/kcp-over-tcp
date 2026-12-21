@@ -11,9 +11,13 @@ import (
 )
 
 const (
-	fecMemFreshAge  = 30 * time.Minute
-	fecMemMediumAge = 24 * time.Hour
-	fecMemMaxAge    = 7 * 24 * time.Hour
+	fecMemFreshAge   = 30 * time.Minute
+	fecMemMediumAge  = 24 * time.Hour
+	fecMemMaxAge     = 7 * 24 * time.Hour
+	// Cap cold-start seeded FEC so a transient past spike (e.g. 95%) never blasts
+	// 1.95x wire overhead from packet #1 and triggers instant queue-bloat collapse.
+	// Live auto-fec can still climb to 95% if sustained loss proves it necessary.
+	fecMemMaxInitPct = 60
 )
 
 // NodeFECMemory persists the last observed steady-state downlink (server->client)
@@ -154,6 +158,9 @@ func (s *FECMemoryStore) ResolveInitial(serverAddr string, now time.Time, maxPct
 	if age > fecMemMaxAge {
 		return 0, 0, false
 	}
+	if maxPct <= 0 || maxPct > fecMemMaxInitPct {
+		maxPct = fecMemMaxInitPct
+	}
 	return decayFECMemoryPct(entry.DownFECPct, age, maxPct),
 		decayFECMemoryPct(entry.UpFECPct, age, maxPct),
 		true
@@ -265,6 +272,10 @@ func (s *FECMemoryStore) UpdatePathResume(serverAddr string, downBWMbps, minRTTM
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev, exists := s.nodes[serverAddr]
+	// Avoid persisting a transient heavy-loss stall as the node's remembered capacity.
+	if exists && prev.LossPct != nil && *prev.LossPct >= 50 && downBWMbps < 30 {
+		return
+	}
 	next := prev
 	changed := !exists || prev.DownBWMbps != downBWMbps || prev.MinRTTMs != minRTTMs
 	nowUnix := now.Unix()

@@ -608,12 +608,37 @@ kcp:
 	if got := pool.activeStripeConns(); got != 8 {
 		t.Fatalf("20%% loss on 600M expected 8 pipes, got %d", got)
 	}
+	// Step-down hysteresis holds 8 pipes inside the 15.5%..18% band.
+	setState(0.16, 600, 120, false)
+	if got := pool.activeStripeConns(); got != 8 {
+		t.Fatalf("16%% loss on 600M should hold 8 pipes (hysteresis), got %d", got)
+	}
 
 	// 5. High-RTT high-BDP route with light loss (e.g. trans-Pacific 170ms, 600M).
 	setState(0.0, 600, 170, true) // reset cur to 1 via congestion
 	if got := pool.activeStripeConns(); got != 1 {
 		t.Fatalf("congested expected immediate drop to 1 pipe, got %d", got)
 	}
+	// Very light loss (0.5%) on high-BDP (600M/170ms) scales straight to 3 pipes (not 6/8).
+	setState(0.005, 600, 170, false)
+	if got := pool.activeStripeConns(); got != 3 {
+		t.Fatalf("0.5%% loss on 600M/170ms expected 3 pipes, got %d", got)
+	}
+	// Hysteresis holds 3 pipes down to 0.1%.
+	setState(0.0015, 600, 170, false)
+	if got := pool.activeStripeConns(); got != 3 {
+		t.Fatalf("0.15%% loss on 600M/170ms should hold 3 pipes (hysteresis), got %d", got)
+	}
+	// Low-RTT (<100ms) with 0.5% loss stays at 1 pipe.
+	setState(0.0, 600, 50, true)
+	if got := pool.activeStripeConns(); got != 1 {
+		t.Fatalf("congested reset expected 1 pipe, got %d", got)
+	}
+	setState(0.005, 600, 50, false)
+	if got := pool.activeStripeConns(); got != 1 {
+		t.Fatalf("0.5%% loss on low-RTT 600M/50ms expected 1 pipe, got %d", got)
+	}
+	// Restore high-BDP light/moderate loss checks.
 	setState(0.02, 600, 170, false)
 	if got := pool.activeStripeConns(); got != 3 {
 		t.Fatalf("2%% loss on 600M/170ms expected 3 pipes, got %d", got)
