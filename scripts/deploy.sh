@@ -431,6 +431,13 @@ kcp:
 EOF
     chmod 0600 "$CONFIG_DIR/server.yaml"
 
+    local fw_args=""
+    local fw_label="auto (built-in, prefer ${fw})"
+    if [ "$FW_BACKEND" != "auto" ]; then
+        fw_args=" --firewall-backend ${FW_BACKEND}"
+        fw_label="${FW_BACKEND} (built-in)"
+    fi
+
     cat > "$SERVER_UNIT" <<EOF
 [Unit]
 Description=KCP-over-FakeTCP TLS Proxy Server
@@ -439,7 +446,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=${INSTALL_BIN} server -c ${CONFIG_DIR}/server.yaml --auto-firewall --firewall-backend ${fw} --stats-interval 60s
+ExecStart=${INSTALL_BIN} server -c ${CONFIG_DIR}/server.yaml${fw_args} --stats-interval 60s
 Restart=always
 RestartSec=3
 LimitNOFILE=65536
@@ -473,7 +480,7 @@ EOF
         cli_fec_arg=" --fec ${DATA_SHARDS}/${PARITY_SHARDS}"
     fi
     echo "  KCP / FEC   : mode=${KCP_MODE}, mtu=${MTU}, wnd=${WND}, fec=${fec_label}, bw=${BANDWIDTH_MBPS}Mbps"
-    echo "  Firewall    : ${fw} (--auto-firewall)"
+    echo "  Firewall    : ${fw_label}"
     echo "  Config      : ${CONFIG_DIR}/server.yaml"
     echo "------------------------------------------------------------------"
     echo "Client deploy command:"
@@ -958,6 +965,10 @@ EOF
     chmod 0600 "$cfg_file"
 
     if [ "$APPEND_MODE" != "true" ] || [ ! -f "$CLIENT_UNIT" ]; then
+        local fw_args=""
+        if [ "$FW_BACKEND" != "auto" ]; then
+            fw_args=" --firewall-backend ${FW_BACKEND}"
+        fi
         cat > "$CLIENT_UNIT" <<EOF
 [Unit]
 Description=KCP-over-FakeTCP VLESS/SOCKS5 & OpenClash Gateway Client
@@ -966,7 +977,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=${INSTALL_BIN} client -c ${cfg_file} --auto-firewall --firewall-backend ${fw} --stats-interval 60s
+ExecStart=${INSTALL_BIN} client -c ${cfg_file}${fw_args} --stats-interval 60s
 Restart=always
 RestartSec=3
 LimitNOFILE=65536

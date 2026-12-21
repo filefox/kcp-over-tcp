@@ -28,6 +28,9 @@ const (
 	fecTypeTailParity = 0x00f4 // shortened-RS tail-closing parity packet (never pruned)
 	fecTypeBypass     = 0x03f1 // explicit 0% FEC bypass data packet (dynamic-FEC peers)
 	kcpCmdPush        = 81
+	kcpCmdAck         = 82
+	kcpCmdWask        = 83
+	kcpCmdWins        = 84
 	kcpMinHeader      = 24
 	ackBypassMaxSz    = 160
 
@@ -2334,9 +2337,14 @@ func (p *PacedPacketConn) inspectOutgoing(pkt []byte) (isACKOnly bool, isPush bo
 	if len(pkt) < off+kcpMinHeader {
 		return len(pkt) < ackBypassMaxSz, false, 0, false, 0, -1, 0, 0
 	}
-	cmd := pkt[off+4]
-	if cmd == kcpCmdPush {
-		return false, true, binary.LittleEndian.Uint32(pkt[off+12 : off+16]), false, 0, -1, 0, 0
+	end := len(pkt)
+	if off == fecHeaderLen+2 {
+		if sz := int(binary.LittleEndian.Uint16(pkt[fecHeaderLen : fecHeaderLen+2])); sz >= 2 && off+sz-2 < end {
+			end = off + sz - 2
+		}
+	}
+	if sn, ok := firstKCPPushSN(pkt[off:end]); ok {
+		return false, true, sn, false, 0, -1, 0, 0
 	}
 	// Pure ACK / WASK / WINS packet (single or coalesced): bypass pacing so ACKs stay instant.
 	return true, false, 0, false, 0, -1, 0, 0
@@ -2619,8 +2627,12 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 		}
 		netSRTT = avgSRTT - localQueueMs
 		if avgSRTT > 0 {
-			if hp.minSRTTMs > 0 && netSRTT < hp.minSRTTMs {
-				netSRTT = hp.minSRTTMs
+			floorSRTT := hp.minSRTTMs
+			if floorSRTT > 0 && avgSRTT < floorSRTT {
+				floorSRTT = avgSRTT
+			}
+			if floorSRTT > 0 && netSRTT < floorSRTT {
+				netSRTT = floorSRTT
 			} else if netSRTT < 1 {
 				netSRTT = 1
 			}
@@ -4714,11 +4726,46 @@ func (p *PacedPacketConn) inspectIncoming(pkt []byte) (una uint32, hasUNA bool, 
 	if len(pkt) < off+kcpMinHeader {
 		return 0, false, isFECData, false, isBypass, false, 0
 	}
+	end := len(pkt)
+	if off == fecHeaderLen+2 {
+		if sz := int(binary.LittleEndian.Uint16(pkt[fecHeaderLen : fecHeaderLen+2])); sz >= 2 && off+sz-2 < end {
+			end = off + sz - 2
+		}
+	}
 	una = binary.LittleEndian.Uint32(pkt[off+16 : off+20])
-	if pkt[off+4] == kcpCmdPush {
-		return una, true, isFECData, false, isBypass, true, binary.LittleEndian.Uint32(pkt[off+12 : off+16])
+	if sn, ok := firstKCPPushSN(pkt[off:end]); ok {
+		return una, true, isFECData, false, isBypass, true, sn
 	}
 	return una, true, isFECData, false, isBypass, false, 0
+}
+
+// firstKCPPushSN returns the sequence number of the first KCP PUSH segment in kcpBuf.
+// It checks the leading segment directly and only walks subsequent framed segments when
+// non-PUSH control segments (ACK/WASK/WINS) are coalesced ahead of a PUSH segment.
+func firstKCPPushSN(kcpBuf []byte) (uint32, bool) {
+	if len(kcpBuf) < kcpMinHeader {
+		return 0, false
+	}
+	if kcpBuf[4] == kcpCmdPush {
+		return binary.LittleEndian.Uint32(kcpBuf[12:16]), true
+	}
+	pos := 0
+	for pos+kcpMinHeader <= len(kcpBuf) {
+		cmd := kcpBuf[pos+4]
+		segLen := binary.LittleEndian.Uint32(kcpBuf[pos+20 : pos+24])
+		next := uint64(pos) + uint64(kcpMinHeader) + uint64(segLen)
+		if next > uint64(len(kcpBuf)) {
+			return 0, false
+		}
+		if cmd == kcpCmdPush {
+			return binary.LittleEndian.Uint32(kcpBuf[pos+12 : pos+16]), true
+		}
+		if cmd != kcpCmdAck && cmd != kcpCmdWask && cmd != kcpCmdWins {
+			return 0, false
+		}
+		pos = int(next)
+	}
+	return 0, false
 }
 
 func (p *PacedPacketConn) getPeerReadOnly(addr net.Addr) *peerSession {
