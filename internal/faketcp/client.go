@@ -384,21 +384,38 @@ func (c *ClientConn) sendFIN() {
 }
 
 func (c *ClientConn) sendRawPayload(payload []byte, seq, ack uint32) error {
-	buf := c.pool.Get()
+	const maxSeg = 1360
 	hdrLen := c.tpl.HeaderLen()
-	copy(buf[hdrLen:], payload)
-	win := c.winTrack.advertise(len(c.rxCh), cap(c.rxCh), seq)
-	n, err := c.tpl.BuildDataFrameWithOpts(buf[:], len(payload), seq, ack, packet.FlagPSH|packet.FlagACK, win, c.nextIPID())
-	if err != nil {
+	for off := 0; off < len(payload) || (len(payload) == 0 && off == 0); {
+		end := off + maxSeg
+		if end > len(payload) {
+			end = len(payload)
+		}
+		seg := payload[off:end]
+		flags := uint8(packet.FlagACK)
+		if end == len(payload) {
+			flags = packet.FlagPSH | packet.FlagACK
+		}
+		buf := c.pool.Get()
+		copy(buf[hdrLen:], seg)
+		win := c.winTrack.advertise(len(c.rxCh), cap(c.rxCh), seq+uint32(off))
+		n, err := c.tpl.BuildDataFrameWithOpts(buf[:], len(seg), seq+uint32(off), ack, flags, win, c.nextIPID())
+		if err != nil {
+			c.pool.Put(buf)
+			return err
+		}
+		err = c.writer(buf[:n])
 		c.pool.Put(buf)
-		return err
-	}
-	err = c.writer(buf[:n])
-	c.pool.Put(buf)
-	if err == nil {
+		if err != nil {
+			return err
+		}
 		c.lastTxNano.Store(time.Now().UnixNano())
+		if len(payload) == 0 {
+			break
+		}
+		off = end
 	}
-	return err
+	return nil
 }
 
 func (c *ClientConn) handleFrame(pkt *packet.ParsedFrame) {

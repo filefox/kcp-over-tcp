@@ -119,7 +119,7 @@ func runFirewallRules(args []string, stdout, stderr io.Writer) int {
 	cfgPath := fs.String("c", "", "path to YAML config file")
 	mode := fs.String("mode", "", "mode override: client or server")
 	osName := fs.String("os", runtime.GOOS, "target OS: linux, windows, or darwin (macOS, demo)")
-	backend := fs.String("backend", "", "firewall backend: iptables, nftables, netsh, or pf (macOS)")
+	backend := fs.String("backend", "", "firewall backend: auto, iptables, nftables, netsh, or pf (macOS)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -188,8 +188,8 @@ func runProxy(mode string, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet(mode, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	cfgPath := fs.String("c", "", "path to YAML config file")
-	autoFW := fs.Bool("auto-firewall", false, "install firewall rules on startup and clean up on exit")
-	fwBackend := fs.String("firewall-backend", "", "firewall backend for --auto-firewall (iptables|nftables|netsh|pf)")
+	autoFW := fs.Bool("auto-firewall", true, "install firewall rules on startup and clean up on exit (use --auto-firewall=false to disable)")
+	fwBackend := fs.String("firewall-backend", "auto", "firewall backend for --auto-firewall (auto|iptables|nftables|netsh|pf)")
 	statsInterval := fs.Duration("stats-interval", 30*time.Second, "periodic stats logging interval (0 to disable)")
 	pprofAddr := registerPprofFlag(fs)
 	if err := fs.Parse(args); err != nil {
@@ -235,62 +235,63 @@ func runProxy(mode string, args []string, stdout, stderr io.Writer) int {
 }
 
 func setupServerFirewall(listenIP string, port uint16, autoFW bool, backend string, logger *log.Logger) func() {
-	rules, err := firewall.RenderRules(runtime.GOOS, "server", listenIP, port, backend)
-	if err != nil {
-		logger.Printf("firewall rules unavailable for %s: %v", runtime.GOOS, err)
-		return func() {}
-	}
 	if !autoFW {
-		logger.Println("NOTE: host firewall was NOT modified. Ensure these RST-suppression rules are active:")
-		for _, r := range rules {
-			logger.Printf("  %s", r)
+		logger.Println("NOTE: host firewall was NOT modified (--auto-firewall=false). Ensure these RST-suppression rules are active:")
+		if rules, err := firewall.RenderRules(runtime.GOOS, "server", listenIP, port, backend); err == nil {
+			for _, r := range rules {
+				logger.Printf("  %s", r)
+			}
+		} else {
+			logger.Printf("firewall rules unavailable for %s: %v", runtime.GOOS, err)
 		}
 		return func() {}
 	}
 	mgr, err := firewall.NewManager(runtime.GOOS, "server", listenIP, port, backend, nil)
 	if err != nil {
-		logger.Printf("firewall manager init failed: %v", err)
+		logger.Printf("WARNING: auto-firewall init failed (%v); kernel RST packets may disrupt Fake-TCP. Run as root / with CAP_NET_ADMIN or pass --auto-firewall=false to disable.", err)
 		return func() {}
 	}
 	if err := mgr.Apply(); err != nil {
-		logger.Printf("apply --auto-firewall failed: %v", err)
+		logger.Printf("WARNING: auto-firewall apply failed (%v); kernel RST packets may disrupt Fake-TCP. Run as root / with CAP_NET_ADMIN or pass --auto-firewall=false to disable.", err)
 		return func() {}
 	}
-	logger.Println("applied --auto-firewall RST-suppression rules")
+	logger.Printf("applied auto-firewall RST-suppression rules (backend=%s)", mgr.Backend())
 	return func() {
 		if err := mgr.Cleanup(); err != nil {
 			logger.Printf("cleanup firewall rules warning: %v", err)
 		} else {
-			logger.Println("cleaned up --auto-firewall rules")
+			logger.Printf("cleaned up auto-firewall rules (backend=%s)", mgr.Backend())
 		}
 	}
 }
 
 func setupClientFirewall(targets []firewall.Target, autoFW bool, backend string, logger *log.Logger) func() {
 	if !autoFW {
-		logger.Println("NOTE: host firewall was NOT modified. Ensure RST-suppression rules are active for all endpoints:")
+		logger.Println("NOTE: host firewall was NOT modified (--auto-firewall=false). Ensure RST-suppression rules are active for all endpoints:")
 		if rules, err := firewall.RenderMultiClientRules(runtime.GOOS, targets, backend); err == nil {
 			for _, r := range rules {
 				logger.Printf("  %s", r)
 			}
+		} else {
+			logger.Printf("firewall rules unavailable for %s: %v", runtime.GOOS, err)
 		}
 		return func() {}
 	}
 	mgr, err := firewall.NewMultiClientManager(runtime.GOOS, targets, backend, nil)
 	if err != nil {
-		logger.Printf("firewall manager init failed: %v", err)
+		logger.Printf("WARNING: auto-firewall init failed (%v); kernel RST packets may disrupt Fake-TCP. Run as root / with CAP_NET_ADMIN or pass --auto-firewall=false to disable.", err)
 		return func() {}
 	}
 	if err := mgr.Apply(); err != nil {
-		logger.Printf("apply --auto-firewall failed: %v", err)
+		logger.Printf("WARNING: auto-firewall apply failed (%v); kernel RST packets may disrupt Fake-TCP. Run as root / with CAP_NET_ADMIN or pass --auto-firewall=false to disable.", err)
 		return func() {}
 	}
-	logger.Printf("applied --auto-firewall RST-suppression rules for %d endpoint(s)", len(targets))
+	logger.Printf("applied auto-firewall RST-suppression rules for %d endpoint(s) (backend=%s)", len(targets), mgr.Backend())
 	return func() {
 		if err := mgr.Cleanup(); err != nil {
 			logger.Printf("cleanup firewall rules warning: %v", err)
 		} else {
-			logger.Println("cleaned up --auto-firewall rules")
+			logger.Printf("cleaned up auto-firewall rules (backend=%s)", mgr.Backend())
 		}
 	}
 }

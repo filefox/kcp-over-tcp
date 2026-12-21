@@ -2,6 +2,8 @@ package firewall
 
 import (
 	"errors"
+	"os/exec"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -258,5 +260,194 @@ func TestRenderRulesIPv6AllBackends(t *testing.T) {
 		if len(cleaned) != 4 {
 			t.Fatalf("expected 4 rules cleaned when %q fails, got %d", failPrefix, len(cleaned))
 		}
+	}
+}
+
+func TestDetectLinuxCandidatesAndBackend(t *testing.T) {
+	fakeLookPath := func(present ...string) func(string) (string, error) {
+		set := make(map[string]bool, len(present))
+		for _, p := range present {
+			set[p] = true
+		}
+		return func(bin string) (string, error) {
+			if set[bin] {
+				return "/usr/sbin/" + bin, nil
+			}
+			return "", exec.ErrNotFound
+		}
+	}
+
+	cases := []struct {
+		name    string
+		present []string
+		want    []string
+		wantErr bool
+	}{
+		{name: "nft and iptables", present: []string{"nft", "iptables"}, want: []string{"nftables", "iptables"}},
+		{name: "nft only", present: []string{"nft"}, want: []string{"nftables"}},
+		{name: "iptables only", present: []string{"iptables"}, want: []string{"iptables"}},
+		{name: "ip6tables only", present: []string{"ip6tables"}, want: []string{"iptables"}},
+		{name: "none", present: nil, wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := detectLinuxCandidates(fakeLookPath(tc.present...))
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got %v", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	if got, err := DetectBackend("windows"); err != nil || got != "netsh" {
+		t.Fatalf("DetectBackend(windows) = (%q, %v), want (netsh, nil)", got, err)
+	}
+	if got, err := DetectBackend("darwin"); err != nil || got != "pf" {
+		t.Fatalf("DetectBackend(darwin) = (%q, %v), want (pf, nil)", got, err)
+	}
+	if _, err := DetectBackend("plan9"); err == nil {
+		t.Fatal("expected error for unsupported os")
+	}
+}
+
+func TestAutoManagerFallbackFromNFTablesToIPTables(t *testing.T) {
+	both := func(bin string) (string, error) {
+		return "/usr/sbin/" + bin, nil
+	}
+
+	var cmds []string
+	mgr, err := newAutoManager("linux", "server", "::", 443, func(cmd string) error {
+		cmds = append(cmds, cmd)
+		if strings.HasPrefix(cmd, "nft add ") {
+			return errors.New("kernel lacks nf_tables")
+		}
+		return nil
+	}, both)
+	if err != nil {
+		t.Fatalf("newAutoManager: %v", err)
+	}
+	if mgr.Backend() != "nftables" {
+		t.Fatalf("initial Backend() = %q, want nftables", mgr.Backend())
+	}
+	if err := mgr.Apply(); err != nil {
+		t.Fatalf("Apply with nft failure should fall back to iptables: %v", err)
+	}
+	if mgr.Backend() != "iptables" {
+		t.Fatalf("after fallback Backend() = %q, want iptables", mgr.Backend())
+	}
+
+	// Verify partial nft table cleanup happened before iptables rules were applied.
+	cleanupIdx, firstIPTablesIdx := -1, -1
+	for i, c := range cmds {
+		if c == "nft delete table inet kcp_over_tcp" {
+			cleanupIdx = i
+		}
+		if firstIPTablesIdx == -1 && strings.HasPrefix(c, "iptables ") {
+			firstIPTablesIdx = i
+		}
+	}
+	if cleanupIdx == -1 || firstIPTablesIdx == -1 || cleanupIdx > firstIPTablesIdx {
+		t.Fatalf("expected nft cleanup before iptables apply, cmds=%v", cmds)
+	}
+
+	// Verify Cleanup removes the iptables rules, not nftables.
+	cmds = nil
+	if err := mgr.Cleanup(); err != nil {
+		t.Fatalf("Cleanup after fallback: %v", err)
+	}
+	if len(cmds) != 8 {
+		t.Fatalf("expected 8 dual-stack iptables/ip6tables cleanup cmds, got %d: %v", len(cmds), cmds)
+	}
+	for _, c := range cmds {
+		if !strings.Contains(c, " -D ") {
+			t.Errorf("expected -D cleanup cmd, got %q", c)
+		}
+	}
+}
+
+func TestAutoMultiClientManagerFallbackAndFailure(t *testing.T) {
+	both := func(bin string) (string, error) {
+		return "/usr/sbin/" + bin, nil
+	}
+	targets := []Target{
+		{IP: "203.0.113.10", Port: 443},
+		{IP: "2001:db8::10", Port: 40443},
+	}
+
+	// nftables fails -> falls back to iptables across all targets
+	var cmds []string
+	mgr, err := newAutoMultiClientManager("linux", targets, func(cmd string) error {
+		cmds = append(cmds, cmd)
+		if strings.HasPrefix(cmd, "nft add rule ") {
+			return errors.New("nft rule rejected")
+		}
+		return nil
+	}, both)
+	if err != nil {
+		t.Fatalf("newAutoMultiClientManager: %v", err)
+	}
+	if err := mgr.Apply(); err != nil {
+		t.Fatalf("Apply fallback failed: %v", err)
+	}
+	if mgr.Backend() != "iptables" {
+		t.Fatalf("Backend() = %q, want iptables", mgr.Backend())
+	}
+	cmds = nil
+	if err := mgr.Cleanup(); err != nil {
+		t.Fatalf("Cleanup failed: %v", err)
+	}
+	if len(cmds) != 8 {
+		t.Fatalf("expected 8 cleanup cmds for 2 targets, got %d: %v", len(cmds), cmds)
+	}
+
+	// Both backends fail -> combined error surfaces both reasons
+	mgrBothFail, err := newAutoMultiClientManager("linux", targets, func(cmd string) error {
+		if strings.HasPrefix(cmd, "nft add ") {
+			return errors.New("nft down")
+		}
+		if strings.HasPrefix(cmd, "iptables ") || strings.HasPrefix(cmd, "ip6tables ") {
+			return errors.New("iptables down")
+		}
+		return nil
+	}, both)
+	if err != nil {
+		t.Fatalf("newAutoMultiClientManager: %v", err)
+	}
+	err = mgrBothFail.Apply()
+	if err == nil || !strings.Contains(err.Error(), "nft down") || !strings.Contains(err.Error(), "iptables down") {
+		t.Fatalf("expected combined error with both backend failures, got %v", err)
+	}
+}
+
+func TestIPTablesIdempotentCmd(t *testing.T) {
+	in4 := "iptables -t raw -I PREROUTING -p tcp --dport 443 -j CT --notrack"
+	want4 := "iptables -t raw -C PREROUTING -p tcp --dport 443 -j CT --notrack >/dev/null 2>&1 || iptables -t raw -I PREROUTING -p tcp --dport 443 -j CT --notrack"
+	if got := iptablesIdempotentCmd(in4); got != want4 {
+		t.Fatalf("iptablesIdempotentCmd(v4) = %q, want %q", got, want4)
+	}
+
+	in6 := "ip6tables -I OUTPUT -p tcp --sport 443 --tcp-flags RST RST -j DROP"
+	want6 := "ip6tables -C OUTPUT -p tcp --sport 443 --tcp-flags RST RST -j DROP >/dev/null 2>&1 || ip6tables -I OUTPUT -p tcp --sport 443 --tcp-flags RST RST -j DROP"
+	if got := iptablesIdempotentCmd(in6); got != want6 {
+		t.Fatalf("iptablesIdempotentCmd(v6) = %q, want %q", got, want6)
+	}
+
+	delCmd := "iptables -I INPUT -p tcp --dport 443 -j DROP"
+	delCmd = strings.Replace(delCmd, " -I ", " -D ", 1)
+	if got := iptablesIdempotentCmd(delCmd); got != delCmd {
+		t.Fatalf("delete command should be unchanged, got %q", got)
+	}
+
+	nftCmd := "nft add table inet kcp_over_tcp"
+	if got := iptablesIdempotentCmd(nftCmd); got != nftCmd {
+		t.Fatalf("nft command should be unchanged, got %q", got)
 	}
 }

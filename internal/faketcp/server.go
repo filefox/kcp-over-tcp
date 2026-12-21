@@ -1,6 +1,7 @@
 package faketcp
 
 import (
+	"encoding/binary"
 	"errors"
 	"net"
 	"runtime"
@@ -30,13 +31,24 @@ type ServerConfig struct {
 	InitialSeq *uint32
 }
 
+const (
+	maxPendingTLSClientHello = 4096
+	maxPendingTLSOOO         = 4
+)
+
 type pendingEntry struct {
-	srcMAC    [6]byte
-	tpl       packet.HeaderTemplate
-	peerOffer packet.TCPOffer
-	isnC      uint32
-	isnS      uint32
-	createdAt time.Time
+	mu            sync.Mutex
+	srcMAC        [6]byte
+	tpl           packet.HeaderTemplate
+	peerOffer     packet.TCPOffer
+	isnC          uint32
+	isnS          uint32
+	createdAt     time.Time
+	chStarted     bool
+	chExpectedLen int
+	chRcvNxt      uint32
+	chBuf         []byte
+	chOOO         map[uint32][]byte
 }
 
 type activePeer struct {
@@ -285,6 +297,10 @@ func (s *ServerConn) handleFrame(pkt *packet.ParsedFrame, nowNs int64) {
 				s.handleClientAuth(key, pkt, time.Now())
 				return
 			}
+			// Ignore late retransmitted ClientHello continuation segments after promotion.
+			if ap.hasCachedAuth.Load() && !SeqAfter(pkt.Seq+uint32(len(pkt.Payload)), ap.rcvNxtAtomic.Load()) {
+				return
+			}
 			s.handleDataPeer(key, ap, pkt, nowNs)
 			return
 		}
@@ -409,23 +425,61 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 	var serverAuth []byte
 	var sessCipher *crypto.SessionCipher
 	var err error
+	authPayload := pkt.Payload
+	authStartSeq := pkt.Seq
 	if s.cfg.TLS.Enabled {
-		serverAuth, sessCipher, err = crypto.ServerHandleTLSClientHello(s.cfg.PSK, pe.isnC, pe.isnS, pkt.Payload, s.cfg.Cipher, s.cfg.TLS)
+		// Reassemble multi-segment / out-of-order TLS ClientHello (e.g. Chrome 155 ~1955B).
+		var needMore bool
+		var ackNum uint32
+		var extraOOO map[uint32][]byte
+		authPayload, authStartSeq, needMore, ackNum, extraOOO = pe.ingestTLSClientHello(pkt.Seq, pkt.Payload)
+		if needMore {
+			// Immediately ACK contiguous received bytes like real Linux TCP.
+			buf := s.pool.Get()
+			win := serverProfileLinux.initWindow(pe.tpl.IsIPv6()) >> serverProfileLinux.wscale
+			n := pe.tpl.BuildACKWithWindow(buf[:], pe.isnS+1, ackNum, uint16(win), uint16(cryptoRandUint32()&0xFFFF))
+			_ = s.link.WritePacketData(buf[:n])
+			s.pool.Put(buf)
+			return
+		}
+		serverAuth, sessCipher, err = crypto.ServerHandleTLSClientHello(s.cfg.PSK, pe.isnC, pe.isnS, authPayload, s.cfg.Cipher, s.cfg.TLS)
+		if err != nil {
+			if s.cfg.Hooks.OnAuthDrop != nil {
+				s.cfg.Hooks.OnAuthDrop()
+			}
+			if s.cfg.FallbackAddr != "" {
+				fbPkt := *pkt
+				fbPkt.Seq = authStartSeq
+				fbPkt.Payload = authPayload
+				s.startFallback(key, pe, &fbPkt)
+				if len(extraOOO) > 0 {
+					s.mu.RLock()
+					fp := s.fallbacks[key]
+					s.mu.RUnlock()
+					if fp != nil {
+						for oSeq, oData := range extraOOO {
+							op := *pkt
+							op.Seq = oSeq
+							op.Payload = oData
+							s.handleFallbackFrame(fp, &op)
+						}
+					}
+				}
+			}
+			return
+		}
 	} else {
 		serverAuth, sessCipher, err = crypto.ServerHandleClientAuth(s.cfg.PSK, pe.isnC, pe.isnS, pkt.Payload, s.cfg.Cipher)
-	}
-	if err != nil {
-		if s.cfg.Hooks.OnAuthDrop != nil {
-			s.cfg.Hooks.OnAuthDrop()
+		if err != nil {
+			if s.cfg.Hooks.OnAuthDrop != nil {
+				s.cfg.Hooks.OnAuthDrop()
+			}
+			return
 		}
-		if s.cfg.TLS.Enabled && s.cfg.FallbackAddr != "" {
-			s.startFallback(key, pe, pkt)
-		}
-		return
 	}
 
 	rcvNxt := pe.isnC + 1
-	endSeq := pkt.Seq + uint32(len(pkt.Payload))
+	endSeq := authStartSeq + uint32(len(authPayload))
 	if SeqAfter(endSeq, rcvNxt) {
 		rcvNxt = endSeq
 	}
@@ -447,7 +501,7 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 	peer.lastTxNano.Store(now.UnixNano())
 	peer.winTrack.init(serverProfileLinux.initWindow(pe.tpl.IsIPv6()), serverProfileLinux.maxWin, serverProfileLinux.wscale)
 	peer.winTrack.setNegotiatedScale(serverProfileLinux.wscale, pe.peerOffer.Scale)
-	peer.winTrack.onRecv(uint32(len(pkt.Payload)))
+	peer.winTrack.onRecv(uint32(len(authPayload)))
 
 	s.mu.Lock()
 	delete(s.pending, key)
@@ -456,6 +510,122 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 	s.mu.Unlock()
 
 	s.sendAuthFlight(&peer.tpl, serverAuth, authSeq, rcvNxt, &peer.ipID, &peer.winTrack)
+}
+
+func isTLSClientHelloStart(payload []byte) (int, bool) {
+	if len(payload) < 5 || payload[0] != crypto.TLSRecordHandshake {
+		return 0, false
+	}
+	ver := binary.BigEndian.Uint16(payload[1:3])
+	if ver != crypto.TLSVersion10 && ver != crypto.TLSVersion12 {
+		return 0, false
+	}
+	recLen := int(binary.BigEndian.Uint16(payload[3:5]))
+	total := 5 + recLen
+	if recLen < 4 || total > maxPendingTLSClientHello {
+		return 0, false
+	}
+	return total, true
+}
+
+// ingestTLSClientHello reassembles multi-segment and out-of-order TLS ClientHello
+// records (such as Chrome 155 ~1955B with X25519MLKEM768) while keeping single-segment
+// handshakes on a zero-allocation fast path.
+func (pe *pendingEntry) ingestTLSClientHello(seq uint32, payload []byte) (out []byte, startSeq uint32, needMore bool, ackNum uint32, extraOOO map[uint32][]byte) {
+	pe.mu.Lock()
+	defer pe.mu.Unlock()
+
+	isnStart := pe.isnC + 1
+	if !pe.chStarted {
+		if seq == isnStart {
+			total, ok := isTLSClientHelloStart(payload)
+			if !ok {
+				extra := pe.chOOO
+				pe.chOOO = nil
+				return payload, seq, false, 0, extra
+			}
+			if len(payload) >= total {
+				return payload, seq, false, 0, nil
+			}
+			pe.chStarted = true
+			pe.chExpectedLen = total
+			pe.chRcvNxt = isnStart
+			pe.chBuf = make([]byte, 0, total)
+		} else if len(payload) > 0 && SeqAfter(seq, isnStart) {
+			rel := uint32(seq - isnStart)
+			if int(rel)+len(payload) <= maxPendingTLSClientHello && len(pe.chOOO) < maxPendingTLSOOO {
+				if pe.chOOO == nil {
+					pe.chOOO = make(map[uint32][]byte, 2)
+				}
+				if prev, exists := pe.chOOO[seq]; !exists || len(payload) > len(prev) {
+					pe.chOOO[seq] = append([]byte(nil), payload...)
+				}
+				return nil, isnStart, true, isnStart, nil
+			}
+			return payload, seq, false, 0, nil
+		} else {
+			return payload, seq, false, 0, nil
+		}
+	}
+
+	if len(payload) > 0 {
+		endSeq := seq + uint32(len(payload))
+		if !SeqAfter(seq, pe.chRcvNxt) {
+			if SeqAfter(endSeq, pe.chRcvNxt) {
+				skip := int(pe.chRcvNxt - seq)
+				need := pe.chExpectedLen - len(pe.chBuf)
+				chunk := payload[skip:]
+				if len(chunk) > need {
+					chunk = chunk[:need]
+				}
+				pe.chBuf = append(pe.chBuf, chunk...)
+				pe.chRcvNxt += uint32(len(chunk))
+			}
+		} else if len(pe.chOOO) < maxPendingTLSOOO {
+			rel := uint32(seq - isnStart)
+			if int(rel)+len(payload) <= maxPendingTLSClientHello {
+				if pe.chOOO == nil {
+					pe.chOOO = make(map[uint32][]byte, 2)
+				}
+				if prev, exists := pe.chOOO[seq]; !exists || len(payload) > len(prev) {
+					pe.chOOO[seq] = append([]byte(nil), payload...)
+				}
+			}
+		}
+	}
+
+	for len(pe.chOOO) > 0 && len(pe.chBuf) < pe.chExpectedLen {
+		progressed := false
+		for oSeq, oData := range pe.chOOO {
+			oEnd := oSeq + uint32(len(oData))
+			if !SeqAfter(oSeq, pe.chRcvNxt) {
+				delete(pe.chOOO, oSeq)
+				if SeqAfter(oEnd, pe.chRcvNxt) {
+					skip := int(pe.chRcvNxt - oSeq)
+					need := pe.chExpectedLen - len(pe.chBuf)
+					chunk := oData[skip:]
+					if len(chunk) > need {
+						chunk = chunk[:need]
+					}
+					pe.chBuf = append(pe.chBuf, chunk...)
+					pe.chRcvNxt += uint32(len(chunk))
+					progressed = true
+				}
+			}
+		}
+		if !progressed {
+			break
+		}
+	}
+
+	if len(pe.chBuf) >= pe.chExpectedLen {
+		full := pe.chBuf[:pe.chExpectedLen]
+		pe.chBuf = nil
+		pe.chOOO = nil
+		pe.chStarted = false
+		return full, isnStart, false, 0, nil
+	}
+	return nil, isnStart, true, pe.chRcvNxt, nil
 }
 
 func (s *ServerConn) sendAuthFlight(tpl *packet.HeaderTemplate, payload []byte, seq, ack uint32, ipID *atomic.Uint32, winTrack *tcpWindowTracker) {

@@ -544,15 +544,17 @@ func TestAutoFECEndToEndKCPCompat(t *testing.T) {
 		t.Fatalf("pong read: %v", err)
 	}
 
-	// Force server's activeFECPct to 0 (pruning 100% of parity shards while keeping FEC 10/3 framing)
-	// and transfer 256 KiB round-trip to verify lossless decoding!
+	// Force server's activeFECPct to 0 (zero-compute parity skip or pacer pruning while
+	// keeping FEC 10/3 framing) and transfer 256 KiB round-trip to verify lossless decoding!
 	srv.paced.peersMu.RLock()
 	if len(srv.paced.hosts) == 0 {
 		srv.paced.peersMu.RUnlock()
 		t.Fatal("expected server hostPacer to be registered after ping")
 	}
 	for _, hp := range srv.paced.hosts {
-		hp.activeFECPct.Store(0)
+		hp.mu.Lock()
+		srv.paced.setActiveFECLocked(hp, 0)
+		hp.mu.Unlock()
 	}
 	srv.paced.peersMu.RUnlock()
 
@@ -565,8 +567,8 @@ func TestAutoFECEndToEndKCPCompat(t *testing.T) {
 	if !bytes.Equal(got, payload) {
 		t.Fatalf("round-trip payload mismatch under pruned FEC")
 	}
-	if pruned := srv.paced.Stats().PrunedFECPackets; pruned == 0 {
-		t.Errorf("expected server to prune FEC parity packets at activeParity=0, got 0")
+	if st := srv.paced.Stats(); st.ActiveFECPct != 0 || st.ActiveParityShards != 0 {
+		t.Errorf("expected server to stay at 0%% FEC (0 parity shards), got stats=%+v", st)
 	}
 }
 
@@ -2315,6 +2317,132 @@ func TestWideRxSeenMaskAbsorbsHighRateReordering(t *testing.T) {
 	hp.mu.Unlock()
 	if gotExp != 34 || gotLost != 0 {
 		t.Fatalf("expected rxLossTracker Totals=(34, 0) after SubtractReorder, got (%d, %d)", gotExp, gotLost)
+	}
+}
+
+func TestCoalescedACKAndPushInspection(t *testing.T) {
+	stub := &stubPacketConn{}
+	pacer := WrapBrutalPacketConn(stub, config.KCPConfig{
+		Mode:          "brutal",
+		MTU:           1350,
+		DataShards:    10,
+		ParityShards:  3,
+		BandwidthMbps: 100,
+	}).(*PacedPacketConn)
+	defer pacer.Close()
+
+	// Build a single FEC data datagram containing:
+	//   [8B FEC hdr (flag=0x00f1, sz=2+24+24+16)] [24B ACK sn=8 una=5] [24B PUSH sn=10 + 16B payload]
+	kcpLen := kcpMinHeader + kcpMinHeader + 16
+	pkt := make([]byte, fecHeaderLen+2+kcpLen)
+	binary.LittleEndian.PutUint16(pkt[4:6], fecTypeData)
+	binary.LittleEndian.PutUint16(pkt[6:8], uint16(2+kcpLen))
+
+	ackOff := fecHeaderLen + 2
+	pkt[ackOff+4] = kcpCmdAck
+	binary.LittleEndian.PutUint32(pkt[ackOff+12:ackOff+16], 8)
+	binary.LittleEndian.PutUint32(pkt[ackOff+16:ackOff+20], 5)
+	binary.LittleEndian.PutUint32(pkt[ackOff+20:ackOff+24], 0)
+
+	pushOff := ackOff + kcpMinHeader
+	pkt[pushOff+4] = kcpCmdPush
+	binary.LittleEndian.PutUint32(pkt[pushOff+12:pushOff+16], 10)
+	binary.LittleEndian.PutUint32(pkt[pushOff+20:pushOff+24], 16)
+
+	una, hasUNA, isFECData, isFECParity, isBypass, isPush, pushSN := pacer.inspectIncoming(pkt)
+	if !hasUNA || una != 5 || !isFECData || isFECParity || isBypass || !isPush || pushSN != 10 {
+		t.Fatalf("inspectIncoming(ACK+PUSH) = (una=%d hasUNA=%v data=%v par=%v bypass=%v push=%v sn=%d), want (5, true, true, false, false, true, 10)",
+			una, hasUNA, isFECData, isFECParity, isBypass, isPush, pushSN)
+	}
+	isACKOnly, outPush, outSN, _, _, _, _, _ := pacer.inspectOutgoing(pkt)
+	if isACKOnly || !outPush || outSN != 10 {
+		t.Fatalf("inspectOutgoing(ACK+PUSH) = (ackOnly=%v push=%v sn=%d), want (false, true, 10)", isACKOnly, outPush, outSN)
+	}
+
+	// Trailing bytes with an unknown KCP cmd must stop scanning cleanly.
+	bad := append([]byte(nil), pkt...)
+	bad[pushOff+4] = 0x7f
+	if _, _, _, _, _, isPush, _ := pacer.inspectIncoming(bad); isPush {
+		t.Fatal("inspectIncoming should reject unknown trailing cmd")
+	}
+
+	// Truncated trailing segment must not panic or match.
+	trunc := pkt[:pushOff+kcpMinHeader+4]
+	binary.LittleEndian.PutUint16(trunc[6:8], uint16(2+len(trunc)-(fecHeaderLen+2)))
+	if _, _, _, _, _, isPush, _ := pacer.inspectIncoming(trunc); isPush {
+		t.Fatal("inspectIncoming should reject truncated trailing PUSH segment")
+	}
+
+	// Pure ACK+WASK remains ACK-only and non-PUSH.
+	pure := make([]byte, fecHeaderLen+2+2*kcpMinHeader)
+	binary.LittleEndian.PutUint16(pure[4:6], fecTypeData)
+	binary.LittleEndian.PutUint16(pure[6:8], uint16(2+2*kcpMinHeader))
+	pure[ackOff+4] = kcpCmdAck
+	pure[pushOff+4] = kcpCmdWask
+	if isACKOnly, outPush, _, _, _, _, _, _ := pacer.inspectOutgoing(pure); !isACKOnly || outPush {
+		t.Fatalf("inspectOutgoing(ACK+WASK) = (ackOnly=%v push=%v), want (true, false)", isACKOnly, outPush)
+	}
+}
+
+func TestImprovingSRTTDoesNotTriggerFalseQueueBloat(t *testing.T) {
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 213), Port: 40443}
+	mc := newFakeAckPacketConn(peer)
+	defer mc.Close()
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		MTU:           1350,
+		DataShards:    10,
+		ParityShards:  3,
+		BandwidthMbps: 120,
+	}
+	pacer := WrapBrutalPacketConn(mc, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+	sess, err := kcp.NewConn2(peer, nil, 10, 3, mc)
+	if err != nil {
+		t.Fatalf("NewConn2: %v", err)
+	}
+	defer sess.Close()
+	pacer.RegisterKCPSession(peer, sess)
+
+	// Seed session SRTT at ~80ms (lower than a stale initial minSRTTMs=107ms).
+	baseTS := uint32(time.Now().UnixMilli())
+	for range 20 {
+		mc.rxCh <- makeFECACKPkt(sess.GetConv(), baseTS-80, 0, 1)
+		time.Sleep(1 * time.Millisecond)
+	}
+	deadline := time.Now().Add(time.Second)
+	for (sess.GetSRTT() < 70 || sess.GetSRTT() > 95) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	wantSRTT := sess.GetSRTT()
+
+	hp := pacer.getPeer(peer).host
+	hp.mu.Lock()
+	hp.bbrStarted = true
+	hp.bbrState = bbrStartup
+	hp.minSRTTMs = 107
+	hp.lastSRTTMs = 107
+	hp.minSRTTAt = time.Now()
+	hp.startupCapBps = 32.0 * 1_000_000.0 / 8.0
+	hp.effectiveTargetBps = hp.startupCapBps
+	hp.winStart = time.Now().Add(-300 * time.Millisecond)
+	pacer.updateWireBpsLocked(hp)
+	hp.mu.Unlock()
+
+	for i := uint32(1); i <= 40; i++ {
+		_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, i, 1200), peer)
+	}
+
+	hp.mu.Lock()
+	gotMin := hp.minSRTTMs
+	gotLast := hp.lastSRTTMs
+	gotState := hp.bbrState
+	hp.mu.Unlock()
+	if gotMin > wantSRTT+5 || gotLast > wantSRTT+5 {
+		t.Fatalf("expected minSRTTMs and lastSRTTMs to drop to ~%dms, got min=%dms last=%dms", wantSRTT, gotMin, gotLast)
+	}
+	if gotState != bbrStartup {
+		t.Fatalf("expected bbrStartup to remain active when SRTT improves, got bbrState=%d", gotState)
 	}
 }
 

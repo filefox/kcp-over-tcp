@@ -25,7 +25,7 @@ const (
 	pfAnchor = "com.apple/kcp-over-tcp"
 )
 
-// DefaultBackend returns the default firewall backend for an OS.
+// DefaultBackend returns the default deterministic firewall backend for an OS.
 func DefaultBackend(osName string) string {
 	switch strings.ToLower(osName) {
 	case "windows":
@@ -35,6 +35,72 @@ func DefaultBackend(osName string) string {
 	default:
 		return "iptables"
 	}
+}
+
+func lookPathWithSbin(bin string) (string, error) {
+	if p, err := exec.LookPath(bin); err == nil {
+		return p, nil
+	}
+	for _, dir := range []string{"/usr/sbin", "/sbin"} {
+		if p, err := exec.LookPath(dir + "/" + bin); err == nil {
+			return p, nil
+		}
+	}
+	return "", exec.ErrNotFound
+}
+
+func detectLinuxCandidates(lookPath func(string) (string, error)) ([]string, error) {
+	var out []string
+	if _, err := lookPath("nft"); err == nil {
+		out = append(out, "nftables")
+	}
+	if _, err := lookPath("iptables"); err == nil {
+		out = append(out, "iptables")
+	} else if _, err := lookPath("ip6tables"); err == nil {
+		out = append(out, "iptables")
+	}
+	if len(out) == 0 {
+		return nil, errors.New("neither nftables (nft) nor iptables/ip6tables found")
+	}
+	return out, nil
+}
+
+// DetectBackend detects the preferred firewall backend available on the host OS.
+// On Linux it prefers nftables when `nft` is installed, falling back to iptables.
+func DetectBackend(osName string) (string, error) {
+	switch strings.ToLower(osName) {
+	case "windows":
+		return "netsh", nil
+	case "darwin":
+		return "pf", nil
+	case "linux":
+		cands, err := detectLinuxCandidates(lookPathWithSbin)
+		if err != nil {
+			return "", err
+		}
+		return cands[0], nil
+	default:
+		return "", fmt.Errorf("unsupported os %q", osName)
+	}
+}
+
+func resolveBackend(osName, backend string) (string, error) {
+	b := strings.ToLower(backend)
+	if b == "" {
+		return DefaultBackend(osName), nil
+	}
+	if b == "auto" {
+		return DetectBackend(osName)
+	}
+	return b, nil
+}
+
+func iptablesIdempotentCmd(cmdStr string) string {
+	if (strings.HasPrefix(cmdStr, "iptables ") || strings.HasPrefix(cmdStr, "ip6tables ")) && strings.Contains(cmdStr, " -I ") {
+		checkCmd := strings.Replace(cmdStr, " -I ", " -C ", 1)
+		return checkCmd + " >/dev/null 2>&1 || " + cmdStr
+	}
+	return cmdStr
 }
 
 // renderPFRules returns commands that (re)load the kcp-over-tcp pf anchor with
@@ -91,10 +157,11 @@ func RenderRules(osName, mode, serverIP string, serverPort uint16, backend strin
 	}
 
 	osName = strings.ToLower(osName)
-	backend = strings.ToLower(backend)
-	if backend == "" {
-		backend = DefaultBackend(osName)
+	resolvedBackend, err := resolveBackend(osName, backend)
+	if err != nil {
+		return nil, err
 	}
+	backend = resolvedBackend
 
 	switch osName {
 	case "linux":
@@ -208,10 +275,11 @@ func renderLinuxRules(mode, serverIP string, serverPort uint16, backend string) 
 // RenderCleanupRules returns shell commands to remove previously installed rules.
 func RenderCleanupRules(osName, mode, serverIP string, serverPort uint16, backend string) ([]string, error) {
 	osName = strings.ToLower(osName)
-	backend = strings.ToLower(backend)
-	if backend == "" {
-		backend = DefaultBackend(osName)
+	resolvedBackend, err := resolveBackend(osName, backend)
+	if err != nil {
+		return nil, err
 	}
+	backend = resolvedBackend
 
 	rules, err := RenderRules(osName, mode, serverIP, serverPort, backend)
 	if err != nil {
@@ -249,9 +317,43 @@ type Manager struct {
 	cleanupRules []string
 	appliedClean []string
 	execFn       func(cmd string) error
+	fallback     *Manager
+}
+
+// Backend returns the active firewall backend name (updated if auto-fallback occurs during Apply).
+func (m *Manager) Backend() string {
+	return m.backend
+}
+
+func newAutoManager(osName, mode, serverIP string, serverPort uint16, execFn func(cmd string) error, lookPath func(string) (string, error)) (*Manager, error) {
+	osNameLower := strings.ToLower(osName)
+	if osNameLower != "linux" {
+		b, err := DetectBackend(osNameLower)
+		if err != nil {
+			return nil, err
+		}
+		return NewManager(osNameLower, mode, serverIP, serverPort, b, execFn)
+	}
+	cands, err := detectLinuxCandidates(lookPath)
+	if err != nil {
+		return nil, err
+	}
+	primary, err := NewManager(osNameLower, mode, serverIP, serverPort, cands[0], execFn)
+	if err != nil {
+		return nil, err
+	}
+	if len(cands) > 1 {
+		if fb, err := NewManager(osNameLower, mode, serverIP, serverPort, cands[1], execFn); err == nil {
+			primary.fallback = fb
+		}
+	}
+	return primary, nil
 }
 
 func NewManager(osName, mode, serverIP string, serverPort uint16, backend string, execFn func(cmd string) error) (*Manager, error) {
+	if strings.EqualFold(backend, "auto") {
+		return newAutoManager(osName, mode, serverIP, serverPort, execFn, lookPathWithSbin)
+	}
 	applyRules, err := RenderRules(osName, mode, serverIP, serverPort, backend)
 	if err != nil {
 		return nil, err
@@ -297,11 +399,39 @@ func RenderMultiClientRules(osName string, targets []Target, backend string) ([]
 	return append([]string(nil), mgr.applyRules...), nil
 }
 
+func newAutoMultiClientManager(osName string, targets []Target, execFn func(cmd string) error, lookPath func(string) (string, error)) (*Manager, error) {
+	osNameLower := strings.ToLower(osName)
+	if osNameLower != "linux" {
+		b, err := DetectBackend(osNameLower)
+		if err != nil {
+			return nil, err
+		}
+		return NewMultiClientManager(osNameLower, targets, b, execFn)
+	}
+	cands, err := detectLinuxCandidates(lookPath)
+	if err != nil {
+		return nil, err
+	}
+	primary, err := NewMultiClientManager(osNameLower, targets, cands[0], execFn)
+	if err != nil {
+		return nil, err
+	}
+	if len(cands) > 1 {
+		if fb, err := NewMultiClientManager(osNameLower, targets, cands[1], execFn); err == nil {
+			primary.fallback = fb
+		}
+	}
+	return primary, nil
+}
+
 // NewMultiClientManager creates a firewall Manager covering one or more client server endpoints
 // without clobbering shared nftables tables across endpoints.
 func NewMultiClientManager(osName string, targets []Target, backend string, execFn func(cmd string) error) (*Manager, error) {
 	if len(targets) == 0 {
 		return nil, errors.New("at least one target is required")
+	}
+	if strings.EqualFold(backend, "auto") {
+		return newAutoMultiClientManager(osName, targets, execFn, lookPathWithSbin)
 	}
 	if len(targets) == 1 {
 		return NewManager(osName, "client", targets[0].IP, targets[0].Port, backend, execFn)
@@ -390,7 +520,7 @@ func NewMultiClientManager(osName string, targets []Target, backend string, exec
 	}, nil
 }
 
-func (m *Manager) Apply() error {
+func (m *Manager) applyOnce() error {
 	// Dual-stack iptables server mode: apply IPv4 (iptables) and IPv6 (ip6tables)
 	// rule groups independently so IPv4-only hosts (without ip6tables/IPv6) and
 	// IPv6-only hosts (without iptables) both succeed cleanly.
@@ -441,6 +571,32 @@ func (m *Manager) Apply() error {
 	return nil
 }
 
+func (m *Manager) Apply() error {
+	err := m.applyOnce()
+	if err == nil {
+		return nil
+	}
+	if m.fallback == nil {
+		return err
+	}
+	primaryBackend := m.backend
+	if primaryBackend == "nftables" {
+		_ = m.Cleanup()
+	}
+	fb := m.fallback
+	fbErr := fb.applyOnce()
+	if fbErr != nil {
+		return fmt.Errorf("apply firewall failed (%s: %v; %s: %v)", primaryBackend, err, fb.backend, fbErr)
+	}
+	m.backend = fb.backend
+	m.bestEffortV4 = fb.bestEffortV4
+	m.applyRules = fb.applyRules
+	m.cleanupRules = fb.cleanupRules
+	m.appliedClean = fb.appliedClean
+	m.fallback = nil
+	return nil
+}
+
 func (m *Manager) Cleanup() error {
 	rules := m.cleanupRules
 	if m.bestEffortV4 && len(m.appliedClean) > 0 {
@@ -464,7 +620,8 @@ func defaultExec(osName string) func(string) error {
 		if strings.EqualFold(osName, "windows") {
 			c = exec.Command("cmd", "/C", cmdStr)
 		} else {
-			c = exec.Command("sh", "-c", `PATH="/usr/sbin:/sbin:$PATH" `+cmdStr)
+			wrapped := iptablesIdempotentCmd(cmdStr)
+			c = exec.Command("sh", "-c", `export PATH="/usr/sbin:/sbin:$PATH"; `+wrapped)
 		}
 		out, err := c.CombinedOutput()
 		if err != nil {
