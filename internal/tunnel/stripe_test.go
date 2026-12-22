@@ -664,4 +664,24 @@ kcp:
 	if got := pool.activeStripeConns(); got != 1 {
 		t.Fatalf("50M cap with 15%% loss expected 1 pipe, got %d", got)
 	}
+
+	// 8. Interactive low-rate traffic (<2 Mbps recent sample) stays at 1 pipe even on 600M/18% loss.
+	hp.mu.Lock()
+	hp.lastTxBps = 64 * 1024
+	hp.lastTxAt = time.Now()
+	hp.lastRxBps = 128 * 1024
+	hp.lastRxAt = time.Now()
+	hp.mu.Unlock()
+	setState(0.18, 600, 120, false)
+	if got := pool.activeStripeConns(); got != 1 {
+		t.Fatalf("interactive <2 Mbps traffic expected 1 pipe, got %d", got)
+	}
+	// Once bulk traffic ramps (>=2 Mbps), auto-stripe immediately scales up.
+	hp.mu.Lock()
+	hp.lastRxBps = 4 * 1024 * 1024
+	hp.lastRxAt = time.Now()
+	hp.mu.Unlock()
+	if got := pool.activeStripeConns(); got != 8 {
+		t.Fatalf("bulk >=2 Mbps traffic at 18%% loss on 600M expected 8 pipes, got %d", got)
+	}
 }

@@ -5219,6 +5219,7 @@ type HostAutoStripeMetrics struct {
 	WireCapMbps float64
 	SRTTMs      int32
 	Congested   bool
+	Interactive bool
 }
 
 // AutoStripeMetrics returns the live auto-stripe metrics for serverAddr.
@@ -5248,6 +5249,22 @@ func (t *HostPacerTable) AutoStripeMetrics(serverAddr string) HostAutoStripeMetr
 	if capBps <= 0 && hp.effectiveTargetBps > 0 {
 		capBps = hp.effectiveTargetBps
 	}
+	now := time.Now()
+	hasRate := false
+	maxRate := 0.0
+	if !hp.lastTxAt.IsZero() && now.Sub(hp.lastTxAt) <= 3*time.Second {
+		hasRate = true
+		if hp.lastTxBps > maxRate {
+			maxRate = hp.lastTxBps
+		}
+	}
+	if !hp.lastRxAt.IsZero() && now.Sub(hp.lastRxAt) <= 3*time.Second {
+		hasRate = true
+		if hp.lastRxBps > maxRate {
+			maxRate = hp.lastRxBps
+		}
+	}
+	interactive := hasRate && maxRate < 256*1024
 	return HostAutoStripeMetrics{
 		HasSample:   hp.rxLossHasSample.Load(),
 		RawLoss:     hp.rxRawLossEWMA,
@@ -5255,6 +5272,7 @@ func (t *HostPacerTable) AutoStripeMetrics(serverAddr string) HostAutoStripeMetr
 		WireCapMbps: capBps * 8.0 / 1_000_000.0,
 		SRTTMs:      hp.lastSRTTMs,
 		Congested:   hp.congested,
+		Interactive: interactive,
 	}
 }
 

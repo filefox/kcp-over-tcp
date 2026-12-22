@@ -107,6 +107,10 @@ func TestHARQEncoderPrefersUnsentParityAndDecodes(t *testing.T) {
 	if recovered != 3 {
 		t.Fatalf("recovered %d packets via RS-HARQ, want 3", recovered)
 	}
+	// Group parity pool is now exhausted; further NACKs must not spam duplicates.
+	if extra := enc.harqTakeRepairs(0, 0, 2); len(extra) != 0 {
+		t.Fatalf("expected nil repairs after pool exhausted, got %d", len(extra))
+	}
 }
 
 func TestHARQTailParityRepairAndBounds(t *testing.T) {

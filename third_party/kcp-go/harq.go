@@ -63,6 +63,7 @@ type harqGroupEntry struct {
 	headerOff  int
 	parity     [][]byte
 	nextRepair int
+	exhausted  bool // true once every unique parity shard in this group has been sent/repaired
 	totalBytes int
 	savedAtMs  uint32
 }
@@ -125,8 +126,15 @@ func (hc *harqCache) saveGroup(tier uint8, shardID uint32, isTail bool, headerOf
 		copies[k] = c
 	}
 	nextIdx := initialSent
-	if isTail || nextIdx < 0 || nextIdx >= len(copies) {
+	exhausted := false
+	if isTail {
+		// Tail parity shards are all emitted immediately by flushTail; allow one
+		// distinct repair pass only when the peer missed them.
 		nextIdx = 0
+	} else if nextIdx < 0 {
+		nextIdx = 0
+	} else if nextIdx >= len(copies) {
+		exhausted = true
 	}
 	hc.mu.Lock()
 	hc.clearEntry(hc.head)
@@ -139,6 +147,7 @@ func (hc *harqCache) saveGroup(tier uint8, shardID uint32, isTail bool, headerOf
 		headerOff:  headerOff,
 		parity:     copies,
 		nextRepair: nextIdx,
+		exhausted:  exhausted,
 		totalBytes: groupBytes,
 		savedAtMs:  nowMs,
 	}
@@ -169,16 +178,21 @@ func (hc *harqCache) takeRepairs(tier uint8, shardID uint32, want int, nowMs uin
 			break
 		}
 	}
-	if e == nil || len(e.parity) == 0 {
+	if e == nil || e.exhausted || len(e.parity) == 0 {
 		return nil
 	}
-	if want > len(e.parity) {
-		want = len(e.parity)
+	rem := len(e.parity) - e.nextRepair
+	if rem <= 0 {
+		e.exhausted = true
+		return nil
+	}
+	if want > rem {
+		want = rem
 	}
 	out := make([][]byte, 0, want)
 	for i := 0; i < want; i++ {
 		idx := e.nextRepair
-		e.nextRepair = (e.nextRepair + 1) % len(e.parity)
+		e.nextRepair++
 		src := e.parity[idx]
 		if len(src) < e.headerOff+fecHeaderSize {
 			continue
@@ -193,6 +207,9 @@ func (hc *harqCache) takeRepairs(tier uint8, shardID uint32, want int, nowMs uin
 		}
 		binary.LittleEndian.PutUint16(buf[e.headerOff+4:], uint16(e.tier)<<8|repairType)
 		out = append(out, buf)
+	}
+	if e.nextRepair >= len(e.parity) {
+		e.exhausted = true
 	}
 	if len(out) > 0 {
 		hc.repairedPkts.Add(uint64(len(out)))
