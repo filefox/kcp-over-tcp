@@ -132,9 +132,10 @@ func (timeoutError) Temporary() bool { return true }
 
 // sendRequest holds a write request before encoding and transmission.
 type sendRequest struct {
-	buffer []byte
-	oob    bool
-	enqMs  uint32
+	buffer     []byte
+	oob        bool
+	harqRepair bool
+	enqMs      uint32
 }
 
 // OOB callback function
@@ -191,6 +192,11 @@ type (
 		tailFlushPending atomic.Bool
 		tailTimerMu      sync.Mutex
 		tailTimer        *time.Timer
+
+		// Type-II RS-HARQ (optional, negotiated via capHARQ)
+		harqEnabled atomic.Bool
+		harqBuf     [4]harqNackReq
+		harqStats   harqCacheStats
 
 		// updaterSuspended reports whether the periodic update() loop is suspended because
 		// there are no outstanding KCP segments, the remote window is open, and
@@ -845,6 +851,134 @@ func (s *UDPSession) SetFECTailLossPermille(permille uint32) {
 	}
 }
 
+type harqCacheStats struct {
+	nacksSent     atomic.Uint64
+	nacksReceived atomic.Uint64
+}
+
+// SetHARQEnabled toggles Type-II RS-HARQ (bounded parity cache + OOB NACK repair).
+// Only enable after negotiating capability with the peer.
+func (s *UDPSession) SetHARQEnabled(enable bool) {
+	s.mutex.Lock()
+	s.harqEnabled.Store(enable)
+	if s.fecEncoder != nil {
+		s.fecEncoder.SetHARQEnabled(enable)
+	}
+	s.mutex.Unlock()
+}
+
+// SetHARQSentParityHint updates how many leading parity shards are expected to be
+// emitted by the wire pacer so HARQ repairs prefer unsent/pruned shards first.
+func (s *UDPSession) SetHARQSentParityHint(n int) {
+	if s.fecEncoder != nil {
+		s.fecEncoder.SetHARQSentParityHint(n)
+	}
+}
+
+// HARQStats returns a snapshot of per-session RS-HARQ counters.
+func (s *UDPSession) HARQStats() HARQStats {
+	st := HARQStats{
+		NacksSent:     s.harqStats.nacksSent.Load(),
+		NacksReceived: s.harqStats.nacksReceived.Load(),
+	}
+	s.mutex.Lock()
+	if s.fecEncoder != nil {
+		if hc := s.fecEncoder.harq.Load(); hc != nil {
+			st.SavedGroups = hc.savedGroups.Load()
+			st.RepairedPkts = hc.repairedPkts.Load()
+		}
+	}
+	s.mutex.Unlock()
+	return st
+}
+
+// HandleHARQNack enqueues up to `missing` (capped at harqMaxPerNack) cached RS parity
+// repair packets for (tier, shardID). Returns the number of queued repair packets.
+func (s *UDPSession) HandleHARQNack(tier uint8, shardID uint32, missing uint16) int {
+	if !s.harqEnabled.Load() || s.fecEncoder == nil {
+		return 0
+	}
+	s.harqStats.nacksReceived.Add(1)
+	s.mutex.Lock()
+	if s.isClosed() {
+		s.mutex.Unlock()
+		return 0
+	}
+	repairs := s.fecEncoder.harqTakeRepairs(tier, shardID, int(missing))
+	s.mutex.Unlock()
+	if len(repairs) == 0 {
+		return 0
+	}
+	queued := 0
+	for _, buf := range repairs {
+		if s.sender.queue.push(sendRequest{buffer: buf, harqRepair: true, enqMs: currentMs()}) {
+			queued++
+		} else {
+			defaultBufferPool.Put(buf)
+		}
+	}
+	if queued > 0 {
+		s.kickSender()
+	}
+	return queued
+}
+
+func (s *UDPSession) hasPendingHARQGroupsLocked() bool {
+	check := func(dec *fecDecoder) bool {
+		if dec == nil || dec.activeCount == 0 {
+			return false
+		}
+		for i := range dec.slots {
+			slot := &dec.slots[i]
+			if slot.active && slot.group != nil && !slot.group.tailDone && slot.group.harqRequested < harqMaxRounds {
+				need := dec.dataShards
+				if slot.group.tailData > 0 {
+					need = slot.group.tailData
+				}
+				if l := slot.group.Len(); l > 0 && l < need {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if check(s.fecDecoder) {
+		return true
+	}
+	for t := 1; t <= maxDynamicFECTier; t++ {
+		if check(s.fecTierDecoders[t]) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *UDPSession) collectAndSendHARQNacksLocked(includeNewest bool) {
+	if !s.harqEnabled.Load() || s.fecEncoder == nil {
+		return
+	}
+	nowMs := currentMs()
+	srtt := uint32(0)
+	if s.kcp.rx_srtt > 0 {
+		srtt = uint32(s.kcp.rx_srtt)
+	}
+	reqs := s.harqBuf[:0]
+	if s.fecDecoder != nil {
+		reqs = s.fecDecoder.collectHARQNacks(0, nowMs, srtt, includeNewest, reqs)
+	}
+	for t := 1; t <= maxDynamicFECTier; t++ {
+		if dec := s.fecTierDecoders[t]; dec != nil {
+			reqs = dec.collectHARQNacks(uint8(t), nowMs, srtt, includeNewest, reqs)
+		}
+	}
+	for _, rq := range reqs {
+		pkt := EncodeHARQNackOOB(rq.tier, rq.shardID, rq.missing)
+		if s.sendOOBLocked(pkt[:]) == nil {
+			s.harqStats.nacksSent.Add(1)
+		}
+	}
+}
+
 func (s *UDPSession) armTailTimer(d time.Duration) {
 	if d <= 0 {
 		d = 2 * time.Millisecond
@@ -1122,6 +1256,7 @@ func (s *UDPSession) postProcess(w *txWorker) (more bool) {
 		processedAny = true
 		buf := req.buffer
 		oob := req.oob
+		harqRepair := req.harqRepair
 		if !oob && batchEnqMs == 0 && req.enqMs != 0 {
 			batchEnqMs = req.enqMs
 		}
@@ -1129,7 +1264,7 @@ func (s *UDPSession) postProcess(w *txWorker) (more bool) {
 		var ecc [][]byte
 
 		// --- Stage 1: FEC encoding ---
-		if s.fecEncoder != nil {
+		if s.fecEncoder != nil && !harqRepair {
 			if !oob {
 				ecc = s.fecEncoder.encode(buf, maxFECEncodeLatency)
 			} else {
@@ -1232,13 +1367,14 @@ func (s *UDPSession) update() {
 			interval = s.kcp.interval
 		} else {
 			interval = s.kcp.flush(IKCP_FLUSH_FULL)
+			s.collectAndSendHARQNacksLocked(true)
 			waitsnd := s.kcp.WaitSnd()
 			if waitsnd < int(s.kcp.snd_wnd) && (qcap == 0 || s.sender.queue.len() < qcap) {
 				s.notifyWriteEvent()
 			}
 			// A full flush clears pending ACKs and probes. Keep updating when the
-			// remote window is closed so window probing continues.
-			if waitsnd == 0 && s.kcp.rmt_wnd > 0 {
+			// remote window is closed or HARQ has incomplete FEC groups awaiting tail NACK.
+			if waitsnd == 0 && s.kcp.rmt_wnd > 0 && !(s.harqEnabled.Load() && s.hasPendingHARQGroupsLocked()) {
 				s.updaterSuspended.Store(true)
 				s.mutex.Unlock()
 				return
@@ -1425,7 +1561,10 @@ func (s *UDPSession) SendOOB(data []byte) error {
 	// lock the session during OOB packet construction
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
+	return s.sendOOBLocked(data)
+}
 
+func (s *UDPSession) sendOOBLocked(data []byte) error {
 	// Packet layout: | conv (4B) | OOB payload |
 	size := convSize + len(data)
 	if size > int(s.kcp.mtu) {
@@ -1570,13 +1709,20 @@ func (s *UDPSession) kcpInput(data []byte) {
 
 	if isFEC && baseType == typeOOB {
 		DefaultSnmp.increaseOOBPackets()
+		payload := data[oobHeaderSize:]
+		if s.harqEnabled.Load() {
+			if tier, shardID, missing, ok := DecodeHARQNackOOB(payload); ok {
+				s.HandleHARQNack(tier, shardID, missing)
+				return
+			}
+		}
 		if callback := s.callbackForOOB.Load(); callback != nil {
 			// Data layout: | FEC header (fecPacketHeaderSize) | conv (4B) | OOB payload |
-			(*callback)(data[oobHeaderSize:])
+			(*callback)(payload)
 		}
 		return
 	}
-	if isFEC && (baseType == typeData || baseType == typeParity || baseType == typeTailParity) && len(data) < fecPacketHeaderSize {
+	if isFEC && (baseType == typeData || baseType == typeParity || baseType == typeTailParity || baseType == typeHARQParity || baseType == typeHARQTailParity) && len(data) < fecPacketHeaderSize {
 		DefaultSnmp.increaseInErrs()
 		return
 	}
@@ -1595,7 +1741,7 @@ func (s *UDPSession) kcpInput(data []byte) {
 	defer s.resumeUpdateMode(ackOnly, iv)
 	defer s.mutex.Unlock()
 
-	if isFEC && (baseType == typeData || baseType == typeParity || baseType == typeTailParity) {
+	if isFEC && (baseType == typeData || baseType == typeParity || baseType == typeTailParity || baseType == typeHARQParity || baseType == typeHARQTailParity) {
 		// Explicit 0% FEC bypass packet (0x03f1): feed directly into KCP without
 		// touching fecDecoder (zero buffer-pool copy and zero ring-slot churn).
 		if baseType == typeData && tier == fecTierBypass {
@@ -1653,6 +1799,9 @@ func (s *UDPSession) kcpInput(data []byte) {
 
 			if kcpInErrors > 0 {
 				DefaultSnmp.addKCPInErrors(kcpInErrors)
+			}
+			if s.harqEnabled.Load() {
+				s.collectAndSendHARQNacksLocked(false)
 			}
 		}
 	} else {

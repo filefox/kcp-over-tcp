@@ -54,8 +54,10 @@ const (
 	typeData          = 0xf1 // FEC packet type: data shard
 	typeParity        = 0xf2 // FEC packet type: parity shard
 	typeOOB           = 0xf3 // FEC packet type: out-of-band (unreliable)
-	typeTailParity    = 0xf4 // FEC packet type: shortened-RS tail-closing parity shard (byte 6 = actualData)
-	maxDynamicFECTier = 7    // 0=base, 1=20/8, 2=20/12, 3=bypass(0x03f1), 4=40/10, 5=40/18, 6=40/28, 7=40/38
+	typeTailParity     = 0xf4 // FEC packet type: shortened-RS tail-closing parity shard (byte 6 = actualData)
+	typeHARQParity     = 0xf5 // FEC packet type: HARQ repair parity shard (non-prunable)
+	typeHARQTailParity = 0xf6 // FEC packet type: HARQ repair shortened-RS tail parity shard (non-prunable)
+	maxDynamicFECTier  = 7    // 0=base, 1=20/8, 2=20/12, 3=bypass(0x03f1), 4=40/10, 5=40/18, 6=40/28, 7=40/38
 	fecTierBypass     = 3    // 0x03f1: explicit 0% FEC data packet (receiver skips fecDecoder completely)
 	maxShardSets      = 3    // discard sets more than this many shard-set intervals behind the newest
 	fecRingSlots      = 8    // fixed power-of-2 ring slots (covers maxShardSets+1=4 active groups with zero map hashing)
@@ -160,7 +162,7 @@ func parseFECFlag(raw uint16) (baseType uint16, tier uint8, ok bool) {
 	if b == typeData && t == fecTierBypass {
 		return typeData, fecTierBypass, true
 	}
-	if (b == typeData || b == typeParity || b == typeTailParity) && t <= maxDynamicFECTier && t != fecTierBypass {
+	if (b == typeData || b == typeParity || b == typeTailParity || b == typeHARQParity || b == typeHARQTailParity) && t <= maxDynamicFECTier && t != fecTierBypass {
 		return b, t, true
 	}
 	return 0, 0, false
@@ -179,7 +181,8 @@ func (bts fecPacket) seqid() uint32 { return binary.LittleEndian.Uint32(bts) }
 func (bts fecPacket) flag() uint16  { return binary.LittleEndian.Uint16(bts[4:]) & 0x00ff }
 func (bts fecPacket) tier() uint8   { return uint8(binary.LittleEndian.Uint16(bts[4:]) >> 8) }
 func (bts fecPacket) data() []byte {
-	if bts.flag() == typeTailParity {
+	f := bts.flag()
+	if f == typeTailParity || f == typeHARQTailParity {
 		return bts[fecHeaderSize+1:]
 	}
 	return bts[fecHeaderSize:]
@@ -192,9 +195,12 @@ type shardGroup struct {
 	elements []fecPacket
 	// A group spans at most 256 consecutive sequence IDs, so their low
 	// 8 bits uniquely identify its shards.
-	marks    [32]byte
-	tailData int
-	tailDone bool
+	marks         [32]byte
+	tailData      int
+	tailDone      bool
+	lastPktMs     uint32
+	harqRequested uint8
+	harqLastMs    uint32
 }
 
 func newShardGroup() *shardGroup {
@@ -338,7 +344,8 @@ func (dec *fecDecoder) decode(in fecPacket) [][]byte {
 		return nil
 	}
 
-	isTailPkt := in.flag() == typeTailParity
+	isTailPkt := in.flag() == typeTailParity || in.flag() == typeHARQTailParity
+	isParityPkt := in.flag() == typeParity || in.flag() == typeHARQParity
 	if isTailPkt {
 		if len(in) <= fecHeaderSize+1 || in.seqid()%uint32(dec.shardSize) < uint32(dec.dataShards) {
 			return nil
@@ -346,8 +353,8 @@ func (dec *fecDecoder) decode(in fecPacket) [][]byte {
 	}
 
 	if !dec.fixedTier {
-		// Sample the packet type for auto-tuning (skip tail parity so it never confuses period detection).
-		if !isTailPkt {
+		// Sample the packet type for auto-tuning (skip tail/HARQ parity so it never confuses period detection).
+		if !isTailPkt && in.flag() != typeHARQParity {
 			if in.flag() == typeData {
 				dec.autoTune.Sample(true, in.seqid())
 			} else {
@@ -361,7 +368,7 @@ func (dec *fecDecoder) decode(in fecPacket) [][]byte {
 				dec.shouldTune = true
 			}
 		} else {
-			if in.flag() != typeParity && !isTailPkt {
+			if !isParityPkt && !isTailPkt {
 				dec.shouldTune = true
 			}
 		}
@@ -405,7 +412,7 @@ func (dec *fecDecoder) decode(in fecPacket) [][]byte {
 			if in.flag() != typeData {
 				return nil
 			}
-		} else if in.flag() != typeParity && !isTailPkt {
+		} else if !isParityPkt && !isTailPkt {
 			return nil
 		}
 	}
@@ -465,7 +472,7 @@ func (dec *fecDecoder) decode(in fecPacket) [][]byte {
 	}
 
 	// update statistics for parity shards
-	if in.flag() == typeParity || isTailPkt {
+	if isParityPkt || isTailPkt {
 		DefaultSnmp.increaseFECParityShards()
 	}
 
@@ -473,6 +480,7 @@ func (dec *fecDecoder) decode(in fecPacket) [][]byte {
 	pkt := fecPacket(defaultBufferPool.Get()[:len(in)])
 	copy(pkt, in)
 	shard.Push(pkt)
+	shard.lastPktMs = currentMs()
 
 	// update the newest shard id and sweep expired slots only when newest advances
 	if !dec.hasNewest || _itimediff(shardId*uint32(dec.shardSize), dec.newestShardId*uint32(dec.shardSize)) > 0 {
@@ -587,10 +595,74 @@ func (dec *fecDecoder) recycleShard(shard *shardGroup) {
 	shard.clear()
 	shard.tailData = 0
 	shard.tailDone = false
+	shard.lastPktMs = 0
+	shard.harqRequested = 0
+	shard.harqLastMs = 0
 	// Keep only a bounded number of empty groups for subsequent shard sets.
 	if len(dec.freeShards) < cap(dec.freeShards) {
 		dec.freeShards = append(dec.freeShards, shard)
 	}
+}
+
+// collectHARQNacks inspects active incomplete shard groups and emits NACK requests
+// for groups that were either passed by a newer group or stayed idle >= harqTailWaitMs.
+func (dec *fecDecoder) collectHARQNacks(tier uint8, nowMs uint32, srttMs uint32, includeNewest bool, out []harqNackReq) []harqNackReq {
+	if dec == nil || dec.activeCount == 0 || !dec.hasNewest {
+		return out
+	}
+	cooldown := int32(srttMs)
+	if cooldown < harqMinCooldown {
+		cooldown = harqMinCooldown
+	}
+	for i := range dec.slots {
+		slot := &dec.slots[i]
+		if !slot.active || slot.group == nil {
+			continue
+		}
+		g := slot.group
+		if g.tailDone || g.harqRequested >= harqMaxRounds {
+			continue
+		}
+		needShards := dec.dataShards
+		if g.tailData > 0 {
+			needShards = g.tailData
+		}
+		curLen := g.Len()
+		if curLen == 0 || curLen >= needShards {
+			continue
+		}
+		passed := _itimediff(dec.newestShardId*uint32(dec.shardSize), slot.shardId*uint32(dec.shardSize)) > 0
+		if !passed {
+			if !includeNewest {
+				continue
+			}
+			// On the newest (unpassed) group, only trigger tail NACK when the group is
+			// explicitly tail-sealed or mostly received, so a lone ACK/request packet
+			// never wastes NACK bandwidth or exhausts harqMaxRounds prematurely.
+			minPartial := (needShards * 2) / 3
+			if minPartial < 3 {
+				minPartial = 3
+			}
+			if (g.tailData == 0 && curLen < minPartial) || _itimediff(nowMs, g.lastPktMs) < harqTailWaitMs {
+				continue
+			}
+		}
+		if g.harqRequested > 0 && _itimediff(nowMs, g.harqLastMs) < cooldown {
+			continue
+		}
+		missing := needShards - curLen
+		if missing > harqMaxPerNack {
+			missing = harqMaxPerNack
+		}
+		g.harqRequested++
+		g.harqLastMs = nowMs
+		out = append(out, harqNackReq{
+			tier:    tier,
+			shardID: slot.shardId,
+			missing: uint16(missing),
+		})
+	}
+	return out
 }
 
 // getShardId calculates the shard id based on the sequence id
@@ -650,6 +722,9 @@ type (
 		bypassMarker     atomic.Bool
 		tailFlushEnabled atomic.Bool
 		tailLossPermille atomic.Uint32
+		harqEnabled      atomic.Bool
+		harqSentParity   atomic.Int32
+		harq             atomic.Pointer[harqCache]
 		idleResetMs      atomic.Int64
 		lastGroupMs   uint32
 		hasLastGroup  bool
@@ -696,6 +771,34 @@ func (enc *fecEncoder) SetTailLossPermille(permille uint32) {
 		permille = 750
 	}
 	enc.tailLossPermille.Store(permille)
+}
+
+// SetHARQEnabled turns on the bounded parity repair cache for Type-II RS-HARQ.
+func (enc *fecEncoder) SetHARQEnabled(enable bool) {
+	if enable && enc.harq.Load() == nil {
+		enc.harq.CompareAndSwap(nil, new(harqCache))
+	}
+	enc.harqEnabled.Store(enable)
+}
+
+// SetHARQSentParityHint records how many leading parity shards (0..parityShards)
+// are expected to be emitted on the wire so HARQ repairs prefer unsent shards first.
+func (enc *fecEncoder) SetHARQSentParityHint(n int) {
+	if n < 0 {
+		n = 0
+	}
+	enc.harqSentParity.Store(int32(n))
+}
+
+func (enc *fecEncoder) harqTakeRepairs(tier uint8, shardID uint32, missing int) [][]byte {
+	if !enc.harqEnabled.Load() {
+		return nil
+	}
+	hc := enc.harq.Load()
+	if hc == nil {
+		return nil
+	}
+	return hc.takeRepairs(tier, shardID, missing, currentMs())
 }
 
 // HasPendingTail reports whether an open non-skipped shard group holds 1..dataShards-1 packets.
@@ -910,9 +1013,18 @@ func (enc *fecEncoder) encode(b []byte, rto uint32) [][]byte {
 	}
 
 	ps := enc.shardCache[enc.dataShards:enc.shardSize]
+	var groupID uint32
+	if len(ps) > 0 {
+		groupID = enc.next / uint32(enc.shardSize)
+	}
 	for k := range ps {
 		enc.sealParity(ps[k][enc.headerOffset:]) // NOTE(x): seal parity will increase the seqid by 1
 		ps[k] = ps[k][:maxSize]
+	}
+	if enc.harqEnabled.Load() && len(ps) > 0 {
+		if hc := enc.harq.Load(); hc != nil {
+			hc.saveGroup(enc.activeTier, groupID, false, enc.headerOffset, ps, int(enc.harqSentParity.Load()), currentMs())
+		}
 	}
 	return ps
 }
@@ -979,6 +1091,7 @@ func (enc *fecEncoder) flushTail(maxOutSize int) [][]byte {
 
 	// Advance seqid over unused virtual data shards to the parity start index.
 	enc.next = (enc.next + uint32(enc.dataShards-m)) % enc.paws
+	groupID := enc.next / uint32(enc.shardSize)
 
 	ps := enc.shardCache[enc.dataShards:enc.shardSize]
 	for k := 0; k < nParity; k++ {
@@ -990,6 +1103,11 @@ func (enc *fecEncoder) flushTail(maxOutSize int) [][]byte {
 	}
 	if rem := enc.parityShards - nParity; rem > 0 {
 		enc.next = (enc.next + uint32(rem)) % enc.paws
+	}
+	if enc.harqEnabled.Load() && nParity > 0 {
+		if hc := enc.harq.Load(); hc != nil {
+			hc.saveGroup(enc.activeTier, groupID, true, enc.headerOffset, ps[:nParity], 0, currentMs())
+		}
 	}
 	return ps[:nParity]
 }

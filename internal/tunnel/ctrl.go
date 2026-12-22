@@ -26,6 +26,7 @@ const (
 	capDynamicFEC      byte = 0x04
 	capExtFEC          byte = 0x08
 	capTailFEC         byte = 0x10
+	capHARQ            byte = 0x20
 
 	fecCtrlFlagHasMem  byte = 0x01
 	fecCtrlFlagDynamic byte = 0x02
@@ -283,7 +284,7 @@ func (s *Server) handleCtrlStream(stream net.Conn, peerAddr net.Addr, kcpSess *k
 	case ctrlOpCaps:
 		supported := capStripeReinject | capWarmStream
 		if s.cfg.KCP.AutoFECEnabled() {
-			supported |= capDynamicFEC | capExtFEC | capTailFEC
+			supported |= capDynamicFEC | capExtFEC | capTailFEC | capHARQ
 		}
 		agreed := rest[1] & supported
 		if agreed&capStripeReinject != 0 && peerAddr != nil {
@@ -291,6 +292,9 @@ func (s *Server) handleCtrlStream(stream net.Conn, peerAddr net.Addr, kcpSess *k
 		}
 		if s.paced != nil && peerAddr != nil {
 			s.paced.EnableSessionFECCaps(peerAddr, kcpSess, agreed&capDynamicFEC != 0, agreed&capExtFEC != 0, agreed&capTailFEC != 0)
+		}
+		if kcpSess != nil && agreed&capHARQ != 0 {
+			kcpSess.SetHARQEnabled(true)
 		}
 		var resp [ctrlBWFrameLen]byte
 		resp[0] = CtrlMagic
