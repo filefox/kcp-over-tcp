@@ -450,7 +450,7 @@ func (p *ClientPool) activeStripeConns() int {
 	}
 	want := 1
 	switch {
-	case !m.HasSample || m.Congested || (capMbps > 0 && capMbps < 80):
+	case !m.HasSample || m.Congested || m.Interactive || (capMbps > 0 && capMbps < 80):
 		want = 1
 	case (loss >= 0.18 || (cur >= 8 && loss >= 0.13)) && capMbps >= 600:
 		want = 8
