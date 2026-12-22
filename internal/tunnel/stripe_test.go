@@ -676,6 +676,14 @@ kcp:
 	if got := pool.activeStripeConns(); got != 1 {
 		t.Fatalf("interactive <2 Mbps traffic expected 1 pipe, got %d", got)
 	}
+	// Stale rate samples (>3s idle gap after prior traffic) must remain at 1 pipe (no 1<->N flapping).
+	hp.mu.Lock()
+	hp.lastTxAt = time.Now().Add(-5 * time.Second)
+	hp.lastRxAt = time.Now().Add(-5 * time.Second)
+	hp.mu.Unlock()
+	if got := pool.activeStripeConns(); got != 1 {
+		t.Fatalf("idle gap after low-rate traffic expected 1 pipe (no flapping), got %d", got)
+	}
 	// Once bulk traffic ramps (>=2 Mbps), auto-stripe immediately scales up.
 	hp.mu.Lock()
 	hp.lastRxBps = 4 * 1024 * 1024
@@ -683,5 +691,19 @@ kcp:
 	hp.mu.Unlock()
 	if got := pool.activeStripeConns(); got != 8 {
 		t.Fatalf("bulk >=2 Mbps traffic at 18%% loss on 600M expected 8 pipes, got %d", got)
+	}
+	// Idle gap after bulk traffic steps back down to 1 pipe once the 15s hold timer expires and stays at 1.
+	hp.mu.Lock()
+	hp.lastTxAt = time.Now().Add(-5 * time.Second)
+	hp.lastRxAt = time.Now().Add(-5 * time.Second)
+	hp.mu.Unlock()
+	pool.autoStripeMu.Lock()
+	pool.lastStripeChange = time.Now().Add(-16 * time.Second)
+	pool.autoStripeMu.Unlock()
+	if got := pool.activeStripeConns(); got != 1 {
+		t.Fatalf("idle gap after bulk traffic expected drop to 1 pipe, got %d", got)
+	}
+	if got := pool.activeStripeConns(); got != 1 {
+		t.Fatalf("subsequent idle check must stay at 1 pipe (no flapping), got %d", got)
 	}
 }

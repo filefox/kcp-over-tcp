@@ -5250,6 +5250,7 @@ func (t *HostPacerTable) AutoStripeMetrics(serverAddr string) HostAutoStripeMetr
 		capBps = hp.effectiveTargetBps
 	}
 	now := time.Now()
+	everSampled := !hp.lastTxAt.IsZero() || !hp.lastRxAt.IsZero()
 	hasRate := false
 	maxRate := 0.0
 	if !hp.lastTxAt.IsZero() && now.Sub(hp.lastTxAt) <= 3*time.Second {
@@ -5264,7 +5265,10 @@ func (t *HostPacerTable) AutoStripeMetrics(serverAddr string) HostAutoStripeMetr
 			maxRate = hp.lastRxBps
 		}
 	}
-	interactive := hasRate && maxRate < 256*1024
+	// Treat both recent low-rate traffic and idle gaps after prior traffic as interactive
+	// so auto-stripe never flaps 1<->N between probes or web requests. Only active bulk
+	// traffic (>=2 Mbps within the last 3s) allows scaling above 1 pipe.
+	interactive := everSampled && (!hasRate || maxRate < 256*1024)
 	return HostAutoStripeMetrics{
 		HasSample:   hp.rxLossHasSample.Load(),
 		RawLoss:     hp.rxRawLossEWMA,
