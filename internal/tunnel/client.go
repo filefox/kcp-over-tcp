@@ -259,7 +259,7 @@ func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isRecon
 			caps |= capStripeReinject
 		}
 		if p.cfg.KCP.AutoFECEnabled() {
-			caps |= capDynamicFEC | capExtFEC | capTailFEC
+			caps |= capDynamicFEC | capExtFEC | capTailFEC | capHARQ
 		}
 		remoteAddr := fakeConn.RemoteAddr()
 		go func() {
@@ -273,6 +273,9 @@ func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isRecon
 						agreed&capExtFEC != 0,
 						agreed&capTailFEC != 0,
 					)
+				}
+				if kcpSess != nil && agreed&capHARQ != 0 {
+					kcpSess.SetHARQEnabled(true)
 				}
 				if agreed&capWarmStream != 0 {
 					p.warmStreamCap.Store(true)

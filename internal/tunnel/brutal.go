@@ -23,10 +23,12 @@ type packetBatchConn interface {
 
 const (
 	fecHeaderLen      = 6 // kcp-go FEC header: seqid(4B) + type(2B); followed by 2B payload len
-	fecTypeData       = 0x00f1
-	fecTypeParity     = 0x00f2
-	fecTypeTailParity = 0x00f4 // shortened-RS tail-closing parity packet (never pruned)
-	fecTypeBypass     = 0x03f1 // explicit 0% FEC bypass data packet (dynamic-FEC peers)
+	fecTypeData           = 0x00f1
+	fecTypeParity         = 0x00f2
+	fecTypeTailParity     = 0x00f4 // shortened-RS tail-closing parity packet (never pruned)
+	fecTypeHARQParity     = 0x00f5 // Type-II RS-HARQ repair parity packet (never pruned)
+	fecTypeHARQTailParity = 0x00f6 // Type-II RS-HARQ tail repair parity packet (never pruned)
+	fecTypeBypass         = 0x03f1 // explicit 0% FEC bypass data packet (dynamic-FEC peers)
 	kcpCmdPush        = 81
 	kcpCmdAck         = 82
 	kcpCmdWask        = 83
@@ -1425,12 +1427,17 @@ func (p *PacedPacketConn) applySessionFECLocked(hp *hostPacer, sess *kcp.UDPSess
 	}
 	hasDyn := caps&(sessCapDynamic|sessCapExt) != 0
 	hasTail := caps&sessCapTail != 0
-	tier, _, _ := p.tierForSessionFECPct(caps, sessPct)
+	tier, ds, _ := p.tierForSessionFECPct(caps, sessPct)
 	sess.SetFECBypassMarker(hasDyn)
 	sess.SetFECParitySkip(p.autoFEC && sessPct == 0)
 	sess.SetDynamicFECTier(tier)
 	sess.SetFECTailFlush(hasTail)
 	sess.SetFECTailLossPermille(tailP)
+	if ds > 0 && sessPct > 0 {
+		sess.SetHARQSentParityHint((ds*sessPct + 99) / 100)
+	} else {
+		sess.SetHARQSentParityHint(0)
+	}
 }
 
 func (p *PacedPacketConn) syncHostCapFlagsLocked(hp *hostPacer) {
@@ -2381,7 +2388,7 @@ func (p *PacedPacketConn) inspectOutgoing(pkt []byte) (isACKOnly bool, isPush bo
 		fecRaw := binary.LittleEndian.Uint16(pkt[4:6])
 		fecType := fecRaw & 0x00ff
 		tier := uint8(fecRaw >> 8)
-		if fecType == fecTypeTailParity {
+		if fecType == fecTypeTailParity || fecType == fecTypeHARQParity || fecType == fecTypeHARQTailParity {
 			return false, false, 0, false, 0, -1, 0, 0
 		}
 		if fecType == fecTypeParity {
@@ -4849,6 +4856,9 @@ func (p *PacedPacketConn) inspectIncoming(pkt []byte) (una uint32, hasUNA bool, 
 			fecType := fecRaw & 0x00ff
 			if fecType == fecTypeParity || fecType == fecTypeTailParity {
 				return 0, false, false, true, false, false, 0
+			}
+			if fecType == fecTypeHARQParity || fecType == fecTypeHARQTailParity {
+				return 0, false, false, false, false, false, 0
 			}
 			if fecType == fecTypeData {
 				isFECData = true
