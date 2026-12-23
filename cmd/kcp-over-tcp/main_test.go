@@ -879,3 +879,38 @@ kcp:
 		t.Fatalf("unexpected body %q", body)
 	}
 }
+
+func TestFirewallRulesCLIWithDomainAndDefaultPort(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "cli-domain.yaml")
+	raw := `
+psk: secret
+endpoints:
+  - name: local-default
+    server_addr: "localhost"
+    socks5: { listen: "127.0.0.1:1081" }
+  - name: local-custom
+    server_addr: "localhost:40443"
+    socks5: { listen: "127.0.0.1:1082" }
+  - name: ip-default
+    server_addr: "203.0.113.10"
+    socks5: { listen: "127.0.0.1:1083" }
+`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := runCLI([]string{"firewall-rules", "-c", cfgPath, "--mode", "client", "--os", "linux", "--backend", "iptables"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("firewall-rules failed (%d): %s", code, stderr.String())
+	}
+	out := stdout.String()
+	for _, want := range []string{
+		"--dport 443 --tcp-flags RST RST -j DROP",
+		"--dport 40443 --tcp-flags RST RST -j DROP",
+		"-d 203.0.113.10 -p tcp --dport 443 --tcp-flags RST RST -j DROP",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in firewall-rules output:\n%s", want, out)
+		}
+	}
+}

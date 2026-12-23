@@ -152,14 +152,17 @@ func runFirewallRules(args []string, stdout, stderr io.Writer) int {
 
 	if resolvedMode == "client" {
 		var targets []firewall.Target
+		resolveCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
 		for _, ep := range cfg.ResolvedEndpoints() {
-			ip, p, err := config.ParseIPHostPort(ep.ServerAddr)
+			ip, p, err := config.ResolveServerAddr(resolveCtx, ep.ServerAddr, ep.LocalIP)
 			if err != nil {
 				fmt.Fprintf(stderr, "error: %v\n", err)
 				return 1
 			}
 			targets = append(targets, firewall.Target{IP: ip.String(), Port: p})
 		}
+		targets = dedupFirewallTargets(targets)
 		rules, err := firewall.RenderMultiClientRules(*osName, targets, *backend)
 		if err != nil {
 			fmt.Fprintf(stderr, "error: %v\n", err)
@@ -308,77 +311,238 @@ func setupServerFirewall(listenIP string, port uint16, sharePort bool, queueNum 
 	}
 }
 
-func setupClientFirewall(targets []firewall.Target, autoFW bool, backend string, logger *log.Logger) func() {
+func dedupFirewallTargets(targets []firewall.Target) []firewall.Target {
+	out := make([]firewall.Target, 0, len(targets))
+	seen := make(map[firewall.Target]struct{}, len(targets))
+	for _, t := range targets {
+		if _, ok := seen[t]; ok {
+			continue
+		}
+		seen[t] = struct{}{}
+		out = append(out, t)
+	}
+	return out
+}
+
+func sameFirewallTargets(a, b []firewall.Target) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	set := make(map[firewall.Target]struct{}, len(a))
+	for _, t := range a {
+		set[t] = struct{}{}
+	}
+	for _, t := range b {
+		if _, ok := set[t]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+type clientFirewallState struct {
+	autoFW  bool
+	backend string
+	logger  *log.Logger
+	mgr     *firewall.Manager
+	targets []firewall.Target
+}
+
+func newClientFirewallState(targets []firewall.Target, autoFW bool, backend string, logger *log.Logger) *clientFirewallState {
+	dedup := dedupFirewallTargets(targets)
+	s := &clientFirewallState{
+		autoFW:  autoFW,
+		backend: backend,
+		logger:  logger,
+		targets: dedup,
+	}
 	if !autoFW {
 		logger.Println("NOTE: host firewall was NOT modified (--auto-firewall=false). Ensure RST-suppression rules are active for all endpoints:")
-		if rules, err := firewall.RenderMultiClientRules(runtime.GOOS, targets, backend); err == nil {
+		if rules, err := firewall.RenderMultiClientRules(runtime.GOOS, dedup, backend); err == nil {
 			for _, r := range rules {
 				logger.Printf("  %s", r)
 			}
 		} else {
 			logger.Printf("firewall rules unavailable for %s: %v", runtime.GOOS, err)
 		}
-		return func() {}
+		return s
 	}
-	mgr, err := firewall.NewMultiClientManager(runtime.GOOS, targets, backend, nil)
+	mgr, err := firewall.NewMultiClientManager(runtime.GOOS, dedup, backend, nil)
 	if err != nil {
 		logger.Printf("WARNING: auto-firewall init failed (%v); kernel RST packets may disrupt Fake-TCP. Run as root / with CAP_NET_ADMIN or pass --auto-firewall=false to disable.", err)
-		return func() {}
+		return s
 	}
 	if err := mgr.Apply(); err != nil {
 		logger.Printf("WARNING: auto-firewall apply failed (%v); kernel RST packets may disrupt Fake-TCP. Run as root / with CAP_NET_ADMIN or pass --auto-firewall=false to disable.", err)
-		return func() {}
+		return s
 	}
-	logger.Printf("applied auto-firewall RST-suppression rules for %d endpoint(s) (backend=%s)", len(targets), mgr.Backend())
-	return func() {
-		if err := mgr.Cleanup(); err != nil {
-			logger.Printf("cleanup firewall rules warning: %v", err)
-		} else {
-			logger.Printf("cleaned up auto-firewall rules (backend=%s)", mgr.Backend())
+	s.mgr = mgr
+	logger.Printf("applied auto-firewall RST-suppression rules for %d target(s) (backend=%s)", len(dedup), mgr.Backend())
+	return s
+}
+
+func (s *clientFirewallState) update(targets []firewall.Target) error {
+	dedup := dedupFirewallTargets(targets)
+	if sameFirewallTargets(s.targets, dedup) {
+		return nil
+	}
+	if !s.autoFW {
+		s.targets = dedup
+		s.logger.Println("NOTE: DNS target changed and --auto-firewall=false; ensure RST-suppression rules are active for:")
+		if rules, err := firewall.RenderMultiClientRules(runtime.GOOS, dedup, s.backend); err == nil {
+			for _, r := range rules {
+				s.logger.Printf("  %s", r)
+			}
 		}
+		return nil
 	}
+	if s.mgr == nil {
+		return nil
+	}
+	newMgr, err := firewall.NewMultiClientManager(runtime.GOOS, dedup, s.mgr.Backend(), nil)
+	if err != nil {
+		return err
+	}
+	backend := s.mgr.Backend()
+	if backend == "iptables" || backend == "netsh" {
+		_ = s.mgr.Cleanup()
+	}
+	if err := newMgr.Apply(); err != nil {
+		return err
+	}
+	s.mgr = newMgr
+	s.targets = dedup
+	s.logger.Printf("updated auto-firewall RST-suppression rules for %d target(s) (backend=%s)", len(dedup), newMgr.Backend())
+	return nil
+}
+
+func (s *clientFirewallState) cleanup() {
+	if s.mgr == nil {
+		return
+	}
+	if err := s.mgr.Cleanup(); err != nil {
+		s.logger.Printf("cleanup firewall rules warning: %v", err)
+	} else {
+		s.logger.Printf("cleaned up auto-firewall rules (backend=%s)", s.mgr.Backend())
+	}
+	s.mgr = nil
+}
+
+type managedClientMux struct {
+	mux  *faketcp.ClientMux
+	refs int
+}
+
+func buildClashConfig(cfg *config.Config, resolvedAddrs []string) *config.Config {
+	clashCfg := *cfg
+	if len(cfg.Endpoints) == 0 {
+		clashCfg.ServerAddr = resolvedAddrs[0]
+		return &clashCfg
+	}
+	clashEps := make([]config.EndpointConfig, len(cfg.Endpoints))
+	copy(clashEps, cfg.Endpoints)
+	for i := range clashEps {
+		clashEps[i].ServerAddr = resolvedAddrs[i]
+	}
+	clashCfg.Endpoints = clashEps
+	return &clashCfg
 }
 
 func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend string, counters *stats.Counters, logger *log.Logger) int {
 	endpoints := cfg.ResolvedEndpoints()
 
+	type resolvedClientEndpoint struct {
+		ep            *config.Config
+		rawServerAddr string
+		isDomain      bool
+		env           *rawlink.NetEnv
+		serverIP      netip.Addr
+		serverPort    uint16
+		mux           *managedClientMux
+		pool          *tunnel.ClientPool
+		hooks         faketcp.Hooks
+		tlsOpts       crypto.TLSOptions
+	}
+
+	resolved := make([]*resolvedClientEndpoint, len(endpoints))
+	resolvedAddrs := make([]string, len(endpoints))
 	var fwTargets []firewall.Target
-	for _, ep := range endpoints {
-		ip, port, err := config.ParseIPHostPort(ep.ServerAddr)
+	hasDomainEndpoint := false
+	resolveCtx, cancelResolve := context.WithTimeout(ctx, 10*time.Second)
+	for i, ep := range endpoints {
+		rawAddr := ep.ServerAddr
+		_, _, litIP, parseErr := config.ParseServerAddr(rawAddr)
+		if parseErr != nil {
+			cancelResolve()
+			logger.Printf("endpoint %q invalid server_addr: %v", ep.Name, parseErr)
+			return 1
+		}
+		isDomain := !litIP.IsValid()
+		if isDomain {
+			hasDomainEndpoint = true
+		}
+		ip, port, err := config.ResolveServerAddr(resolveCtx, rawAddr, ep.LocalIP)
 		if err != nil {
+			cancelResolve()
 			logger.Printf("endpoint %q invalid server_addr: %v", ep.Name, err)
 			return 1
 		}
+		if err := ep.ValidateResolvedMTU(ip); err != nil {
+			cancelResolve()
+			logger.Printf("[%s] %v", ep.Name, err)
+			return 1
+		}
+		resolvedAddr := netip.AddrPortFrom(ip, port).String()
+		if strings.TrimSpace(rawAddr) != resolvedAddr {
+			logger.Printf("[%s] resolved server %s -> %s", ep.Name, rawAddr, resolvedAddr)
+		}
+		// Keep ep.ServerAddr normalized to the resolved IP:port so AutoStripeMetrics
+		// (keyed by resolved IP) and FEC memory keys match consistently.
+		ep.ServerAddr = resolvedAddr
+		resolvedAddrs[i] = resolvedAddr
+		resolved[i] = &resolvedClientEndpoint{
+			ep:            ep,
+			rawServerAddr: rawAddr,
+			isDomain:      isDomain,
+			serverIP:      ip,
+			serverPort:    port,
+		}
 		fwTargets = append(fwTargets, firewall.Target{IP: ip.String(), Port: port})
 	}
+	cancelResolve()
 
-	cleanupFW := setupClientFirewall(fwTargets, autoFW, fwBackend, logger)
-	defer cleanupFW()
+	fwState := newClientFirewallState(fwTargets, autoFW, fwBackend, logger)
+	defer fwState.cleanup()
 
+	var clashSrv *clash.ProviderServer
 	if cfg.ClashProvider.Listen != "" {
-		_, addr, err := clash.ServeProviderHTTP(ctx, cfg.ClashProvider.Listen, cfg, cfg.ClashProvider.PublicHost)
+		ps, err := clash.StartProviderHTTP(ctx, cfg.ClashProvider.Listen, buildClashConfig(cfg, resolvedAddrs), cfg.ClashProvider.PublicHost)
 		if err != nil {
 			logger.Printf("start clash_provider HTTP server failed: %v", err)
 			return 1
 		}
-		logger.Printf("Clash HTTP server ready: profile=http://%s/clash.yaml provider=http://%s/proxies.yaml merge=http://%s/merge.yaml", addr.String(), addr.String(), addr.String())
+		clashSrv = ps
+		logger.Printf("Clash HTTP server ready: profile=http://%s/clash.yaml provider=http://%s/proxies.yaml merge=http://%s/merge.yaml", ps.Addr().String(), ps.Addr().String(), ps.Addr().String())
 	}
 
 	var wg sync.WaitGroup
 	errCh := make(chan error, len(endpoints)*4)
-	var closers []func()
+	var muxMu sync.Mutex
+	activeMuxes := make(map[*managedClientMux]struct{})
 	defer func() {
-		for _, fn := range closers {
-			fn()
+		for _, item := range resolved {
+			if item != nil && item.pool != nil {
+				_ = item.pool.Close()
+			}
 		}
+		muxMu.Lock()
+		for mm := range activeMuxes {
+			_ = mm.mux.Close()
+			delete(activeMuxes, mm)
+		}
+		muxMu.Unlock()
 	}()
 
-	type resolvedClientEndpoint struct {
-		ep         *config.Config
-		env        *rawlink.NetEnv
-		serverIP   netip.Addr
-		serverPort uint16
-	}
 	type muxGroupKey struct {
 		iface          string
 		localIP        netip.Addr
@@ -389,38 +553,27 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 		env            *rawlink.NetEnv
 		verifyChecksum bool
 		peers          []rawlink.RemotePeer
-		endpoints      []string
-		mux            *faketcp.ClientMux
+		items          []*resolvedClientEndpoint
 	}
 
-	resolved := make([]resolvedClientEndpoint, 0, len(endpoints))
 	muxGroups := make(map[muxGroupKey]*sharedMuxGroup)
 	const (
 		maxPeersPerMuxV4 = 40
 		maxPeersPerMuxV6 = 20
 	)
 
-	for _, ep := range endpoints {
-		serverIP, serverPort, err := config.ParseIPHostPort(ep.ServerAddr)
-		if err != nil {
-			logger.Printf("[%s] invalid server_addr: %v", ep.Name, err)
-			return 1
-		}
-		env, err := rawlink.DiscoverNetEnv(serverIP, ep.Interface, ep.LocalIP, ep.GatewayMAC)
+	for _, item := range resolved {
+		ep := item.ep
+		env, err := rawlink.DiscoverNetEnv(item.serverIP, ep.Interface, ep.LocalIP, ep.GatewayMAC)
 		if err != nil {
 			logger.Printf("[%s] network environment discovery failed: %v", ep.Name, err)
 			return 1
 		}
-		resolved = append(resolved, resolvedClientEndpoint{
-			ep:         ep,
-			env:        env,
-			serverIP:   serverIP,
-			serverPort: serverPort,
-		})
+		item.env = env
 
 		vchk := ep.VerifyChecksumEnabled()
 		maxPeersPerMux := maxPeersPerMuxV4
-		if serverIP.Is6() {
+		if item.serverIP.Is6() {
 			maxPeersPerMux = maxPeersPerMuxV6
 		}
 		bucket := 0
@@ -440,11 +593,10 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 			}
 			bucket++
 		}
-		grp.peers = append(grp.peers, rawlink.RemotePeer{RemoteIP: serverIP, Port: serverPort})
-		grp.endpoints = append(grp.endpoints, ep.Name)
+		grp.peers = append(grp.peers, rawlink.RemotePeer{RemoteIP: item.serverIP, Port: item.serverPort})
+		grp.items = append(grp.items, item)
 	}
 
-	epMux := make(map[string]*faketcp.ClientMux, len(endpoints))
 	for key, grp := range muxGroups {
 		spec := rawlink.FilterSpec{
 			IsServer: false,
@@ -458,13 +610,37 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 			logger.Printf("open rawlink(%s) failed: %v", key.iface, err)
 			return 1
 		}
-		mux := faketcp.NewClientMux(link, grp.verifyChecksum)
-		grp.mux = mux
-		closers = append(closers, func() { _ = mux.Close() })
+		mm := &managedClientMux{
+			mux:  faketcp.NewClientMux(link, grp.verifyChecksum),
+			refs: len(grp.items),
+		}
+		activeMuxes[mm] = struct{}{}
+		epNames := make([]string, len(grp.items))
+		for i, item := range grp.items {
+			item.mux = mm
+			epNames[i] = item.ep.Name
+		}
 		logger.Printf("shared rawlink iface=%s local=%s endpoints=%d (%v) bpf=%q",
-			key.iface, grp.env.LocalIP, len(grp.endpoints), grp.endpoints, spec.BPFString())
-		for _, epName := range grp.endpoints {
-			epMux[epName] = mux
+			key.iface, grp.env.LocalIP, len(grp.items), epNames, spec.BPFString())
+	}
+
+	makeDialFn := func(item *resolvedClientEndpoint, mm *managedClientMux, env rawlink.NetEnv, serverIP netip.Addr, serverPort uint16) tunnel.DialFakeTCPFunc {
+		ep := item.ep
+		hooks := item.hooks
+		tlsOpts := item.tlsOpts
+		return func(dctx context.Context) (*faketcp.ClientConn, error) {
+			return faketcp.DialClientOnMux(dctx, mm.mux, faketcp.ClientConfig{
+				Env:               env,
+				ServerIP:          serverIP,
+				ServerPort:        serverPort,
+				PSK:               []byte(ep.PSK),
+				Cipher:            ep.Cipher,
+				TLS:               tlsOpts,
+				VerifyChecksum:    ep.VerifyChecksumEnabled(),
+				KeepaliveInterval: ep.KeepaliveInterval,
+				HandshakeTimeout:  ep.PendingTimeout,
+				Hooks:             hooks,
+			})
 		}
 	}
 
@@ -473,7 +649,6 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 		env := item.env
 		serverIP := item.serverIP
 		serverPort := item.serverPort
-		mux := epMux[ep.Name]
 
 		logger.Printf("[%s] client iface=%s local=%s (%s) gw_mac=%s server=%s",
 			ep.Name, env.InterfaceName, env.LocalIP, net.HardwareAddr(env.LocalMAC[:]),
@@ -481,7 +656,7 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 
 		var lastCipherMu sync.Mutex
 		var lastCipher string
-		hooks := faketcp.Hooks{
+		item.hooks = faketcp.Hooks{
 			OnTx:       counters.AddTx,
 			OnRx:       counters.AddRx,
 			OnAuthDrop: counters.IncAuthDrop,
@@ -505,7 +680,7 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 				}
 			},
 		}
-		tlsOpts := crypto.TLSOptions{
+		item.tlsOpts = crypto.TLSOptions{
 			Enabled:     ep.TLS.Enabled,
 			SNI:         ep.TLS.SNI,
 			ALPN:        ep.TLS.ALPN,
@@ -513,29 +688,16 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 			Cipher:      ep.Cipher,
 		}
 
-		pool, err := tunnel.NewClientPool(func(dctx context.Context) (*faketcp.ClientConn, error) {
-			return faketcp.DialClientOnMux(dctx, mux, faketcp.ClientConfig{
-				Env:               *env,
-				ServerIP:          serverIP,
-				ServerPort:        serverPort,
-				PSK:               []byte(ep.PSK),
-				Cipher:            ep.Cipher,
-				TLS:               tlsOpts,
-				VerifyChecksum:    ep.VerifyChecksumEnabled(),
-				KeepaliveInterval: ep.KeepaliveInterval,
-				HandshakeTimeout:  ep.PendingTimeout,
-				Hooks:             hooks,
-			})
-		}, ep, counters.IncReconnect)
+		pool, err := tunnel.NewClientPool(makeDialFn(item, item.mux, *env, serverIP, serverPort), ep, counters.IncReconnect)
 		if err != nil {
 			logger.Printf("[%s] init tunnel client pool failed: %v", ep.Name, err)
 			return 1
 		}
+		item.pool = pool
 		epName := ep.Name
 		pool.SetFECLogger(func(format string, args ...any) {
 			logger.Printf("[%s] "+format, append([]any{epName}, args...)...)
 		})
-		closers = append(closers, func() { _ = pool.Close() })
 
 		if ep.SOCKS5.Listen != "" {
 			s5 := socks5.NewClientServer(ep.SOCKS5.Listen, ep.SOCKS5.Username, ep.SOCKS5.Password, pool.OpenStream, socks5.StreamCallbacks{
@@ -615,6 +777,126 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 				}
 			}()
 		}
+	}
+
+	dnsCtx, cancelDNS := context.WithCancel(ctx)
+	var dnsWG sync.WaitGroup
+	defer func() {
+		cancelDNS()
+		dnsWG.Wait()
+	}()
+	if hasDomainEndpoint {
+		interval := cfg.DNSRefreshInterval
+		logger.Printf("starting periodic DNS watcher (interval=%s)", interval)
+		dnsWG.Add(1)
+		go func() {
+			defer dnsWG.Done()
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-dnsCtx.Done():
+					return
+				case <-ticker.C:
+				}
+				changed := false
+				for i, item := range resolved {
+					if !item.isDomain {
+						continue
+					}
+					probeCtx, cancelProbe := context.WithTimeout(dnsCtx, 10*time.Second)
+					newIP, newPort, err := config.ResolveServerAddrPrefer(probeCtx, item.rawServerAddr, item.ep.LocalIP, item.serverIP)
+					cancelProbe()
+					if err != nil {
+						if dnsCtx.Err() != nil {
+							return
+						}
+						logger.Printf("[%s] DNS refresh failed for %s (keeping %s): %v",
+							item.ep.Name, item.rawServerAddr, netip.AddrPortFrom(item.serverIP, item.serverPort), err)
+						continue
+					}
+					if newIP == item.serverIP && newPort == item.serverPort {
+						continue
+					}
+					if err := item.ep.ValidateResolvedMTU(newIP); err != nil {
+						logger.Printf("[%s] DNS changed %s -> %s, but skipped: %v",
+							item.ep.Name, item.serverIP, newIP, err)
+						continue
+					}
+					oldAddr := netip.AddrPortFrom(item.serverIP, item.serverPort).String()
+					newAddr := netip.AddrPortFrom(newIP, newPort).String()
+					logger.Printf("[%s] DNS changed for %s: %s -> %s; switching...", item.ep.Name, item.rawServerAddr, oldAddr, newAddr)
+
+					newEnv, err := rawlink.DiscoverNetEnv(newIP, item.ep.Interface, item.ep.LocalIP, item.ep.GatewayMAC)
+					if err != nil {
+						logger.Printf("[%s] DNS switch network discovery failed for %s (keeping %s): %v", item.ep.Name, newAddr, oldAddr, err)
+						continue
+					}
+					newSpec := rawlink.FilterSpec{
+						IsServer: false,
+						LocalIP:  newEnv.LocalIP,
+						RemoteIP: newIP,
+						Port:     newPort,
+					}
+					newLink, err := rawlink.OpenLive(newEnv.InterfaceName, newSpec)
+					if err != nil {
+						logger.Printf("[%s] DNS switch open rawlink(%s) failed for %s (keeping %s): %v", item.ep.Name, newEnv.InterfaceName, newAddr, oldAddr, err)
+						continue
+					}
+					newMM := &managedClientMux{
+						mux:  faketcp.NewClientMux(newLink, item.ep.VerifyChecksumEnabled()),
+						refs: 1,
+					}
+
+					// Update firewall rules before dialing the new IP so kernel RSTs cannot kill the new handshake.
+					nextTargets := make([]firewall.Target, len(resolved))
+					for j, r := range resolved {
+						if j == i {
+							nextTargets[j] = firewall.Target{IP: newIP.String(), Port: newPort}
+						} else {
+							nextTargets[j] = firewall.Target{IP: r.serverIP.String(), Port: r.serverPort}
+						}
+					}
+					if err := fwState.update(nextTargets); err != nil {
+						logger.Printf("[%s] WARNING: DNS switch firewall update failed for %s: %v", item.ep.Name, newAddr, err)
+					}
+
+					oldMM := item.mux
+					muxMu.Lock()
+					activeMuxes[newMM] = struct{}{}
+					muxMu.Unlock()
+
+					item.serverIP = newIP
+					item.serverPort = newPort
+					item.env = newEnv
+					item.mux = newMM
+					resolvedAddrs[i] = newAddr
+					changed = true
+
+					if err := item.pool.UpdateTarget(newAddr, makeDialFn(item, newMM, *newEnv, newIP, newPort)); err != nil {
+						logger.Printf("[%s] DNS switch pool update warning for %s: %v", item.ep.Name, newAddr, err)
+					}
+
+					muxMu.Lock()
+					oldMM.refs--
+					closeOld := oldMM.refs <= 0
+					if closeOld {
+						delete(activeMuxes, oldMM)
+					}
+					muxMu.Unlock()
+					if closeOld {
+						_ = oldMM.mux.Close()
+					}
+					logger.Printf("[%s] switched server to %s (iface=%s local=%s gw_mac=%s)",
+						item.ep.Name, newAddr, newEnv.InterfaceName, newEnv.LocalIP, net.HardwareAddr(newEnv.GatewayMAC[:]))
+				}
+				if changed && clashSrv != nil {
+					if err := clashSrv.UpdateConfig(buildClashConfig(cfg, resolvedAddrs)); err != nil {
+						logger.Printf("WARNING: update clash_provider config after DNS switch failed: %v", err)
+					}
+				}
+			}
+		}()
 	}
 
 	doneCh := make(chan struct{})

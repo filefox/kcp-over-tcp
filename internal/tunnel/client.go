@@ -107,8 +107,13 @@ func (s *poolSlot) tryOpenExistingStream() (net.Conn, func() int, *smux.Session,
 	return st, loadFn, s.smuxSess, s.fakeConn, true
 }
 
+type poolTarget struct {
+	serverAddr string
+	dialFn     DialFakeTCPFunc
+}
+
 type ClientPool struct {
-	dialFn           DialFakeTCPFunc
+	target           atomic.Pointer[poolTarget]
 	cfg              *config.Config
 	onReconnect      func()
 	fecLogf          atomic.Pointer[func(string, ...any)]
@@ -159,7 +164,6 @@ func NewClientPool(dialFn DialFakeTCPFunc, cfg *config.Config, onReconnect func(
 		fecMem = SharedFECMemoryStore(cfg.KCP.FECMemoryPath)
 	}
 	p := &ClientPool{
-		dialFn:      dialFn,
 		cfg:         cfg,
 		onReconnect: onReconnect,
 		fecMemory:   fecMem,
@@ -169,6 +173,10 @@ func NewClientPool(dialFn DialFakeTCPFunc, cfg *config.Config, onReconnect func(
 		slots:       slots,
 		doneCh:      make(chan struct{}),
 	}
+	p.target.Store(&poolTarget{
+		serverAddr: cfg.ServerAddr,
+		dialFn:     dialFn,
+	})
 	p.curAutoStripe.Store(1)
 	p.warmerWG.Add(1)
 	go p.warmerLoop()
@@ -177,6 +185,54 @@ func NewClientPool(dialFn DialFakeTCPFunc, cfg *config.Config, onReconnect func(
 		go p.fecMemoryLoop()
 	}
 	return p, nil
+}
+
+func (p *ClientPool) currentServerAddr() string {
+	if t := p.target.Load(); t != nil {
+		return t.serverAddr
+	}
+	return p.cfg.ServerAddr
+}
+
+// UpdateTarget atomically replaces the dial target (e.g. after a DNS change),
+// flushes FEC memory for the previous server IP, discards pre-warmed streams,
+// and closes existing slots so subsequent streams reconnect to the new server.
+func (p *ClientPool) UpdateTarget(serverAddr string, newDialFn DialFakeTCPFunc) error {
+	if newDialFn == nil {
+		return errors.New("newDialFn is required")
+	}
+	if p.isClosed() {
+		return ErrPoolClosed
+	}
+	// Flush observed metrics for the previous server address before swapping.
+	_ = p.FlushFECMemory()
+
+	p.target.Store(&poolTarget{
+		serverAddr: serverAddr,
+		dialFn:     newDialFn,
+	})
+	p.fecNegotiated.Store(false)
+
+	p.autoStripeMu.Lock()
+	p.curAutoStripe.Store(1)
+	p.lastStripeChange = time.Time{}
+	p.autoStripeMu.Unlock()
+
+	for {
+		select {
+		case entry := <-p.warmCh:
+			entry.closeAll()
+		default:
+			goto drained
+		}
+	}
+drained:
+	for _, slot := range p.slots {
+		slot.mu.Lock()
+		slot.closeLocked()
+		slot.mu.Unlock()
+	}
+	return nil
 }
 
 func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isReconnect bool) error {
@@ -188,7 +244,8 @@ func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isRecon
 		if p.isClosed() {
 			return ErrPoolClosed
 		}
-		fakeConn, err := p.dialFn(ctx)
+		target := p.target.Load()
+		fakeConn, err := target.dialFn(ctx)
 		if err != nil {
 			lastErr = err
 			select {
@@ -202,6 +259,10 @@ func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isRecon
 				}
 				continue
 			}
+		}
+		if p.target.Load() != target {
+			_ = fakeConn.Close()
+			continue
 		}
 
 		// Built-in kcp-go BlockCrypt is explicitly disabled (nil); AEAD runs inside faketcp.
@@ -437,7 +498,8 @@ func (p *ClientPool) activeStripeConns() int {
 		}
 		return n
 	}
-	m := p.hostPacers.AutoStripeMetrics(p.cfg.ServerAddr)
+	serverAddr := p.currentServerAddr()
+	m := p.hostPacers.AutoStripeMetrics(serverAddr)
 	loss := m.RawLoss
 	if m.TxLoss > loss {
 		loss = m.TxLoss
@@ -493,7 +555,7 @@ func (p *ClientPool) activeStripeConns() int {
 				p.lastStripeChange = now
 				if fnPtr := p.fecLogf.Load(); fnPtr != nil && *fnPtr != nil {
 					(*fnPtr)("[auto-stripe] node=%s pipes=%d->%d (loss=%.1f%%, cap=%.0f Mbps, congested=%v)",
-						p.cfg.ServerAddr, cur, want, loss*100, capMbps, m.Congested)
+						serverAddr, cur, want, loss*100, capMbps, m.Congested)
 				}
 			}
 		}
@@ -771,8 +833,8 @@ func (p *ClientPool) getFECMemoryStore() *FECMemoryStore {
 }
 
 func (p *ClientPool) fecMemoryKey(remoteAddr net.Addr) string {
-	if p.cfg.ServerAddr != "" {
-		return p.cfg.ServerAddr
+	if addr := p.currentServerAddr(); addr != "" {
+		return addr
 	}
 	if remoteAddr != nil {
 		return remoteAddr.String()

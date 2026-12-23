@@ -1,6 +1,7 @@
 package config
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -30,12 +31,14 @@ const (
 	DefaultBrutalMaxLoss     = 0.50
 	DefaultBrutalBurstKB     = 48
 	DefaultConnNum           = 1
-	DefaultKeepaliveInterval = 20 * time.Second
-	DefaultSessionTimeout    = 90 * time.Second
-	DefaultPendingLimit      = 4096
-	DefaultPendingTimeout    = 5 * time.Second
-	DefaultShareQueueNum     = uint16(4430)
-	DefaultSOCKS5Listen      = "127.0.0.1:1080"
+	DefaultKeepaliveInterval  = 20 * time.Second
+	DefaultSessionTimeout     = 90 * time.Second
+	DefaultPendingLimit       = 4096
+	DefaultPendingTimeout     = 5 * time.Second
+	DefaultDNSRefreshInterval = 60 * time.Second
+	DefaultShareQueueNum      = uint16(4430)
+	DefaultSOCKS5Listen       = "127.0.0.1:1080"
+	DefaultServerPort         = uint16(443)
 )
 
 // StripeConnsSetting accepts either "auto"/"" (0, automatic loss-adaptive
@@ -91,12 +94,13 @@ type Config struct {
 	ListenAddr        string              `yaml:"listen_addr"`
 	SharePort         *bool               `yaml:"share_port,omitempty"`
 	ShareQueueNum     uint16              `yaml:"share_queue_num,omitempty"`
-	VerifyChecksum    *bool               `yaml:"verify_checksum"`
-	KeepaliveInterval time.Duration       `yaml:"keepalive_interval"`
-	SessionTimeout    time.Duration       `yaml:"session_timeout"`
-	PendingLimit      int                 `yaml:"pending_limit"`
-	PendingTimeout    time.Duration       `yaml:"pending_timeout"`
-	ConnNum           int                 `yaml:"conn_num"`
+	VerifyChecksum     *bool         `yaml:"verify_checksum"`
+	KeepaliveInterval  time.Duration `yaml:"keepalive_interval"`
+	SessionTimeout     time.Duration `yaml:"session_timeout"`
+	PendingLimit       int           `yaml:"pending_limit"`
+	PendingTimeout     time.Duration `yaml:"pending_timeout"`
+	DNSRefreshInterval time.Duration `yaml:"dns_refresh_interval,omitempty"`
+	ConnNum            int           `yaml:"conn_num"`
 	StripeConns       StripeConnsSetting  `yaml:"stripe_conns,omitempty"`
 	TLS               TLSConfig           `yaml:"tls"`
 	KCP               KCPConfig           `yaml:"kcp"`
@@ -244,6 +248,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.PendingTimeout == 0 {
 		c.PendingTimeout = DefaultPendingTimeout
+	}
+	if c.DNSRefreshInterval == 0 {
+		c.DNSRefreshInterval = DefaultDNSRefreshInterval
 	}
 	if c.StripeConns > 1 && c.ConnNum < int(c.StripeConns) {
 		c.ConnNum = int(c.StripeConns)
@@ -551,7 +558,7 @@ func (c *Config) validateSingle(mode string) error {
 	}
 	var tunnelIP netip.Addr
 	if mode == "client" {
-		ip, _, err := ParseIPHostPort(c.ServerAddr)
+		_, _, ip, err := ParseServerAddr(c.ServerAddr)
 		if err != nil {
 			return fmt.Errorf("invalid server_addr: %w", err)
 		}
@@ -601,6 +608,9 @@ func (c *Config) validateSingle(mode string) error {
 	}
 	if c.PendingTimeout <= 0 {
 		return errors.New("pending_timeout must be > 0")
+	}
+	if c.DNSRefreshInterval <= 0 {
+		return errors.New("dns_refresh_interval must be > 0")
 	}
 	if c.ConnNum <= 0 {
 		return errors.New("conn_num must be > 0")
@@ -678,6 +688,223 @@ func (c *Config) validateSingle(mode string) error {
 		}
 	}
 	return nil
+}
+
+// ParseServerAddr parses a client server_addr supporting IPv4, bracketed/bare IPv6,
+// or DNS hostname, with an optional ":port" suffix. When no port is specified,
+// DefaultServerPort (443) is used. For literal IPs, the returned netip.Addr is valid
+// and normalized (unmapped). For hostnames, the returned netip.Addr is invalid.
+func ParseServerAddr(addr string) (host string, port uint16, ip netip.Addr, err error) {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return "", 0, netip.Addr{}, errors.New("address is empty")
+	}
+
+	// Bare IPv4 or IPv6 literal without port.
+	if parsed, parseErr := netip.ParseAddr(addr); parseErr == nil {
+		if parsed.Zone() != "" {
+			return "", 0, netip.Addr{}, fmt.Errorf("address %q must not contain an IPv6 zone", addr)
+		}
+		parsed = parsed.Unmap()
+		return parsed.String(), DefaultServerPort, parsed, nil
+	}
+
+	// Bracketed IPv6 literal without port (e.g. "[2001:db8::1]").
+	if strings.HasPrefix(addr, "[") && strings.HasSuffix(addr, "]") {
+		inner := addr[1 : len(addr)-1]
+		parsed, parseErr := netip.ParseAddr(inner)
+		if parseErr != nil || !parsed.Is6() || parsed.Zone() != "" {
+			return "", 0, netip.Addr{}, fmt.Errorf("bracketed host %q must be a valid IPv6 address", addr)
+		}
+		parsed = parsed.Unmap()
+		return parsed.String(), DefaultServerPort, parsed, nil
+	}
+
+	// host:port form.
+	if h, portStr, splitErr := net.SplitHostPort(addr); splitErr == nil {
+		if h == "" {
+			return "", 0, netip.Addr{}, fmt.Errorf("host is required in %q", addr)
+		}
+		portNum, convErr := strconv.Atoi(portStr)
+		if convErr != nil || portNum <= 0 || portNum > 65535 {
+			return "", 0, netip.Addr{}, fmt.Errorf("invalid port %q", portStr)
+		}
+		if strings.HasPrefix(addr, "[") {
+			parsed, parseErr := netip.ParseAddr(h)
+			if parseErr != nil || !parsed.Is6() || parsed.Zone() != "" {
+				return "", 0, netip.Addr{}, fmt.Errorf("bracketed host %q must be a valid IPv6 address", h)
+			}
+			parsed = parsed.Unmap()
+			return parsed.String(), uint16(portNum), parsed, nil
+		}
+		if parsed, parseErr := netip.ParseAddr(h); parseErr == nil {
+			if parsed.Zone() != "" {
+				return "", 0, netip.Addr{}, fmt.Errorf("host %q must not contain an IPv6 zone", h)
+			}
+			parsed = parsed.Unmap()
+			return parsed.String(), uint16(portNum), parsed, nil
+		}
+		if !isValidHostname(h) {
+			return "", 0, netip.Addr{}, fmt.Errorf("host %q must be a valid IP address or domain name", h)
+		}
+		return h, uint16(portNum), netip.Addr{}, nil
+	} else if strings.Contains(addr, ":") {
+		return "", 0, netip.Addr{}, fmt.Errorf("split host:port %q: %w", addr, splitErr)
+	}
+
+	// Bare hostname without port.
+	if !isValidHostname(addr) {
+		return "", 0, netip.Addr{}, fmt.Errorf("host %q must be a valid IP address or domain name", addr)
+	}
+	return addr, DefaultServerPort, netip.Addr{}, nil
+}
+
+func isValidHostname(host string) bool {
+	if host == "" {
+		return false
+	}
+	// Allow a single trailing dot for FQDNs.
+	h := strings.TrimSuffix(host, ".")
+	if h == "" || len(h) > 253 {
+		return false
+	}
+	labels := strings.Split(h, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+			isDigit := c >= '0' && c <= '9'
+			if !isAlpha && !isDigit && c != '-' {
+				return false
+			}
+		}
+	}
+	// Reject all-numeric final labels (e.g. "12345" or malformed IPv4 "999.999.999.999").
+	last := labels[len(labels)-1]
+	allDigits := true
+	for i := 0; i < len(last); i++ {
+		if last[i] < '0' || last[i] > '9' {
+			allDigits = false
+			break
+		}
+	}
+	return !allDigits
+}
+
+var lookupNetIP = func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+	return net.DefaultResolver.LookupNetIP(ctx, network, host)
+}
+
+// ValidateResolvedMTU checks kcp.mtu against the resolved server IP family
+// (needed when a domain endpoint resolves to IPv6, which has a smaller max MTU).
+func (c *Config) ValidateResolvedMTU(serverIP netip.Addr) error {
+	maxMTU := MaxPlaintextMTU
+	if serverIP.IsValid() && serverIP.Unmap().Is6() {
+		maxMTU = MaxPlaintextMTUV6
+	}
+	if c.TLS.Enabled {
+		maxMTU -= TLSExtraOverhead
+	}
+	if c.KCP.DataShards > 0 {
+		maxMTU -= FECHeaderOverhead
+	}
+	if c.KCP.MTU < MinKCPMTU || c.KCP.MTU > maxMTU {
+		return fmt.Errorf("kcp.mtu %d out of range [%d, %d] for resolved server %s", c.KCP.MTU, MinKCPMTU, maxMTU, serverIP)
+	}
+	return nil
+}
+
+// ResolveServerAddr parses a client server_addr (with default port 443 when omitted)
+// and resolves DNS hostnames to a single normalized netip.Addr.
+// If localIP is specified, the resolved address matches its IP family.
+// Otherwise IPv4 is preferred when available, falling back to IPv6.
+func ResolveServerAddr(ctx context.Context, addr, localIP string) (netip.Addr, uint16, error) {
+	return ResolveServerAddrPrefer(ctx, addr, localIP, netip.Addr{})
+}
+
+// ResolveServerAddrPrefer behaves like ResolveServerAddr, except when preferIP
+// is valid and still present in the DNS answer (matching localIP's family if set),
+// preferIP is kept to avoid flapping across round-robin DNS records.
+func ResolveServerAddrPrefer(ctx context.Context, addr, localIP string, preferIP netip.Addr) (netip.Addr, uint16, error) {
+	host, port, ip, err := ParseServerAddr(addr)
+	if err != nil {
+		return netip.Addr{}, 0, err
+	}
+	if ip.IsValid() {
+		return ip, port, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if preferIP.IsValid() {
+		preferIP = preferIP.Unmap()
+	}
+	addrs, err := lookupNetIP(ctx, "ip", host)
+	if err != nil {
+		return netip.Addr{}, 0, fmt.Errorf("resolve server host %q: %w", host, err)
+	}
+	var wantV6 *bool
+	if localIP != "" {
+		if lip, parseErr := netip.ParseAddr(localIP); parseErr == nil && lip.Zone() == "" {
+			v6 := lip.Unmap().Is6()
+			wantV6 = &v6
+		}
+	}
+	var firstV4, firstV6 netip.Addr
+	for _, a := range addrs {
+		if !a.IsValid() || a.Zone() != "" {
+			continue
+		}
+		a = a.Unmap()
+		if wantV6 != nil {
+			if a.Is6() != *wantV6 {
+				continue
+			}
+			if preferIP.IsValid() && a == preferIP {
+				return preferIP, port, nil
+			}
+			if a.Is4() && !firstV4.IsValid() {
+				firstV4 = a
+			} else if a.Is6() && !firstV6.IsValid() {
+				firstV6 = a
+			}
+			continue
+		}
+		if preferIP.IsValid() && a == preferIP {
+			return preferIP, port, nil
+		}
+		if a.Is4() && !firstV4.IsValid() {
+			firstV4 = a
+		} else if a.Is6() && !firstV6.IsValid() {
+			firstV6 = a
+		}
+	}
+	if wantV6 != nil {
+		if *wantV6 && firstV6.IsValid() {
+			return firstV6, port, nil
+		}
+		if !*wantV6 && firstV4.IsValid() {
+			return firstV4, port, nil
+		}
+		fam := "IPv4"
+		if *wantV6 {
+			fam = "IPv6"
+		}
+		return netip.Addr{}, 0, fmt.Errorf("resolved server host %q has no %s address matching local_ip %s", host, fam, localIP)
+	}
+	if firstV4.IsValid() {
+		return firstV4, port, nil
+	}
+	if firstV6.IsValid() {
+		return firstV6, port, nil
+	}
+	return netip.Addr{}, 0, fmt.Errorf("no IP address found for server host %q", host)
 }
 
 // ParseIPHostPort parses an IPv4, bracketed IPv6, or wildcard ":port" host:port string
