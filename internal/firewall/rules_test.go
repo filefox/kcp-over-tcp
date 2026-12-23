@@ -499,3 +499,73 @@ func TestSharePortRulesNFTAndIPTables(t *testing.T) {
 		t.Fatalf("expected 4 IPv4 cleanup cmds, got %d: %v", len(cmds), cmds)
 	}
 }
+
+func TestMultiPortServerFirewallRules(t *testing.T) {
+	ports := []uint16{8443, 443, 443, 9443}
+
+	// nftables standalone
+	nftRules, err := RenderServerMultiPortRules("linux", "::", ports, "nftables")
+	if err != nil {
+		t.Fatalf("RenderServerMultiPortRules nftables: %v", err)
+	}
+	nftJoin := strings.Join(nftRules, "\n")
+	if !strings.Contains(nftJoin, "tcp dport { 443, 8443, 9443 } notrack") ||
+		!strings.Contains(nftJoin, "tcp sport { 443, 8443, 9443 } tcp flags '&' rst == rst drop") {
+		t.Fatalf("unexpected nftables multi-port server rules:\n%s", nftJoin)
+	}
+
+	// nftables share_port
+	nftShare, err := RenderSharePortMultiRules("linux", "::", ports, 4430, "nftables")
+	if err != nil {
+		t.Fatalf("RenderSharePortMultiRules nftables: %v", err)
+	}
+	nftShareJoin := strings.Join(nftShare, "\n")
+	if !strings.Contains(nftShareJoin, "tcp dport { 443, 8443, 9443 } meta mark 0 queue num 4430 bypass") ||
+		!strings.Contains(nftShareJoin, "tcp sport { 443, 8443, 9443 } ct mark 0x") {
+		t.Fatalf("unexpected nftables multi-port share_port rules:\n%s", nftShareJoin)
+	}
+
+	// iptables dual-stack share_port with >15 ports chunks multiport rules cleanly
+	var many []uint16
+	for p := uint16(40000); p < 40018; p++ {
+		many = append(many, p)
+	}
+	iptShare, err := RenderSharePortMultiRules("linux", "::", many, 4430, "iptables")
+	if err != nil {
+		t.Fatalf("RenderSharePortMultiRules iptables: %v", err)
+	}
+	iptJoin := strings.Join(iptShare, "\n")
+	if strings.Count(iptJoin, "-N KCP_SHARE_IN") != 2 { // once iptables, once ip6tables
+		t.Fatalf("expected KCP_SHARE_IN created once per stack, got:\n%s", iptJoin)
+	}
+	if !strings.Contains(iptJoin, "-m multiport --dports 40000,40001") ||
+		!strings.Contains(iptJoin, "-m multiport --dports 40015,40016,40017") {
+		t.Fatalf("expected chunked multiport rules:\n%s", iptJoin)
+	}
+
+	// iptables multi-port standalone dual-stack Manager tolerates missing ip6tables
+	var applied, cleaned []string
+	mgr, err := NewServerMultiPortManager("linux", "::", ports, "iptables", func(cmd string) error {
+		if strings.HasPrefix(cmd, "ip6tables ") {
+			return errors.New("unavailable")
+		}
+		if strings.Contains(cmd, " -I ") {
+			applied = append(applied, cmd)
+		} else if strings.Contains(cmd, " -D ") {
+			cleaned = append(cleaned, cmd)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("NewServerMultiPortManager: %v", err)
+	}
+	if err := mgr.Apply(); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if err := mgr.Cleanup(); err != nil {
+		t.Fatalf("Cleanup: %v", err)
+	}
+	if len(applied) != 4 || len(cleaned) != 4 {
+		t.Fatalf("expected 4 applied & 4 cleaned IPv4 multiport rules, got %d / %d", len(applied), len(cleaned))
+	}
+}

@@ -914,3 +914,34 @@ endpoints:
 		}
 	}
 }
+
+func TestFirewallRulesCLIMultiPortServer(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "srv-multi.yaml")
+	raw := `
+mode: server
+psk: secret
+listen_addr: "[::]:443"
+listen_ports: [8443, "40000-40001"]
+`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := runCLI([]string{"firewall-rules", "-c", cfgPath, "--os", "linux", "--backend", "nftables"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("firewall-rules multi-port share_port failed (%d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "tcp dport { 443, 8443, 40000, 40001 } meta mark 0 queue num 4430 bypass") {
+		t.Fatalf("unexpected nftables share_port output:\n%s", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"firewall-rules", "-c", cfgPath, "--os", "linux", "--backend", "iptables", "--share-port=false"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("firewall-rules multi-port standalone failed (%d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "iptables -t raw -I PREROUTING -p tcp -m multiport --dports 443,8443,40000,40001") ||
+		!strings.Contains(stdout.String(), "ip6tables -I INPUT -p tcp -m multiport --dports 443,8443,40000,40001") {
+		t.Fatalf("unexpected iptables standalone output:\n%s", stdout.String())
+	}
+}

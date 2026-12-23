@@ -766,3 +766,82 @@ func TestParseAndResolveServerAddr(t *testing.T) {
 		t.Fatalf("expected error for negative dns_refresh_interval")
 	}
 }
+
+func TestResolvedListenAddrPorts(t *testing.T) {
+	// 1. listen_addr only
+	cfg1, err := Parse([]byte("mode: server\npsk: s\nlisten_addr: \"[::]:443\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg1.Validate("server"); err != nil {
+		t.Fatalf("Validate cfg1: %v", err)
+	}
+	ip, ports, err := cfg1.ResolvedListenAddrPorts()
+	if err != nil || ip != netip.IPv6Unspecified() || len(ports) != 1 || ports[0] != 443 {
+		t.Fatalf("cfg1 got (%v, %v, %v)", ip, ports, err)
+	}
+
+	// 2. listen_ports only (defaults to ::, supports ints, strings, comma-separated, ranges, dedup & sort)
+	cfg2, err := Parse([]byte(`
+mode: server
+psk: s
+listen_ports:
+  - 8443
+  - "443, 8443"
+  - "40000-40002"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg2.Validate("server"); err != nil {
+		t.Fatalf("Validate cfg2: %v", err)
+	}
+	ip, ports, err = cfg2.ResolvedListenAddrPorts()
+	want := []uint16{443, 8443, 40000, 40001, 40002}
+	if err != nil || ip != netip.IPv6Unspecified() || len(ports) != len(want) {
+		t.Fatalf("cfg2 got (%v, %v, %v), want (::, %v)", ip, ports, err, want)
+	}
+	for i := range want {
+		if ports[i] != want[i] {
+			t.Fatalf("cfg2 ports[%d]=%d, want %d", i, ports[i], want[i])
+		}
+	}
+
+	// 3. listen_addr + listen_ports merged & deduplicated
+	cfg3, err := Parse([]byte(`
+mode: server
+psk: s
+listen_addr: "203.0.113.10:443"
+listen_ports: [443, 9443]
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg3.Validate("server"); err != nil {
+		t.Fatalf("Validate cfg3: %v", err)
+	}
+	ip, ports, err = cfg3.ResolvedListenAddrPorts()
+	if err != nil || ip != netip.MustParseAddr("203.0.113.10") || len(ports) != 2 || ports[0] != 443 || ports[1] != 9443 {
+		t.Fatalf("cfg3 got (%v, %v, %v)", ip, ports, err)
+	}
+
+	// 4. Invalid multi-port configs rejected
+	for _, tc := range []struct {
+		name string
+		yaml string
+	}{
+		{"port zero", "mode: server\npsk: s\nlisten_ports: [0]\n"},
+		{"port too high", "mode: server\npsk: s\nlisten_ports: [70000]\n"},
+		{"reversed range", "mode: server\npsk: s\nlisten_ports: [\"9000-8000\"]\n"},
+		{"non-numeric", "mode: server\npsk: s\nlisten_ports: [\"https\"]\n"},
+		{"too many ports", "mode: server\npsk: s\nlisten_ports: [\"40000-40060\"]\n"},
+	} {
+		cfg, err := Parse([]byte(tc.yaml))
+		if err != nil {
+			t.Fatalf("%s: unexpected parse err: %v", tc.name, err)
+		}
+		if err := cfg.Validate("server"); err == nil {
+			t.Errorf("%s: expected validation error, got nil", tc.name)
+		}
+	}
+}

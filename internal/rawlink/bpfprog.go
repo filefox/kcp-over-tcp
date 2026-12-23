@@ -37,10 +37,10 @@ const (
 // IPv4, IPv6, or dual-stack IPv4+IPv6 + TCP, non-fragmented, matching IPs and the server port.
 func buildFlowBPF(spec FilterSpec) []bpfInsn {
 	if spec.IsServer && spec.SharePort {
-		return buildFlowBPFShareServer(spec.Port)
+		return buildFlowBPFShareServer(spec.serverPorts())
 	}
 	if spec.IsServer && spec.DualStack {
-		return buildFlowBPFDualStackServer(spec.Port)
+		return buildFlowBPFDualStackServer(spec.serverPorts())
 	}
 	if spec.IsIPv6() {
 		return buildFlowBPFV6(spec)
@@ -48,61 +48,184 @@ func buildFlowBPF(spec FilterSpec) []bpfInsn {
 	return buildFlowBPFV4(spec)
 }
 
-// buildFlowBPFShareServer captures incoming TCP packets to port (both IPv4 and IPv6)
-// AND outgoing kernel SYN-ACKs from port (flags & 0x12 == 0x12) so ServerConn learns
-// the kernel-generated isnS without capturing bulk outgoing proxy frames.
-func buildFlowBPFShareServer(port uint16) []bpfInsn {
-	p := uint32(port)
-	return []bpfInsn{
-		{Code: bpfLD | bpfH | bpfABS, K: 12},                      // (0) EtherType
-		{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 12, K: 0x0800},  // (1) IPv4? else -> (14)
-		{Code: bpfLD | bpfB | bpfABS, K: 23},                      // (2) IPv4 proto
-		{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 21, K: 6},       // (3) TCP? else -> drop (25)
-		{Code: bpfLD | bpfH | bpfABS, K: 20},                      // (4) IPv4 frag flags/offset
-		{Code: bpfJMP | bpfJSET | bpfK, Jt: 19, Jf: 0, K: 0x1fff}, // (5) fragmented? -> drop (25)
-		{Code: bpfLDX | bpfB | bpfMSH, K: 14},                     // (6) X = IPv4 IHL
-		{Code: bpfLD | bpfH | bpfIND, K: 16},                      // (7) TCP dst port
-		{Code: bpfJMP | bpfJEQ | bpfK, Jt: 15, Jf: 0, K: p},       // (8) == port -> accept (24)
-		{Code: bpfLD | bpfH | bpfIND, K: 14},                      // (9) TCP src port
-		{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 14, K: p},       // (10) == port? else -> drop (25)
-		{Code: bpfLD | bpfB | bpfIND, K: 27},                      // (11) TCP flags (14+13)
-		{Code: bpfALU | bpfAND | bpfK, K: 0x12},                   // (12) flags & (SYN|ACK)
-		{Code: bpfJMP | bpfJEQ | bpfK, Jt: 10, Jf: 11, K: 0x12},   // (13) == SYN|ACK -> accept (24) else drop (25)
-		{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 10, K: 0x86DD},  // (14) IPv6? else -> drop (25)
-		{Code: bpfLD | bpfB | bpfABS, K: 20},                      // (15) IPv6 next header
-		{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 8, K: 6},        // (16) TCP? else -> drop (25)
-		{Code: bpfLD | bpfH | bpfABS, K: 56},                      // (17) IPv6 TCP dst port
-		{Code: bpfJMP | bpfJEQ | bpfK, Jt: 5, Jf: 0, K: p},        // (18) == port -> accept (24)
-		{Code: bpfLD | bpfH | bpfABS, K: 54},                      // (19) IPv6 TCP src port
-		{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 4, K: p},        // (20) == port? else -> drop (25)
-		{Code: bpfLD | bpfB | bpfABS, K: 67},                      // (21) IPv6 TCP flags (14+40+13)
-		{Code: bpfALU | bpfAND | bpfK, K: 0x12},                   // (22) flags & (SYN|ACK)
-		{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 1, K: 0x12},     // (23) == SYN|ACK -> accept (24) else drop (25)
-		{Code: bpfRET | bpfK, K: bpfSnapLen},                      // (24) accept
-		{Code: bpfRET | bpfK, K: 0},                               // (25) drop
+func resolveJumpPlaceholder(f []bpfInsn, start, end int, placeholder uint8, targetIdx int) {
+	for i := start; i < end; i++ {
+		if f[i].Jt == placeholder {
+			f[i].Jt = uint8(targetIdx - (i + 1))
+		}
+		if f[i].Jf == placeholder {
+			f[i].Jf = uint8(targetIdx - (i + 1))
+		}
 	}
 }
 
-func buildFlowBPFDualStackServer(port uint16) []bpfInsn {
-	p := uint32(port)
-	return []bpfInsn{
-		{Code: bpfLD | bpfH | bpfABS, K: 12},                     // (0) EtherType
-		{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 7, K: 0x0800},  // (1) IPv4? else -> (9)
-		{Code: bpfLD | bpfB | bpfABS, K: 23},                     // (2) IPv4 proto
-		{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 11, K: 6},      // (3) TCP? else -> drop (15)
-		{Code: bpfLD | bpfH | bpfABS, K: 20},                     // (4) IPv4 frag flags/offset
-		{Code: bpfJMP | bpfJSET | bpfK, Jt: 9, Jf: 0, K: 0x1fff}, // (5) fragmented? -> drop (15)
-		{Code: bpfLDX | bpfB | bpfMSH, K: 14},                    // (6) X = IPv4 IHL
-		{Code: bpfLD | bpfH | bpfIND, K: 16},                     // (7) TCP dst port
-		{Code: bpfJMP | bpfJEQ | bpfK, Jt: 5, Jf: 6, K: p},       // (8) == port -> accept (14) else drop (15)
-		{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 5, K: 0x86DD},  // (9) IPv6? else -> drop (15)
-		{Code: bpfLD | bpfB | bpfABS, K: 20},                     // (10) IPv6 next header
-		{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 3, K: 6},       // (11) TCP? else -> drop (15)
-		{Code: bpfLD | bpfH | bpfABS, K: 56},                     // (12) IPv6 TCP dst port
-		{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 1, K: p},       // (13) == port -> accept (14) else drop (15)
-		{Code: bpfRET | bpfK, K: bpfSnapLen},                     // (14) accept
-		{Code: bpfRET | bpfK, K: 0},                              // (15) drop
+// buildFlowBPFShareServer captures incoming TCP packets to any listed port (IPv4 and IPv6)
+// AND outgoing kernel SYN-ACKs from any listed port (flags & 0x12 == 0x12) so ServerConn learns
+// the kernel-generated isnS without capturing bulk outgoing proxy frames.
+func buildFlowBPFShareServer(ports []uint16) []bpfInsn {
+	if len(ports) == 1 {
+		p := uint32(ports[0])
+		return []bpfInsn{
+			{Code: bpfLD | bpfH | bpfABS, K: 12},                      // (0) EtherType
+			{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 12, K: 0x0800},  // (1) IPv4? else -> (14)
+			{Code: bpfLD | bpfB | bpfABS, K: 23},                      // (2) IPv4 proto
+			{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 21, K: 6},       // (3) TCP? else -> drop (25)
+			{Code: bpfLD | bpfH | bpfABS, K: 20},                      // (4) IPv4 frag flags/offset
+			{Code: bpfJMP | bpfJSET | bpfK, Jt: 19, Jf: 0, K: 0x1fff}, // (5) fragmented? -> drop (25)
+			{Code: bpfLDX | bpfB | bpfMSH, K: 14},                     // (6) X = IPv4 IHL
+			{Code: bpfLD | bpfH | bpfIND, K: 16},                      // (7) TCP dst port
+			{Code: bpfJMP | bpfJEQ | bpfK, Jt: 15, Jf: 0, K: p},       // (8) == port -> accept (24)
+			{Code: bpfLD | bpfH | bpfIND, K: 14},                      // (9) TCP src port
+			{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 14, K: p},       // (10) == port? else -> drop (25)
+			{Code: bpfLD | bpfB | bpfIND, K: 27},                      // (11) TCP flags (14+13)
+			{Code: bpfALU | bpfAND | bpfK, K: 0x12},                   // (12) flags & (SYN|ACK)
+			{Code: bpfJMP | bpfJEQ | bpfK, Jt: 10, Jf: 11, K: 0x12},   // (13) == SYN|ACK -> accept (24) else drop (25)
+			{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 10, K: 0x86DD},  // (14) IPv6? else -> drop (25)
+			{Code: bpfLD | bpfB | bpfABS, K: 20},                      // (15) IPv6 next header
+			{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 8, K: 6},        // (16) TCP? else -> drop (25)
+			{Code: bpfLD | bpfH | bpfABS, K: 56},                      // (17) IPv6 TCP dst port
+			{Code: bpfJMP | bpfJEQ | bpfK, Jt: 5, Jf: 0, K: p},        // (18) == port -> accept (24)
+			{Code: bpfLD | bpfH | bpfABS, K: 54},                      // (19) IPv6 TCP src port
+			{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 4, K: p},        // (20) == port? else -> drop (25)
+			{Code: bpfLD | bpfB | bpfABS, K: 67},                      // (21) IPv6 TCP flags (14+40+13)
+			{Code: bpfALU | bpfAND | bpfK, K: 0x12},                   // (22) flags & (SYN|ACK)
+			{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 1, K: 0x12},     // (23) == SYN|ACK -> accept (24) else drop (25)
+			{Code: bpfRET | bpfK, K: bpfSnapLen},                      // (24) accept
+			{Code: bpfRET | bpfK, K: 0},                               // (25) drop
+		}
 	}
+
+	const (
+		jmpV6       = 0xFC
+		jmpSynAck   = 0xFD
+		jmpDrop     = 0xFE
+		jmpAccept   = 0xFF
+	)
+	var f []bpfInsn
+	// IPv4 branch
+	f = append(f,
+		bpfInsn{Code: bpfLD | bpfH | bpfABS, K: 12},
+		bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: jmpV6, K: 0x0800},
+		bpfInsn{Code: bpfLD | bpfB | bpfABS, K: 23},
+		bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: jmpDrop, K: 6},
+		bpfInsn{Code: bpfLD | bpfH | bpfABS, K: 20},
+		bpfInsn{Code: bpfJMP | bpfJSET | bpfK, Jt: jmpDrop, Jf: 0, K: 0x1fff},
+		bpfInsn{Code: bpfLDX | bpfB | bpfMSH, K: 14},
+		bpfInsn{Code: bpfLD | bpfH | bpfIND, K: 16},
+	)
+	for _, p := range ports {
+		f = append(f, bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: jmpAccept, Jf: 0, K: uint32(p)})
+	}
+	f = append(f, bpfInsn{Code: bpfLD | bpfH | bpfIND, K: 14})
+	v4SrcStart := len(f)
+	for idx, p := range ports {
+		jf := uint8(0)
+		if idx == len(ports)-1 {
+			jf = jmpDrop
+		}
+		f = append(f, bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: jmpSynAck, Jf: jf, K: uint32(p)})
+	}
+	v4SynAckIdx := len(f)
+	resolveJumpPlaceholder(f, v4SrcStart, v4SynAckIdx, jmpSynAck, v4SynAckIdx)
+	f = append(f,
+		bpfInsn{Code: bpfLD | bpfB | bpfIND, K: 27},
+		bpfInsn{Code: bpfALU | bpfAND | bpfK, K: 0x12},
+		bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: jmpAccept, Jf: jmpDrop, K: 0x12},
+	)
+
+	// IPv6 branch
+	v6Idx := len(f)
+	resolveJumpPlaceholder(f, 0, v6Idx, jmpV6, v6Idx)
+	f = append(f,
+		bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: jmpDrop, K: 0x86DD},
+		bpfInsn{Code: bpfLD | bpfB | bpfABS, K: 20},
+		bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: jmpDrop, K: 6},
+		bpfInsn{Code: bpfLD | bpfH | bpfABS, K: 56},
+	)
+	for _, p := range ports {
+		f = append(f, bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: jmpAccept, Jf: 0, K: uint32(p)})
+	}
+	f = append(f, bpfInsn{Code: bpfLD | bpfH | bpfABS, K: 54})
+	v6SrcStart := len(f)
+	for idx, p := range ports {
+		jf := uint8(0)
+		if idx == len(ports)-1 {
+			jf = jmpDrop
+		}
+		f = append(f, bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: jmpSynAck, Jf: jf, K: uint32(p)})
+	}
+	v6SynAckIdx := len(f)
+	resolveJumpPlaceholder(f, v6SrcStart, v6SynAckIdx, jmpSynAck, v6SynAckIdx)
+	f = append(f,
+		bpfInsn{Code: bpfLD | bpfB | bpfABS, K: 67},
+		bpfInsn{Code: bpfALU | bpfAND | bpfK, K: 0x12},
+		bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: jmpAccept, Jf: jmpDrop, K: 0x12},
+	)
+	return finalizeFlowBPF(f, jmpAccept, jmpDrop)
+}
+
+func buildFlowBPFDualStackServer(ports []uint16) []bpfInsn {
+	if len(ports) == 1 {
+		p := uint32(ports[0])
+		return []bpfInsn{
+			{Code: bpfLD | bpfH | bpfABS, K: 12},                     // (0) EtherType
+			{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 7, K: 0x0800},  // (1) IPv4? else -> (9)
+			{Code: bpfLD | bpfB | bpfABS, K: 23},                     // (2) IPv4 proto
+			{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 11, K: 6},      // (3) TCP? else -> drop (15)
+			{Code: bpfLD | bpfH | bpfABS, K: 20},                     // (4) IPv4 frag flags/offset
+			{Code: bpfJMP | bpfJSET | bpfK, Jt: 9, Jf: 0, K: 0x1fff}, // (5) fragmented? -> drop (15)
+			{Code: bpfLDX | bpfB | bpfMSH, K: 14},                    // (6) X = IPv4 IHL
+			{Code: bpfLD | bpfH | bpfIND, K: 16},                     // (7) TCP dst port
+			{Code: bpfJMP | bpfJEQ | bpfK, Jt: 5, Jf: 6, K: p},       // (8) == port -> accept (14) else drop (15)
+			{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 5, K: 0x86DD},  // (9) IPv6? else -> drop (15)
+			{Code: bpfLD | bpfB | bpfABS, K: 20},                     // (10) IPv6 next header
+			{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 3, K: 6},       // (11) TCP? else -> drop (15)
+			{Code: bpfLD | bpfH | bpfABS, K: 56},                     // (12) IPv6 TCP dst port
+			{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 1, K: p},       // (13) == port -> accept (14) else drop (15)
+			{Code: bpfRET | bpfK, K: bpfSnapLen},                     // (14) accept
+			{Code: bpfRET | bpfK, K: 0},                              // (15) drop
+		}
+	}
+
+	const (
+		jmpV6     = 0xFD
+		jmpDrop   = 0xFE
+		jmpAccept = 0xFF
+	)
+	var f []bpfInsn
+	f = append(f,
+		bpfInsn{Code: bpfLD | bpfH | bpfABS, K: 12},
+		bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: jmpV6, K: 0x0800},
+		bpfInsn{Code: bpfLD | bpfB | bpfABS, K: 23},
+		bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: jmpDrop, K: 6},
+		bpfInsn{Code: bpfLD | bpfH | bpfABS, K: 20},
+		bpfInsn{Code: bpfJMP | bpfJSET | bpfK, Jt: jmpDrop, Jf: 0, K: 0x1fff},
+		bpfInsn{Code: bpfLDX | bpfB | bpfMSH, K: 14},
+		bpfInsn{Code: bpfLD | bpfH | bpfIND, K: 16},
+	)
+	for idx, p := range ports {
+		jf := uint8(0)
+		if idx == len(ports)-1 {
+			jf = jmpDrop
+		}
+		f = append(f, bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: jmpAccept, Jf: jf, K: uint32(p)})
+	}
+	v6Idx := len(f)
+	resolveJumpPlaceholder(f, 0, v6Idx, jmpV6, v6Idx)
+	f = append(f,
+		bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: jmpDrop, K: 0x86DD},
+		bpfInsn{Code: bpfLD | bpfB | bpfABS, K: 20},
+		bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: jmpDrop, K: 6},
+		bpfInsn{Code: bpfLD | bpfH | bpfABS, K: 56},
+	)
+	for idx, p := range ports {
+		jf := uint8(0)
+		if idx == len(ports)-1 {
+			jf = jmpDrop
+		}
+		f = append(f, bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: jmpAccept, Jf: jf, K: uint32(p)})
+	}
+	return finalizeFlowBPF(f, jmpAccept, jmpDrop)
 }
 
 func buildFlowBPFV4(spec FilterSpec) []bpfInsn {
@@ -140,10 +263,15 @@ func buildFlowBPFV4(spec FilterSpec) []bpfInsn {
 		// X = 4 * (byte[14] & 0x0f) = IPv4 header length
 		f = append(f, bpfInsn{Code: bpfLDX | bpfB | bpfMSH, K: 14})
 		// TCP dst port [X+16]
-		f = append(f,
-			bpfInsn{Code: bpfLD | bpfH | bpfIND, K: 16},
-			bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: jmpAccept, Jf: jmpDrop, K: uint32(spec.Port)},
-		)
+		f = append(f, bpfInsn{Code: bpfLD | bpfH | bpfIND, K: 16})
+		ports := spec.serverPorts()
+		for idx, p := range ports {
+			jf := uint8(0)
+			if idx == len(ports)-1 {
+				jf = jmpDrop
+			}
+			f = append(f, bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: jmpAccept, Jf: jf, K: uint32(p)})
+		}
 	} else {
 		ip4 := spec.LocalIP.Unmap().As4()
 		dstIP := binary.BigEndian.Uint32(ip4[:])
@@ -230,10 +358,15 @@ func buildFlowBPFV6(spec FilterSpec) []bpfInsn {
 			appendIPv6Match(38, spec.LocalIP.Unmap().As16(), [4]uint8{jmpDrop, jmpDrop, jmpDrop, jmpDrop})
 		}
 		// TCP DstPort at offset 14+40+2=56
-		f = append(f,
-			bpfInsn{Code: bpfLD | bpfH | bpfABS, K: 56},
-			bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: jmpAccept, Jf: jmpDrop, K: uint32(spec.Port)},
-		)
+		f = append(f, bpfInsn{Code: bpfLD | bpfH | bpfABS, K: 56})
+		ports := spec.serverPorts()
+		for idx, p := range ports {
+			jf := uint8(0)
+			if idx == len(ports)-1 {
+				jf = jmpDrop
+			}
+			f = append(f, bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: jmpAccept, Jf: jf, K: uint32(p)})
+		}
 		return finalizeFlowBPF(f, jmpAccept, jmpDrop)
 	}
 

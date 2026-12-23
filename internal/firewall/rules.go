@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/netip"
 	"os/exec"
+	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -279,17 +281,230 @@ func renderLinuxRules(mode, serverIP string, serverPort uint16, backend string) 
 	}
 }
 
+func normalizePorts(ports []uint16) ([]uint16, error) {
+	if len(ports) == 0 {
+		return nil, errors.New("at least one port is required")
+	}
+	seen := make(map[uint16]struct{}, len(ports))
+	out := make([]uint16, 0, len(ports))
+	for _, p := range ports {
+		if p == 0 {
+			return nil, errors.New("port must be > 0")
+		}
+		if _, ok := seen[p]; !ok {
+			seen[p] = struct{}{}
+			out = append(out, p)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out, nil
+}
+
+func nftPortExpr(ports []uint16) string {
+	if len(ports) == 1 {
+		return strconv.Itoa(int(ports[0]))
+	}
+	parts := make([]string, len(ports))
+	for i, p := range ports {
+		parts[i] = strconv.Itoa(int(p))
+	}
+	return "{ " + strings.Join(parts, ", ") + " }"
+}
+
+// iptPortMatchChunks splits ports into iptables-compatible match flags
+// (using plain --dport/--sport for 1 port, or -m multiport in chunks of 15).
+func iptPortMatchChunks(dir string, ports []uint16) []string {
+	if len(ports) == 1 {
+		return []string{fmt.Sprintf("--%s %d", dir, ports[0])}
+	}
+	const maxPerMultiport = 15
+	var out []string
+	for i := 0; i < len(ports); i += maxPerMultiport {
+		end := i + maxPerMultiport
+		if end > len(ports) {
+			end = len(ports)
+		}
+		chunk := ports[i:end]
+		if len(chunk) == 1 {
+			out = append(out, fmt.Sprintf("--%s %d", dir, chunk[0]))
+			continue
+		}
+		parts := make([]string, len(chunk))
+		for j, p := range chunk {
+			parts[j] = strconv.Itoa(int(p))
+		}
+		out = append(out, fmt.Sprintf("-m multiport --%ss %s", dir, strings.Join(parts, ",")))
+	}
+	return out
+}
+
+// RenderServerMultiPortRules returns standalone RST-suppression firewall commands
+// for one or more server listen ports sharing a single table/chain.
+func RenderServerMultiPortRules(osName, listenIP string, ports []uint16, backend string) ([]string, error) {
+	normPorts, err := normalizePorts(ports)
+	if err != nil {
+		return nil, err
+	}
+	if len(normPorts) == 1 {
+		return RenderRules(osName, "server", listenIP, normPorts[0], backend)
+	}
+	if !strings.EqualFold(osName, "linux") {
+		return nil, fmt.Errorf("multi-port server firewall rules are only supported on linux, got %q", osName)
+	}
+	if listenIP != "" {
+		ip, err := parseFirewallIP(listenIP)
+		if err != nil {
+			return nil, fmt.Errorf("server mode invalid listen IP %q: %w", listenIP, err)
+		}
+		listenIP = ip.String()
+	}
+	resolved, err := resolveBackend("linux", backend)
+	if err != nil {
+		return nil, err
+	}
+	isV6 := false
+	isDualStack := false
+	if listenIP != "" {
+		if ip, err := parseFirewallIP(listenIP); err == nil {
+			isV6 = ip.Is6()
+			isDualStack = ip.Is6() && ip.IsUnspecified()
+		}
+	}
+	switch resolved {
+	case "nftables":
+		pExpr := nftPortExpr(normPorts)
+		return []string{
+			fmt.Sprintf("nft add table inet %s", nftTableName),
+			fmt.Sprintf("nft add chain inet %s raw_prerouting '{ type filter hook prerouting priority raw; policy accept; }'", nftTableName),
+			fmt.Sprintf("nft add chain inet %s raw_output '{ type filter hook output priority raw; policy accept; }'", nftTableName),
+			fmt.Sprintf("nft add chain inet %s filter_input '{ type filter hook input priority filter; policy accept; }'", nftTableName),
+			fmt.Sprintf("nft add chain inet %s filter_output '{ type filter hook output priority filter; policy accept; }'", nftTableName),
+			fmt.Sprintf("nft add rule inet %s raw_prerouting tcp dport %s notrack", nftTableName, pExpr),
+			fmt.Sprintf("nft add rule inet %s raw_output tcp sport %s notrack", nftTableName, pExpr),
+			fmt.Sprintf("nft add rule inet %s filter_input tcp dport %s drop", nftTableName, pExpr),
+			fmt.Sprintf("nft add rule inet %s filter_output tcp sport %s tcp flags '&' rst == rst drop", nftTableName, pExpr),
+		}, nil
+	case "iptables":
+		dChunks := iptPortMatchChunks("dport", normPorts)
+		sChunks := iptPortMatchChunks("sport", normPorts)
+		buildBin := func(bin string) []string {
+			var out []string
+			for _, dc := range dChunks {
+				out = append(out, fmt.Sprintf("%s -t raw -I PREROUTING -p tcp %s -j CT --notrack", bin, dc))
+			}
+			for _, sc := range sChunks {
+				out = append(out, fmt.Sprintf("%s -t raw -I OUTPUT -p tcp %s -j CT --notrack", bin, sc))
+			}
+			for _, dc := range dChunks {
+				out = append(out, fmt.Sprintf("%s -I INPUT -p tcp %s -j DROP", bin, dc))
+			}
+			for _, sc := range sChunks {
+				out = append(out, fmt.Sprintf("%s -I OUTPUT -p tcp %s --tcp-flags RST RST -j DROP", bin, sc))
+			}
+			return out
+		}
+		if isDualStack {
+			return append(buildBin("iptables"), buildBin("ip6tables")...), nil
+		}
+		bin := "iptables"
+		if isV6 {
+			bin = "ip6tables"
+		}
+		return buildBin(bin), nil
+	default:
+		return nil, fmt.Errorf("unsupported linux backend %q (expected iptables or nftables)", resolved)
+	}
+}
+
+// NewServerMultiPortManager creates a standalone RST-suppression firewall Manager
+// covering one or more server listen ports.
+func NewServerMultiPortManager(osName, listenIP string, ports []uint16, backend string, execFn func(cmd string) error) (*Manager, error) {
+	normPorts, err := normalizePorts(ports)
+	if err != nil {
+		return nil, err
+	}
+	if len(normPorts) == 1 {
+		return NewManager(osName, "server", listenIP, normPorts[0], backend, execFn)
+	}
+	osNameLower := strings.ToLower(osName)
+	if strings.EqualFold(backend, "auto") {
+		if osNameLower != "linux" {
+			return nil, fmt.Errorf("multi-port server firewall rules are only supported on linux, got %q", osNameLower)
+		}
+		cands, err := detectLinuxCandidates(lookPathWithSbin)
+		if err != nil {
+			return nil, err
+		}
+		primary, err := NewServerMultiPortManager(osNameLower, listenIP, normPorts, cands[0], execFn)
+		if err != nil {
+			return nil, err
+		}
+		if len(cands) > 1 {
+			if fb, err := NewServerMultiPortManager(osNameLower, listenIP, normPorts, cands[1], execFn); err == nil {
+				primary.fallback = fb
+			}
+		}
+		return primary, nil
+	}
+	resolved, err := resolveBackend(osNameLower, backend)
+	if err != nil {
+		return nil, err
+	}
+	applyRules, err := RenderServerMultiPortRules(osNameLower, listenIP, normPorts, resolved)
+	if err != nil {
+		return nil, err
+	}
+	var cleanupRules []string
+	switch resolved {
+	case "nftables":
+		cleanupRules = []string{fmt.Sprintf("nft delete table inet %s", nftTableName)}
+	case "iptables":
+		cleanupRules = make([]string, len(applyRules))
+		for i, r := range applyRules {
+			cleanupRules[i] = strings.Replace(r, " -I ", " -D ", 1)
+		}
+	default:
+		return nil, fmt.Errorf("unsupported linux backend %q (expected iptables or nftables)", resolved)
+	}
+	if execFn == nil {
+		execFn = defaultExec(osNameLower)
+	}
+	bestEffort := false
+	if resolved == "iptables" && listenIP != "" {
+		if ip, err := parseFirewallIP(listenIP); err == nil && ip.Is6() && ip.IsUnspecified() {
+			bestEffort = true
+		}
+	}
+	return &Manager{
+		osName:       osNameLower,
+		backend:      resolved,
+		bestEffortV4: bestEffort,
+		applySplit:   len(applyRules) / 2,
+		cleanSplit:   len(cleanupRules) / 2,
+		applyRules:   applyRules,
+		cleanupRules: cleanupRules,
+		execFn:       execFn,
+	}, nil
+}
+
 // RenderSharePortRules returns Linux firewall commands for kernel-native port sharing
 // (share_port: true), allowing an existing TCP service on port (e.g. Caddy on :443) to
 // keep handling all unauthenticated traffic natively in the kernel while diverting only
 // authenticated kcp-over-tcp flows to rawlink. Uses --queue-bypass / `queue ... bypass`
 // so the existing service stays reachable even if kcp-over-tcp stops unexpectedly.
 func RenderSharePortRules(osName, listenIP string, port, queueNum uint16, backend string) ([]string, error) {
+	return RenderSharePortMultiRules(osName, listenIP, []uint16{port}, queueNum, backend)
+}
+
+// RenderSharePortMultiRules returns Linux firewall commands for kernel-native port
+// sharing across one or more server ports sharing a single NFQUEUE number.
+func RenderSharePortMultiRules(osName, listenIP string, ports []uint16, queueNum uint16, backend string) ([]string, error) {
 	if !strings.EqualFold(osName, "linux") {
 		return nil, fmt.Errorf("share_port firewall rules are only supported on linux, got %q", osName)
 	}
-	if port == 0 {
-		return nil, errors.New("port must be > 0")
+	normPorts, err := normalizePorts(ports)
+	if err != nil {
+		return nil, err
 	}
 	if queueNum == 0 {
 		queueNum = 4430
@@ -314,6 +529,7 @@ func RenderSharePortRules(osName, listenIP string, port, queueNum uint16, backen
 	}
 	switch resolved {
 	case "nftables":
+		pExpr := nftPortExpr(normPorts)
 		inMatch := ""
 		outMatch := ""
 		if ipStr != "" {
@@ -329,17 +545,19 @@ func RenderSharePortRules(osName, listenIP string, port, queueNum uint16, backen
 			fmt.Sprintf("nft add chain inet %s filter_input '{ type filter hook input priority filter; policy accept; }'", nftShareTable),
 			fmt.Sprintf("nft add chain inet %s filter_output '{ type filter hook output priority filter; policy accept; }'", nftShareTable),
 			fmt.Sprintf(`nft add rule inet %s filter_input iifname "lo" return`, nftShareTable),
-			fmt.Sprintf("nft add rule inet %s filter_input %stcp dport %d meta mark 0x%x ct mark set 0x%x accept", nftShareTable, inMatch, port, MarkSharePass, MarkSharePass),
-			fmt.Sprintf("nft add rule inet %s filter_input %stcp dport %d meta mark 0x%x ct mark set 0x%x drop", nftShareTable, inMatch, port, MarkShareHijack, MarkShareHijack),
-			fmt.Sprintf("nft add rule inet %s filter_input %stcp dport %d ct mark 0x%x accept", nftShareTable, inMatch, port, MarkSharePass),
-			fmt.Sprintf("nft add rule inet %s filter_input %stcp dport %d ct mark 0x%x drop", nftShareTable, inMatch, port, MarkShareHijack),
-			fmt.Sprintf("nft 'add rule inet %s filter_input %stcp dport %d tcp flags & (fin|syn|rst|ack) == syn ct mark set 0 accept'", nftShareTable, inMatch, port),
-			fmt.Sprintf("nft 'add rule inet %s filter_input %stcp dport %d tcp flags & (fin|rst) != 0 accept'", nftShareTable, inMatch, port),
-			fmt.Sprintf("nft add rule inet %s filter_input %stcp dport %d meta mark 0 queue num %d bypass", nftShareTable, inMatch, port, queueNum),
+			fmt.Sprintf("nft add rule inet %s filter_input %stcp dport %s meta mark 0x%x ct mark set 0x%x accept", nftShareTable, inMatch, pExpr, MarkSharePass, MarkSharePass),
+			fmt.Sprintf("nft add rule inet %s filter_input %stcp dport %s meta mark 0x%x ct mark set 0x%x drop", nftShareTable, inMatch, pExpr, MarkShareHijack, MarkShareHijack),
+			fmt.Sprintf("nft add rule inet %s filter_input %stcp dport %s ct mark 0x%x accept", nftShareTable, inMatch, pExpr, MarkSharePass),
+			fmt.Sprintf("nft add rule inet %s filter_input %stcp dport %s ct mark 0x%x drop", nftShareTable, inMatch, pExpr, MarkShareHijack),
+			fmt.Sprintf("nft 'add rule inet %s filter_input %stcp dport %s tcp flags & (fin|syn|rst|ack) == syn ct mark set 0 accept'", nftShareTable, inMatch, pExpr),
+			fmt.Sprintf("nft 'add rule inet %s filter_input %stcp dport %s tcp flags & (fin|rst) != 0 accept'", nftShareTable, inMatch, pExpr),
+			fmt.Sprintf("nft add rule inet %s filter_input %stcp dport %s meta mark 0 queue num %d bypass", nftShareTable, inMatch, pExpr, queueNum),
 			fmt.Sprintf(`nft add rule inet %s filter_output oifname "lo" return`, nftShareTable),
-			fmt.Sprintf("nft add rule inet %s filter_output %stcp sport %d ct mark 0x%x drop", nftShareTable, outMatch, port, MarkShareHijack),
+			fmt.Sprintf("nft add rule inet %s filter_output %stcp sport %s ct mark 0x%x drop", nftShareTable, outMatch, pExpr, MarkShareHijack),
 		}, nil
 	case "iptables":
+		dChunks := iptPortMatchChunks("dport", normPorts)
+		sChunks := iptPortMatchChunks("sport", normPorts)
 		buildBin := func(bin string) []string {
 			dMatch := ""
 			sMatch := ""
@@ -347,7 +565,7 @@ func RenderSharePortRules(osName, listenIP string, port, queueNum uint16, backen
 				dMatch = fmt.Sprintf("-d %s ", ipStr)
 				sMatch = fmt.Sprintf("-s %s ", ipStr)
 			}
-			return []string{
+			rules := []string{
 				fmt.Sprintf("%s -N %s 2>/dev/null || %s -F %s", bin, iptShareChain, bin, iptShareChain),
 				fmt.Sprintf("%s -A %s -m mark --mark 0x%x -j CONNMARK --set-mark 0x%x", bin, iptShareChain, MarkSharePass, MarkSharePass),
 				fmt.Sprintf("%s -A %s -m mark --mark 0x%x -j ACCEPT", bin, iptShareChain, MarkSharePass),
@@ -360,9 +578,14 @@ func RenderSharePortRules(osName, listenIP string, port, queueNum uint16, backen
 				fmt.Sprintf("%s -A %s -p tcp --tcp-flags FIN FIN -j ACCEPT", bin, iptShareChain),
 				fmt.Sprintf("%s -A %s -p tcp --tcp-flags RST RST -j ACCEPT", bin, iptShareChain),
 				fmt.Sprintf("%s -A %s -m mark --mark 0 -j NFQUEUE --queue-num %d --queue-bypass", bin, iptShareChain, queueNum),
-				fmt.Sprintf("%s -I INPUT ! -i lo %s-p tcp --dport %d -j %s", bin, dMatch, port, iptShareChain),
-				fmt.Sprintf("%s -I OUTPUT ! -o lo %s-p tcp --sport %d -m connmark --mark 0x%x -j DROP", bin, sMatch, port, MarkShareHijack),
 			}
+			for _, dc := range dChunks {
+				rules = append(rules, fmt.Sprintf("%s -I INPUT ! -i lo %s-p tcp %s -j %s", bin, dMatch, dc, iptShareChain))
+			}
+			for _, sc := range sChunks {
+				rules = append(rules, fmt.Sprintf("%s -I OUTPUT ! -o lo %s-p tcp %s -m connmark --mark 0x%x -j DROP", bin, sMatch, sc, MarkShareHijack))
+			}
+			return rules
 		}
 		if isDualStack {
 			return append(buildBin("iptables"), buildBin("ip6tables")...), nil
@@ -379,8 +602,17 @@ func RenderSharePortRules(osName, listenIP string, port, queueNum uint16, backen
 
 // RenderSharePortCleanupRules returns shell commands to remove share_port firewall rules.
 func RenderSharePortCleanupRules(osName, listenIP string, port, queueNum uint16, backend string) ([]string, error) {
+	return RenderSharePortMultiCleanupRules(osName, listenIP, []uint16{port}, queueNum, backend)
+}
+
+// RenderSharePortMultiCleanupRules returns shell commands to remove multi-port share_port rules.
+func RenderSharePortMultiCleanupRules(osName, listenIP string, ports []uint16, queueNum uint16, backend string) ([]string, error) {
 	if !strings.EqualFold(osName, "linux") {
 		return nil, fmt.Errorf("share_port firewall rules are only supported on linux, got %q", osName)
+	}
+	normPorts, err := normalizePorts(ports)
+	if err != nil {
+		return nil, err
 	}
 	resolved, err := resolveBackend("linux", backend)
 	if err != nil {
@@ -404,6 +636,8 @@ func RenderSharePortCleanupRules(osName, listenIP string, port, queueNum uint16,
 	case "nftables":
 		return []string{fmt.Sprintf("nft delete table inet %s", nftShareTable)}, nil
 	case "iptables":
+		dChunks := iptPortMatchChunks("dport", normPorts)
+		sChunks := iptPortMatchChunks("sport", normPorts)
 		cleanBin := func(bin string) []string {
 			dMatch := ""
 			sMatch := ""
@@ -411,12 +645,18 @@ func RenderSharePortCleanupRules(osName, listenIP string, port, queueNum uint16,
 				dMatch = fmt.Sprintf("-d %s ", ipStr)
 				sMatch = fmt.Sprintf("-s %s ", ipStr)
 			}
-			return []string{
-				fmt.Sprintf("%s -D INPUT ! -i lo %s-p tcp --dport %d -j %s", bin, dMatch, port, iptShareChain),
-				fmt.Sprintf("%s -D OUTPUT ! -o lo %s-p tcp --sport %d -m connmark --mark 0x%x -j DROP", bin, sMatch, port, MarkShareHijack),
+			var rules []string
+			for _, dc := range dChunks {
+				rules = append(rules, fmt.Sprintf("%s -D INPUT ! -i lo %s-p tcp %s -j %s", bin, dMatch, dc, iptShareChain))
+			}
+			for _, sc := range sChunks {
+				rules = append(rules, fmt.Sprintf("%s -D OUTPUT ! -o lo %s-p tcp %s -m connmark --mark 0x%x -j DROP", bin, sMatch, sc, MarkShareHijack))
+			}
+			rules = append(rules,
 				fmt.Sprintf("%s -F %s", bin, iptShareChain),
 				fmt.Sprintf("%s -X %s", bin, iptShareChain),
-			}
+			)
+			return rules
 		}
 		if isDualStack {
 			return append(cleanBin("iptables"), cleanBin("ip6tables")...), nil
@@ -433,6 +673,11 @@ func RenderSharePortCleanupRules(osName, listenIP string, port, queueNum uint16,
 
 // NewSharePortManager creates a firewall Manager for kernel-native port sharing (share_port: true).
 func NewSharePortManager(osName, listenIP string, port, queueNum uint16, backend string, execFn func(cmd string) error) (*Manager, error) {
+	return NewSharePortMultiManager(osName, listenIP, []uint16{port}, queueNum, backend, execFn)
+}
+
+// NewSharePortMultiManager creates a firewall Manager for multi-port kernel-native port sharing.
+func NewSharePortMultiManager(osName, listenIP string, ports []uint16, queueNum uint16, backend string, execFn func(cmd string) error) (*Manager, error) {
 	osNameLower := strings.ToLower(osName)
 	if strings.EqualFold(backend, "auto") {
 		if osNameLower != "linux" {
@@ -442,22 +687,22 @@ func NewSharePortManager(osName, listenIP string, port, queueNum uint16, backend
 		if err != nil {
 			return nil, err
 		}
-		primary, err := NewSharePortManager(osNameLower, listenIP, port, queueNum, cands[0], execFn)
+		primary, err := NewSharePortMultiManager(osNameLower, listenIP, ports, queueNum, cands[0], execFn)
 		if err != nil {
 			return nil, err
 		}
 		if len(cands) > 1 {
-			if fb, err := NewSharePortManager(osNameLower, listenIP, port, queueNum, cands[1], execFn); err == nil {
+			if fb, err := NewSharePortMultiManager(osNameLower, listenIP, ports, queueNum, cands[1], execFn); err == nil {
 				primary.fallback = fb
 			}
 		}
 		return primary, nil
 	}
-	applyRules, err := RenderSharePortRules(osNameLower, listenIP, port, queueNum, backend)
+	applyRules, err := RenderSharePortMultiRules(osNameLower, listenIP, ports, queueNum, backend)
 	if err != nil {
 		return nil, err
 	}
-	cleanupRules, err := RenderSharePortCleanupRules(osNameLower, listenIP, port, queueNum, backend)
+	cleanupRules, err := RenderSharePortMultiCleanupRules(osNameLower, listenIP, ports, queueNum, backend)
 	if err != nil {
 		return nil, err
 	}

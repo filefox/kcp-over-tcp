@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"sort"
+	"strings"
 )
 
 // RawLink abstracts L2 Ethernet frame capture and injection (AF_PACKET/BPF/libpcap/Npcap or MockLink).
@@ -44,7 +46,43 @@ type FilterSpec struct {
 	LocalIP   netip.Addr
 	RemoteIP  netip.Addr
 	Port      uint16
+	Ports     []uint16 // server mode: optional multi-port list (overrides Port when non-empty)
 	Peers     []RemotePeer
+}
+
+func (s FilterSpec) serverPorts() []uint16 {
+	if len(s.Ports) > 0 {
+		seen := make(map[uint16]struct{}, len(s.Ports))
+		out := make([]uint16, 0, len(s.Ports))
+		for _, p := range s.Ports {
+			if p == 0 {
+				continue
+			}
+			if _, ok := seen[p]; !ok {
+				seen[p] = struct{}{}
+				out = append(out, p)
+			}
+		}
+		if len(out) > 0 {
+			sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+			return out
+		}
+	}
+	if s.Port != 0 {
+		return []uint16{s.Port}
+	}
+	return nil
+}
+
+func portExpr(dir string, ports []uint16) string {
+	if len(ports) == 1 {
+		return fmt.Sprintf("%s port %d", dir, ports[0])
+	}
+	parts := make([]string, len(ports))
+	for i, p := range ports {
+		parts[i] = fmt.Sprintf("%s port %d", dir, p)
+	}
+	return "(" + strings.Join(parts, " or ") + ")"
 }
 
 // IsIPv6 reports whether this FilterSpec targets IPv6 traffic.
@@ -89,6 +127,21 @@ func (s FilterSpec) clientPeers() []RemotePeer {
 
 func (s FilterSpec) BPFString() string {
 	if s.IsServer {
+		ports := s.serverPorts()
+		if s.SharePort && len(ports) > 1 {
+			dstExpr := portExpr("dst", ports)
+			srcExpr := portExpr("src", ports)
+			if s.DualStack {
+				return fmt.Sprintf("(tcp and (%s or (%s and (tcp[13] & 0x12) == 0x12))) or (ip6 and tcp and (%s or (%s and (ip6[53] & 0x12) == 0x12)))",
+					dstExpr, srcExpr, dstExpr, srcExpr)
+			}
+			if s.IsIPv6() {
+				base := buildServerMultiBPF(s.LocalIP, ports)
+				return fmt.Sprintf("(%s) or (ip6 and tcp and %s and (ip6[53] & 0x12) == 0x12)", base, srcExpr)
+			}
+			base := buildServerMultiBPF(s.LocalIP, ports)
+			return fmt.Sprintf("(%s) or (tcp and %s and (tcp[13] & 0x12) == 0x12)", base, srcExpr)
+		}
 		if s.SharePort {
 			if s.DualStack {
 				return fmt.Sprintf("(tcp and (dst port %d or (src port %d and (tcp[13] & 0x12) == 0x12))) or (ip6 and tcp and (dst port %d or (src port %d and (ip6[53] & 0x12) == 0x12)))",
@@ -100,6 +153,13 @@ func (s FilterSpec) BPFString() string {
 			}
 			base := BuildServerBPF(s.LocalIP, s.Port)
 			return fmt.Sprintf("(%s) or (tcp and src port %d and (tcp[13] & 0x12) == 0x12)", base, s.Port)
+		}
+		if len(ports) > 1 {
+			dstExpr := portExpr("dst", ports)
+			if s.DualStack {
+				return fmt.Sprintf("(tcp and %s) or (ip6 and tcp and %s)", dstExpr, dstExpr)
+			}
+			return buildServerMultiBPF(s.LocalIP, ports)
 		}
 		if s.DualStack {
 			return BuildDualStackServerBPF(s.Port)
@@ -121,6 +181,26 @@ func formatIP(ip netip.Addr) string {
 		return "0.0.0.0"
 	}
 	return ip.Unmap().String()
+}
+
+func buildServerMultiBPF(listenIP netip.Addr, ports []uint16) string {
+	if len(ports) == 1 {
+		return BuildServerBPF(listenIP, ports[0])
+	}
+	dstExpr := portExpr("dst", ports)
+	if listenIP.IsValid() {
+		listenIP = listenIP.Unmap()
+	}
+	if listenIP.IsValid() && listenIP.Is6() {
+		if listenIP.IsUnspecified() {
+			return fmt.Sprintf("ip6 and tcp and %s", dstExpr)
+		}
+		return fmt.Sprintf("ip6 and tcp and dst host %s and %s", listenIP.String(), dstExpr)
+	}
+	if !listenIP.IsValid() || listenIP.IsUnspecified() {
+		return fmt.Sprintf("tcp and %s", dstExpr)
+	}
+	return fmt.Sprintf("tcp and dst host %s and %s", listenIP.String(), dstExpr)
 }
 
 // BuildDualStackServerBPF constructs a libpcap BPF filter capturing both IPv4 and IPv6

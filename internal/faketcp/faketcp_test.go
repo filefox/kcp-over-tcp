@@ -1395,3 +1395,115 @@ func TestAuthenticatedCloseNoticeAndSpoofedFINIgnored(t *testing.T) {
 		t.Fatalf("ActiveCount after authenticated close = %d, want 0", srv.ActiveCount())
 	}
 }
+
+func TestServerMultiPortSimultaneous(t *testing.T) {
+	cliLink, srvLink := rawlink.NewMockPair()
+	defer cliLink.Close()
+	defer srvLink.Close()
+
+	srvEnv := rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       netip.MustParseAddr("203.0.113.10"),
+		LocalMAC:      [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}
+	cliEnv := rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       netip.MustParseAddr("192.0.2.20"),
+		LocalMAC:      [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x55},
+		GatewayMAC:    [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}
+
+	srv, err := ListenServer(srvLink, ServerConfig{
+		Env:            srvEnv,
+		ListenPorts:    []uint16{443, 8443},
+		PSK:            []byte("multiport-psk"),
+		Cipher:         "aes-128-gcm",
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("ListenServer multi-port: %v", err)
+	}
+	defer srv.Close()
+
+	// Echo server replying back to the exact PeerAddr (preserving LocalPort).
+	go func() {
+		buf := make([]byte, 1600)
+		for {
+			n, addr, err := srv.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_, _ = srv.WriteTo(append([]byte("echo:"), buf[:n]...), addr)
+		}
+	}()
+
+	mux := NewClientMux(cliLink, true)
+	defer mux.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	c1, err := DialClientOnMux(ctx, mux, ClientConfig{
+		Env: cliEnv, ServerIP: srvEnv.LocalIP, ServerPort: 443,
+		PSK: []byte("multiport-psk"), Cipher: "aes-128-gcm", VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("DialClient 443: %v", err)
+	}
+	defer c1.Close()
+
+	c2, err := DialClientOnMux(ctx, mux, ClientConfig{
+		Env: cliEnv, ServerIP: srvEnv.LocalIP, ServerPort: 8443,
+		PSK: []byte("multiport-psk"), Cipher: "aes-128-gcm", VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("DialClient 8443: %v", err)
+	}
+	defer c2.Close()
+
+	if srv.ActiveCount() != 2 {
+		t.Fatalf("ActiveCount = %d, want 2", srv.ActiveCount())
+	}
+
+	buf := make([]byte, 1600)
+	for _, tc := range []struct {
+		conn *ClientConn
+		msg  string
+	}{
+		{c1, "via-443"},
+		{c2, "via-8443"},
+	} {
+		if _, err := tc.conn.WriteTo([]byte(tc.msg), tc.conn.RemoteAddr()); err != nil {
+			t.Fatalf("WriteTo %s: %v", tc.msg, err)
+		}
+		_ = tc.conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, _, err := tc.conn.ReadFrom(buf)
+		if err != nil || string(buf[:n]) != "echo:"+tc.msg {
+			t.Fatalf("ReadFrom %s got (%q, %v)", tc.msg, buf[:n], err)
+		}
+	}
+
+	// Unlisted port 9999 must fail handshake.
+	badCtx, badCancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer badCancel()
+	if c3, err := DialClientOnMux(badCtx, mux, ClientConfig{
+		Env: cliEnv, ServerIP: srvEnv.LocalIP, ServerPort: 9999,
+		PSK: []byte("multiport-psk"), Cipher: "aes-128-gcm", VerifyChecksum: true,
+		HandshakeTimeout: 350 * time.Millisecond,
+	}); err == nil {
+		_ = c3.Close()
+		t.Fatalf("expected handshake timeout on unlisted port 9999")
+	}
+
+	// Same client ephemeral port hitting two different server ports must stay isolated via LocalPort.
+	k443 := srv.peerKey(cliEnv.LocalIP, 55000, 443)
+	k8443 := srv.peerKey(cliEnv.LocalIP, 55000, 8443)
+	if k443 == k8443 {
+		t.Fatalf("multi-port PeerKey collided for same client port: %+v", k443)
+	}
+	a443 := srv.peerAddr(cliEnv.LocalIP, 55000, 443)
+	a8443 := srv.peerAddr(cliEnv.LocalIP, 55000, 8443)
+	if a443.String() == a8443.String() {
+		t.Fatalf("multi-port PeerAddr.String() collided: %q", a443.String())
+	}
+}

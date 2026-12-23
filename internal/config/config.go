@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -39,6 +40,7 @@ const (
 	DefaultShareQueueNum      = uint16(4430)
 	DefaultSOCKS5Listen       = "127.0.0.1:1080"
 	DefaultServerPort         = uint16(443)
+	MaxListenPorts            = 48
 )
 
 // StripeConnsSetting accepts either "auto"/"" (0, automatic loss-adaptive
@@ -92,6 +94,7 @@ type Config struct {
 	GatewayMAC        string              `yaml:"gateway_mac"`
 	ServerAddr        string              `yaml:"server_addr"`
 	ListenAddr        string              `yaml:"listen_addr"`
+	ListenPorts       []string            `yaml:"listen_ports,omitempty"`
 	SharePort         *bool               `yaml:"share_port,omitempty"`
 	ShareQueueNum     uint16              `yaml:"share_queue_num,omitempty"`
 	VerifyChecksum     *bool         `yaml:"verify_checksum"`
@@ -564,9 +567,9 @@ func (c *Config) validateSingle(mode string) error {
 		}
 		tunnelIP = ip
 	} else {
-		ip, _, err := ParseIPHostPort(c.ListenAddr)
+		ip, _, err := c.ResolvedListenAddrPorts()
 		if err != nil {
-			return fmt.Errorf("invalid listen_addr: %w", err)
+			return fmt.Errorf("invalid listen config: %w", err)
 		}
 		tunnelIP = ip
 	}
@@ -905,6 +908,87 @@ func ResolveServerAddrPrefer(ctx context.Context, addr, localIP string, preferIP
 		return firstV6, port, nil
 	}
 	return netip.Addr{}, 0, fmt.Errorf("no IP address found for server host %q", host)
+}
+
+// ResolvedListenAddrPorts parses server listen_addr and optional listen_ports
+// (single ports like "8443", comma-separated "443,8443", or ranges "40000-40005")
+// into a normalized bind IP and deduplicated, sorted list of TCP ports.
+// If only listen_ports is set, the bind IP defaults to "::" (dual-stack).
+func (c *Config) ResolvedListenAddrPorts() (netip.Addr, []uint16, error) {
+	if c.ListenAddr == "" && len(c.ListenPorts) == 0 {
+		return netip.Addr{}, nil, errors.New("listen_addr or listen_ports is required")
+	}
+	var ip netip.Addr
+	portSet := make(map[uint16]struct{})
+	if c.ListenAddr != "" {
+		parsedIP, basePort, err := ParseIPHostPort(c.ListenAddr)
+		if err != nil {
+			return netip.Addr{}, nil, fmt.Errorf("invalid listen_addr: %w", err)
+		}
+		ip = parsedIP
+		portSet[basePort] = struct{}{}
+	} else {
+		ip = netip.IPv6Unspecified()
+	}
+
+	addPort := func(p int) error {
+		if p <= 0 || p > 65535 {
+			return fmt.Errorf("invalid listen port %d: must be in [1, 65535]", p)
+		}
+		portSet[uint16(p)] = struct{}{}
+		if len(portSet) > MaxListenPorts {
+			return fmt.Errorf("too many listen ports: max %d", MaxListenPorts)
+		}
+		return nil
+	}
+
+	for _, raw := range c.ListenPorts {
+		for _, tok := range strings.Split(raw, ",") {
+			tok = strings.TrimSpace(tok)
+			if tok == "" {
+				continue
+			}
+			if loStr, hiStr, isRange := strings.Cut(tok, "-"); isRange {
+				lo, err := strconv.Atoi(strings.TrimSpace(loStr))
+				if err != nil {
+					return netip.Addr{}, nil, fmt.Errorf("invalid listen_ports range %q", tok)
+				}
+				hi, err := strconv.Atoi(strings.TrimSpace(hiStr))
+				if err != nil {
+					return netip.Addr{}, nil, fmt.Errorf("invalid listen_ports range %q", tok)
+				}
+				if lo <= 0 || hi <= 0 || lo > 65535 || hi > 65535 || lo > hi {
+					return netip.Addr{}, nil, fmt.Errorf("invalid listen_ports range %q", tok)
+				}
+				if hi-lo+1 > MaxListenPorts {
+					return netip.Addr{}, nil, fmt.Errorf("listen_ports range %q exceeds max %d ports", tok, MaxListenPorts)
+				}
+				for p := lo; p <= hi; p++ {
+					if err := addPort(p); err != nil {
+						return netip.Addr{}, nil, err
+					}
+				}
+				continue
+			}
+			p, err := strconv.Atoi(tok)
+			if err != nil {
+				return netip.Addr{}, nil, fmt.Errorf("invalid listen_ports entry %q", tok)
+			}
+			if err := addPort(p); err != nil {
+				return netip.Addr{}, nil, err
+			}
+		}
+	}
+
+	if len(portSet) == 0 {
+		return netip.Addr{}, nil, errors.New("listen_ports must specify at least one port")
+	}
+	ports := make([]uint16, 0, len(portSet))
+	for p := range portSet {
+		ports = append(ports, p)
+	}
+	sort.Slice(ports, func(i, j int) bool { return ports[i] < ports[j] })
+	return ip, ports, nil
 }
 
 // ParseIPHostPort parses an IPv4, bracketed IPv6, or wildcard ":port" host:port string
