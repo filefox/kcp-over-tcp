@@ -12,7 +12,9 @@ CLIENT_UNIT="${KCP_CLIENT_UNIT:-/etc/systemd/system/kcp-over-tcp-client.service}
 
 # Defaults
 ACTION=""
-PORT="40443"
+PORT="443"
+SHARE_PORT="true"
+SHARE_QUEUE_NUM="4430"
 LISTEN_IP=""
 SERVER_ADDR=""
 PSK=""
@@ -106,7 +108,10 @@ Common Options:
 
 Server Options:
   --listen-ip <ip>           Bind IP (default: "::" dual-stack IPv4+IPv6; or specific IPv4/IPv6)
-  --port <port>              Fake-TCP listen port (default: 40443)
+  --port <port>              Fake-TCP listen port (default: 443)
+  --share-port               Enable kernel-native port sharing via NFQUEUE bypass (default: on)
+  --no-share-port            Disable share_port (use standalone raw-table RST suppression)
+  --queue-num <num>          NFQUEUE number for share_port (default: 4430)
 
 Client Options:
   --server <ip:port>         Remote Fake-TCP server IPv4:Port or [IPv6]:Port (required for client)
@@ -409,6 +414,8 @@ mode: server
 psk: "${PSK}"
 cipher: ${CIPHER}
 listen_addr: "${listen_addr}"
+share_port: ${SHARE_PORT}
+share_queue_num: ${SHARE_QUEUE_NUM}
 verify_checksum: true
 pending_limit: 4096
 pending_timeout: 5s
@@ -1030,8 +1037,9 @@ show_status() {
         fi
     done
     if command -v nft >/dev/null 2>&1; then
-        echo "=== nftables (inet kcp_over_tcp) ==="
-        nft list table inet kcp_over_tcp 2>/dev/null || echo "(not present)"
+        echo "=== nftables (inet kcp_over_tcp_share / kcp_over_tcp) ==="
+        nft list table inet kcp_over_tcp_share 2>/dev/null || true
+        nft list table inet kcp_over_tcp 2>/dev/null || echo "(kcp_over_tcp not present)"
     fi
     if [ -f "$CONFIG_DIR/client.yaml" ] && [ -x "$INSTALL_BIN" ]; then
         echo "=== OpenClash Provider YAML ==="
@@ -1048,6 +1056,7 @@ do_uninstall() {
     rm -f "$SERVER_UNIT" "$CLIENT_UNIT"
     systemctl daemon-reload
     if command -v nft >/dev/null 2>&1; then
+        nft delete table inet kcp_over_tcp_share 2>/dev/null || true
         nft delete table inet kcp_over_tcp 2>/dev/null || true
     fi
     rm -rf "$CONFIG_DIR"
@@ -1072,6 +1081,9 @@ fi
 while [ $# -gt 0 ]; do
     case "$1" in
         --port)           PORT="$2"; shift 2 ;;
+        --share-port)     SHARE_PORT="true"; shift ;;
+        --no-share-port)  SHARE_PORT="false"; shift ;;
+        --queue-num)      SHARE_QUEUE_NUM="$2"; shift 2 ;;
         --listen-ip)      LISTEN_IP="$2"; shift 2 ;;
         --server)         SERVER_ADDR="$2"; shift 2 ;;
         --psk)            PSK="$2"; PSK_SET="true"; shift 2 ;;

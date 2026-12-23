@@ -1,0 +1,203 @@
+package faketcp
+
+import (
+	"net"
+	"testing"
+	"time"
+
+	"kcp-over-tcp/internal/crypto"
+	"kcp-over-tcp/internal/firewall"
+	"kcp-over-tcp/internal/nfqueue"
+	"kcp-over-tcp/internal/packet"
+	"kcp-over-tcp/internal/rawlink"
+)
+
+type shareVerdictRec struct {
+	id      uint32
+	verdict uint32
+	mark    uint32
+}
+
+func TestSharePortKernelPassthroughAndHijack(t *testing.T) {
+	cliLink, srvLink := rawlink.NewMockPair()
+	defer cliLink.Close()
+	defer srvLink.Close()
+	cliEnv, srvEnv := testEnvs()
+	psk := []byte("share-port-test-psk")
+
+	verdicts := make(chan shareVerdictRec, 16)
+	srv, err := ListenServer(srvLink, ServerConfig{
+		Env:        srvEnv,
+		ListenPort: 443,
+		SharePort:  true,
+		ShareVerdict: func(id, verdict, mark uint32) {
+			verdicts <- shareVerdictRec{id: id, verdict: verdict, mark: mark}
+		},
+		PSK:            psk,
+		Cipher:         "aes-128-gcm",
+		TLS:            crypto.TLSOptions{Enabled: true, ServerNames: []string{"www.microsoft.com"}},
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("ListenServer: %v", err)
+	}
+	defer srv.Close()
+
+	// Helper: feed SYN -> kernel SYN-ACK through srvLink so readLoop() itself is exercised.
+	doKernel3WHS := func(cliPort uint16, isnC, isnS uint32, partialChecksum bool) (packet.HeaderTemplate, packet.HeaderTemplate) {
+		cliTpl := packet.NewHeaderTemplate(cliEnv.LocalMAC[:], srvEnv.LocalMAC[:], cliEnv.LocalIP, srvEnv.LocalIP, cliPort, 443)
+		srvTpl := packet.NewHeaderTemplate(srvEnv.LocalMAC[:], cliEnv.LocalMAC[:], srvEnv.LocalIP, cliEnv.LocalIP, 443, cliPort)
+		var buf [packet.MaxFrameSize]byte
+		synN := cliTpl.BuildSYN(buf[:], isnC, 1)
+		_ = cliLink.WritePacketData(buf[:synN])
+		time.Sleep(20 * time.Millisecond)
+
+		// Simulate kernel-emitted outgoing SYN-ACK captured on srvLink by readLoop().
+		saN := srvTpl.BuildSYNACKWithOpts(buf[:], isnS, isnC+1, 64240, nil, 0)
+		if partialChecksum {
+			// Corrupt TCP checksum (keeping valid IPv4 header checksum) to simulate
+			// Linux TX checksum offload (CHECKSUM_PARTIAL) on AF_PACKET egress tap.
+			buf[packet.EthHeaderLen+packet.IPv4HeaderLen+16] ^= 0xFF
+		}
+		_ = cliLink.WritePacketData(buf[:saN])
+		time.Sleep(25 * time.Millisecond)
+		return cliTpl, srvTpl
+	}
+
+	// 1. Unauthenticated browser / Caddy GET request -> MarkSharePass.
+	cliTpl1, _ := doKernel3WHS(51001, 1000, 2000, false)
+	var buf1 [packet.MaxFrameSize]byte
+	// Empty ACK first -> NF_ACCEPT with mark 0 (keep inspecting).
+	ackN := cliTpl1.BuildACKWithWindow(buf1[:], 1001, 2001, 32768, 2)
+	srv.HandleSharePacket(10, buf1[packet.EthHeaderLen:ackN])
+	v := <-verdicts
+	if v.id != 10 || v.verdict != nfqueue.NFAccept || v.mark != 0 {
+		t.Fatalf("empty ACK verdict = %+v, want NFAccept mark=0", v)
+	}
+	httpGet := []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+	copy(buf1[packet.FixedHeaderLen:], httpGet)
+	n1, err := cliTpl1.BuildDataFrame(buf1[:], len(httpGet), 1001, 2001, 3)
+	if err != nil {
+		t.Fatalf("BuildDataFrame httpGet: %v", err)
+	}
+	srv.HandleSharePacket(11, buf1[packet.EthHeaderLen:n1])
+	v = <-verdicts
+	if v.id != 11 || v.verdict != nfqueue.NFRepeat || v.mark != firewall.MarkSharePass {
+		t.Fatalf("unauthenticated HTTP verdict = %+v, want NFRepeat MarkSharePass", v)
+	}
+	if srv.ActiveCount() != 0 {
+		t.Fatalf("unauthenticated flow must not create active peer, got %d", srv.ActiveCount())
+	}
+
+	// 2. Authenticated multi-segment kcp-over-tcp ClientHello -> held until complete, then MarkShareHijack.
+	cliTpl2, _ := doKernel3WHS(51002, 3000, 4000, true)
+	cliHS, chBytes, err := crypto.NewTLSClientHandshake(psk, 3000, 4000, crypto.TLSOptions{
+		Enabled:     true,
+		SNI:         "www.microsoft.com",
+		ALPN:        []string{"h2", "http/1.1"},
+		Fingerprint: "chrome",
+		Cipher:      crypto.CipherAES128GCM,
+	})
+	if err != nil {
+		t.Fatalf("NewTLSClientHandshake: %v", err)
+	}
+	if len(chBytes) <= 1360 {
+		t.Fatalf("expected multi-segment ClientHello, got %d bytes", len(chBytes))
+	}
+	seg1 := chBytes[:1360]
+	seg2 := chBytes[1360:]
+	var b1, b2 [packet.MaxFrameSize]byte
+	copy(b1[packet.FixedHeaderLen:], seg1)
+	f1, err := cliTpl2.BuildDataFrame(b1[:], len(seg1), 3001, 4001, 4)
+	if err != nil {
+		t.Fatalf("BuildDataFrame seg1: %v", err)
+	}
+	copy(b2[packet.FixedHeaderLen:], seg2)
+	f2, err := cliTpl2.BuildDataFrame(b2[:], len(seg2), 3001+uint32(len(seg1)), 4001, 5)
+	if err != nil {
+		t.Fatalf("BuildDataFrame seg2: %v", err)
+	}
+
+	// Send seg1 -> must be held (no verdict yet).
+	srv.HandleSharePacket(21, b1[packet.EthHeaderLen:f1])
+	select {
+	case got := <-verdicts:
+		t.Fatalf("seg1 should be held until ClientHello completes, got %+v", got)
+	default:
+	}
+
+	// Send seg2 -> both seg1 and seg2 must receive MarkShareHijack, and server replies ServerHello.
+	srv.HandleSharePacket(22, b2[packet.EthHeaderLen:f2])
+	gotIDs := map[uint32]bool{}
+	for i := 0; i < 2; i++ {
+		gv := <-verdicts
+		if gv.verdict != nfqueue.NFRepeat || gv.mark != firewall.MarkShareHijack {
+			t.Fatalf("auth seg verdict = %+v, want NFRepeat MarkShareHijack", gv)
+		}
+		gotIDs[gv.id] = true
+	}
+	if !gotIDs[21] || !gotIDs[22] {
+		t.Fatalf("expected verdicts for IDs 21 and 22, got %v", gotIDs)
+	}
+	if srv.ActiveCount() != 1 {
+		t.Fatalf("ActiveCount after auth = %d, want 1", srv.ActiveCount())
+	}
+
+	// 3. Unauthenticated multi-segment TLS ClientHello (wrong PSK / real browser)
+	// arrives out of order (seg2 then seg1) -> both held until complete, then passed in seq order!
+	cliTpl3, _ := doKernel3WHS(51003, 5000, 6000, false)
+	_, badCH, err := crypto.NewTLSClientHandshake([]byte("wrong-psk-browser"), 5000, 6000, crypto.TLSOptions{
+		Enabled:     true,
+		SNI:         "www.microsoft.com",
+		ALPN:        []string{"h2", "http/1.1"},
+		Fingerprint: "chrome",
+		Cipher:      crypto.CipherAES128GCM,
+	})
+	if err != nil {
+		t.Fatalf("NewTLSClientHandshake bad: %v", err)
+	}
+	bseg1 := badCH[:1360]
+	bseg2 := badCH[1360:]
+	var bb1, bb2 [packet.MaxFrameSize]byte
+	copy(bb1[packet.FixedHeaderLen:], bseg1)
+	bf1, err := cliTpl3.BuildDataFrame(bb1[:], len(bseg1), 5001, 6001, 6)
+	if err != nil {
+		t.Fatalf("BuildDataFrame bseg1: %v", err)
+	}
+	copy(bb2[packet.FixedHeaderLen:], bseg2)
+	bf2, err := cliTpl3.BuildDataFrame(bb2[:], len(bseg2), 5001+uint32(len(bseg1)), 6001, 7)
+	if err != nil {
+		t.Fatalf("BuildDataFrame bseg2: %v", err)
+	}
+	// seg2 first, then seg1 -> passed in seq order (31 then 32)!
+	srv.HandleSharePacket(32, bb2[packet.EthHeaderLen:bf2])
+	select {
+	case got := <-verdicts:
+		t.Fatalf("bad seg2 should be held until bad seg1 arrives, got %+v", got)
+	default:
+	}
+	srv.HandleSharePacket(31, bb1[packet.EthHeaderLen:bf1])
+	v1 := <-verdicts
+	v2 := <-verdicts
+	if v1.id != 31 || v1.verdict != nfqueue.NFRepeat || v1.mark != firewall.MarkSharePass ||
+		v2.id != 32 || v2.verdict != nfqueue.NFRepeat || v2.mark != firewall.MarkSharePass {
+		t.Fatalf("expected ordered MarkSharePass (31, 32), got %+v and %+v", v1, v2)
+	}
+
+	// Verify server emitted ServerHello flight using kernel's isnS=4000.
+	raw, err := cliLink.ZeroCopyReadPacketData()
+	if err != nil {
+		t.Fatalf("read ServerHello: %v", err)
+	}
+	var shPkt packet.ParsedFrame
+	if err := packet.ParseFrame(raw, true, &shPkt); err != nil {
+		t.Fatalf("ParseFrame ServerHello: %v", err)
+	}
+	if shPkt.Seq != 4001 || shPkt.SrcPort != 443 || shPkt.DstPort != 51002 {
+		t.Fatalf("unexpected ServerHello tuple seq=%d %d->%d", shPkt.Seq, shPkt.SrcPort, shPkt.DstPort)
+	}
+	if _, err := cliHS.Complete(shPkt.Payload, "aes-128-gcm"); err != nil {
+		t.Fatalf("cliHS.Complete failed on share_port ServerHello: %v", err)
+	}
+	_ = net.IPv4zero
+}

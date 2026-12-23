@@ -751,10 +751,18 @@ func TestEndToEndIPv6TunnelProxyAndFirewallCLI(t *testing.T) {
 	}
 	var stdout, stderr bytes.Buffer
 	if code := runCLI([]string{"firewall-rules", "-c", srvCfgPath, "--os", "linux", "--backend", "iptables"}, &stdout, &stderr); code != 0 {
-		t.Fatalf("firewall-rules v6 server failed (%d): %s", code, stderr.String())
+		t.Fatalf("firewall-rules v6 server (default share_port) failed (%d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "KCP_SHARE_IN") || !strings.Contains(stdout.String(), "ip6tables") {
+		t.Fatalf("expected default share_port KCP_SHARE_IN ip6tables rule, got:\n%s", stdout.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"firewall-rules", "-c", srvCfgPath, "--os", "linux", "--backend", "iptables", "--share-port=false"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("firewall-rules v6 server (--share-port=false) failed (%d): %s", code, stderr.String())
 	}
 	if !strings.Contains(stdout.String(), "ip6tables -t raw -I PREROUTING -p tcp --dport 40443") {
-		t.Fatalf("expected ip6tables server rule, got:\n%s", stdout.String())
+		t.Fatalf("expected legacy ip6tables server rule with --share-port=false, got:\n%s", stdout.String())
 	}
 
 	// 2. Full end-to-end HTTP proxy over IPv6 Fake-TCP + TLS camouflage + KCP + smux.

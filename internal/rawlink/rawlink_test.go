@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"strings"
 	"testing"
 )
 
@@ -307,5 +308,35 @@ func TestDiscoverNetEnvManualOverride(t *testing.T) {
 	}
 	if env6.InterfaceName != chosen || env6.LocalIP != netip.MustParseAddr("2001:db8::2") || env6.GatewayMAC != ([6]byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66}) {
 		t.Errorf("unexpected IPv6 env: %+v", env6)
+	}
+}
+
+func TestSharePortBPFFilter(t *testing.T) {
+	spec := FilterSpec{
+		IsServer:  true,
+		DualStack: true,
+		SharePort: true,
+		LocalIP:   netip.IPv6Unspecified(),
+		Port:      443,
+	}
+	s := spec.BPFString()
+	for _, want := range []string{"dst port 443", "src port 443", "0x12", "ip6"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("share_port BPFString missing %q: %s", want, s)
+		}
+	}
+	prog := buildFlowBPF(spec)
+	if len(prog) != 26 {
+		t.Fatalf("buildFlowBPFShareServer len = %d, want 26", len(prog))
+	}
+	for i, insn := range prog {
+		if insn.Code&(0x07) == bpfJMP {
+			if i+1+int(insn.Jt) >= len(prog) {
+				t.Fatalf("insn %d Jt=%d out of bounds (len=%d)", i, insn.Jt, len(prog))
+			}
+			if i+1+int(insn.Jf) >= len(prog) {
+				t.Fatalf("insn %d Jf=%d out of bounds (len=%d)", i, insn.Jf, len(prog))
+			}
+		}
 	}
 }

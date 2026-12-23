@@ -15,6 +15,7 @@ type bpfInsn struct {
 const (
 	bpfLD   = 0x00
 	bpfLDX  = 0x01
+	bpfALU  = 0x04
 	bpfJMP  = 0x05
 	bpfRET  = 0x06
 	bpfW    = 0x00
@@ -25,6 +26,7 @@ const (
 	bpfMSH  = 0xa0
 	bpfJEQ  = 0x10
 	bpfJSET = 0x40
+	bpfAND  = 0x50
 	bpfK    = 0x00
 
 	bpfSnapLen = 8192
@@ -34,6 +36,9 @@ const (
 // frames, DLT_EN10MB) that accepts only the Fake-TCP flow described by spec:
 // IPv4, IPv6, or dual-stack IPv4+IPv6 + TCP, non-fragmented, matching IPs and the server port.
 func buildFlowBPF(spec FilterSpec) []bpfInsn {
+	if spec.IsServer && spec.SharePort {
+		return buildFlowBPFShareServer(spec.Port)
+	}
 	if spec.IsServer && spec.DualStack {
 		return buildFlowBPFDualStackServer(spec.Port)
 	}
@@ -41,6 +46,41 @@ func buildFlowBPF(spec FilterSpec) []bpfInsn {
 		return buildFlowBPFV6(spec)
 	}
 	return buildFlowBPFV4(spec)
+}
+
+// buildFlowBPFShareServer captures incoming TCP packets to port (both IPv4 and IPv6)
+// AND outgoing kernel SYN-ACKs from port (flags & 0x12 == 0x12) so ServerConn learns
+// the kernel-generated isnS without capturing bulk outgoing proxy frames.
+func buildFlowBPFShareServer(port uint16) []bpfInsn {
+	p := uint32(port)
+	return []bpfInsn{
+		{Code: bpfLD | bpfH | bpfABS, K: 12},                      // (0) EtherType
+		{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 12, K: 0x0800},  // (1) IPv4? else -> (14)
+		{Code: bpfLD | bpfB | bpfABS, K: 23},                      // (2) IPv4 proto
+		{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 21, K: 6},       // (3) TCP? else -> drop (25)
+		{Code: bpfLD | bpfH | bpfABS, K: 20},                      // (4) IPv4 frag flags/offset
+		{Code: bpfJMP | bpfJSET | bpfK, Jt: 19, Jf: 0, K: 0x1fff}, // (5) fragmented? -> drop (25)
+		{Code: bpfLDX | bpfB | bpfMSH, K: 14},                     // (6) X = IPv4 IHL
+		{Code: bpfLD | bpfH | bpfIND, K: 16},                      // (7) TCP dst port
+		{Code: bpfJMP | bpfJEQ | bpfK, Jt: 15, Jf: 0, K: p},       // (8) == port -> accept (24)
+		{Code: bpfLD | bpfH | bpfIND, K: 14},                      // (9) TCP src port
+		{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 14, K: p},       // (10) == port? else -> drop (25)
+		{Code: bpfLD | bpfB | bpfIND, K: 27},                      // (11) TCP flags (14+13)
+		{Code: bpfALU | bpfAND | bpfK, K: 0x12},                   // (12) flags & (SYN|ACK)
+		{Code: bpfJMP | bpfJEQ | bpfK, Jt: 10, Jf: 11, K: 0x12},   // (13) == SYN|ACK -> accept (24) else drop (25)
+		{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 10, K: 0x86DD},  // (14) IPv6? else -> drop (25)
+		{Code: bpfLD | bpfB | bpfABS, K: 20},                      // (15) IPv6 next header
+		{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 8, K: 6},        // (16) TCP? else -> drop (25)
+		{Code: bpfLD | bpfH | bpfABS, K: 56},                      // (17) IPv6 TCP dst port
+		{Code: bpfJMP | bpfJEQ | bpfK, Jt: 5, Jf: 0, K: p},        // (18) == port -> accept (24)
+		{Code: bpfLD | bpfH | bpfABS, K: 54},                      // (19) IPv6 TCP src port
+		{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 4, K: p},        // (20) == port? else -> drop (25)
+		{Code: bpfLD | bpfB | bpfABS, K: 67},                      // (21) IPv6 TCP flags (14+40+13)
+		{Code: bpfALU | bpfAND | bpfK, K: 0x12},                   // (22) flags & (SYN|ACK)
+		{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 1, K: 0x12},     // (23) == SYN|ACK -> accept (24) else drop (25)
+		{Code: bpfRET | bpfK, K: bpfSnapLen},                      // (24) accept
+		{Code: bpfRET | bpfK, K: 0},                               // (25) drop
+	}
 }
 
 func buildFlowBPFDualStackServer(port uint16) []bpfInsn {

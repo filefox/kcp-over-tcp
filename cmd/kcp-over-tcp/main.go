@@ -22,6 +22,7 @@ import (
 	"kcp-over-tcp/internal/faketcp"
 	"kcp-over-tcp/internal/firewall"
 	"kcp-over-tcp/internal/httpproxy"
+	"kcp-over-tcp/internal/nfqueue"
 	"kcp-over-tcp/internal/rawlink"
 	"kcp-over-tcp/internal/socks5"
 	"kcp-over-tcp/internal/stats"
@@ -120,6 +121,8 @@ func runFirewallRules(args []string, stdout, stderr io.Writer) int {
 	mode := fs.String("mode", "", "mode override: client or server")
 	osName := fs.String("os", runtime.GOOS, "target OS: linux, windows, or darwin (macOS, demo)")
 	backend := fs.String("backend", "", "firewall backend: auto, iptables, nftables, netsh, or pf (macOS)")
+	sharePort := fs.Bool("share-port", true, "render kernel-native port-sharing rules (NFQUEUE bypass for existing service like Caddy; use --share-port=false for standalone RST suppression)")
+	queueNum := fs.Uint("queue-num", 0, "NFQUEUE number override for --share-port (default 4430)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -173,7 +176,26 @@ func runFirewallRules(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
-	rules, err := firewall.RenderRules(*osName, "server", listenIP.String(), p, *backend)
+	sharePortSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "share-port" {
+			sharePortSet = true
+		}
+	})
+	useSharePort := cfg.SharePortEnabled()
+	if sharePortSet {
+		useSharePort = *sharePort
+	}
+	var rules []string
+	if useSharePort {
+		qn := cfg.ResolvedShareQueueNum()
+		if *queueNum > 0 && *queueNum <= 65535 {
+			qn = uint16(*queueNum)
+		}
+		rules, err = firewall.RenderSharePortRules(*osName, listenIP.String(), p, qn, *backend)
+	} else {
+		rules, err = firewall.RenderRules(*osName, "server", listenIP.String(), p, *backend)
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -234,8 +256,19 @@ func runProxy(mode string, args []string, stdout, stderr io.Writer) int {
 	return runServer(ctx, cfg, *autoFW, *fwBackend, counters, logger)
 }
 
-func setupServerFirewall(listenIP string, port uint16, autoFW bool, backend string, logger *log.Logger) func() {
+func setupServerFirewall(listenIP string, port uint16, sharePort bool, queueNum uint16, autoFW bool, backend string, logger *log.Logger) func() {
 	if !autoFW {
+		if sharePort {
+			logger.Println("NOTE: host firewall was NOT modified (--auto-firewall=false). Ensure these share_port NFQUEUE rules are active:")
+			if rules, err := firewall.RenderSharePortRules(runtime.GOOS, listenIP, port, queueNum, backend); err == nil {
+				for _, r := range rules {
+					logger.Printf("  %s", r)
+				}
+			} else {
+				logger.Printf("share_port firewall rules unavailable for %s: %v", runtime.GOOS, err)
+			}
+			return func() {}
+		}
 		logger.Println("NOTE: host firewall was NOT modified (--auto-firewall=false). Ensure these RST-suppression rules are active:")
 		if rules, err := firewall.RenderRules(runtime.GOOS, "server", listenIP, port, backend); err == nil {
 			for _, r := range rules {
@@ -246,7 +279,13 @@ func setupServerFirewall(listenIP string, port uint16, autoFW bool, backend stri
 		}
 		return func() {}
 	}
-	mgr, err := firewall.NewManager(runtime.GOOS, "server", listenIP, port, backend, nil)
+	var mgr *firewall.Manager
+	var err error
+	if sharePort {
+		mgr, err = firewall.NewSharePortManager(runtime.GOOS, listenIP, port, queueNum, backend, nil)
+	} else {
+		mgr, err = firewall.NewManager(runtime.GOOS, "server", listenIP, port, backend, nil)
+	}
 	if err != nil {
 		logger.Printf("WARNING: auto-firewall init failed (%v); kernel RST packets may disrupt Fake-TCP. Run as root / with CAP_NET_ADMIN or pass --auto-firewall=false to disable.", err)
 		return func() {}
@@ -255,7 +294,11 @@ func setupServerFirewall(listenIP string, port uint16, autoFW bool, backend stri
 		logger.Printf("WARNING: auto-firewall apply failed (%v); kernel RST packets may disrupt Fake-TCP. Run as root / with CAP_NET_ADMIN or pass --auto-firewall=false to disable.", err)
 		return func() {}
 	}
-	logger.Printf("applied auto-firewall RST-suppression rules (backend=%s)", mgr.Backend())
+	if sharePort {
+		logger.Printf("applied auto-firewall share_port rules (backend=%s, queue=%d, fail-open bypass)", mgr.Backend(), queueNum)
+	} else {
+		logger.Printf("applied auto-firewall RST-suppression rules (backend=%s)", mgr.Backend())
+	}
 	return func() {
 		if err := mgr.Cleanup(); err != nil {
 			logger.Printf("cleanup firewall rules warning: %v", err)
@@ -600,7 +643,20 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 		return 1
 	}
 
-	cleanupFW := setupServerFirewall(listenIP.String(), listenPort, autoFW, fwBackend, logger)
+	useSharePort := cfg.SharePortEnabled()
+	queueNum := cfg.ResolvedShareQueueNum()
+	var nfq *nfqueue.Queue
+	if useSharePort {
+		var nfqErr error
+		nfq, nfqErr = nfqueue.Open(queueNum)
+		if nfqErr != nil {
+			logger.Printf("open nfqueue %d failed (required for share_port): %v", queueNum, nfqErr)
+			return 1
+		}
+		defer nfq.Close()
+	}
+
+	cleanupFW := setupServerFirewall(listenIP.String(), listenPort, useSharePort, queueNum, autoFW, fwBackend, logger)
 	defer cleanupFW()
 
 	targetHint := netip.IPv4Unspecified()
@@ -626,12 +682,16 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 	spec := rawlink.FilterSpec{
 		IsServer:  true,
 		DualStack: dualStack,
+		SharePort: useSharePort,
 		LocalIP:   env.LocalIP,
 		Port:      listenPort,
 	}
 	stackLabel := ""
 	if dualStack {
 		stackLabel = " (dual-stack IPv4+IPv6)"
+	}
+	if useSharePort {
+		stackLabel += fmt.Sprintf(" (share_port nfqueue=%d)", queueNum)
 	}
 	logger.Printf("server iface=%s listen=%s%s mac=%s bpf=%q",
 		env.InterfaceName, netip.AddrPortFrom(env.LocalIP, listenPort), stackLabel, net.HardwareAddr(env.LocalMAC[:]), spec.BPFString())
@@ -644,7 +704,11 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 	defer link.Close()
 
 	fallbackAddr := ""
-	if cfg.TLS.Enabled {
+	if useSharePort {
+		// In share_port mode, unauthenticated flows pass natively through the kernel
+		// to the existing service listening on listenPort (e.g. Caddy on :443).
+		fallbackAddr = ""
+	} else if cfg.TLS.Enabled {
 		fb := strings.TrimSpace(cfg.TLS.FallbackAddr)
 		switch strings.ToLower(fb) {
 		case "none", "off", "false":
@@ -662,11 +726,20 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 		}
 	}
 
+	var shareVerdict func(uint32, uint32, uint32)
+	if nfq != nil {
+		shareVerdict = func(id, verdict, mark uint32) {
+			_ = nfq.Verdict(id, verdict, mark)
+		}
+	}
+
 	srvConn, err := faketcp.ListenServer(link, faketcp.ServerConfig{
-		Env:        *env,
-		ListenPort: listenPort,
-		DualStack:  dualStack,
-		PSK:        []byte(cfg.PSK),
+		Env:          *env,
+		ListenPort:   listenPort,
+		DualStack:    dualStack,
+		SharePort:    useSharePort,
+		ShareVerdict: shareVerdict,
+		PSK:          []byte(cfg.PSK),
 		Cipher:     cfg.Cipher,
 		TLS: crypto.TLSOptions{
 			Enabled:     cfg.TLS.Enabled,
@@ -690,9 +763,36 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 	}
 	defer srvConn.Close()
 
+	if nfq != nil {
+		go func() {
+			buf := make([]byte, 16384)
+			for {
+				if ctx.Err() != nil {
+					return
+				}
+				pkt, ok, err := nfq.ReadPacket(buf)
+				if err != nil {
+					if ctx.Err() != nil {
+						return
+					}
+					logger.Printf("nfqueue read error: %v", err)
+					return
+				}
+				if !ok {
+					continue
+				}
+				srvConn.HandleSharePacket(pkt.ID, pkt.Payload)
+			}
+		}()
+	}
+
 	// Sample real fallback site's TLS 1.3 ServerHello cipher suite and encrypted
 	// record length profile in the background (non-blocking startup).
-	if cfg.TLS.Enabled && fallbackAddr != "" {
+	probeAddr := fallbackAddr
+	if probeAddr == "" && useSharePort && cfg.TLS.Enabled {
+		probeAddr = net.JoinHostPort("127.0.0.1", fmt.Sprintf("%d", listenPort))
+	}
+	if cfg.TLS.Enabled && probeAddr != "" {
 		probeSNI := ""
 		if len(cfg.TLS.ServerNames) > 0 {
 			probeSNI = strings.TrimSpace(cfg.TLS.ServerNames[0])
@@ -701,14 +801,14 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 		go func() {
 			probeCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 			defer cancel()
-			profiles, err := crypto.ProbeSiteTLS(probeCtx, fallbackAddr, probeSNI, alpn, 3)
+			profiles, err := crypto.ProbeSiteTLS(probeCtx, probeAddr, probeSNI, alpn, 3)
 			if err != nil {
-				logger.Printf("TLS ServerHello profile probe skipped (%s): %v", fallbackAddr, err)
+				logger.Printf("TLS ServerHello profile probe skipped (%s): %v", probeAddr, err)
 				return
 			}
 			srvConn.SetTLSFlights(profiles)
 			logger.Printf("TLS ServerHello profile sampled from %s (%d samples, cipher=0x%04x, ccs=%v, records=%v)",
-				fallbackAddr, len(profiles), profiles[0].CipherSuite, profiles[0].HasCCS, profiles[0].RecordSizes)
+				probeAddr, len(profiles), profiles[0].CipherSuite, profiles[0].HasCCS, profiles[0].RecordSizes)
 		}()
 	}
 

@@ -20,6 +20,7 @@
 ## 核心特性
 
 - **IPv4 / IPv6 双栈有状态 Fake-TCP 与 L3/L4 拟真**：完整模拟 TCP 三次握手（`SYN`/`SYN-ACK`/`ACK`）、RFC 1982 序列号推进、动态 `PSH` 与接收窗口、随机化 IPv4 ID / 稳定 IPv6 Flow Label、抖动 NAT 保活及优雅 `FIN|ACK` 挥手。原生支持 IPv6 隧道传输（`listen_addr: "[::]:443"`、`server_addr: "[2001:db8::10]:443"`）、全平台 IPv6 路由与 NDP 网关 MAC 自动发现（Linux Netlink `RTM_GETNEIGH`、Windows `netsh`、macOS `ndp`）、IPv6 cBPF/libpcap 过滤及 `ip6tables` / `nftables` / `pf inet6` / `netsh` 防 `RST` 规则，且单进程多节点客户端支持 IPv4 与 IPv6 混合配置。
+- **内核原生端口复用（`share_port: true`，Linux `:443` 默认开启）**：通过纯 Go 零 CGO Linux `NFQUEUE`（`fail-open bypass`）+ `conntrack mark` 与同端口现有 TCP 服务（如 `:443` 上的 Caddy / Nginx / Xray）原生共存。未认证流量直接走内核协议栈回落现有服务，已认证 `kcp-over-tcp` 握手通过抓取内核出站 `SYN-ACK`（兼容网卡 TX `CHECKSUM_PARTIAL` 校验和卸载）透明劫持。如需独占端口使用传统 raw 表防 `RST` 规则，显式设置 `share_port: false`（或 `--no-share-port`）。
 - **Xray REALITY 风格 TLS 1.3 深度伪装与主动探测回落**：Chrome 155 `ClientHello` 指纹（对齐 `refraction-networking/utls` `HelloChrome_155` 与 Xray `hellochrome_155`，JA4 `t13d1517h2_8daaf6152771_cb7bf5808d99`：含 `X25519MLKEM768`、`ML-DSA-44/65/87`、新版 ALPS `0x44cd`、`trust_anchors`、`GREASE ECH`、多段乱序重组与 1-RTT X25519 + PSK 鉴权）、~3–4 KB 多段真实体量 `ServerHello`、虚拟多段 `17 03 03` 分帧、8128 包防重放窗口，以及主动探测真实站点透明回落（`tls.fallback_addr`，对外返回真站 X.509 证书链与 HTTP/2，合法流量 0 开销）。
 - **Brutal 线速平滑、动态多档自适应 FEC（0%–95%）、Type-II RS-HARQ 与自动条带化（`stripe_conns: auto`）**：客户端全槽位共享按 IP 聚合的 Brutal **以太网线速**令牌桶（计入 L2/L3/L4/TLS 头 + FEC + 重传）+ 纯 ACK 零延迟直通、拥塞/队列 RTO 感知退避（支持冷启动自动下探低于 `bandwidth_mbps`）、低丢包链路微突发平滑（`<3%` 丢包收紧至 `16–24 KiB`）与 `probe-accept` 余量上限保护、加密通道双向带宽与初始 FEC 自动协商（支持 `max_bandwidth_mbps` 硬上限协商取 `min(服务端, 客户端)`）、**零空算多档自适应 FEC（`kcp.auto_fec` 默认开启：低丢包降至 0% 时跳过 RS 编码，拥塞排队不误升档）**、**Type-II RS-HARQ 增量冗余补包（`capHARQ = 0x20` 能力协商向下兼容：带外 NACK 触发去重高序号 parity 补发，耗尽后自动回退 ARQ）**、**默认全自动 `stripe_conns: auto`（`<2 Mbps` 交互低流量保持 `1` pipe 防跨管道乱序，大流量按实时预 FEC 丢包率、瓶颈带宽、RTT 与拥塞状态自动在 `1..8` 管道间切换，含降档滞回与按需懒拨号）**，以及受丢包与 RTT 门控的 **MPTCP 风格慢管道队头重投（`ctrlOpCaps`）**。
 - **低 CPU、低内存零分配热路径（`0 B/op, 0 allocs/op`）**：定制优化 `kcp-go`（`O(1)` `parse_ack`、`O(K+N)` 批量 `parse_fastack_batch`、`IKCP_FLUSH_NEW` 队尾快发与 8 槽位零 map `fecDecoder`）；Linux `SYS_SENDMMSG` 批量发包 + `PACKET_QDISC_BYPASS`；64-bit 硬件进位链 IPv4/IPv6/TCP 校验和；`aes-128-gcm` / `aes-256-gcm` / `chacha20-poly1305` 批量封包、原地 AEAD 解密与 RX 无锁热路径；多端点网关按网卡共享单 `RawLink` + `ClientMux` 与小内存主机自适应 `GOMEMLIMIT`；支持 `fastcgo` 汇编调用、纯 Go `TPACKET_V3` 静态版、零 CGO Windows Npcap 单文件版及纯 Go macOS `/dev/bpf` + `pf` **Demo** 客户端。
@@ -40,19 +41,26 @@
 curl -fLO https://github.com/filefox/kcp-over-tcp/releases/latest/download/kcp-over-tcp-linux-amd64.tar.gz
 tar -xzf kcp-over-tcp-linux-amd64.tar.gz && cd kcp-over-tcp-linux-amd64
 
-# 2) 一键部署服务端（无需手配 --fec，默认全自动动态多档 FEC + 建连协商初始值；交互提示是否测速，回车跳过）
-sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com
+# 2) 一键部署服务端（默认监听 :443 并开启 share_port: true，与 Caddy/Nginx/Xray 原生共存；动态多档 FEC 自动生效）
+sudo ./scripts/deploy.sh server --port 443 --sni www.microsoft.com
 
 # 可选：自动轻量测速并按稳态结果配参（波动过大时支持 --bench-detailed）
-sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --auto-bandwidth
+sudo ./scripts/deploy.sh server --port 443 --sni www.microsoft.com --auto-bandwidth
+
+# 可选：独占端口关闭端口复用（使用传统 raw 表防 RST 规则）
+sudo ./scripts/deploy.sh server --no-share-port --port 40443 --sni www.microsoft.com
 
 # 可选：老系统（glibc < 2.32）/ 小内存 / Alpine 使用零依赖纯 Go 静态版（自动选 kcp-over-tcp-static）
-sudo ./scripts/deploy.sh server --no-cgo --port 40443 --sni www.microsoft.com
+sudo ./scripts/deploy.sh server --no-cgo --port 443 --sni www.microsoft.com
 ```
 
-> **默认 IPv4 + IPv6 双栈监听与二进制内置自动防火墙**：服务端默认使用 `listen_addr: "[::]:443"`（`deploy.sh` 与 `server.example.yaml` 默认值），单进程同端口即可同时接收 IPv4 与 IPv6 客户端连接。自 `v1.5.4` 起，二进制默认内置启用自动防火墙（`--auto-firewall=true --firewall-backend=auto`，Linux 下优先 `nftables` 并支持自动回退 `iptables` + `ip6tables`；传 `--auto-firewall=false` 可关闭）。
+> **默认 IPv4 + IPv6 双栈、`share_port: true`（`:443`）与内置自动防火墙**：自 `v1.6.0` 起，服务端默认使用 `listen_addr: "[::]:443"` 并**默认开启 `share_port: true`**（`NFQUEUE --queue-bypass`，`queue=4430`），可直接与现有 Caddy / Nginx / Xray 共用 `443` 端口，减少暴露端口、隐蔽性更佳。浏览器、探测扫描及 Caddy 背后的 HTTPS / WebSocket / VMess 等未认证流量原样经过内核协议栈不受影响；显式设置 `share_port: false`（或 `--no-share-port`）可切回传统独占端口 raw 表防 `RST` 模式。内置自动防火墙默认开启（`--auto-firewall=true --firewall-backend=auto`，优先 `nftables`，自动回退 `iptables` + `ip6tables`）。
 
 > **重要提示（建议显式配置 `kcp.max_bandwidth_mbps`）**：请在服务端与客户端配置中为每个节点显式设置真实端口上限 `kcp.max_bandwidth_mbps`（如 `200`、`300`、`1000`、`2500`，两端协商取 `min(服务端, 客户端)`）。未设置时 `auto_tune` 默认探测上限为 `min(2500, max(1000, 2 × bandwidth_mbps))`，在硬限速或浅队列优化线路上可能过度探测引发丢包。实测 `v1.5.5` 在 1G 高延迟（~166 ms）优化线路上的同时间窗 A/B 对比中，配合 `max_bandwidth_mbps`、`probe-accept` 余量保护与低丢包微突发平滑后，单线程（`1-stream`）从 `157.7` 提升至 **`413.2 Mbps`**，`4-stream` 从 `421.7` 提升至 **`499.4 Mbps`**，综合重传率由 `7.68%` 降至 **`2.42%`**；在重丢包跨国线路（`13%–29%` 丢包）上持续单线程仍达 **`170.4 Mbps`**。
+>
+> **`v1.6.0` 端口复用与稳定性优化**：
+> - **默认开启 `share_port: true`（`:443`）**：已在 7 台生产节点（覆盖 `fastcgo`+`libpcap` 与 `CGO_ENABLED=0` 静态 `AF_PACKET`+`glibc 2.31`、NAT 私网网卡与纯 `nftables` 环境）与 Caddy `*:443` 实测共存 — **7/7** 通过 Caddy HTTPS（`200`）、`NFQUEUE drop=0`、`generate_204` 及 `30 MB` 单线程下载（`31.5–99.7 Mbps`）。
+> - **稳定性修复（`auto-stripe` & `KFIN`）**：新增 `auto-stripe` 冷启动/突发保护（`rxLossSeeded` + `bulkRateStreak`）避免短请求误切多管道；新增 AEAD 认证优雅关闭通知（`KFIN`），服务端即时释放会话（未认证 `FIN`/`RST` 仍保持静默丢弃）。
 >
 > **`v1.5.6` 优化效果**：启用 **Type-II RS-HARQ** 增量冗余补包与交互 `<2 Mbps` `auto-stripe = 1` 后，确定性尾丢包仿真（`120ms RTT`）下 `p95` 从 `485ms` 降至 **`262ms`（`-46%`）**，`max` 从 `485ms` 降至 **`265ms`**，去重优化后补发包数 **`-57%`**。高丢包公网线路实测（`~129ms RTT`、`12%–36%` 丢包，对比 `v1.5.5`）：`1-RTT p95` `222ms → 140ms`（`-37%`），`TTFB p95` `498ms → 283ms`（`-43%`），`1 GiB` 单线程下载 `176.79s`（`48.6 Mbps`）→ **`152.10s`（`56.5 Mbps`，`+16.3%`）**，`TTFB` `262ms → 131ms`（`-50%`）。
 

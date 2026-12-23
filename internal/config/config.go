@@ -34,6 +34,7 @@ const (
 	DefaultSessionTimeout    = 90 * time.Second
 	DefaultPendingLimit      = 4096
 	DefaultPendingTimeout    = 5 * time.Second
+	DefaultShareQueueNum     = uint16(4430)
 	DefaultSOCKS5Listen      = "127.0.0.1:1080"
 )
 
@@ -88,6 +89,8 @@ type Config struct {
 	GatewayMAC        string              `yaml:"gateway_mac"`
 	ServerAddr        string              `yaml:"server_addr"`
 	ListenAddr        string              `yaml:"listen_addr"`
+	SharePort         *bool               `yaml:"share_port,omitempty"`
+	ShareQueueNum     uint16              `yaml:"share_queue_num,omitempty"`
 	VerifyChecksum    *bool               `yaml:"verify_checksum"`
 	KeepaliveInterval time.Duration       `yaml:"keepalive_interval"`
 	SessionTimeout    time.Duration       `yaml:"session_timeout"`
@@ -454,12 +457,30 @@ func (c *Config) ResolvedEndpoints() []*Config {
 	return out
 }
 
+// SharePortEnabled returns true when kernel-native port sharing (share_port) is enabled.
+// Defaults to true for better stealth and native coexistence with existing TCP services
+// (e.g. Caddy/Nginx on :443); set share_port: false to use legacy standalone RST suppression.
+func (c *Config) SharePortEnabled() bool {
+	return c.SharePort == nil || *c.SharePort
+}
+
+// ResolvedShareQueueNum returns the configured NFQUEUE number or DefaultShareQueueNum (4430).
+func (c *Config) ResolvedShareQueueNum() uint16 {
+	if c.ShareQueueNum != 0 {
+		return c.ShareQueueNum
+	}
+	return DefaultShareQueueNum
+}
+
 func (c *Config) Validate(mode string) error {
 	if mode == "" {
 		mode = c.Mode
 	}
 	if mode != "client" && mode != "server" {
 		return fmt.Errorf("invalid mode %q: must be client or server", mode)
+	}
+	if c.SharePort != nil && *c.SharePort && mode != "server" {
+		return errors.New("share_port is only supported in server mode")
 	}
 	if c.ClashProvider.Listen != "" {
 		if _, _, err := net.SplitHostPort(c.ClashProvider.Listen); err != nil {

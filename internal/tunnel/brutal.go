@@ -171,6 +171,7 @@ type hostPacer struct {
 	lowTxStreak          int
 	appliedACKNoDelay    bool
 	lowACKStreak         int
+	bulkRateStreak       int
 	lastTxBps            float64
 	lastTxAt             time.Time
 	lastRxBps            float64
@@ -211,6 +212,7 @@ type hostPacer struct {
 	rxLossWinStartNs     atomic.Int64
 	rxRawLossEWMA           float64
 	rxLossHasSample         atomic.Bool
+	rxLossSeeded            bool
 	rxLossTracker           lossTracker
 	fate                    phaseFate
 	randomLossEst           float64
@@ -4339,6 +4341,13 @@ func (p *PacedPacketConn) applyKCPWindowAndInterval(hp *hostPacer, sessions []*k
 	hp.mu.Lock()
 	hp.lastTxBps = txBps
 	hp.lastTxAt = now
+	if txBps >= 256*1024 {
+		if hp.bulkRateStreak < 4 {
+			hp.bulkRateStreak++
+		}
+	} else {
+		hp.bulkRateStreak = 0
+	}
 	curAppliedInt = hp.appliedInterval
 	stayBulk := curAppliedInt > 10 && stayBulkCond
 	wantInt := curAppliedInt
@@ -5026,6 +5035,7 @@ func (p *PacedPacketConn) recordIncomingPacketForPeer(ps *peerSession, una uint3
 			}
 			if ps.host.rxLossTracker.HasSample() {
 				ps.host.rxRawLossEWMA = ps.host.rxLossTracker.Loss()
+				ps.host.rxLossSeeded = false
 				ps.host.rxLossHasSample.Store(true)
 				p.updateAckDupLocked(ps.host)
 				tailP = p.tailLossPermilleLocked(ps.host)
@@ -5100,6 +5110,13 @@ func (p *PacedPacketConn) recordIncomingPacketForPeer(ps *peerSession, una uint3
 				}
 				ps.host.lastRxBps = rxBps
 				ps.host.lastRxAt = time.Now()
+				if rxBps >= 256*1024 {
+					if ps.host.bulkRateStreak < 4 {
+						ps.host.bulkRateStreak++
+					}
+				} else {
+					ps.host.bulkRateStreak = 0
+				}
 				needRxACK := false
 				wantRxACK := ps.host.appliedACKNoDelay
 				var rxSessBuf [8]*kcp.UDPSession
@@ -5265,10 +5282,12 @@ func (t *HostPacerTable) AutoStripeMetrics(serverAddr string) HostAutoStripeMetr
 			maxRate = hp.lastRxBps
 		}
 	}
-	// Treat both recent low-rate traffic and idle gaps after prior traffic as interactive
-	// so auto-stripe never flaps 1<->N between probes or web requests. Only active bulk
-	// traffic (>=2 Mbps within the last 3s) allows scaling above 1 pipe.
-	interactive := everSampled && (!hasRate || maxRate < 256*1024)
+	// Treat cold-start seeded loss (no live rate sample yet), recent low-rate traffic,
+	// idle gaps after prior traffic, and single-window 2..8 Mbps bursts as interactive
+	// so auto-stripe never flaps 1<->N during probes or web browsing.
+	interactive := (hp.rxLossSeeded && !everSampled) ||
+		(everSampled && (!hasRate || maxRate < 256*1024)) ||
+		(hasRate && maxRate >= 256*1024 && maxRate < 1024*1024 && hp.bulkRateStreak < 2)
 	return HostAutoStripeMetrics{
 		HasSample:   hp.rxLossHasSample.Load(),
 		RawLoss:     hp.rxRawLossEWMA,
@@ -5338,6 +5357,7 @@ func (p *PacedPacketConn) SeedHostRXLoss(addr net.Addr, lossRatio float64) {
 	hp.mu.Lock()
 	if !hp.rxLossHasSample.Load() {
 		hp.rxRawLossEWMA = lossRatio
+		hp.rxLossSeeded = true
 		hp.rxLossHasSample.Store(true)
 	}
 	hp.mu.Unlock()

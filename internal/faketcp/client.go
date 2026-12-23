@@ -69,12 +69,13 @@ type ClientConn struct {
 	stackProfile       tcpStackProfile
 	winTrack           tcpWindowTracker
 
-	rxCh     chan rxItem
-	readDL   *deadlineSignal
-	closeMu  sync.Mutex
-	closed   bool
-	closeErr error
-	doneCh   chan struct{}
+	rxCh            chan rxItem
+	readDL          *deadlineSignal
+	closeMu         sync.Mutex
+	closeNoticeSent atomic.Bool
+	closed          bool
+	closeErr        error
+	doneCh          chan struct{}
 }
 
 const (
@@ -364,6 +365,40 @@ func (c *ClientConn) sendChallengeACK(rcvNxt uint32) {
 	s := c.sndNxt
 	c.stateMu.Unlock()
 	_ = c.sendACK(s, rcvNxt)
+}
+
+// sendCloseNotice emits a single AEAD-authenticated graceful-close control frame
+// on established connections so updated servers immediately release the session
+// (and stop KCP retransmissions) without trusting spoofable plain TCP FIN/RST.
+func (c *ClientConn) sendCloseNotice() {
+	if !c.closeNoticeSent.CompareAndSwap(false, true) {
+		return
+	}
+	if c.phaseAtomic.Load() != clientPhaseEstablished {
+		return
+	}
+	cipher := c.cipherAtomic.Load()
+	if cipher == nil {
+		return
+	}
+	frame := c.pool.Get()
+	hdrLen := c.tpl.HeaderLen()
+	sealedLen, err := cipher.SealInto(frame[hdrLen:], closeNoticePayload)
+	if err != nil {
+		c.pool.Put(frame)
+		return
+	}
+	c.stateMu.Lock()
+	seq := c.sndNxt
+	c.sndNxt += uint32(sealedLen)
+	c.stateMu.Unlock()
+	ack := c.rcvNxtAtomic.Load()
+	win := c.winTrack.advertise(len(c.rxCh), cap(c.rxCh), seq)
+	frameLen, err := c.tpl.BuildDataFrameWithOpts(frame[:], sealedLen, seq, ack, packet.FlagPSH|packet.FlagACK, win, c.nextIPID())
+	if err == nil {
+		_ = c.writer(frame[:frameLen])
+	}
+	c.pool.Put(frame)
 }
 
 func (c *ClientConn) sendFIN() {
@@ -759,6 +794,7 @@ func (c *ClientConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 }
 
 func (c *ClientConn) Close() error {
+	c.sendCloseNotice()
 	c.sendFIN()
 	c.fail(ErrConnClosed)
 	// Drain any pooled buffers waiting in rxCh.

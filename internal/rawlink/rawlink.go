@@ -40,6 +40,7 @@ type RemotePeer struct {
 type FilterSpec struct {
 	IsServer  bool
 	DualStack bool // server mode: capture both IPv4 and IPv6 TCP packets to Port
+	SharePort bool // server mode: also capture outgoing kernel SYN-ACKs from Port
 	LocalIP   netip.Addr
 	RemoteIP  netip.Addr
 	Port      uint16
@@ -88,6 +89,18 @@ func (s FilterSpec) clientPeers() []RemotePeer {
 
 func (s FilterSpec) BPFString() string {
 	if s.IsServer {
+		if s.SharePort {
+			if s.DualStack {
+				return fmt.Sprintf("(tcp and (dst port %d or (src port %d and (tcp[13] & 0x12) == 0x12))) or (ip6 and tcp and (dst port %d or (src port %d and (ip6[53] & 0x12) == 0x12)))",
+					s.Port, s.Port, s.Port, s.Port)
+			}
+			if s.IsIPv6() {
+				base := BuildServerBPF(s.LocalIP, s.Port)
+				return fmt.Sprintf("(%s) or (ip6 and tcp and src port %d and (ip6[53] & 0x12) == 0x12)", base, s.Port)
+			}
+			base := BuildServerBPF(s.LocalIP, s.Port)
+			return fmt.Sprintf("(%s) or (tcp and src port %d and (tcp[13] & 0x12) == 0x12)", base, s.Port)
+		}
 		if s.DualStack {
 			return BuildDualStackServerBPF(s.Port)
 		}
