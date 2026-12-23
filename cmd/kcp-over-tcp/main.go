@@ -927,6 +927,26 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 	listenPort := listenPorts[0]
 
 	useSharePort := cfg.SharePortEnabled()
+	var sharedPorts, dedicatedPorts []uint16
+	if useSharePort && len(listenPorts) > 1 {
+		listeners := detectKernelTCPListeners(listenPorts)
+		for _, p := range listenPorts {
+			if listeners[p] {
+				sharedPorts = append(sharedPorts, p)
+			} else {
+				dedicatedPorts = append(dedicatedPorts, p)
+			}
+		}
+		if len(sharedPorts) == 0 {
+			useSharePort = false
+		}
+		logger.Printf("server multi-port split: shared(NFQUEUE)=%v dedicated(RST-drop)=%v", sharedPorts, dedicatedPorts)
+	} else if useSharePort {
+		sharedPorts = listenPorts
+	} else {
+		dedicatedPorts = listenPorts
+	}
+
 	queueNum := cfg.ResolvedShareQueueNum()
 	var nfq *nfqueue.Queue
 	if useSharePort {
@@ -939,8 +959,14 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 		defer nfq.Close()
 	}
 
-	cleanupFW := setupServerFirewall(listenIP.String(), listenPorts, useSharePort, queueNum, autoFW, fwBackend, logger)
-	defer cleanupFW()
+	if len(sharedPorts) > 0 {
+		cleanupShareFW := setupServerFirewall(listenIP.String(), sharedPorts, true, queueNum, autoFW, fwBackend, logger)
+		defer cleanupShareFW()
+	}
+	if len(dedicatedPorts) > 0 {
+		cleanupDedFW := setupServerFirewall(listenIP.String(), dedicatedPorts, false, queueNum, autoFW, fwBackend, logger)
+		defer cleanupDedFW()
+	}
 
 	targetHint := netip.IPv4Unspecified()
 	if listenIP.Is6() {
@@ -1027,6 +1053,7 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 		ListenPorts:  listenPorts,
 		DualStack:    dualStack,
 		SharePort:    useSharePort,
+		SharePorts:   sharedPorts,
 		ShareVerdict: shareVerdict,
 		PSK:          []byte(cfg.PSK),
 		Cipher:     cfg.Cipher,

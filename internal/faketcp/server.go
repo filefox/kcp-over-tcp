@@ -25,6 +25,7 @@ type ServerConfig struct {
 	ListenPorts    []uint16 // optional multi-port list (overrides ListenPort when non-empty)
 	DualStack      bool     // accept both IPv4 and IPv6 clients on listen port(s) and reply from pkt.DstIP
 	SharePort      bool     // share listen port(s) natively with an existing kernel TCP service (e.g. Caddy) via NFQUEUE
+	SharePorts     []uint16 // optional subset of ListenPorts in share_port mode; nil/empty means all ListenPorts
 	ShareVerdict   func(packetID uint32, verdict uint32, mark uint32)
 	PSK            []byte
 	Cipher         string
@@ -101,6 +102,7 @@ type ServerConn struct {
 	singlePort       bool
 	singleListenPort uint16
 	listenPortSet    map[uint16]struct{}
+	sharePortSet     map[uint16]struct{}
 	link             rawlink.RawLink
 	linkBatch        rawlink.BatchWriter
 	localAddr        *PeerAddr
@@ -179,6 +181,15 @@ func ListenServer(link rawlink.RawLink, cfg ServerConfig) (*ServerConn, error) {
 	if cfg.ListenPort == 0 {
 		cfg.ListenPort = primaryPort
 	}
+	var shareSet map[uint16]struct{}
+	if cfg.SharePort && len(cfg.SharePorts) > 0 {
+		shareSet = make(map[uint16]struct{}, len(cfg.SharePorts))
+		for _, p := range cfg.SharePorts {
+			if p != 0 {
+				shareSet[p] = struct{}{}
+			}
+		}
+	}
 
 	bw, _ := link.(rawlink.BatchWriter)
 	initActive := make(map[PeerKey]*activePeer)
@@ -187,6 +198,7 @@ func ListenServer(link rawlink.RawLink, cfg ServerConfig) (*ServerConn, error) {
 		singlePort:       singlePort,
 		singleListenPort: primaryPort,
 		listenPortSet:    portSet,
+		sharePortSet:     shareSet,
 		link:             link,
 		linkBatch:        bw,
 		localAddr:        NewPeerAddr(cfg.Env.LocalIP, primaryPort),
@@ -270,6 +282,17 @@ func (s *ServerConn) matchesListenPort(port uint16) bool {
 	return ok
 }
 
+func (s *ServerConn) isSharePort(port uint16) bool {
+	if !s.cfg.SharePort {
+		return false
+	}
+	if len(s.sharePortSet) == 0 {
+		return true
+	}
+	_, ok := s.sharePortSet[port]
+	return ok
+}
+
 func (s *ServerConn) peerKey(ip netip.Addr, port, localPort uint16) PeerKey {
 	if s.singlePort {
 		return PeerKey{IP: ip, Port: port}
@@ -299,8 +322,7 @@ func (s *ServerConn) readLoop() {
 		if err != nil && !(s.cfg.SharePort && errors.Is(err, packet.ErrBadTCPChecksum)) {
 			continue
 		}
-		isShareSYNACK := s.cfg.SharePort &&
-			s.matchesListenPort(parsed.SrcPort) &&
+		isShareSYNACK := s.isSharePort(parsed.SrcPort) &&
 			(parsed.Flags&(packet.FlagSYN|packet.FlagACK)) == (packet.FlagSYN|packet.FlagACK)
 		if err != nil && !isShareSYNACK {
 			continue
@@ -341,7 +363,7 @@ func (s *ServerConn) readLoop() {
 
 func (s *ServerConn) handleFrame(pkt *packet.ParsedFrame, nowNs int64) {
 	// In share_port mode, capture kernel-emitted outgoing SYN-ACKs to learn isnS and L2/L3 tuple.
-	if s.cfg.SharePort && (pkt.Flags&(packet.FlagSYN|packet.FlagACK)) == (packet.FlagSYN|packet.FlagACK) && s.matchesListenPort(pkt.SrcPort) {
+	if s.isSharePort(pkt.SrcPort) && (pkt.Flags&(packet.FlagSYN|packet.FlagACK)) == (packet.FlagSYN|packet.FlagACK) {
 		s.recordKernelSYNACK(pkt)
 		return
 	}
@@ -388,7 +410,7 @@ func (s *ServerConn) handleFrame(pkt *packet.ParsedFrame, nowNs int64) {
 				return
 			}
 			if pkt.Payload[0] == crypto.TLSRecordHandshake && ap.hasCachedAuth.Load() {
-				if !s.cfg.SharePort {
+				if !s.isSharePort(pkt.DstPort) {
 					s.handleClientAuth(key, pkt, time.Now())
 				}
 				return
@@ -402,7 +424,7 @@ func (s *ServerConn) handleFrame(pkt *packet.ParsedFrame, nowNs int64) {
 		}
 		// In share_port mode, unauthenticated ClientHello inspection happens exclusively
 		// on the NFQUEUE path so we can hold/drop packets before Caddy sees them.
-		if s.cfg.SharePort {
+		if s.isSharePort(pkt.DstPort) {
 			return
 		}
 		// Unauthenticated peer: attempt TLS ClientHello auth (or fallback in Step 4).
@@ -412,17 +434,17 @@ func (s *ServerConn) handleFrame(pkt *packet.ParsedFrame, nowNs int64) {
 
 	switch pkt.Payload[0] {
 	case crypto.FrameClientAuth:
-		if !s.cfg.SharePort {
+		if !s.isSharePort(pkt.DstPort) {
 			s.handleClientAuth(key, pkt, time.Now())
 		}
 	case crypto.FrameData:
 		if ap := s.lookupActive(key); ap != nil {
 			s.handleDataPeer(key, ap, pkt, nowNs)
-		} else if !s.cfg.SharePort && s.cfg.Hooks.OnAuthDrop != nil {
+		} else if !s.isSharePort(pkt.DstPort) && s.cfg.Hooks.OnAuthDrop != nil {
 			s.cfg.Hooks.OnAuthDrop()
 		}
 	default:
-		if !s.cfg.SharePort && s.cfg.Hooks.OnAuthDrop != nil {
+		if !s.isSharePort(pkt.DstPort) && s.cfg.Hooks.OnAuthDrop != nil {
 			s.cfg.Hooks.OnAuthDrop()
 		}
 	}
@@ -485,7 +507,7 @@ func (s *ServerConn) HandleSharePacket(nfqID uint32, rawIP []byte) {
 		s.emitShareVerdict(nfqID, nfqueue.NFAccept, 0)
 		return
 	}
-	if !s.matchesListenPort(pkt.DstPort) {
+	if !s.matchesListenPort(pkt.DstPort) || !s.isSharePort(pkt.DstPort) {
 		s.emitShareVerdict(nfqID, nfqueue.NFAccept, 0)
 		return
 	}
@@ -680,7 +702,7 @@ func (s *ServerConn) handleSYN(key PeerKey, pkt *packet.ParsedFrame, now time.Ti
 	ackNum := pe.isnC + 1
 	s.mu.Unlock()
 
-	if s.cfg.SharePort {
+	if s.isSharePort(pkt.DstPort) {
 		// Kernel TCP stack replies SYN-ACK natively in share_port mode.
 		return
 	}
