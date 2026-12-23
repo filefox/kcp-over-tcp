@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
+	"net/netip"
 	"runtime"
 	"sort"
 	"sync"
@@ -21,8 +22,9 @@ import (
 type ServerConfig struct {
 	Env            rawlink.NetEnv
 	ListenPort     uint16
-	DualStack      bool // accept both IPv4 and IPv6 clients on ListenPort and reply from pkt.DstIP
-	SharePort      bool // share ListenPort natively with an existing kernel TCP service (e.g. Caddy) via NFQUEUE
+	ListenPorts    []uint16 // optional multi-port list (overrides ListenPort when non-empty)
+	DualStack      bool     // accept both IPv4 and IPv6 clients on listen port(s) and reply from pkt.DstIP
+	SharePort      bool     // share listen port(s) natively with an existing kernel TCP service (e.g. Caddy) via NFQUEUE
 	ShareVerdict   func(packetID uint32, verdict uint32, mark uint32)
 	PSK            []byte
 	Cipher         string
@@ -51,6 +53,7 @@ type nfqHeldPkt struct {
 
 type pendingEntry struct {
 	mu            sync.Mutex
+	localPort     uint16
 	srcMAC        [6]byte
 	tpl           packet.HeaderTemplate
 	peerOffer     packet.TCPOffer
@@ -94,11 +97,14 @@ type rxDecryptJob struct {
 }
 
 type ServerConn struct {
-	cfg       ServerConfig
-	link      rawlink.RawLink
-	linkBatch rawlink.BatchWriter
-	localAddr *PeerAddr
-	pool      *packet.FramePool
+	cfg              ServerConfig
+	singlePort       bool
+	singleListenPort uint16
+	listenPortSet    map[uint16]struct{}
+	link             rawlink.RawLink
+	linkBatch        rawlink.BatchWriter
+	localAddr        *PeerAddr
+	pool             *packet.FramePool
 
 	mu            sync.RWMutex
 	pending       map[PeerKey]*pendingEntry
@@ -154,21 +160,44 @@ func ListenServer(link rawlink.RawLink, cfg ServerConfig) (*ServerConn, error) {
 		}
 	}
 
+	portSet := make(map[uint16]struct{})
+	for _, p := range cfg.ListenPorts {
+		if p != 0 {
+			portSet[p] = struct{}{}
+		}
+	}
+	if len(portSet) == 0 && cfg.ListenPort != 0 {
+		portSet[cfg.ListenPort] = struct{}{}
+	}
+	singlePort := len(portSet) == 1
+	var primaryPort uint16
+	for p := range portSet {
+		if primaryPort == 0 || p < primaryPort {
+			primaryPort = p
+		}
+	}
+	if cfg.ListenPort == 0 {
+		cfg.ListenPort = primaryPort
+	}
+
 	bw, _ := link.(rawlink.BatchWriter)
 	initActive := make(map[PeerKey]*activePeer)
 	s := &ServerConn{
-		cfg:       cfg,
-		link:      link,
-		linkBatch: bw,
-		localAddr: NewPeerAddr(cfg.Env.LocalIP, cfg.ListenPort),
-		pool:      packet.NewFramePool(),
-		pending:   make(map[PeerKey]*pendingEntry),
-		active:    make(map[PeerKey]*activePeer),
-		fallbacks: make(map[PeerKey]*fallbackPeer),
-		rxWorkers: workers,
-		rxCh:      make(chan rxItem, 8192),
-		readDL:    newDeadlineSignal(),
-		doneCh:    make(chan struct{}),
+		cfg:              cfg,
+		singlePort:       singlePort,
+		singleListenPort: primaryPort,
+		listenPortSet:    portSet,
+		link:             link,
+		linkBatch:        bw,
+		localAddr:        NewPeerAddr(cfg.Env.LocalIP, primaryPort),
+		pool:             packet.NewFramePool(),
+		pending:          make(map[PeerKey]*pendingEntry),
+		active:           make(map[PeerKey]*activePeer),
+		fallbacks:        make(map[PeerKey]*fallbackPeer),
+		rxWorkers:        workers,
+		rxCh:             make(chan rxItem, 8192),
+		readDL:           newDeadlineSignal(),
+		doneCh:           make(chan struct{}),
 	}
 	s.activeSnap.Store(&initActive)
 	s.coarseNowNs.Store(time.Now().UnixNano())
@@ -233,6 +262,28 @@ func (s *ServerConn) lookupActive(key PeerKey) *activePeer {
 	return (*snap)[key]
 }
 
+func (s *ServerConn) matchesListenPort(port uint16) bool {
+	if s.singlePort {
+		return port == s.singleListenPort
+	}
+	_, ok := s.listenPortSet[port]
+	return ok
+}
+
+func (s *ServerConn) peerKey(ip netip.Addr, port, localPort uint16) PeerKey {
+	if s.singlePort {
+		return PeerKey{IP: ip, Port: port}
+	}
+	return PeerKey{IP: ip, Port: port, LocalPort: localPort}
+}
+
+func (s *ServerConn) peerAddr(ip netip.Addr, port, localPort uint16) *PeerAddr {
+	if s.singlePort {
+		return NewPeerAddr(ip, port)
+	}
+	return NewPeerAddrWithLocal(ip, port, localPort)
+}
+
 func (s *ServerConn) readLoop() {
 	var parsed packet.ParsedFrame
 	var pktCount uint32
@@ -249,7 +300,7 @@ func (s *ServerConn) readLoop() {
 			continue
 		}
 		isShareSYNACK := s.cfg.SharePort &&
-			parsed.SrcPort == s.cfg.ListenPort &&
+			s.matchesListenPort(parsed.SrcPort) &&
 			(parsed.Flags&(packet.FlagSYN|packet.FlagACK)) == (packet.FlagSYN|packet.FlagACK)
 		if err != nil && !isShareSYNACK {
 			continue
@@ -267,7 +318,7 @@ func (s *ServerConn) readLoop() {
 			s.recordKernelSYNACK(&parsed)
 			continue
 		}
-		if parsed.DstPort != s.cfg.ListenPort {
+		if !s.matchesListenPort(parsed.DstPort) {
 			continue
 		}
 		if !s.cfg.DualStack && s.cfg.Env.LocalIP.IsValid() {
@@ -290,12 +341,12 @@ func (s *ServerConn) readLoop() {
 
 func (s *ServerConn) handleFrame(pkt *packet.ParsedFrame, nowNs int64) {
 	// In share_port mode, capture kernel-emitted outgoing SYN-ACKs to learn isnS and L2/L3 tuple.
-	if s.cfg.SharePort && (pkt.Flags&(packet.FlagSYN|packet.FlagACK)) == (packet.FlagSYN|packet.FlagACK) && pkt.SrcPort == s.cfg.ListenPort {
+	if s.cfg.SharePort && (pkt.Flags&(packet.FlagSYN|packet.FlagACK)) == (packet.FlagSYN|packet.FlagACK) && s.matchesListenPort(pkt.SrcPort) {
 		s.recordKernelSYNACK(pkt)
 		return
 	}
 
-	key := PeerKey{IP: pkt.SrcIP, Port: pkt.SrcPort}
+	key := s.peerKey(pkt.SrcIP, pkt.SrcPort, pkt.DstPort)
 
 	// 1. SYN (without ACK): register in bounded Pending Table and reply SYN-ACK (unless share_port).
 	if (pkt.Flags&packet.FlagSYN) != 0 && (pkt.Flags&packet.FlagACK) == 0 {
@@ -378,7 +429,7 @@ func (s *ServerConn) handleFrame(pkt *packet.ParsedFrame, nowNs int64) {
 }
 
 func (s *ServerConn) recordKernelSYNACK(pkt *packet.ParsedFrame) {
-	key := PeerKey{IP: pkt.DstIP, Port: pkt.DstPort}
+	key := s.peerKey(pkt.DstIP, pkt.DstPort, pkt.SrcPort)
 	s.mu.Lock()
 	pe := s.pending[key]
 	if pe == nil {
@@ -386,6 +437,7 @@ func (s *ServerConn) recordKernelSYNACK(pkt *packet.ParsedFrame) {
 		return
 	}
 	pe.mu.Lock()
+	pe.localPort = pkt.SrcPort
 	pe.isnS = pkt.Seq
 	pe.synAckSeen = true
 	pe.srcMAC = pkt.DstMAC
@@ -395,7 +447,7 @@ func (s *ServerConn) recordKernelSYNACK(pkt *packet.ParsedFrame) {
 		net.HardwareAddr(pkt.DstMAC[:]),
 		pkt.SrcIP,
 		pkt.DstIP,
-		s.cfg.ListenPort,
+		pkt.SrcPort,
 		pkt.DstPort,
 	)
 	pe.tpl.SetTTL(serverProfileLinux.ttl)
@@ -433,7 +485,7 @@ func (s *ServerConn) HandleSharePacket(nfqID uint32, rawIP []byte) {
 		s.emitShareVerdict(nfqID, nfqueue.NFAccept, 0)
 		return
 	}
-	if pkt.DstPort != s.cfg.ListenPort {
+	if !s.matchesListenPort(pkt.DstPort) {
 		s.emitShareVerdict(nfqID, nfqueue.NFAccept, 0)
 		return
 	}
@@ -444,7 +496,7 @@ func (s *ServerConn) HandleSharePacket(nfqID uint32, rawIP []byte) {
 		return
 	}
 
-	key := PeerKey{IP: pkt.SrcIP, Port: pkt.SrcPort}
+	key := s.peerKey(pkt.SrcIP, pkt.SrcPort, pkt.DstPort)
 	if s.lookupActive(key) != nil {
 		s.emitShareVerdict(nfqID, nfqueue.NFRepeat, firewall.MarkShareHijack)
 		return
@@ -544,7 +596,7 @@ func (s *ServerConn) HandleSharePacket(nfqID uint32, rawIP []byte) {
 	authSeq := isnS + 1
 	peer := &activePeer{
 		key:              key,
-		addr:             NewPeerAddr(pkt.SrcIP, pkt.SrcPort),
+		addr:             s.peerAddr(pkt.SrcIP, pkt.SrcPort, pkt.DstPort),
 		srcMAC:           srcMAC,
 		tpl:              tpl,
 		cipher:           sessCipher,
@@ -599,13 +651,14 @@ func (s *ServerConn) handleSYN(key PeerKey, pkt *packet.ParsedFrame, now time.Ti
 			dstIP = s.cfg.Env.LocalIP
 		}
 		pe = &pendingEntry{
-			srcMAC: pkt.SrcMAC,
+			localPort: pkt.DstPort,
+			srcMAC:    pkt.SrcMAC,
 			tpl: packet.NewHeaderTemplate(
 				net.HardwareAddr(s.cfg.Env.LocalMAC[:]),
 				net.HardwareAddr(pkt.SrcMAC[:]),
 				dstIP,
 				pkt.SrcIP,
-				s.cfg.ListenPort,
+				pkt.DstPort,
 				pkt.SrcPort,
 			),
 			peerOffer: packet.ParseTCPOptions(pkt.Options),
@@ -737,7 +790,7 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 	authSeq := pe.isnS + 1
 	peer := &activePeer{
 		key:              key,
-		addr:             NewPeerAddr(pkt.SrcIP, pkt.SrcPort),
+		addr:             s.peerAddr(pkt.SrcIP, pkt.SrcPort, pe.localPort),
 		srcMAC:           pe.srcMAC,
 		tpl:              pe.tpl,
 		cipher:           sessCipher,

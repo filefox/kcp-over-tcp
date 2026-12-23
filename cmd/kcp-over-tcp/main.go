@@ -174,7 +174,7 @@ func runFirewallRules(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	listenIP, p, err := config.ParseIPHostPort(cfg.ListenAddr)
+	listenIP, ports, err := cfg.ResolvedListenAddrPorts()
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -195,9 +195,9 @@ func runFirewallRules(args []string, stdout, stderr io.Writer) int {
 		if *queueNum > 0 && *queueNum <= 65535 {
 			qn = uint16(*queueNum)
 		}
-		rules, err = firewall.RenderSharePortRules(*osName, listenIP.String(), p, qn, *backend)
+		rules, err = firewall.RenderSharePortMultiRules(*osName, listenIP.String(), ports, qn, *backend)
 	} else {
-		rules, err = firewall.RenderRules(*osName, "server", listenIP.String(), p, *backend)
+		rules, err = firewall.RenderServerMultiPortRules(*osName, listenIP.String(), ports, *backend)
 	}
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
@@ -259,11 +259,11 @@ func runProxy(mode string, args []string, stdout, stderr io.Writer) int {
 	return runServer(ctx, cfg, *autoFW, *fwBackend, counters, logger)
 }
 
-func setupServerFirewall(listenIP string, port uint16, sharePort bool, queueNum uint16, autoFW bool, backend string, logger *log.Logger) func() {
+func setupServerFirewall(listenIP string, ports []uint16, sharePort bool, queueNum uint16, autoFW bool, backend string, logger *log.Logger) func() {
 	if !autoFW {
 		if sharePort {
 			logger.Println("NOTE: host firewall was NOT modified (--auto-firewall=false). Ensure these share_port NFQUEUE rules are active:")
-			if rules, err := firewall.RenderSharePortRules(runtime.GOOS, listenIP, port, queueNum, backend); err == nil {
+			if rules, err := firewall.RenderSharePortMultiRules(runtime.GOOS, listenIP, ports, queueNum, backend); err == nil {
 				for _, r := range rules {
 					logger.Printf("  %s", r)
 				}
@@ -273,7 +273,7 @@ func setupServerFirewall(listenIP string, port uint16, sharePort bool, queueNum 
 			return func() {}
 		}
 		logger.Println("NOTE: host firewall was NOT modified (--auto-firewall=false). Ensure these RST-suppression rules are active:")
-		if rules, err := firewall.RenderRules(runtime.GOOS, "server", listenIP, port, backend); err == nil {
+		if rules, err := firewall.RenderServerMultiPortRules(runtime.GOOS, listenIP, ports, backend); err == nil {
 			for _, r := range rules {
 				logger.Printf("  %s", r)
 			}
@@ -285,9 +285,9 @@ func setupServerFirewall(listenIP string, port uint16, sharePort bool, queueNum 
 	var mgr *firewall.Manager
 	var err error
 	if sharePort {
-		mgr, err = firewall.NewSharePortManager(runtime.GOOS, listenIP, port, queueNum, backend, nil)
+		mgr, err = firewall.NewSharePortMultiManager(runtime.GOOS, listenIP, ports, queueNum, backend, nil)
 	} else {
-		mgr, err = firewall.NewManager(runtime.GOOS, "server", listenIP, port, backend, nil)
+		mgr, err = firewall.NewServerMultiPortManager(runtime.GOOS, listenIP, ports, backend, nil)
 	}
 	if err != nil {
 		logger.Printf("WARNING: auto-firewall init failed (%v); kernel RST packets may disrupt Fake-TCP. Run as root / with CAP_NET_ADMIN or pass --auto-firewall=false to disable.", err)
@@ -919,11 +919,12 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 		logger.Println("server mode is not supported on macOS (darwin demo build is client-only); run the server on Linux")
 		return 1
 	}
-	listenIP, listenPort, err := config.ParseIPHostPort(cfg.ListenAddr)
+	listenIP, listenPorts, err := cfg.ResolvedListenAddrPorts()
 	if err != nil {
-		logger.Printf("invalid listen_addr: %v", err)
+		logger.Printf("invalid listen config: %v", err)
 		return 1
 	}
+	listenPort := listenPorts[0]
 
 	useSharePort := cfg.SharePortEnabled()
 	queueNum := cfg.ResolvedShareQueueNum()
@@ -938,7 +939,7 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 		defer nfq.Close()
 	}
 
-	cleanupFW := setupServerFirewall(listenIP.String(), listenPort, useSharePort, queueNum, autoFW, fwBackend, logger)
+	cleanupFW := setupServerFirewall(listenIP.String(), listenPorts, useSharePort, queueNum, autoFW, fwBackend, logger)
 	defer cleanupFW()
 
 	targetHint := netip.IPv4Unspecified()
@@ -967,6 +968,7 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 		SharePort: useSharePort,
 		LocalIP:   env.LocalIP,
 		Port:      listenPort,
+		Ports:     listenPorts,
 	}
 	stackLabel := ""
 	if dualStack {
@@ -975,8 +977,12 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 	if useSharePort {
 		stackLabel += fmt.Sprintf(" (share_port nfqueue=%d)", queueNum)
 	}
+	listenDesc := netip.AddrPortFrom(env.LocalIP, listenPort).String()
+	if len(listenPorts) > 1 {
+		listenDesc = fmt.Sprintf("%s ports=%v", env.LocalIP, listenPorts)
+	}
 	logger.Printf("server iface=%s listen=%s%s mac=%s bpf=%q",
-		env.InterfaceName, netip.AddrPortFrom(env.LocalIP, listenPort), stackLabel, net.HardwareAddr(env.LocalMAC[:]), spec.BPFString())
+		env.InterfaceName, listenDesc, stackLabel, net.HardwareAddr(env.LocalMAC[:]), spec.BPFString())
 
 	link, err := rawlink.OpenLive(env.InterfaceName, spec)
 	if err != nil {
@@ -1018,6 +1024,7 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 	srvConn, err := faketcp.ListenServer(link, faketcp.ServerConfig{
 		Env:          *env,
 		ListenPort:   listenPort,
+		ListenPorts:  listenPorts,
 		DualStack:    dualStack,
 		SharePort:    useSharePort,
 		ShareVerdict: shareVerdict,

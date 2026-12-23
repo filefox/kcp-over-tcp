@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -45,15 +46,17 @@ type Hooks struct {
 }
 
 type PeerKey struct {
-	IP   netip.Addr
-	Port uint16
+	IP        netip.Addr
+	Port      uint16
+	LocalPort uint16
 }
 
 // PeerAddr implements net.Addr for Fake-TCP peers (IPv4 or IPv6).
 type PeerAddr struct {
-	IP   netip.Addr
-	Port uint16
-	str  string
+	IP        netip.Addr
+	Port      uint16
+	LocalPort uint16
+	str       string
 }
 
 func NewPeerAddr(ip netip.Addr, port uint16) *PeerAddr {
@@ -69,6 +72,26 @@ func NewPeerAddr(ip netip.Addr, port uint16) *PeerAddr {
 	}
 }
 
+// NewPeerAddrWithLocal creates a PeerAddr scoped to a specific server local port
+// (used in multi-port server mode so identical client IP:port pairs targeting
+// different server ports stay isolated in kcp-go and ServerConn maps).
+func NewPeerAddrWithLocal(ip netip.Addr, port, localPort uint16) *PeerAddr {
+	if localPort == 0 {
+		return NewPeerAddr(ip, port)
+	}
+	if ip.IsValid() {
+		ip = ip.Unmap()
+	} else {
+		ip = netip.IPv4Unspecified()
+	}
+	return &PeerAddr{
+		IP:        ip,
+		Port:      port,
+		LocalPort: localPort,
+		str:       netip.AddrPortFrom(ip, port).String() + "@" + strconv.Itoa(int(localPort)),
+	}
+}
+
 func (a *PeerAddr) Network() string { return "faketcp" }
 func (a *PeerAddr) String() string {
 	if a.str != "" {
@@ -78,11 +101,15 @@ func (a *PeerAddr) String() string {
 	if !ip.IsValid() {
 		ip = netip.IPv4Unspecified()
 	}
-	return netip.AddrPortFrom(ip.Unmap(), a.Port).String()
+	base := netip.AddrPortFrom(ip.Unmap(), a.Port).String()
+	if a.LocalPort != 0 {
+		return base + "@" + strconv.Itoa(int(a.LocalPort))
+	}
+	return base
 }
 
 func (a *PeerAddr) Key() PeerKey {
-	return PeerKey{IP: a.IP, Port: a.Port}
+	return PeerKey{IP: a.IP, Port: a.Port, LocalPort: a.LocalPort}
 }
 
 func maxPlaintextForTemplate(tpl *packet.HeaderTemplate, cipher *crypto.SessionCipher) int {
@@ -104,7 +131,7 @@ func peerKeyShard(key PeerKey, nWorkers int) int {
 		b := key.IP.As4()
 		ipMix = uint32(b[3])
 	}
-	return int((uint32(key.Port) ^ ipMix) % uint32(nWorkers))
+	return int((uint32(key.Port) ^ uint32(key.LocalPort) ^ ipMix) % uint32(nWorkers))
 }
 
 // SeqAfter reports whether sequence number a is strictly after b in RFC 1982 32-bit serial arithmetic.

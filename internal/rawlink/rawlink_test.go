@@ -75,6 +75,11 @@ func evalBPF(prog []bpfInsn, pkt []byte) bool {
 		case bpfLD | bpfH | bpfIND:
 			off := x + ins.K
 			a = uint32(pkt[off])<<8 | uint32(pkt[off+1])
+		case bpfLD | bpfB | bpfIND:
+			off := x + ins.K
+			a = uint32(pkt[off])
+		case bpfALU | bpfAND | bpfK:
+			a &= ins.K
 		case bpfLDX | bpfB | bpfMSH:
 			x = uint32(pkt[ins.K]&0x0f) * 4
 		case bpfJMP | bpfJEQ | bpfK:
@@ -336,6 +341,83 @@ func TestSharePortBPFFilter(t *testing.T) {
 			}
 			if i+1+int(insn.Jf) >= len(prog) {
 				t.Fatalf("insn %d Jf=%d out of bounds (len=%d)", i, insn.Jf, len(prog))
+			}
+		}
+	}
+}
+
+func TestBuildFlowBPFMultiPortServer(t *testing.T) {
+	ports := []uint16{443, 8443, 40443}
+	cliV4 := netip.MustParseAddr("1.2.3.4")
+	srvV4 := netip.MustParseAddr("10.0.0.1")
+	cliV6 := netip.MustParseAddr("2001:db8::1")
+	srvV6 := netip.MustParseAddr("2001:db8::2")
+
+	// 1. Multi-port share_port (IPv4 + IPv6 + outgoing SYN-ACK)
+	shareSpec := FilterSpec{IsServer: true, DualStack: true, SharePort: true, LocalIP: netip.IPv6Unspecified(), Ports: ports}
+	shareProg := buildFlowBPF(shareSpec)
+	for _, p := range ports {
+		if !evalBPF(shareProg, makeFakeEthTCP(cliV4, srvV4, 51234, p)) {
+			t.Fatalf("share multi-port rejected v4 dport %d", p)
+		}
+		if !evalBPF(shareProg, makeFakeEthTCP(cliV6, srvV6, 51234, p)) {
+			t.Fatalf("share multi-port rejected v6 dport %d", p)
+		}
+		synAckV4 := makeFakeEthTCP(srvV4, cliV4, p, 51234)
+		synAckV4[47] = 0x12
+		if !evalBPF(shareProg, synAckV4) {
+			t.Fatalf("share multi-port rejected v4 SYN-ACK sport %d", p)
+		}
+		ackOnlyV4 := makeFakeEthTCP(srvV4, cliV4, p, 51234)
+		ackOnlyV4[47] = 0x10
+		if evalBPF(shareProg, ackOnlyV4) {
+			t.Fatalf("share multi-port accepted v4 plain ACK sport %d", p)
+		}
+		synAckV6 := makeFakeEthTCP(srvV6, cliV6, p, 51234)
+		synAckV6[67] = 0x12
+		if !evalBPF(shareProg, synAckV6) {
+			t.Fatalf("share multi-port rejected v6 SYN-ACK sport %d", p)
+		}
+	}
+	if evalBPF(shareProg, makeFakeEthTCP(cliV4, srvV4, 51234, 9999)) {
+		t.Fatalf("share multi-port accepted unlisted v4 port")
+	}
+	if evalBPF(shareProg, makeFakeEthTCP(cliV6, srvV6, 51234, 9999)) {
+		t.Fatalf("share multi-port accepted unlisted v6 port")
+	}
+
+	// 2. Multi-port dual-stack standalone
+	dualSpec := FilterSpec{IsServer: true, DualStack: true, LocalIP: netip.IPv6Unspecified(), Ports: ports}
+	dualProg := buildFlowBPF(dualSpec)
+	for _, p := range ports {
+		if !evalBPF(dualProg, makeFakeEthTCP(cliV4, srvV4, 51234, p)) || !evalBPF(dualProg, makeFakeEthTCP(cliV6, srvV6, 51234, p)) {
+			t.Fatalf("dual multi-port rejected port %d", p)
+		}
+	}
+	if evalBPF(dualProg, makeFakeEthTCP(cliV4, srvV4, 51234, 9999)) {
+		t.Fatalf("dual multi-port accepted unlisted port")
+	}
+
+	// 3. Max port count (48) stays strictly within cBPF uint8 jump bounds
+	var maxPorts []uint16
+	for p := uint16(40000); p < 40048; p++ {
+		maxPorts = append(maxPorts, p)
+	}
+	for _, spec := range []FilterSpec{
+		{IsServer: true, DualStack: true, SharePort: true, LocalIP: netip.IPv6Unspecified(), Ports: maxPorts},
+		{IsServer: true, DualStack: true, LocalIP: netip.IPv6Unspecified(), Ports: maxPorts},
+		{IsServer: true, LocalIP: srvV4, Ports: maxPorts},
+		{IsServer: true, LocalIP: srvV6, Ports: maxPorts},
+	} {
+		prog := buildFlowBPF(spec)
+		if len(prog) > 255 {
+			t.Fatalf("BPF program too large: %d insns", len(prog))
+		}
+		for i, insn := range prog {
+			if insn.Code&(0x07) == bpfJMP {
+				if i+1+int(insn.Jt) >= len(prog) || i+1+int(insn.Jf) >= len(prog) {
+					t.Fatalf("jump out of bounds at insn %d (jt=%d jf=%d len=%d)", i, insn.Jt, insn.Jf, len(prog))
+				}
 			}
 		}
 	}

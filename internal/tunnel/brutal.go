@@ -464,6 +464,9 @@ func hostKey(addr net.Addr) string {
 		return ""
 	}
 	s := addr.String()
+	if idx := strings.IndexByte(s, '@'); idx >= 0 {
+		s = s[:idx]
+	}
 	if h, _, err := net.SplitHostPort(s); err == nil && h != "" {
 		return h
 	}

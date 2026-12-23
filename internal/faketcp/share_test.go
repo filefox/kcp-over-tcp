@@ -2,6 +2,7 @@ package faketcp
 
 import (
 	"net"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -200,4 +201,100 @@ func TestSharePortKernelPassthroughAndHijack(t *testing.T) {
 		t.Fatalf("cliHS.Complete failed on share_port ServerHello: %v", err)
 	}
 	_ = net.IPv4zero
+}
+
+func TestSharePortMultiPort(t *testing.T) {
+	cliLink, srvLink := rawlink.NewMockPair()
+	defer cliLink.Close()
+	defer srvLink.Close()
+
+	srvIP := netip.MustParseAddr("203.0.113.10")
+	cliIP := netip.MustParseAddr("198.51.100.20")
+	srvEnv := rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       srvIP,
+		LocalMAC:      [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}
+	cliMAC := [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x55}
+	type verdict struct {
+		id      uint32
+		verdict uint32
+		mark    uint32
+	}
+	verdicts := make(chan verdict, 16)
+
+	srv, err := ListenServer(srvLink, ServerConfig{
+		Env:         srvEnv,
+		ListenPorts: []uint16{443, 8443},
+		SharePort:   true,
+		ShareVerdict: func(id, v, mark uint32) {
+			verdicts <- verdict{id: id, verdict: v, mark: mark}
+		},
+		PSK:            []byte("multi-share-psk"),
+		Cipher:         "aes-128-gcm",
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("ListenServer share multi-port: %v", err)
+	}
+	defer srv.Close()
+
+	authOnPort := func(id uint32, cliPort, srvPort uint16, isnC, isnS uint32) {
+		cliTpl := packet.NewHeaderTemplate(net.HardwareAddr(cliMAC[:]), net.HardwareAddr(srvEnv.LocalMAC[:]), cliIP, srvIP, cliPort, srvPort)
+		srvTpl := packet.NewHeaderTemplate(net.HardwareAddr(srvEnv.LocalMAC[:]), net.HardwareAddr(cliMAC[:]), srvIP, cliIP, srvPort, cliPort)
+
+		var synBuf, saBuf, authBuf [packet.MaxFrameSize]byte
+		synLen := cliTpl.BuildSYN(synBuf[:], isnC, 1)
+		_ = cliLink.WritePacketData(synBuf[:synLen])
+		saLen := srvTpl.BuildSYNACKWithOpts(saBuf[:], isnS, isnC+1, 65535, nil, 0)
+		_ = cliLink.WritePacketData(saBuf[:saLen])
+
+		for i := 0; i < 50; i++ {
+			srv.mu.RLock()
+			pe := srv.pending[srv.peerKey(cliIP, cliPort, srvPort)]
+			ready := pe != nil && pe.synAckSeen
+			srv.mu.RUnlock()
+			if ready {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		_, authPayload, err := crypto.NewClientHandshake([]byte("multi-share-psk"), isnC, isnS)
+		if err != nil {
+			t.Fatalf("NewClientHandshake: %v", err)
+		}
+		copy(authBuf[packet.FixedHeaderLen:], authPayload)
+		fLen, err := cliTpl.BuildDataFrame(authBuf[:], len(authPayload), isnC+1, isnS+1, 2)
+		if err != nil {
+			t.Fatalf("BuildDataFrame: %v", err)
+		}
+		srv.HandleSharePacket(id, authBuf[packet.EthHeaderLen:fLen])
+	}
+
+	// Same client ephemeral port 52000 authenticating simultaneously on both 443 and 8443!
+	authOnPort(101, 52000, 443, 1000, 2000)
+	v1 := <-verdicts
+	if v1.id != 101 || v1.verdict != nfqueue.NFRepeat || v1.mark != firewall.MarkShareHijack {
+		t.Fatalf("port 443 unexpected verdict: %+v", v1)
+	}
+	authOnPort(102, 52000, 8443, 3000, 4000)
+	v2 := <-verdicts
+	if v2.id != 102 || v2.verdict != nfqueue.NFRepeat || v2.mark != firewall.MarkShareHijack {
+		t.Fatalf("port 8443 unexpected verdict: %+v", v2)
+	}
+	if srv.ActiveCount() != 2 {
+		t.Fatalf("ActiveCount = %d, want 2 (isolated by LocalPort)", srv.ActiveCount())
+	}
+
+	// Unlisted port 9999 must NFAccept with mark 0 (untouched).
+	cliTpl := packet.NewHeaderTemplate(net.HardwareAddr(cliMAC[:]), net.HardwareAddr(srvEnv.LocalMAC[:]), cliIP, srvIP, 52001, 9999)
+	var b [packet.MaxFrameSize]byte
+	copy(b[packet.FixedHeaderLen:], []byte("hi"))
+	n, _ := cliTpl.BuildDataFrame(b[:], 2, 10, 20, 1)
+	srv.HandleSharePacket(103, b[packet.EthHeaderLen:n])
+	v3 := <-verdicts
+	if v3.id != 103 || v3.verdict != nfqueue.NFAccept || v3.mark != 0 {
+		t.Fatalf("unlisted port 9999 unexpected verdict: %+v", v3)
+	}
 }
