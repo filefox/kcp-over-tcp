@@ -171,3 +171,106 @@ endpoints:
 		t.Fatalf("expected IP-CIDR6 rule in merge:\n%s", mergeYML)
 	}
 }
+
+func TestRenderFullProfileAndMergeDomainAndBareIP(t *testing.T) {
+	raw := []byte(`
+psk: secret
+endpoints:
+  - name: domain-node
+    server_addr: "node.example.com:40443"
+    vless:
+      listen: 127.0.0.1:10811
+      uuid: 11111111-2222-3333-4444-555555555555
+  - name: bare-domain-node
+    server_addr: "edge.example.com"
+    socks5:
+      listen: 127.0.0.1:10812
+  - name: bare-ip-node
+    server_addr: "203.0.113.30"
+    socks5:
+      listen: 127.0.0.1:10813
+`)
+	cfg, err := config.Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	profYML, err := RenderFullProfileYAML(cfg, "")
+	if err != nil {
+		t.Fatalf("RenderFullProfileYAML: %v", err)
+	}
+	for _, want := range []string{
+		"IP-CIDR,203.0.113.30/32,DIRECT,no-resolve",
+		"DOMAIN,node.example.com,DIRECT",
+		"DOMAIN,edge.example.com,DIRECT",
+	} {
+		if !strings.Contains(profYML, want) {
+			t.Fatalf("expected %q in profile:\n%s", want, profYML)
+		}
+	}
+	mergeYML, err := RenderMergeYAML(cfg, "")
+	if err != nil {
+		t.Fatalf("RenderMergeYAML: %v", err)
+	}
+	for _, want := range []string{
+		"IP-CIDR,203.0.113.30/32,DIRECT,no-resolve",
+		"DOMAIN,node.example.com,DIRECT",
+		"DOMAIN,edge.example.com,DIRECT",
+	} {
+		if !strings.Contains(mergeYML, want) {
+			t.Fatalf("expected %q in merge:\n%s", want, mergeYML)
+		}
+	}
+}
+
+func TestProviderServerUpdateConfig(t *testing.T) {
+	cfg1, err := config.Parse([]byte(`
+psk: secret
+endpoints:
+  - name: dyn-node
+    server_addr: "203.0.113.10:443"
+    socks5: { listen: "127.0.0.1:10811" }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ps, err := StartProviderHTTP(ctx, "127.0.0.1:0", cfg1, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("StartProviderHTTP: %v", err)
+	}
+	resp, err := http.Get("http://" + ps.Addr().String() + "/clash.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body1, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(body1), "IP-CIDR,203.0.113.10/32,DIRECT,no-resolve") {
+		t.Fatalf("initial clash.yaml missing old IP:\n%s", body1)
+	}
+
+	cfg2, err := config.Parse([]byte(`
+psk: secret
+endpoints:
+  - name: dyn-node
+    server_addr: "198.51.100.20:443"
+    socks5: { listen: "127.0.0.1:10811" }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ps.UpdateConfig(cfg2); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+	for _, path := range []string{"/clash.yaml", "/merge.yaml"} {
+		resp, err := http.Get("http://" + ps.Addr().String() + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body2, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if !strings.Contains(string(body2), "IP-CIDR,198.51.100.20/32,DIRECT,no-resolve") || strings.Contains(string(body2), "203.0.113.10") {
+			t.Fatalf("updated %s did not swap IP:\n%s", path, body2)
+		}
+	}
+}

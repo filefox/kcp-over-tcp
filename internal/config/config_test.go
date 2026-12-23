@@ -1,6 +1,9 @@
 package config
 
 import (
+	"context"
+	"errors"
+	"net/netip"
 	"testing"
 	"time"
 )
@@ -43,6 +46,9 @@ server_addr: "203.0.113.10:443"
 	}
 	if cfg.PendingTimeout != 5*time.Second {
 		t.Errorf("PendingTimeout = %v, want 5s", cfg.PendingTimeout)
+	}
+	if cfg.DNSRefreshInterval != 60*time.Second {
+		t.Errorf("DNSRefreshInterval = %v, want 60s", cfg.DNSRefreshInterval)
 	}
 	if cfg.SOCKS5.Listen != "127.0.0.1:1080" {
 		t.Errorf("SOCKS5.Listen = %q, want 127.0.0.1:1080", cfg.SOCKS5.Listen)
@@ -87,9 +93,44 @@ func TestValidateRejectsInvalidConfig(t *testing.T) {
 			yaml: "psk: s\nserver_addr: 203.0.113.10:443\nkcp:\n  mtu: 1435\n  data_shards: 4\n  parity_shards: 2\n",
 		},
 		{
-			name: "hostname server addr",
+			name: "empty host server addr",
 			mode: "client",
-			yaml: "psk: s\nserver_addr: \"example.com:443\"\n",
+			yaml: "psk: s\nserver_addr: \":443\"\n",
+		},
+		{
+			name: "hostname server addr with empty port",
+			mode: "client",
+			yaml: "psk: s\nserver_addr: \"example.com:\"\n",
+		},
+		{
+			name: "hostname server addr with invalid port",
+			mode: "client",
+			yaml: "psk: s\nserver_addr: \"example.com:70000\"\n",
+		},
+		{
+			name: "bracketed hostname server addr",
+			mode: "client",
+			yaml: "psk: s\nserver_addr: \"[example.com]:443\"\n",
+		},
+		{
+			name: "invalid ipv4 server addr",
+			mode: "client",
+			yaml: "psk: s\nserver_addr: \"999.999.999.999\"\n",
+		},
+		{
+			name: "scheme in server addr",
+			mode: "client",
+			yaml: "psk: s\nserver_addr: \"https://example.com\"\n",
+		},
+		{
+			name: "underscore in hostname server addr",
+			mode: "client",
+			yaml: "psk: s\nserver_addr: \"bad_host.example.com:443\"\n",
+		},
+		{
+			name: "hostname listen addr rejected for server",
+			mode: "server",
+			yaml: "psk: s\nlisten_addr: \"example.com:443\"\n",
 		},
 		{
 			name: "ipv6 mtu too large",
@@ -543,5 +584,185 @@ func TestSharePortDefaultsTrueAndRespectsExplicitFalse(t *testing.T) {
 	}
 	if err := cliReject.Validate("client"); err == nil {
 		t.Fatalf("expected error for share_port: true in client mode")
+	}
+}
+
+func TestParseAndResolveServerAddr(t *testing.T) {
+	validCases := []struct {
+		input    string
+		wantHost string
+		wantPort uint16
+		wantIP   string
+	}{
+		{"example.com:40443", "example.com", 40443, ""},
+		{"example.com", "example.com", 443, ""},
+		{"sub.node-1.example.com.", "sub.node-1.example.com.", 443, ""},
+		{"localhost", "localhost", 443, ""},
+		{"localhost:8443", "localhost", 8443, ""},
+		{"203.0.113.10:40443", "203.0.113.10", 40443, "203.0.113.10"},
+		{"203.0.113.10", "203.0.113.10", 443, "203.0.113.10"},
+		{"[2001:db8::10]:40443", "2001:db8::10", 40443, "2001:db8::10"},
+		{"[2001:db8::10]", "2001:db8::10", 443, "2001:db8::10"},
+		{"2001:db8::10", "2001:db8::10", 443, "2001:db8::10"},
+	}
+
+	for _, tc := range validCases {
+		t.Run("parse/"+tc.input, func(t *testing.T) {
+			host, port, ip, err := ParseServerAddr(tc.input)
+			if err != nil {
+				t.Fatalf("ParseServerAddr(%q) failed: %v", tc.input, err)
+			}
+			if host != tc.wantHost || port != tc.wantPort {
+				t.Fatalf("ParseServerAddr(%q) = (%q, %d), want (%q, %d)", tc.input, host, port, tc.wantHost, tc.wantPort)
+			}
+			gotIP := ""
+			if ip.IsValid() {
+				gotIP = ip.String()
+			}
+			if gotIP != tc.wantIP {
+				t.Fatalf("ParseServerAddr(%q) ip = %q, want %q", tc.input, gotIP, tc.wantIP)
+			}
+
+			cfg, err := Parse([]byte("psk: secret\nserver_addr: \"" + tc.input + "\"\n"))
+			if err != nil {
+				t.Fatalf("Parse config failed: %v", err)
+			}
+			if err := cfg.Validate("client"); err != nil {
+				t.Fatalf("Validate(client) failed for %q: %v", tc.input, err)
+			}
+		})
+	}
+
+	invalidCases := []string{
+		"",
+		"   ",
+		":443",
+		"example.com:",
+		"example.com:0",
+		"example.com:65536",
+		"example.com:abc",
+		"[example.com]:443",
+		"[not-an-ip]",
+		"[fe80::1%eth0]:443",
+		"fe80::1%eth0",
+		"999.999.999.999",
+		"999.999.999.999:443",
+		"12345",
+		"https://example.com",
+		"example.com/path",
+		"bad host:443",
+		"-bad.example.com",
+		"bad-.example.com",
+	}
+	for _, input := range invalidCases {
+		if _, _, _, err := ParseServerAddr(input); err == nil {
+			t.Errorf("ParseServerAddr(%q) expected error, got nil", input)
+		}
+	}
+
+	origLookup := lookupNetIP
+	t.Cleanup(func() { lookupNetIP = origLookup })
+
+	lookupCalls := 0
+	lookupNetIP = func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+		lookupCalls++
+		switch host {
+		case "dual.example.com":
+			return []netip.Addr{
+				netip.MustParseAddr("2001:db8::10"),
+				netip.MustParseAddr("203.0.113.10"),
+			}, nil
+		case "v6only.example.com":
+			return []netip.Addr{
+				netip.MustParseAddr("2001:db8::20"),
+			}, nil
+		case "empty.example.com":
+			return nil, nil
+		default:
+			return nil, errors.New("nxdomain")
+		}
+	}
+
+	// Literal IP skips DNS.
+	ip, port, err := ResolveServerAddr(context.Background(), "203.0.113.99", "")
+	if err != nil || ip != netip.MustParseAddr("203.0.113.99") || port != 443 || lookupCalls != 0 {
+		t.Fatalf("literal resolve got (%v, %d, %v, calls=%d)", ip, port, err, lookupCalls)
+	}
+
+	// Dual-stack domain prefers IPv4 when local_ip is empty, defaults port to 443.
+	ip, port, err = ResolveServerAddr(context.Background(), "dual.example.com", "")
+	if err != nil || ip != netip.MustParseAddr("203.0.113.10") || port != 443 {
+		t.Fatalf("dual default resolve got (%v, %d, %v)", ip, port, err)
+	}
+
+	// Dual-stack domain matches IPv6 local_ip and preserves explicit port.
+	ip, port, err = ResolveServerAddr(context.Background(), "dual.example.com:8443", "2001:db8::1")
+	if err != nil || ip != netip.MustParseAddr("2001:db8::10") || port != 8443 {
+		t.Fatalf("dual v6 local_ip resolve got (%v, %d, %v)", ip, port, err)
+	}
+
+	// IPv6-only domain falls back to IPv6 when local_ip is empty.
+	ip, port, err = ResolveServerAddr(context.Background(), "v6only.example.com", "")
+	if err != nil || ip != netip.MustParseAddr("2001:db8::20") || port != 443 {
+		t.Fatalf("v6only resolve got (%v, %d, %v)", ip, port, err)
+	}
+
+	// IPv6-only domain fails when local_ip is IPv4.
+	if _, _, err := ResolveServerAddr(context.Background(), "v6only.example.com", "192.0.2.1"); err == nil {
+		t.Fatalf("expected error for v6only domain with IPv4 local_ip")
+	}
+
+	// Empty / error lookup fails.
+	if _, _, err := ResolveServerAddr(context.Background(), "empty.example.com", ""); err == nil {
+		t.Fatalf("expected error for empty DNS result")
+	}
+	if _, _, err := ResolveServerAddr(context.Background(), "missing.example.com:443", ""); err == nil {
+		t.Fatalf("expected error for DNS lookup failure")
+	}
+
+	// ResolveServerAddrPrefer keeps preferIP when still present (anti-flap for round-robin DNS).
+	ip, port, err = ResolveServerAddrPrefer(context.Background(), "dual.example.com:443", "", netip.MustParseAddr("2001:db8::10"))
+	if err != nil || ip != netip.MustParseAddr("2001:db8::10") || port != 443 {
+		t.Fatalf("prefer present IP got (%v, %d, %v), want 2001:db8::10:443", ip, port, err)
+	}
+
+	// ResolveServerAddrPrefer switches when preferIP is no longer in DNS answer.
+	ip, port, err = ResolveServerAddrPrefer(context.Background(), "dual.example.com", "", netip.MustParseAddr("198.51.100.1"))
+	if err != nil || ip != netip.MustParseAddr("203.0.113.10") || port != 443 {
+		t.Fatalf("prefer removed IP got (%v, %d, %v), want 203.0.113.10:443", ip, port, err)
+	}
+
+	// ResolveServerAddrPrefer respects local_ip family even if preferIP has opposite family.
+	ip, port, err = ResolveServerAddrPrefer(context.Background(), "dual.example.com", "192.0.2.1", netip.MustParseAddr("2001:db8::10"))
+	if err != nil || ip != netip.MustParseAddr("203.0.113.10") || port != 443 {
+		t.Fatalf("prefer mismatched family got (%v, %d, %v), want 203.0.113.10:443", ip, port, err)
+	}
+
+	// ValidateResolvedMTU rejects MTU exceeding IPv6 limit.
+	cfgMTU, err := Parse([]byte("psk: s\nserver_addr: v6only.example.com\nkcp:\n  mtu: 1430\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfgMTU.Validate("client"); err != nil {
+		t.Fatalf("static Validate(client) for hostname should pass: %v", err)
+	}
+	if err := cfgMTU.ValidateResolvedMTU(netip.MustParseAddr("2001:db8::20")); err == nil {
+		t.Fatalf("expected ValidateResolvedMTU to reject mtu=1430 for IPv6")
+	}
+	if err := cfgMTU.ValidateResolvedMTU(netip.MustParseAddr("203.0.113.10")); err != nil {
+		t.Fatalf("unexpected ValidateResolvedMTU error for IPv4: %v", err)
+	}
+
+	// Custom and invalid dns_refresh_interval.
+	cfgDNS, err := Parse([]byte("psk: s\nserver_addr: dual.example.com\ndns_refresh_interval: 15s\n"))
+	if err != nil || cfgDNS.DNSRefreshInterval != 15*time.Second || cfgDNS.Validate("client") != nil {
+		t.Fatalf("custom dns_refresh_interval failed: cfg=%+v err=%v", cfgDNS, err)
+	}
+	cfgBadDNS, err := Parse([]byte("psk: s\nserver_addr: dual.example.com\ndns_refresh_interval: -5s\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfgBadDNS.Validate("client"); err == nil {
+		t.Fatalf("expected error for negative dns_refresh_interval")
 	}
 }

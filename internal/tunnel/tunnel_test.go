@@ -280,3 +280,111 @@ func TestTunnelWithFECEnabled(t *testing.T) {
 		t.Fatalf("FEC echo mismatch")
 	}
 }
+
+func TestClientPoolUpdateTargetSwitchesServer(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfgA, err := config.Parse([]byte("psk: dns-switch-psk\nserver_addr: 203.0.113.10:443\nlisten_addr: 203.0.113.10:443\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgB, err := config.Parse([]byte("psk: dns-switch-psk\nserver_addr: 198.51.100.20:443\nlisten_addr: 198.51.100.20:443\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cliEnv := rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       netip.MustParseAddr("192.168.1.10"),
+		LocalMAC:      [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x55},
+		GatewayMAC:    [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}
+
+	startTaggedServer := func(ipStr, tag string) (*faketcp.ClientMux, func()) {
+		cliLink, srvLink := rawlink.NewMockPair()
+		srvIP := netip.MustParseAddr(ipStr)
+		srvEnv := rawlink.NetEnv{
+			InterfaceName: "eth0",
+			LocalIP:       srvIP,
+			LocalMAC:      [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+		}
+		srvConn, err := faketcp.ListenServer(srvLink, faketcp.ServerConfig{
+			Env: srvEnv, ListenPort: 443, PSK: []byte(cfgA.PSK), Cipher: cfgA.Cipher, VerifyChecksum: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tunSrv, err := NewServer(srvConn, cfgA, func(stream net.Conn) {
+			defer stream.Close()
+			buf := make([]byte, 3)
+			if _, err := io.ReadFull(stream, buf); err != nil {
+				return
+			}
+			_, _ = stream.Write(append([]byte(tag+":"), buf[1:]...))
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() { _ = tunSrv.Serve(ctx) }()
+		mux := faketcp.NewClientMux(cliLink, true)
+		return mux, func() {
+			_ = mux.Close()
+			_ = tunSrv.Close()
+			_ = srvConn.Close()
+		}
+	}
+
+	muxA, closeA := startTaggedServer("203.0.113.10", "srvA")
+	defer closeA()
+	muxB, closeB := startTaggedServer("198.51.100.20", "srvB")
+	defer closeB()
+
+	makeDial := func(mux *faketcp.ClientMux, ipStr string) DialFakeTCPFunc {
+		ip := netip.MustParseAddr(ipStr)
+		return func(dctx context.Context) (*faketcp.ClientConn, error) {
+			return faketcp.DialClientOnMux(dctx, mux, faketcp.ClientConfig{
+				Env: cliEnv, ServerIP: ip, ServerPort: 443,
+				PSK: []byte(cfgA.PSK), Cipher: cfgA.Cipher, VerifyChecksum: true,
+			})
+		}
+	}
+
+	pool, err := NewClientPool(makeDial(muxA, "203.0.113.10"), cfgA, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+
+	roundTrip := func(msg string) string {
+		st, err := pool.OpenStream(ctx)
+		if err != nil {
+			t.Fatalf("OpenStream(%s): %v", msg, err)
+		}
+		defer st.Close()
+		// Prefix 0x01 (non-control SOCKS5 lead byte) so tunnel.Server forwards the whole payload.
+		if _, err := st.Write(append([]byte{0x01}, msg...)); err != nil {
+			t.Fatalf("Write(%s): %v", msg, err)
+		}
+		out, err := io.ReadAll(st)
+		if err != nil {
+			t.Fatalf("ReadAll(%s): %v", msg, err)
+		}
+		return string(out)
+	}
+
+	if got := roundTrip("hi"); got != "srvA:hi" {
+		t.Fatalf("before switch got %q, want srvA:hi", got)
+	}
+
+	if err := pool.UpdateTarget(cfgB.ServerAddr, makeDial(muxB, "198.51.100.20")); err != nil {
+		t.Fatalf("UpdateTarget: %v", err)
+	}
+	if got := pool.currentServerAddr(); got != "198.51.100.20:443" {
+		t.Fatalf("currentServerAddr = %q, want 198.51.100.20:443", got)
+	}
+
+	if got := roundTrip("yo"); got != "srvB:yo" {
+		t.Fatalf("after switch got %q, want srvB:yo", got)
+	}
+}
