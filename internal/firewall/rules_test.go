@@ -451,3 +451,51 @@ func TestIPTablesIdempotentCmd(t *testing.T) {
 		t.Fatalf("nft command should be unchanged, got %q", got)
 	}
 }
+
+func TestSharePortRulesNFTAndIPTables(t *testing.T) {
+	nftRules, err := RenderSharePortRules("linux", "::", 443, 4430, "nftables")
+	if err != nil {
+		t.Fatalf("RenderSharePortRules(nftables): %v", err)
+	}
+	joined := strings.Join(nftRules, "\n")
+	for _, want := range []string{
+		"nft add table inet kcp_over_tcp_share",
+		`iifname "lo" return`,
+		"queue num 4430 bypass",
+		"ct mark set 0x4b430100 accept",
+		"ct mark set 0x4b430200 drop",
+		"tcp sport 443 ct mark 0x4b430200 drop",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("nftables share_port rules missing %q:\n%s", want, joined)
+		}
+	}
+
+	cleanNFT, err := RenderSharePortCleanupRules("linux", "::", 443, 4430, "nftables")
+	if err != nil || len(cleanNFT) != 1 || !strings.Contains(cleanNFT[0], "kcp_over_tcp_share") {
+		t.Fatalf("unexpected nft cleanup rules: %v err=%v", cleanNFT, err)
+	}
+
+	// Dual-stack iptables: verify IPv4 succeeds cleanly even if ip6tables fails.
+	var cmds []string
+	mgr, err := NewSharePortManager("linux", "::", 443, 4430, "iptables", func(cmd string) error {
+		cmds = append(cmds, cmd)
+		if strings.HasPrefix(cmd, "ip6tables ") {
+			return errors.New("ip6tables unavailable")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("NewSharePortManager(iptables): %v", err)
+	}
+	if err := mgr.Apply(); err != nil {
+		t.Fatalf("Apply dual-stack share_port should tolerate missing ip6tables: %v", err)
+	}
+	cmds = nil
+	if err := mgr.Cleanup(); err != nil {
+		t.Fatalf("Cleanup: %v", err)
+	}
+	if len(cmds) != 4 {
+		t.Fatalf("expected 4 IPv4 cleanup cmds, got %d: %v", len(cmds), cmds)
+	}
+}

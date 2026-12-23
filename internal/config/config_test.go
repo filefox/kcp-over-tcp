@@ -516,3 +516,32 @@ endpoints:
 		}
 	}
 }
+
+func TestSharePortDefaultsTrueAndRespectsExplicitFalse(t *testing.T) {
+	srvDefault, err := Parse([]byte("mode: server\npsk: s\nlisten_addr: \"[::]:443\"\n"))
+	if err != nil {
+		t.Fatalf("Parse default server: %v", err)
+	}
+	if err := srvDefault.Validate("server"); err != nil {
+		t.Fatalf("Validate default server: %v", err)
+	}
+	if !srvDefault.SharePortEnabled() {
+		t.Fatalf("SharePortEnabled() = false, want true by default")
+	}
+
+	srvOff, err := Parse([]byte("mode: server\npsk: s\nlisten_addr: \"[::]:40443\"\nshare_port: false\n"))
+	if err != nil {
+		t.Fatalf("Parse share_port=false server: %v", err)
+	}
+	if srvOff.SharePortEnabled() {
+		t.Fatalf("SharePortEnabled() = true, want false when explicitly disabled")
+	}
+
+	cliReject, err := Parse([]byte("mode: client\npsk: s\nserver_addr: 203.0.113.10:443\nshare_port: true\n"))
+	if err != nil {
+		t.Fatalf("Parse client share_port=true: %v", err)
+	}
+	if err := cliReject.Validate("client"); err == nil {
+		t.Fatalf("expected error for share_port: true in client mode")
+	}
+}

@@ -1315,3 +1315,83 @@ func TestFakeTCPTLSCipherAutoNegotiation(t *testing.T) {
 		t.Fatalf("cli.ReadFrom = (%q, %v), want pong", buf[:n], err)
 	}
 }
+
+func TestAuthenticatedCloseNoticeAndSpoofedFINIgnored(t *testing.T) {
+	cliLink, srvLink := rawlink.NewMockPair()
+	defer cliLink.Close()
+	defer srvLink.Close()
+	cliEnv, srvEnv := testEnvs()
+	psk := []byte("auth-close-psk")
+
+	closedCh := make(chan net.Addr, 4)
+	srv, err := ListenServer(srvLink, ServerConfig{
+		Env:            srvEnv,
+		ListenPort:     443,
+		PSK:            psk,
+		Cipher:         "aes-128-gcm",
+		TLS:            crypto.TLSOptions{Enabled: true, ServerNames: []string{"www.microsoft.com"}},
+		VerifyChecksum: true,
+		SessionTimeout: 30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("ListenServer: %v", err)
+	}
+	defer srv.Close()
+	srv.SetPeerCloseHandler(func(addr net.Addr) {
+		closedCh <- addr
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cli, err := DialClient(ctx, cliLink, ClientConfig{
+		Env:            cliEnv,
+		ServerIP:       srvEnv.LocalIP,
+		ServerPort:     443,
+		PSK:            psk,
+		Cipher:         "aes-128-gcm",
+		TLS:            crypto.TLSOptions{Enabled: true, SNI: "www.microsoft.com", Fingerprint: "chrome"},
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("DialClient: %v", err)
+	}
+
+	// Verify data path establishes the active peer.
+	if _, err := cli.WriteTo([]byte("hello"), cli.RemoteAddr()); err != nil {
+		t.Fatalf("WriteTo: %v", err)
+	}
+	buf := make([]byte, 1600)
+	_ = srv.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err := srv.ReadFrom(buf); err != nil {
+		t.Fatalf("ReadFrom: %v", err)
+	}
+	if srv.ActiveCount() != 1 {
+		t.Fatalf("ActiveCount = %d, want 1", srv.ActiveCount())
+	}
+
+	// Unauthenticated plain TCP FIN|ACK must be ignored (no spoofed teardown).
+	cli.sendFIN()
+	time.Sleep(80 * time.Millisecond)
+	if srv.ActiveCount() != 1 {
+		t.Fatalf("unauthenticated FIN must not evict active peer, got ActiveCount=%d", srv.ActiveCount())
+	}
+	select {
+	case addr := <-closedCh:
+		t.Fatalf("unexpected OnPeerClose after unauthenticated FIN: %v", addr)
+	default:
+	}
+
+	// Authenticated ClientConn.Close() must immediately remove the peer and invoke the handler.
+	_ = cli.Close()
+	select {
+	case addr := <-closedCh:
+		if addr.String() != cli.LocalAddr().String() {
+			t.Fatalf("OnPeerClose addr = %s, want %s", addr, cli.LocalAddr())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for authenticated close notice")
+	}
+	if srv.ActiveCount() != 0 {
+		t.Fatalf("ActiveCount after authenticated close = %d, want 0", srv.ActiveCount())
+	}
+}

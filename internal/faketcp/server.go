@@ -1,15 +1,19 @@
 package faketcp
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"net"
 	"runtime"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"kcp-over-tcp/internal/crypto"
+	"kcp-over-tcp/internal/firewall"
+	"kcp-over-tcp/internal/nfqueue"
 	"kcp-over-tcp/internal/packet"
 	"kcp-over-tcp/internal/rawlink"
 )
@@ -18,6 +22,8 @@ type ServerConfig struct {
 	Env            rawlink.NetEnv
 	ListenPort     uint16
 	DualStack      bool // accept both IPv4 and IPv6 clients on ListenPort and reply from pkt.DstIP
+	SharePort      bool // share ListenPort natively with an existing kernel TCP service (e.g. Caddy) via NFQUEUE
+	ShareVerdict   func(packetID uint32, verdict uint32, mark uint32)
 	PSK            []byte
 	Cipher         string
 	TLS            crypto.TLSOptions
@@ -34,7 +40,14 @@ type ServerConfig struct {
 const (
 	maxPendingTLSClientHello = 4096
 	maxPendingTLSOOO         = 4
+	maxShareNFQHeld          = 16
+	shareNFQTimeout          = 1500 * time.Millisecond
 )
+
+type nfqHeldPkt struct {
+	id  uint32
+	seq uint32
+}
 
 type pendingEntry struct {
 	mu            sync.Mutex
@@ -43,12 +56,15 @@ type pendingEntry struct {
 	peerOffer     packet.TCPOffer
 	isnC          uint32
 	isnS          uint32
+	synAckSeen    bool
 	createdAt     time.Time
 	chStarted     bool
 	chExpectedLen int
 	chRcvNxt      uint32
 	chBuf         []byte
 	chOOO         map[uint32][]byte
+	nfqHeld       []nfqHeldPkt
+	nfqFirstAt    time.Time
 }
 
 type activePeer struct {
@@ -92,12 +108,13 @@ type ServerConn struct {
 	fallbackCount atomic.Int32
 	coarseNowNs   atomic.Int64
 
-	rxWorkers []chan rxDecryptJob
-	rxCh      chan rxItem
-	readDL    *deadlineSignal
-	closeMu   sync.Mutex
-	closed    bool
-	doneCh    chan struct{}
+	rxWorkers   []chan rxDecryptJob
+	rxCh        chan rxItem
+	readDL      *deadlineSignal
+	peerCloseFn atomic.Pointer[func(net.Addr)]
+	closeMu     sync.Mutex
+	closed      bool
+	doneCh      chan struct{}
 }
 
 func ListenServer(link rawlink.RawLink, cfg ServerConfig) (*ServerConn, error) {
@@ -227,7 +244,27 @@ func (s *ServerConn) readLoop() {
 			_ = s.Close()
 			return
 		}
-		if err := packet.ParseFrameDataFast(raw, s.cfg.VerifyChecksum, &parsed); err != nil {
+		err = packet.ParseFrameDataFast(raw, s.cfg.VerifyChecksum, &parsed)
+		if err != nil && !(s.cfg.SharePort && errors.Is(err, packet.ErrBadTCPChecksum)) {
+			continue
+		}
+		isShareSYNACK := s.cfg.SharePort &&
+			parsed.SrcPort == s.cfg.ListenPort &&
+			(parsed.Flags&(packet.FlagSYN|packet.FlagACK)) == (packet.FlagSYN|packet.FlagACK)
+		if err != nil && !isShareSYNACK {
+			continue
+		}
+		if isShareSYNACK {
+			if !s.cfg.DualStack && s.cfg.Env.LocalIP.IsValid() {
+				if s.cfg.Env.LocalIP.IsUnspecified() {
+					if parsed.SrcIP.Is6() != s.cfg.Env.LocalIP.Is6() {
+						continue
+					}
+				} else if parsed.SrcIP != s.cfg.Env.LocalIP {
+					continue
+				}
+			}
+			s.recordKernelSYNACK(&parsed)
 			continue
 		}
 		if parsed.DstPort != s.cfg.ListenPort {
@@ -252,9 +289,15 @@ func (s *ServerConn) readLoop() {
 }
 
 func (s *ServerConn) handleFrame(pkt *packet.ParsedFrame, nowNs int64) {
+	// In share_port mode, capture kernel-emitted outgoing SYN-ACKs to learn isnS and L2/L3 tuple.
+	if s.cfg.SharePort && (pkt.Flags&(packet.FlagSYN|packet.FlagACK)) == (packet.FlagSYN|packet.FlagACK) && pkt.SrcPort == s.cfg.ListenPort {
+		s.recordKernelSYNACK(pkt)
+		return
+	}
+
 	key := PeerKey{IP: pkt.SrcIP, Port: pkt.SrcPort}
 
-	// 1. SYN (without ACK): register in bounded Pending Table and reply SYN-ACK.
+	// 1. SYN (without ACK): register in bounded Pending Table and reply SYN-ACK (unless share_port).
 	if (pkt.Flags&packet.FlagSYN) != 0 && (pkt.Flags&packet.FlagACK) == 0 {
 		s.handleSYN(key, pkt, time.Now())
 		return
@@ -294,7 +337,9 @@ func (s *ServerConn) handleFrame(pkt *packet.ParsedFrame, nowNs int64) {
 				return
 			}
 			if pkt.Payload[0] == crypto.TLSRecordHandshake && ap.hasCachedAuth.Load() {
-				s.handleClientAuth(key, pkt, time.Now())
+				if !s.cfg.SharePort {
+					s.handleClientAuth(key, pkt, time.Now())
+				}
 				return
 			}
 			// Ignore late retransmitted ClientHello continuation segments after promotion.
@@ -304,6 +349,11 @@ func (s *ServerConn) handleFrame(pkt *packet.ParsedFrame, nowNs int64) {
 			s.handleDataPeer(key, ap, pkt, nowNs)
 			return
 		}
+		// In share_port mode, unauthenticated ClientHello inspection happens exclusively
+		// on the NFQUEUE path so we can hold/drop packets before Caddy sees them.
+		if s.cfg.SharePort {
+			return
+		}
 		// Unauthenticated peer: attempt TLS ClientHello auth (or fallback in Step 4).
 		s.handleClientAuth(key, pkt, time.Now())
 		return
@@ -311,18 +361,214 @@ func (s *ServerConn) handleFrame(pkt *packet.ParsedFrame, nowNs int64) {
 
 	switch pkt.Payload[0] {
 	case crypto.FrameClientAuth:
-		s.handleClientAuth(key, pkt, time.Now())
+		if !s.cfg.SharePort {
+			s.handleClientAuth(key, pkt, time.Now())
+		}
 	case crypto.FrameData:
 		if ap := s.lookupActive(key); ap != nil {
 			s.handleDataPeer(key, ap, pkt, nowNs)
-		} else if s.cfg.Hooks.OnAuthDrop != nil {
+		} else if !s.cfg.SharePort && s.cfg.Hooks.OnAuthDrop != nil {
 			s.cfg.Hooks.OnAuthDrop()
 		}
 	default:
-		if s.cfg.Hooks.OnAuthDrop != nil {
+		if !s.cfg.SharePort && s.cfg.Hooks.OnAuthDrop != nil {
 			s.cfg.Hooks.OnAuthDrop()
 		}
 	}
+}
+
+func (s *ServerConn) recordKernelSYNACK(pkt *packet.ParsedFrame) {
+	key := PeerKey{IP: pkt.DstIP, Port: pkt.DstPort}
+	s.mu.Lock()
+	pe := s.pending[key]
+	if pe == nil {
+		s.mu.Unlock()
+		return
+	}
+	pe.mu.Lock()
+	pe.isnS = pkt.Seq
+	pe.synAckSeen = true
+	pe.srcMAC = pkt.DstMAC
+	srcMAC := pkt.SrcMAC
+	pe.tpl = packet.NewHeaderTemplate(
+		net.HardwareAddr(srcMAC[:]),
+		net.HardwareAddr(pkt.DstMAC[:]),
+		pkt.SrcIP,
+		pkt.DstIP,
+		s.cfg.ListenPort,
+		pkt.DstPort,
+	)
+	pe.tpl.SetTTL(serverProfileLinux.ttl)
+	pe.mu.Unlock()
+	s.mu.Unlock()
+}
+
+func (s *ServerConn) emitShareVerdict(id, verdict, mark uint32) {
+	if s.cfg.ShareVerdict != nil {
+		s.cfg.ShareVerdict(id, verdict, mark)
+	}
+}
+
+func (s *ServerConn) releaseHeldNFQ(held []nfqHeldPkt, mark uint32) {
+	if len(held) == 0 {
+		return
+	}
+	if mark == firewall.MarkSharePass && len(held) > 1 {
+		sort.Slice(held, func(i, j int) bool {
+			return SeqAfter(held[j].seq, held[i].seq)
+		})
+	}
+	for _, h := range held {
+		s.emitShareVerdict(h.id, nfqueue.NFRepeat, mark)
+	}
+}
+
+// HandleSharePacket inspects a packet queued by NFQUEUE in share_port mode.
+// Unauthenticated flows are passed directly to the existing kernel TCP service
+// (e.g. Caddy) via MarkSharePass; authenticated kcp-over-tcp flows are claimed
+// via MarkShareHijack and promoted into activePeers using the kernel's isnS.
+func (s *ServerConn) HandleSharePacket(nfqID uint32, rawIP []byte) {
+	var pkt packet.ParsedFrame
+	if err := packet.ParseIPPacket(rawIP, s.cfg.VerifyChecksum, &pkt); err != nil {
+		s.emitShareVerdict(nfqID, nfqueue.NFAccept, 0)
+		return
+	}
+	if pkt.DstPort != s.cfg.ListenPort {
+		s.emitShareVerdict(nfqID, nfqueue.NFAccept, 0)
+		return
+	}
+	// Pure ACKs (e.g. 3WHS final ACK) carry no auth payload; let kernel finish handshake
+	// without setting ct mark so the first data packet (ClientHello) still hits NFQUEUE.
+	if len(pkt.Payload) == 0 {
+		s.emitShareVerdict(nfqID, nfqueue.NFAccept, 0)
+		return
+	}
+
+	key := PeerKey{IP: pkt.SrcIP, Port: pkt.SrcPort}
+	if s.lookupActive(key) != nil {
+		s.emitShareVerdict(nfqID, nfqueue.NFRepeat, firewall.MarkShareHijack)
+		return
+	}
+
+	now := time.Now()
+	s.mu.RLock()
+	pe := s.pending[key]
+	s.mu.RUnlock()
+	if pe == nil || now.Sub(pe.createdAt) >= s.cfg.PendingTimeout {
+		s.emitShareVerdict(nfqID, nfqueue.NFRepeat, firewall.MarkSharePass)
+		return
+	}
+	pe.mu.Lock()
+	synAckOK := pe.synAckSeen
+	isnC := pe.isnC
+	isnS := pe.isnS
+	chStarted := pe.chStarted
+	heldCount := len(pe.nfqHeld)
+	pe.mu.Unlock()
+	if !synAckOK {
+		// Fail open to Caddy if we missed the kernel's outgoing SYN-ACK.
+		s.emitShareVerdict(nfqID, nfqueue.NFRepeat, firewall.MarkSharePass)
+		return
+	}
+
+	if s.cfg.TLS.Enabled && !chStarted && heldCount == 0 && pkt.Seq == isnC+1 {
+		if _, ok := isTLSClientHelloStart(pkt.Payload); !ok {
+			s.mu.Lock()
+			delete(s.pending, key)
+			s.mu.Unlock()
+			s.emitShareVerdict(nfqID, nfqueue.NFRepeat, firewall.MarkSharePass)
+			return
+		}
+	}
+
+	var serverAuth []byte
+	var sessCipher *crypto.SessionCipher
+	var err error
+	authPayload := pkt.Payload
+	authStartSeq := pkt.Seq
+
+	if s.cfg.TLS.Enabled {
+		var needMore bool
+		authPayload, authStartSeq, needMore, _, _ = pe.ingestTLSClientHello(pkt.Seq, pkt.Payload)
+		if needMore {
+			pe.mu.Lock()
+			pe.nfqHeld = append(pe.nfqHeld, nfqHeldPkt{id: nfqID, seq: pkt.Seq})
+			if pe.nfqFirstAt.IsZero() {
+				pe.nfqFirstAt = now
+			}
+			overflow := len(pe.nfqHeld) >= maxShareNFQHeld
+			var flush []nfqHeldPkt
+			if overflow {
+				flush = pe.nfqHeld
+				pe.nfqHeld = nil
+			}
+			pe.mu.Unlock()
+			if overflow {
+				s.mu.Lock()
+				delete(s.pending, key)
+				s.mu.Unlock()
+				s.releaseHeldNFQ(flush, firewall.MarkSharePass)
+			}
+			return
+		}
+		serverAuth, sessCipher, err = crypto.ServerHandleTLSClientHello(s.cfg.PSK, isnC, isnS, authPayload, s.cfg.Cipher, s.cfg.TLS)
+	} else {
+		serverAuth, sessCipher, err = crypto.ServerHandleClientAuth(s.cfg.PSK, isnC, isnS, pkt.Payload, s.cfg.Cipher)
+	}
+
+	pe.mu.Lock()
+	held := pe.nfqHeld
+	pe.nfqHeld = nil
+	tpl := pe.tpl
+	srcMAC := pe.srcMAC
+	peerScale := pe.peerOffer.Scale
+	pe.mu.Unlock()
+	all := append(held, nfqHeldPkt{id: nfqID, seq: pkt.Seq})
+
+	if err != nil {
+		if s.cfg.Hooks.OnAuthDrop != nil {
+			s.cfg.Hooks.OnAuthDrop()
+		}
+		s.mu.Lock()
+		delete(s.pending, key)
+		s.mu.Unlock()
+		s.releaseHeldNFQ(all, firewall.MarkSharePass)
+		return
+	}
+
+	rcvNxt := isnC + 1
+	endSeq := authStartSeq + uint32(len(authPayload))
+	if SeqAfter(endSeq, rcvNxt) {
+		rcvNxt = endSeq
+	}
+	authSeq := isnS + 1
+	peer := &activePeer{
+		key:              key,
+		addr:             NewPeerAddr(pkt.SrcIP, pkt.SrcPort),
+		srcMAC:           srcMAC,
+		tpl:              tpl,
+		cipher:           sessCipher,
+		sndNxt:           authSeq + uint32(len(serverAuth)),
+		authSeq:          authSeq,
+		cachedServerAuth: serverAuth,
+	}
+	peer.rcvNxtAtomic.Store(rcvNxt)
+	peer.hasCachedAuth.Store(len(serverAuth) > 0)
+	peer.ipID.Store(cryptoRandUint32() & 0xFFFF)
+	peer.lastSeen.Store(now.UnixNano())
+	peer.lastTxNano.Store(now.UnixNano())
+	peer.winTrack.init(serverProfileLinux.initWindow(tpl.IsIPv6()), serverProfileLinux.maxWin, serverProfileLinux.wscale)
+	peer.winTrack.setNegotiatedScale(serverProfileLinux.wscale, peerScale)
+	peer.winTrack.onRecv(uint32(len(authPayload)))
+
+	s.mu.Lock()
+	delete(s.pending, key)
+	s.active[key] = peer
+	s.publishActiveLocked()
+	s.mu.Unlock()
+
+	s.releaseHeldNFQ(all, firewall.MarkShareHijack)
+	s.sendAuthFlight(&peer.tpl, serverAuth, authSeq, rcvNxt, &peer.ipID, &peer.winTrack)
 }
 
 func (s *ServerConn) handleSYN(key PeerKey, pkt *packet.ParsedFrame, now time.Time) {
@@ -380,6 +626,11 @@ func (s *ServerConn) handleSYN(key PeerKey, pkt *packet.ParsedFrame, now time.Ti
 	isnS := pe.isnS
 	ackNum := pe.isnC + 1
 	s.mu.Unlock()
+
+	if s.cfg.SharePort {
+		// Kernel TCP stack replies SYN-ACK natively in share_port mode.
+		return
+	}
 
 	buf := s.pool.Get()
 	var optBuf [12]byte
@@ -667,6 +918,28 @@ func (s *ServerConn) rxWorkerLoop(ch chan rxDecryptJob) {
 	}
 }
 
+// SetPeerCloseHandler registers an optional callback invoked when an active peer
+// is closed via an authenticated close notice or evicted by SessionTimeout.
+func (s *ServerConn) SetPeerCloseHandler(fn func(net.Addr)) {
+	if fn == nil {
+		s.peerCloseFn.Store(nil)
+		return
+	}
+	s.peerCloseFn.Store(&fn)
+}
+
+func (s *ServerConn) notifyPeerClose(addr net.Addr) {
+	if addr == nil {
+		return
+	}
+	if s.cfg.Hooks.OnPeerClose != nil {
+		s.cfg.Hooks.OnPeerClose(addr)
+	}
+	if fnPtr := s.peerCloseFn.Load(); fnPtr != nil && *fnPtr != nil {
+		(*fnPtr)(addr)
+	}
+}
+
 func (s *ServerConn) finishDeliver(peer *activePeer, endSeq uint32, wireLen int, outBuf *[packet.MaxFrameSize]byte, outOff, outLen int, nowNs int64) {
 	peer.winTrack.onRecv(uint32(wireLen))
 	advanceSeqAtomic(&peer.rcvNxtAtomic, endSeq)
@@ -677,6 +950,22 @@ func (s *ServerConn) finishDeliver(peer *activePeer, endSeq uint32, wireLen int,
 		peer.mu.Unlock()
 	}
 	peer.lastSeen.Store(nowNs)
+
+	if outLen == len(closeNoticePayload) && bytes.Equal(outBuf[outOff:outOff+outLen], closeNoticePayload) {
+		s.pool.Put(outBuf)
+		removed := false
+		s.mu.Lock()
+		if cur, ok := s.active[peer.key]; ok && cur == peer {
+			delete(s.active, peer.key)
+			s.publishActiveLocked()
+			removed = true
+		}
+		s.mu.Unlock()
+		if removed {
+			s.notifyPeerClose(peer.addr)
+		}
+		return
+	}
 
 	if s.cfg.Hooks.OnRx != nil {
 		s.cfg.Hooks.OnRx(outLen)
@@ -763,23 +1052,40 @@ func (s *ServerConn) gcLoop() {
 		case now := <-ticker.C:
 			s.coarseNowNs.Store(now.UnixNano())
 			s.mu.Lock()
+			var flushPass []nfqHeldPkt
 			for k, pe := range s.pending {
-				if now.Sub(pe.createdAt) >= s.cfg.PendingTimeout {
+				expired := now.Sub(pe.createdAt) >= s.cfg.PendingTimeout
+				pe.mu.Lock()
+				nfqTimedOut := len(pe.nfqHeld) > 0 && !pe.nfqFirstAt.IsZero() && now.Sub(pe.nfqFirstAt) >= shareNFQTimeout
+				if (expired || nfqTimedOut) && len(pe.nfqHeld) > 0 {
+					flushPass = append(flushPass, pe.nfqHeld...)
+					pe.nfqHeld = nil
+				}
+				pe.mu.Unlock()
+				if expired || nfqTimedOut {
 					delete(s.pending, k)
 				}
 			}
 			activeChanged := false
+			var evicted []net.Addr
 			for k, ap := range s.active {
 				last := time.Unix(0, ap.lastSeen.Load())
 				if now.Sub(last) >= s.cfg.SessionTimeout {
 					delete(s.active, k)
 					activeChanged = true
+					evicted = append(evicted, ap.addr)
 				}
 			}
 			if activeChanged {
 				s.publishActiveLocked()
 			}
 			s.mu.Unlock()
+			if len(flushPass) > 0 {
+				s.releaseHeldNFQ(flushPass, firewall.MarkSharePass)
+			}
+			for _, addr := range evicted {
+				s.notifyPeerClose(addr)
+			}
 		}
 	}
 }

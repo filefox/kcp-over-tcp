@@ -452,6 +452,25 @@ func ParseFrameDataFast(raw []byte, verifyChecksum bool, out *ParsedFrame) error
 	return parseFrameInternal(raw, verifyChecksum, false, out)
 }
 
+// ParseIPPacket parses a raw L3 IPv4 or IPv6 TCP packet (e.g. from Linux NFQUEUE) in-place.
+func ParseIPPacket(ipRaw []byte, verifyChecksum bool, out *ParsedFrame) error {
+	if len(ipRaw) < 1 {
+		return ErrFrameTruncated
+	}
+	var etherType uint16
+	switch ipRaw[0] >> 4 {
+	case 4:
+		etherType = EtherTypeIPv4
+	case 6:
+		etherType = EtherTypeIPv6
+	default:
+		return ErrNotIPv4
+	}
+	out.SrcMAC = [6]byte{}
+	out.DstMAC = [6]byte{}
+	return parseIPInternal(ipRaw, etherType, verifyChecksum, false, out)
+}
+
 func parseFrameInternal(raw []byte, verifyChecksums bool, forceTCPChecksum bool, out *ParsedFrame) error {
 	if len(raw) < EthHeaderLen {
 		return ErrFrameTruncated
@@ -467,24 +486,26 @@ func parseFrameInternal(raw []byte, verifyChecksums bool, forceTCPChecksum bool,
 		etherType = binary.BigEndian.Uint16(raw[16:18])
 		l3Off += VLANHeaderLen
 	}
+	return parseIPInternal(raw[l3Off:], etherType, verifyChecksums, forceTCPChecksum, out)
+}
 
+func parseIPInternal(ipHdr []byte, etherType uint16, verifyChecksums bool, forceTCPChecksum bool, out *ParsedFrame) error {
 	var tcpSeg []byte
 	var totalIPLen int
 	var pseudoSum uint32
 
 	switch etherType {
 	case EtherTypeIPv4:
-		if len(raw) < l3Off+IPv4HeaderLen {
+		if len(ipHdr) < IPv4HeaderLen {
 			return ErrFrameTruncated
 		}
-		ipHdr := raw[l3Off:]
 		version := ipHdr[0] >> 4
 		ihl := int(ipHdr[0]&0x0F) * 4
 		if version != 4 || ihl < IPv4HeaderLen {
 			return ErrBadIPv4Header
 		}
 		totalIPLen = int(binary.BigEndian.Uint16(ipHdr[2:4]))
-		if totalIPLen < ihl+TCPHeaderLen || l3Off+totalIPLen > len(raw) {
+		if totalIPLen < ihl+TCPHeaderLen || totalIPLen > len(ipHdr) {
 			return ErrBadIPv4Header
 		}
 		if ipHdr[9] != ProtoTCP {
@@ -502,16 +523,15 @@ func parseFrameInternal(raw []byte, verifyChecksums bool, forceTCPChecksum bool,
 		pseudoSum = PseudoHeaderSum(src4, dst4, ProtoTCP)
 
 	case EtherTypeIPv6:
-		if len(raw) < l3Off+IPv6HeaderLen {
+		if len(ipHdr) < IPv6HeaderLen {
 			return ErrFrameTruncated
 		}
-		ipHdr := raw[l3Off:]
 		if (ipHdr[0] >> 4) != 6 {
 			return ErrBadIPv6Header
 		}
 		payloadLen := int(binary.BigEndian.Uint16(ipHdr[4:6]))
 		totalIPLen = IPv6HeaderLen + payloadLen
-		if payloadLen < TCPHeaderLen || l3Off+totalIPLen > len(raw) {
+		if payloadLen < TCPHeaderLen || totalIPLen > len(ipHdr) {
 			return ErrBadIPv6Header
 		}
 		nextHdr := ipHdr[6]

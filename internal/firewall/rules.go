@@ -17,9 +17,16 @@ func parseFirewallIP(s string) (netip.Addr, error) {
 }
 
 const (
-	winRuleInName  = "kcp-over-tcp-in"
-	winRuleOutName = "kcp-over-tcp-out"
-	nftTableName   = "kcp_over_tcp"
+	winRuleInName    = "kcp-over-tcp-in"
+	winRuleOutName   = "kcp-over-tcp-out"
+	nftTableName     = "kcp_over_tcp"
+	nftShareTable    = "kcp_over_tcp_share"
+	iptShareChain    = "KCP_SHARE_IN"
+	// Distinct fwmark / conntrack mark values for kernel-native port sharing (share_port: true).
+	// Unauthenticated flows receive MarkSharePass and continue natively to the existing service (e.g. Caddy).
+	// Authenticated kcp-over-tcp flows receive MarkShareHijack and are dropped from kernel TCP input/output.
+	MarkSharePass   uint32 = 0x4b430100
+	MarkShareHijack uint32 = 0x4b430200
 	// pfAnchor lives under the stock macOS `anchor "com.apple/*"` hook in
 	// /etc/pf.conf, so loading it never touches the user's main ruleset.
 	pfAnchor = "com.apple/kcp-over-tcp"
@@ -272,6 +279,212 @@ func renderLinuxRules(mode, serverIP string, serverPort uint16, backend string) 
 	}
 }
 
+// RenderSharePortRules returns Linux firewall commands for kernel-native port sharing
+// (share_port: true), allowing an existing TCP service on port (e.g. Caddy on :443) to
+// keep handling all unauthenticated traffic natively in the kernel while diverting only
+// authenticated kcp-over-tcp flows to rawlink. Uses --queue-bypass / `queue ... bypass`
+// so the existing service stays reachable even if kcp-over-tcp stops unexpectedly.
+func RenderSharePortRules(osName, listenIP string, port, queueNum uint16, backend string) ([]string, error) {
+	if !strings.EqualFold(osName, "linux") {
+		return nil, fmt.Errorf("share_port firewall rules are only supported on linux, got %q", osName)
+	}
+	if port == 0 {
+		return nil, errors.New("port must be > 0")
+	}
+	if queueNum == 0 {
+		queueNum = 4430
+	}
+	resolved, err := resolveBackend("linux", backend)
+	if err != nil {
+		return nil, err
+	}
+	isV6 := false
+	isDualStack := false
+	ipStr := ""
+	if listenIP != "" {
+		ip, err := parseFirewallIP(listenIP)
+		if err != nil {
+			return nil, fmt.Errorf("invalid listen IP %q: %w", listenIP, err)
+		}
+		isV6 = ip.Is6()
+		isDualStack = ip.Is6() && ip.IsUnspecified()
+		if !ip.IsUnspecified() {
+			ipStr = ip.String()
+		}
+	}
+	switch resolved {
+	case "nftables":
+		inMatch := ""
+		outMatch := ""
+		if ipStr != "" {
+			fam := "ip"
+			if isV6 {
+				fam = "ip6"
+			}
+			inMatch = fmt.Sprintf("%s daddr %s ", fam, ipStr)
+			outMatch = fmt.Sprintf("%s saddr %s ", fam, ipStr)
+		}
+		return []string{
+			fmt.Sprintf("nft add table inet %s", nftShareTable),
+			fmt.Sprintf("nft add chain inet %s filter_input '{ type filter hook input priority filter; policy accept; }'", nftShareTable),
+			fmt.Sprintf("nft add chain inet %s filter_output '{ type filter hook output priority filter; policy accept; }'", nftShareTable),
+			fmt.Sprintf(`nft add rule inet %s filter_input iifname "lo" return`, nftShareTable),
+			fmt.Sprintf("nft add rule inet %s filter_input %stcp dport %d meta mark 0x%x ct mark set 0x%x accept", nftShareTable, inMatch, port, MarkSharePass, MarkSharePass),
+			fmt.Sprintf("nft add rule inet %s filter_input %stcp dport %d meta mark 0x%x ct mark set 0x%x drop", nftShareTable, inMatch, port, MarkShareHijack, MarkShareHijack),
+			fmt.Sprintf("nft add rule inet %s filter_input %stcp dport %d ct mark 0x%x accept", nftShareTable, inMatch, port, MarkSharePass),
+			fmt.Sprintf("nft add rule inet %s filter_input %stcp dport %d ct mark 0x%x drop", nftShareTable, inMatch, port, MarkShareHijack),
+			fmt.Sprintf("nft 'add rule inet %s filter_input %stcp dport %d tcp flags & (fin|syn|rst|ack) == syn ct mark set 0 accept'", nftShareTable, inMatch, port),
+			fmt.Sprintf("nft 'add rule inet %s filter_input %stcp dport %d tcp flags & (fin|rst) != 0 accept'", nftShareTable, inMatch, port),
+			fmt.Sprintf("nft add rule inet %s filter_input %stcp dport %d meta mark 0 queue num %d bypass", nftShareTable, inMatch, port, queueNum),
+			fmt.Sprintf(`nft add rule inet %s filter_output oifname "lo" return`, nftShareTable),
+			fmt.Sprintf("nft add rule inet %s filter_output %stcp sport %d ct mark 0x%x drop", nftShareTable, outMatch, port, MarkShareHijack),
+		}, nil
+	case "iptables":
+		buildBin := func(bin string) []string {
+			dMatch := ""
+			sMatch := ""
+			if ipStr != "" {
+				dMatch = fmt.Sprintf("-d %s ", ipStr)
+				sMatch = fmt.Sprintf("-s %s ", ipStr)
+			}
+			return []string{
+				fmt.Sprintf("%s -N %s 2>/dev/null || %s -F %s", bin, iptShareChain, bin, iptShareChain),
+				fmt.Sprintf("%s -A %s -m mark --mark 0x%x -j CONNMARK --set-mark 0x%x", bin, iptShareChain, MarkSharePass, MarkSharePass),
+				fmt.Sprintf("%s -A %s -m mark --mark 0x%x -j ACCEPT", bin, iptShareChain, MarkSharePass),
+				fmt.Sprintf("%s -A %s -m mark --mark 0x%x -j CONNMARK --set-mark 0x%x", bin, iptShareChain, MarkShareHijack, MarkShareHijack),
+				fmt.Sprintf("%s -A %s -m mark --mark 0x%x -j DROP", bin, iptShareChain, MarkShareHijack),
+				fmt.Sprintf("%s -A %s -m connmark --mark 0x%x -j ACCEPT", bin, iptShareChain, MarkSharePass),
+				fmt.Sprintf("%s -A %s -m connmark --mark 0x%x -j DROP", bin, iptShareChain, MarkShareHijack),
+				fmt.Sprintf("%s -A %s -p tcp --tcp-flags FIN,SYN,RST,ACK SYN -j CONNMARK --set-mark 0", bin, iptShareChain),
+				fmt.Sprintf("%s -A %s -p tcp --tcp-flags FIN,SYN,RST,ACK SYN -j ACCEPT", bin, iptShareChain),
+				fmt.Sprintf("%s -A %s -p tcp --tcp-flags FIN FIN -j ACCEPT", bin, iptShareChain),
+				fmt.Sprintf("%s -A %s -p tcp --tcp-flags RST RST -j ACCEPT", bin, iptShareChain),
+				fmt.Sprintf("%s -A %s -m mark --mark 0 -j NFQUEUE --queue-num %d --queue-bypass", bin, iptShareChain, queueNum),
+				fmt.Sprintf("%s -I INPUT ! -i lo %s-p tcp --dport %d -j %s", bin, dMatch, port, iptShareChain),
+				fmt.Sprintf("%s -I OUTPUT ! -o lo %s-p tcp --sport %d -m connmark --mark 0x%x -j DROP", bin, sMatch, port, MarkShareHijack),
+			}
+		}
+		if isDualStack {
+			return append(buildBin("iptables"), buildBin("ip6tables")...), nil
+		}
+		bin := "iptables"
+		if isV6 {
+			bin = "ip6tables"
+		}
+		return buildBin(bin), nil
+	default:
+		return nil, fmt.Errorf("unsupported linux backend %q (expected iptables or nftables)", resolved)
+	}
+}
+
+// RenderSharePortCleanupRules returns shell commands to remove share_port firewall rules.
+func RenderSharePortCleanupRules(osName, listenIP string, port, queueNum uint16, backend string) ([]string, error) {
+	if !strings.EqualFold(osName, "linux") {
+		return nil, fmt.Errorf("share_port firewall rules are only supported on linux, got %q", osName)
+	}
+	resolved, err := resolveBackend("linux", backend)
+	if err != nil {
+		return nil, err
+	}
+	isV6 := false
+	isDualStack := false
+	ipStr := ""
+	if listenIP != "" {
+		ip, err := parseFirewallIP(listenIP)
+		if err != nil {
+			return nil, fmt.Errorf("invalid listen IP %q: %w", listenIP, err)
+		}
+		isV6 = ip.Is6()
+		isDualStack = ip.Is6() && ip.IsUnspecified()
+		if !ip.IsUnspecified() {
+			ipStr = ip.String()
+		}
+	}
+	switch resolved {
+	case "nftables":
+		return []string{fmt.Sprintf("nft delete table inet %s", nftShareTable)}, nil
+	case "iptables":
+		cleanBin := func(bin string) []string {
+			dMatch := ""
+			sMatch := ""
+			if ipStr != "" {
+				dMatch = fmt.Sprintf("-d %s ", ipStr)
+				sMatch = fmt.Sprintf("-s %s ", ipStr)
+			}
+			return []string{
+				fmt.Sprintf("%s -D INPUT ! -i lo %s-p tcp --dport %d -j %s", bin, dMatch, port, iptShareChain),
+				fmt.Sprintf("%s -D OUTPUT ! -o lo %s-p tcp --sport %d -m connmark --mark 0x%x -j DROP", bin, sMatch, port, MarkShareHijack),
+				fmt.Sprintf("%s -F %s", bin, iptShareChain),
+				fmt.Sprintf("%s -X %s", bin, iptShareChain),
+			}
+		}
+		if isDualStack {
+			return append(cleanBin("iptables"), cleanBin("ip6tables")...), nil
+		}
+		bin := "iptables"
+		if isV6 {
+			bin = "ip6tables"
+		}
+		return cleanBin(bin), nil
+	default:
+		return nil, fmt.Errorf("unsupported linux backend %q (expected iptables or nftables)", resolved)
+	}
+}
+
+// NewSharePortManager creates a firewall Manager for kernel-native port sharing (share_port: true).
+func NewSharePortManager(osName, listenIP string, port, queueNum uint16, backend string, execFn func(cmd string) error) (*Manager, error) {
+	osNameLower := strings.ToLower(osName)
+	if strings.EqualFold(backend, "auto") {
+		if osNameLower != "linux" {
+			return nil, fmt.Errorf("share_port firewall rules are only supported on linux, got %q", osNameLower)
+		}
+		cands, err := detectLinuxCandidates(lookPathWithSbin)
+		if err != nil {
+			return nil, err
+		}
+		primary, err := NewSharePortManager(osNameLower, listenIP, port, queueNum, cands[0], execFn)
+		if err != nil {
+			return nil, err
+		}
+		if len(cands) > 1 {
+			if fb, err := NewSharePortManager(osNameLower, listenIP, port, queueNum, cands[1], execFn); err == nil {
+				primary.fallback = fb
+			}
+		}
+		return primary, nil
+	}
+	applyRules, err := RenderSharePortRules(osNameLower, listenIP, port, queueNum, backend)
+	if err != nil {
+		return nil, err
+	}
+	cleanupRules, err := RenderSharePortCleanupRules(osNameLower, listenIP, port, queueNum, backend)
+	if err != nil {
+		return nil, err
+	}
+	if backend == "" {
+		backend = DefaultBackend(osNameLower)
+	}
+	if execFn == nil {
+		execFn = defaultExec(osNameLower)
+	}
+	bestEffort := false
+	if strings.ToLower(backend) == "iptables" && listenIP != "" {
+		if ip, err := parseFirewallIP(listenIP); err == nil && ip.Is6() && ip.IsUnspecified() {
+			bestEffort = true
+		}
+	}
+	return &Manager{
+		osName:       osNameLower,
+		backend:      strings.ToLower(backend),
+		bestEffortV4: bestEffort,
+		applySplit:   len(applyRules) / 2,
+		cleanSplit:   len(cleanupRules) / 2,
+		applyRules:   applyRules,
+		cleanupRules: cleanupRules,
+		execFn:       execFn,
+	}, nil
+}
+
 // RenderCleanupRules returns shell commands to remove previously installed rules.
 func RenderCleanupRules(osName, mode, serverIP string, serverPort uint16, backend string) ([]string, error) {
 	osName = strings.ToLower(osName)
@@ -313,6 +526,8 @@ type Manager struct {
 	osName       string
 	backend      string
 	bestEffortV4 bool // dual-stack iptables: tolerate IPv4-only or IPv6-only hosts
+	applySplit   int  // number of IPv4 rules in applyRules when bestEffortV4 is true
+	cleanSplit   int  // number of IPv4 rules in cleanupRules when bestEffortV4 is true
 	applyRules   []string
 	cleanupRules []string
 	appliedClean []string
@@ -524,10 +739,18 @@ func (m *Manager) applyOnce() error {
 	// Dual-stack iptables server mode: apply IPv4 (iptables) and IPv6 (ip6tables)
 	// rule groups independently so IPv4-only hosts (without ip6tables/IPv6) and
 	// IPv6-only hosts (without iptables) both succeed cleanly.
-	if m.bestEffortV4 && len(m.applyRules) == 8 && len(m.cleanupRules) == 8 {
+	if m.bestEffortV4 && len(m.applyRules) > 0 {
+		aSplit := m.applySplit
+		cSplit := m.cleanSplit
+		if aSplit <= 0 {
+			aSplit = len(m.applyRules) / 2
+		}
+		if cSplit <= 0 {
+			cSplit = len(m.cleanupRules) / 2
+		}
 		var v4Err, v6Err error
-		v4Applied := make([]string, 0, 4)
-		for i := 0; i < 4; i++ {
+		v4Applied := make([]string, 0, cSplit)
+		for i := 0; i < aSplit; i++ {
 			if err := m.execFn(m.applyRules[i]); err != nil {
 				v4Err = err
 				for _, c := range v4Applied {
@@ -536,19 +759,19 @@ func (m *Manager) applyOnce() error {
 				v4Applied = nil
 				break
 			}
-			v4Applied = append(v4Applied, m.cleanupRules[i])
 		}
-		v6Applied := make([]string, 0, 4)
-		for i := 4; i < 8; i++ {
+		if v4Err == nil {
+			v4Applied = append(v4Applied, m.cleanupRules[:cSplit]...)
+		}
+		v6Applied := make([]string, 0, len(m.cleanupRules)-cSplit)
+		for i := aSplit; i < len(m.applyRules); i++ {
 			if err := m.execFn(m.applyRules[i]); err != nil {
 				v6Err = err
-				for _, c := range v6Applied {
-					_ = m.execFn(c)
-				}
-				v6Applied = nil
 				break
 			}
-			v6Applied = append(v6Applied, m.cleanupRules[i])
+		}
+		if v6Err == nil {
+			v6Applied = append(v6Applied, m.cleanupRules[cSplit:]...)
 		}
 		m.appliedClean = append(v4Applied, v6Applied...)
 		if v4Err != nil && v6Err != nil {

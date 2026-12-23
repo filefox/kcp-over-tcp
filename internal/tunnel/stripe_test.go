@@ -707,3 +707,59 @@ kcp:
 		t.Fatalf("subsequent idle check must stay at 1 pipe (no flapping), got %d", got)
 	}
 }
+
+func TestAutoStripeColdSeedAndBurstGuard(t *testing.T) {
+	cliCfg, err := config.Parse([]byte(`
+mode: client
+psk: "test-psk-auto-stripe-cold"
+cipher: aes-128-gcm
+server_addr: "203.0.113.56:443"
+kcp:
+  mode: brutal
+  bandwidth_mbps: 600
+  data_shards: 10
+  parity_shards: 3
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	pool, err := NewClientPool(func(ctx context.Context) (*faketcp.ClientConn, error) {
+		return nil, context.Canceled
+	}, cliCfg, nil)
+	if err != nil {
+		t.Fatalf("NewClientPool: %v", err)
+	}
+	defer pool.Close()
+
+	pacer := WrapBrutalPacketConnShared(&stubPacketConn{}, cliCfg.KCP, pool.hostPacers).(*PacedPacketConn)
+	defer pacer.Close()
+	addr := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 56), Port: 443}
+	pacer.SeedHostRXLoss(addr, 0.25)
+	hp := pacer.getPeer(addr).host
+	hp.mu.Lock()
+	hp.knownWireCapBps = 600 * 1_000_000.0 / 8.0
+	hp.mu.Unlock()
+
+	// Seeded loss with zero live rate sample must stay at 1 pipe (no cold-start jump).
+	if got := pool.activeStripeConns(); got != 1 {
+		t.Fatalf("cold-start seeded loss expected 1 pipe, got %d", got)
+	}
+
+	// Single 250ms HTTP probe burst in 2..8 Mbps (bulkRateStreak=1) must stay at 1 pipe.
+	hp.mu.Lock()
+	hp.lastRxBps = 512 * 1024
+	hp.lastRxAt = time.Now()
+	hp.bulkRateStreak = 1
+	hp.mu.Unlock()
+	if got := pool.activeStripeConns(); got != 1 {
+		t.Fatalf("single 4 Mbps burst expected 1 pipe, got %d", got)
+	}
+
+	// Second consecutive window >=2 Mbps (bulkRateStreak=2) unlocks multi-pipe scaling.
+	hp.mu.Lock()
+	hp.bulkRateStreak = 2
+	hp.mu.Unlock()
+	if got := pool.activeStripeConns(); got != 8 {
+		t.Fatalf("sustained 4 Mbps at 25%% loss on 600M expected 8 pipes, got %d", got)
+	}
+}

@@ -28,13 +28,20 @@ func (e *timeoutError) Error() string   { return "i/o timeout" }
 func (e *timeoutError) Timeout() bool   { return true }
 func (e *timeoutError) Temporary() bool { return true }
 
+// closeNoticePayload is an 8-byte AEAD-authenticated graceful-close sentinel sent
+// inside the encrypted data stream before TCP FIN|ACK. Because it is shorter than
+// KCP's 24-byte header (IKCP_OVERHEAD), older servers silently ignore it while
+// updated servers immediately tear down the session instead of waiting for SessionTimeout.
+var closeNoticePayload = []byte{0x00, 0x00, 0x00, 0x00, 'K', 'F', 'I', 'N'}
+
 // Hooks provides optional lock-free metric callbacks for TX, RX, and auth/replay drops.
 type Hooks struct {
-	OnTx       func(bytes int)
-	OnRx       func(bytes int)
-	OnAuthDrop func()
-	OnClose    func(err error)
-	OnCipher   func(local, negotiated string)
+	OnTx        func(bytes int)
+	OnRx        func(bytes int)
+	OnAuthDrop  func()
+	OnClose     func(err error)
+	OnPeerClose func(addr net.Addr)
+	OnCipher    func(local, negotiated string)
 }
 
 type PeerKey struct {

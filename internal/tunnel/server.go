@@ -26,6 +26,9 @@ type Server struct {
 	capsMu       sync.RWMutex
 	hostReinject map[string]bool
 
+	sessMu   sync.Mutex
+	sessions map[string]*kcp.UDPSession
+
 	closeMu sync.Mutex
 	closed  bool
 }
@@ -41,7 +44,7 @@ func NewServer(conn *faketcp.ServerConn, cfg *config.Config, handler func(stream
 	if err != nil {
 		return nil, err
 	}
-	return &Server{
+	srv := &Server{
 		conn:         conn,
 		cfg:          cfg,
 		handler:      handler,
@@ -49,7 +52,26 @@ func NewServer(conn *faketcp.ServerConn, cfg *config.Config, handler func(stream
 		paced:        paced,
 		stripes:      newStripeHub(),
 		hostReinject: make(map[string]bool),
-	}, nil
+		sessions:     make(map[string]*kcp.UDPSession),
+	}
+	conn.SetPeerCloseHandler(srv.closePeerSession)
+	return srv, nil
+}
+
+func (s *Server) closePeerSession(addr net.Addr) {
+	if addr == nil {
+		return
+	}
+	k := addr.String()
+	s.sessMu.Lock()
+	sess := s.sessions[k]
+	if sess != nil {
+		delete(s.sessions, k)
+	}
+	s.sessMu.Unlock()
+	if sess != nil {
+		_ = sess.Close()
+	}
 }
 
 func (s *Server) setHostReinject(addr net.Addr, enable bool) {
@@ -102,6 +124,24 @@ func (s *Server) Serve(ctx context.Context) error {
 func (s *Server) serveSession(ctx context.Context, kcpSess *kcp.UDPSession) {
 	defer kcpSess.Close()
 	peerAddr := kcpSess.RemoteAddr()
+	var sessKey string
+	if peerAddr != nil {
+		sessKey = peerAddr.String()
+		s.sessMu.Lock()
+		prev := s.sessions[sessKey]
+		s.sessions[sessKey] = kcpSess
+		s.sessMu.Unlock()
+		if prev != nil && prev != kcpSess {
+			_ = prev.Close()
+		}
+		defer func() {
+			s.sessMu.Lock()
+			if s.sessions[sessKey] == kcpSess {
+				delete(s.sessions, sessKey)
+			}
+			s.sessMu.Unlock()
+		}()
+	}
 	if s.paced != nil && peerAddr != nil {
 		s.paced.RegisterKCPSession(peerAddr, kcpSess)
 		s.paced.AttachSessionOOB(peerAddr, kcpSess)
