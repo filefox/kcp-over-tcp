@@ -1,6 +1,7 @@
 package faketcp
 
 import (
+	"context"
 	"net"
 	"net/netip"
 	"testing"
@@ -296,5 +297,90 @@ func TestSharePortMultiPort(t *testing.T) {
 	v3 := <-verdicts
 	if v3.id != 103 || v3.verdict != nfqueue.NFAccept || v3.mark != 0 {
 		t.Fatalf("unlisted port 9999 unexpected verdict: %+v", v3)
+	}
+}
+
+func TestSharePortMixedSharedAndDedicated(t *testing.T) {
+	cliLink, srvLink := rawlink.NewMockPair()
+	defer cliLink.Close()
+	defer srvLink.Close()
+
+	srvIP := netip.MustParseAddr("203.0.113.10")
+	cliIP := netip.MustParseAddr("198.51.100.20")
+	srvEnv := rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       srvIP,
+		LocalMAC:      [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}
+	cliEnv := rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       cliIP,
+		LocalMAC:      [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x55},
+		GatewayMAC:    [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}
+	verdicts := make(chan shareVerdictRec, 8)
+
+	srv, err := ListenServer(srvLink, ServerConfig{
+		Env:         srvEnv,
+		ListenPorts: []uint16{443, 40443},
+		SharePort:   true,
+		SharePorts:  []uint16{443}, // 443 shared with Caddy; 40443 standalone Fake-TCP
+		ShareVerdict: func(id, v, mark uint32) {
+			verdicts <- shareVerdictRec{id: id, verdict: v, mark: mark}
+		},
+		PSK:            []byte("mixed-psk"),
+		Cipher:         "aes-128-gcm",
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("ListenServer mixed: %v", err)
+	}
+	defer srv.Close()
+
+	// 1. Dedicated port 40443 accepts a direct DialClient handshake without NFQUEUE/kernel SYN-ACK.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	mux := NewClientMux(cliLink, true)
+	defer mux.Close()
+	cDed, err := DialClientOnMux(ctx, mux, ClientConfig{
+		Env: cliEnv, ServerIP: srvIP, ServerPort: 40443,
+		PSK: []byte("mixed-psk"), Cipher: "aes-128-gcm", VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("DialClient dedicated 40443 failed: %v", err)
+	}
+	defer cDed.Close()
+
+	// 2. Shared port 443 still uses NFQUEUE + kernel SYN-ACK learning.
+	cliTpl := packet.NewHeaderTemplate(net.HardwareAddr(cliEnv.LocalMAC[:]), net.HardwareAddr(srvEnv.LocalMAC[:]), cliIP, srvIP, 53000, 443)
+	srvTpl := packet.NewHeaderTemplate(net.HardwareAddr(srvEnv.LocalMAC[:]), net.HardwareAddr(cliEnv.LocalMAC[:]), srvIP, cliIP, 443, 53000)
+	var synBuf, saBuf, authBuf [packet.MaxFrameSize]byte
+	synLen := cliTpl.BuildSYN(synBuf[:], 7000, 1)
+	_ = cliLink.WritePacketData(synBuf[:synLen])
+	saLen := srvTpl.BuildSYNACKWithOpts(saBuf[:], 8000, 7001, 65535, nil, 0)
+	_ = cliLink.WritePacketData(saBuf[:saLen])
+	for i := 0; i < 50; i++ {
+		srv.mu.RLock()
+		pe := srv.pending[srv.peerKey(cliIP, 53000, 443)]
+		ok := pe != nil && pe.synAckSeen
+		srv.mu.RUnlock()
+		if ok {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	_, authPayload, err := crypto.NewClientHandshake([]byte("mixed-psk"), 7000, 8000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(authBuf[packet.FixedHeaderLen:], authPayload)
+	fLen, _ := cliTpl.BuildDataFrame(authBuf[:], len(authPayload), 7001, 8001, 2)
+	srv.HandleSharePacket(201, authBuf[packet.EthHeaderLen:fLen])
+	v := <-verdicts
+	if v.id != 201 || v.verdict != nfqueue.NFRepeat || v.mark != firewall.MarkShareHijack {
+		t.Fatalf("shared port 443 unexpected verdict: %+v", v)
+	}
+	if srv.ActiveCount() != 2 {
+		t.Fatalf("ActiveCount = %d, want 2 (1 dedicated + 1 shared)", srv.ActiveCount())
 	}
 }
