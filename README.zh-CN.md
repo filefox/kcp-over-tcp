@@ -120,7 +120,7 @@ sudo ./install-macos.sh uninstall
 | `tls.sni` | 客户端 | `www.microsoft.com` | TLS `ClientHello` 中的 SNI 域名 |
 | `tls.server_names` | 服务端 | 空 | 允许的 SNI 白名单，留空则允许任意合法 SNI |
 | `tls.fallback_addr` | 服务端 | 空 | 主动探测回落目标；留空默认 `server_names[0]:443`，设为 `"none"` 关闭回落 |
-| `tls.fingerprint` | 客户端 | `chrome` | 浏览器指纹预设：`chrome`、`firefox`、`safari` |
+| `tls.fingerprint` | 客户端 | `chrome` | 浏览器指纹预设：`chrome`（Chrome 155）、`firefox`（Firefox 148）、`safari`（Safari 26.3） |
 | `tls.alpn` | 客户端 | `["h2", "http/1.1"]` | TLS ALPN 列表 |
 
 关闭 TLS 1.3 伪装（两端配置均需设置）：

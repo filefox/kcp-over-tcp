@@ -2,6 +2,7 @@ package crypto
 
 import (
 	"bytes"
+	"crypto/ecdh"
 	"crypto/mlkem"
 	"crypto/sha256"
 	"crypto/tls"
@@ -10,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -30,14 +32,24 @@ func TestTLSClientHelloParsedByStdlibCryptoTLS(t *testing.T) {
 			if err != nil {
 				t.Fatalf("NewTLSClientHandshake(%s): %v", fp, err)
 			}
-			if fp == "chrome" {
+			switch fp {
+			case "chrome":
 				// Chrome 155 ClientHello (~1923..2019B across 2 TCP segments due to X25519MLKEM768,
 				// trust_anchors, and BoringGREASEECH 144/176/208/240B payload family).
 				if len(chBytes) < 1900 || len(chBytes) > 2050 {
 					t.Fatalf("unexpected Chrome 155 ClientHello record length: %d bytes", len(chBytes))
 				}
-			} else if len(chBytes) > 1460 {
-				t.Fatalf("ClientHello too large for single TCP segment: %d bytes", len(chBytes))
+			case "firefox":
+				// Firefox 148 ClientHello (~1892B across 2 TCP segments due to X25519MLKEM768,
+				// X25519, P-256 key shares, and GREASE ECH 239B payload).
+				if len(chBytes) < 1850 || len(chBytes) > 1950 {
+					t.Fatalf("unexpected Firefox 148 ClientHello record length: %d bytes", len(chBytes))
+				}
+			case "safari":
+				// Safari 26.3 ClientHello (~1540B across 2 TCP segments due to X25519MLKEM768).
+				if len(chBytes) < 1500 || len(chBytes) > 1600 {
+					t.Fatalf("unexpected Safari 26.3 ClientHello record length: %d bytes", len(chBytes))
+				}
 			}
 
 			// Feed our camouflaged ClientHello into Go's real crypto/tls.Server and
@@ -575,6 +587,9 @@ func TestChrome155FingerprintAndJA4(t *testing.T) {
 	if 42+echPayLen != len(ech) {
 		t.Fatalf("GREASE ECH len mismatch: header+payload=%d, extLen=%d", 42+echPayLen, len(ech))
 	}
+	if binary.BigEndian.Uint16(ech[6:8]) != 32 || (ech[8+31]&0x80) != 0 {
+		t.Fatalf("GREASE ECH encapsulated key must be 32B X25519 public key (MSB bit 255 == 0)")
+	}
 
 	// Verify X25519MLKEM768 key share has valid ML-KEM-768 encapsulation key and independent X25519 share.
 	ks := seen[tlsExtKeyShare][2:]
@@ -635,5 +650,385 @@ func TestChrome155FingerprintAndJA4(t *testing.T) {
 			t.Fatalf("ALPS extension (0x%04x) must be omitted when ALPN is single http/1.1", et)
 		}
 		exts = exts[4+el:]
+	}
+}
+
+type parsedWireExt struct {
+	typ  uint16
+	body []byte
+}
+
+func parseClientHelloWire(t *testing.T, rec []byte) (ciphers []uint16, exts []parsedWireExt, extMap map[uint16][]byte) {
+	t.Helper()
+	hs := rec[5:]
+	off := 4 + 2 + 32
+	off += 1 + int(hs[off])
+	csLen := int(binary.BigEndian.Uint16(hs[off : off+2]))
+	off += 2
+	for i := 0; i < csLen; i += 2 {
+		ciphers = append(ciphers, binary.BigEndian.Uint16(hs[off+i:off+i+2]))
+	}
+	off += csLen
+	off += 1 + int(hs[off])
+	extTotal := int(binary.BigEndian.Uint16(hs[off : off+2]))
+	off += 2
+	raw := hs[off : off+extTotal]
+	extMap = make(map[uint16][]byte)
+	for len(raw) >= 4 {
+		et := binary.BigEndian.Uint16(raw[0:2])
+		el := int(binary.BigEndian.Uint16(raw[2:4]))
+		eb := raw[4 : 4+el]
+		raw = raw[4+el:]
+		exts = append(exts, parsedWireExt{typ: et, body: eb})
+		extMap[et] = eb
+	}
+	return ciphers, exts, extMap
+}
+
+func parseWireU16List(t *testing.T, body []byte) []uint16 {
+	t.Helper()
+	if len(body) < 2 {
+		t.Fatalf("u16 list too short: %d", len(body))
+	}
+	n := int(binary.BigEndian.Uint16(body[0:2]))
+	if n%2 != 0 || 2+n != len(body) {
+		t.Fatalf("invalid u16 list len=%d bodyLen=%d", n, len(body))
+	}
+	out := make([]uint16, n/2)
+	for i := range out {
+		out[i] = binary.BigEndian.Uint16(body[2+i*2 : 4+i*2])
+	}
+	return out
+}
+
+func TestFirefox148FingerprintAndJA4(t *testing.T) {
+	psk := []byte("firefox148-test-psk")
+	opts := TLSOptions{
+		Enabled:     true,
+		SNI:         "www.example.com",
+		ALPN:        []string{"h2", "http/1.1"},
+		Fingerprint: "firefox",
+	}
+	ch, rec, err := NewTLSClientHandshake(psk, 1001, 2002, opts)
+	if err != nil {
+		t.Fatalf("NewTLSClientHandshake: %v", err)
+	}
+
+	// Exact JA4 match with refraction-networking/utls HelloFirefox_148 & Xray hellofirefox_148.
+	const wantJA4 = "t13d1715h2_5b57614c22b0_a54fffd0eb61"
+	if got := computeClientHelloJA4(t, rec); got != wantJA4 {
+		t.Fatalf("Firefox 148 JA4 = %q, want %q", got, wantJA4)
+	}
+
+	ciphers, exts, extMap := parseClientHelloWire(t, rec)
+	wantCiphers := []uint16{
+		tlsCipherAES128GCM, tlsCipherChaCha20Poly1305, tlsCipherAES256GCM,
+		0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030, 0xc00a, 0xc009,
+		0xc013, 0xc014, 0x009c, 0x009d, 0x002f, 0x0035,
+	}
+	if !slices.Equal(ciphers, wantCiphers) {
+		t.Fatalf("Firefox 148 ciphers = %x, want %x", ciphers, wantCiphers)
+	}
+	for _, c := range ciphers {
+		if isTestGREASE(c) {
+			t.Fatalf("Firefox 148 must not emit GREASE cipher %#04x", c)
+		}
+	}
+
+	wantExtOrder := []uint16{
+		tlsExtServerName, tlsExtExtendedMasterSecret, tlsExtRenegotiationInfo,
+		tlsExtSupportedGroups, tlsExtECPointFormats, tlsExtALPN,
+		tlsExtStatusRequest, tlsExtDelegatedCredentials, tlsExtSCT,
+		tlsExtKeyShare, tlsExtSupportedVersions, tlsExtSignatureAlgorithms,
+		tlsExtRecordSizeLimit, tlsExtCompressCertificate, tlsExtEncryptedClientHello,
+	}
+	gotExtOrder := make([]uint16, len(exts))
+	for i, e := range exts {
+		if isTestGREASE(e.typ) {
+			t.Fatalf("Firefox 148 must not emit GREASE extension %#04x", e.typ)
+		}
+		gotExtOrder[i] = e.typ
+	}
+	if !slices.Equal(gotExtOrder, wantExtOrder) {
+		t.Fatalf("Firefox 148 ext order = %x, want %x", gotExtOrder, wantExtOrder)
+	}
+	for _, forbidden := range []uint16{tlsExtSessionTicket, tlsExtPSKKeyExchangeModes, tlsExtPadding} {
+		if _, ok := extMap[forbidden]; ok {
+			t.Fatalf("Firefox 148 must omit extension %#04x", forbidden)
+		}
+	}
+
+	if got := parseWireU16List(t, extMap[tlsExtSupportedGroups]); !slices.Equal(got, []uint16{
+		tlsGroupX25519MLKEM768, tlsGroupX25519, tlsGroupSecp256r1,
+		tlsGroupSecp384r1, tlsGroupSecp521r1, tlsGroupFFDHE2048, tlsGroupFFDHE3072,
+	}) {
+		t.Fatalf("Firefox 148 supported_groups = %x", got)
+	}
+	if got := parseWireU16List(t, extMap[tlsExtDelegatedCredentials]); !slices.Equal(got, []uint16{0x0403, 0x0503, 0x0603, 0x0203}) {
+		t.Fatalf("Firefox 148 delegated_credentials = %x", got)
+	}
+	if got := extMap[tlsExtRecordSizeLimit]; !bytes.Equal(got, []byte{0x40, 0x01}) {
+		t.Fatalf("Firefox 148 record_size_limit = %x, want 4001", got)
+	}
+	if got := extMap[tlsExtCompressCertificate]; !bytes.Equal(got, []byte{0x06, 0x00, 0x01, 0x00, 0x02, 0x00, 0x03}) {
+		t.Fatalf("Firefox 148 compress_certificate = %x", got)
+	}
+	if got := parseWireU16List(t, extMap[tlsExtSignatureAlgorithms]); !slices.Equal(got, []uint16{
+		0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806,
+		0x0401, 0x0501, 0x0601, 0x0203, 0x0201,
+	}) {
+		t.Fatalf("Firefox 148 signature_algorithms = %x", got)
+	}
+	if got := extMap[tlsExtSupportedVersions]; !bytes.Equal(got, []byte{0x04, 0x03, 0x04, 0x03, 0x03}) {
+		t.Fatalf("Firefox 148 supported_versions = %x", got)
+	}
+
+	// Verify key_share order [X25519MLKEM768(1216), X25519(32), P-256(65)] and classical X25519 reuse.
+	ks := extMap[tlsExtKeyShare]
+	ksLen := int(binary.BigEndian.Uint16(ks[0:2]))
+	ks = ks[2 : 2+ksLen]
+	type ksEntry struct {
+		grp  uint16
+		data []byte
+	}
+	var shares []ksEntry
+	for len(ks) >= 4 {
+		g := binary.BigEndian.Uint16(ks[0:2])
+		kl := int(binary.BigEndian.Uint16(ks[2:4]))
+		shares = append(shares, ksEntry{grp: g, data: ks[4 : 4+kl]})
+		ks = ks[4+kl:]
+	}
+	if len(shares) != 3 ||
+		shares[0].grp != tlsGroupX25519MLKEM768 || len(shares[0].data) != 1216 ||
+		shares[1].grp != tlsGroupX25519 || len(shares[1].data) != 32 ||
+		shares[2].grp != tlsGroupSecp256r1 || len(shares[2].data) != 65 {
+		t.Fatalf("unexpected Firefox 148 key_share entries: count=%d", len(shares))
+	}
+	if _, err := mlkem.NewEncapsulationKey768(shares[0].data[:1184]); err != nil {
+		t.Fatalf("invalid ML-KEM-768 encapsulation key: %v", err)
+	}
+	if !bytes.Equal(shares[0].data[1184:], shares[1].data) {
+		t.Fatal("Firefox 148 X25519MLKEM768 must reuse the standalone X25519 key share")
+	}
+	if _, err := ecdh.P256().NewPublicKey(shares[2].data); err != nil {
+		t.Fatalf("invalid P-256 key share: %v", err)
+	}
+
+	// Verify GREASE ECH shape and that both AES-128-GCM and ChaCha20-Poly1305 AEADs are sampled.
+	var sawAES, sawChaCha bool
+	for i := 0; i < 64; i++ {
+		_, sampleRec, err := NewTLSClientHandshake(psk, uint32(2000+i), uint32(3000+i), opts)
+		if err != nil {
+			t.Fatalf("NewTLSClientHandshake(%d): %v", i, err)
+		}
+		_, _, sMap := parseClientHelloWire(t, sampleRec)
+		ech := sMap[tlsExtEncryptedClientHello]
+		if len(ech) != 281 || ech[0] != 0x00 {
+			t.Fatalf("unexpected Firefox 148 GREASE ECH len=%d outer=%d", len(ech), ech[0])
+		}
+		if binary.BigEndian.Uint16(ech[1:3]) != hpkeKDFHKDFSHA256 {
+			t.Fatalf("unexpected Firefox 148 ECH KDF: %#04x", binary.BigEndian.Uint16(ech[1:3]))
+		}
+		aead := binary.BigEndian.Uint16(ech[3:5])
+		switch aead {
+		case hpkeAEADAES128GCM:
+			sawAES = true
+		case hpkeAEADChaCha20Poly1305:
+			sawChaCha = true
+		default:
+			t.Fatalf("unexpected Firefox 148 ECH AEAD: %#04x", aead)
+		}
+		if binary.BigEndian.Uint16(ech[6:8]) != 32 || (ech[8+31]&0x80) != 0 {
+			t.Fatalf("Firefox 148 GREASE ECH enc must be 32B X25519 public key")
+		}
+		if binary.BigEndian.Uint16(ech[40:42]) != 239 {
+			t.Fatalf("Firefox 148 GREASE ECH payload len = %d, want 239", binary.BigEndian.Uint16(ech[40:42]))
+		}
+		if sawAES && sawChaCha {
+			break
+		}
+	}
+	if !sawAES || !sawChaCha {
+		t.Fatalf("expected Firefox 148 GREASE ECH to sample both AES-128-GCM and ChaCha20 (aes=%v chacha=%v)", sawAES, sawChaCha)
+	}
+
+	// Verify full handshake and bidirectional encrypted roundtrip.
+	flight, srvCipher, err := ServerHandleTLSClientHello(psk, 1001, 2002, rec, CipherAES128GCM, TLSOptions{
+		Enabled:     true,
+		ServerNames: []string{"www.example.com"},
+	})
+	if err != nil {
+		t.Fatalf("ServerHandleTLSClientHello: %v", err)
+	}
+	cliCipher, err := ch.Complete(SplitTLSRecordsForTCP(flight, 1360)[0], CipherAES128GCM)
+	if err != nil {
+		t.Fatalf("Complete: %v", err)
+	}
+	msg := []byte("firefox148-roundtrip-payload")
+	var wire, plain [256]byte
+	n, err := cliCipher.SealInto(wire[:], msg)
+	if err != nil {
+		t.Fatalf("cli SealInto: %v", err)
+	}
+	if got, err := srvCipher.OpenInto(plain[:], wire[:n]); err != nil || !bytes.Equal(got, msg) {
+		t.Fatalf("srv OpenInto: got=%q err=%v", got, err)
+	}
+	n, err = srvCipher.SealInto(wire[:], msg)
+	if err != nil {
+		t.Fatalf("srv SealInto: %v", err)
+	}
+	if got, err := cliCipher.OpenInto(plain[:], wire[:n]); err != nil || !bytes.Equal(got, msg) {
+		t.Fatalf("cli OpenInto: got=%q err=%v", got, err)
+	}
+}
+
+func TestSafari263FingerprintAndJA4(t *testing.T) {
+	psk := []byte("safari263-test-psk")
+	opts := TLSOptions{
+		Enabled:     true,
+		SNI:         "www.example.com",
+		ALPN:        []string{"h2", "http/1.1"},
+		Fingerprint: "safari",
+	}
+	ch, rec, err := NewTLSClientHandshake(psk, 1001, 2002, opts)
+	if err != nil {
+		t.Fatalf("NewTLSClientHandshake: %v", err)
+	}
+
+	// Exact JA4 match with refraction-networking/utls HelloSafari_26_3 & Xray hellosafari_26_3.
+	const wantJA4 = "t13d2013h2_a09f3c656075_7f0f34a4126d"
+	if got := computeClientHelloJA4(t, rec); got != wantJA4 {
+		t.Fatalf("Safari 26.3 JA4 = %q, want %q", got, wantJA4)
+	}
+
+	ciphers, exts, extMap := parseClientHelloWire(t, rec)
+	if len(ciphers) != 21 || !isTestGREASE(ciphers[0]) {
+		t.Fatalf("Safari 26.3 ciphers len=%d first=%#04x", len(ciphers), ciphers[0])
+	}
+	wantRealCiphers := []uint16{
+		tlsCipherAES256GCM, tlsCipherChaCha20Poly1305, tlsCipherAES128GCM,
+		0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0xc00a, 0xc009,
+		0xc014, 0xc013, 0x009d, 0x009c, 0x0035, 0x002f, 0xc008, 0xc012, 0x000a,
+	}
+	if !slices.Equal(ciphers[1:], wantRealCiphers) {
+		t.Fatalf("Safari 26.3 ciphers = %x, want %x", ciphers[1:], wantRealCiphers)
+	}
+
+	if len(exts) != 15 {
+		t.Fatalf("Safari 26.3 ext count = %d, want 15", len(exts))
+	}
+	if !isTestGREASE(exts[0].typ) || len(exts[0].body) != 0 {
+		t.Fatalf("Safari 26.3 first ext must be empty GREASE, got %#04x len=%d", exts[0].typ, len(exts[0].body))
+	}
+	if !isTestGREASE(exts[14].typ) || !bytes.Equal(exts[14].body, []byte{0x00}) || exts[14].typ == exts[0].typ {
+		t.Fatalf("Safari 26.3 last ext must be distinct 1B 0x00 GREASE, first=%#04x last=%#04x body=%x", exts[0].typ, exts[14].typ, exts[14].body)
+	}
+	wantMidOrder := []uint16{
+		tlsExtServerName, tlsExtExtendedMasterSecret, tlsExtRenegotiationInfo,
+		tlsExtSupportedGroups, tlsExtECPointFormats, tlsExtALPN,
+		tlsExtStatusRequest, tlsExtSignatureAlgorithms, tlsExtSCT,
+		tlsExtKeyShare, tlsExtPSKKeyExchangeModes, tlsExtSupportedVersions,
+		tlsExtCompressCertificate,
+	}
+	gotMidOrder := make([]uint16, 13)
+	for i := 0; i < 13; i++ {
+		gotMidOrder[i] = exts[i+1].typ
+	}
+	if !slices.Equal(gotMidOrder, wantMidOrder) {
+		t.Fatalf("Safari 26.3 ext order = %x, want %x", gotMidOrder, wantMidOrder)
+	}
+	for _, forbidden := range []uint16{tlsExtSessionTicket, tlsExtPadding, tlsExtEncryptedClientHello} {
+		if _, ok := extMap[forbidden]; ok {
+			t.Fatalf("Safari 26.3 must omit extension %#04x", forbidden)
+		}
+	}
+
+	groups := parseWireU16List(t, extMap[tlsExtSupportedGroups])
+	if len(groups) != 6 || !isTestGREASE(groups[0]) || !slices.Equal(groups[1:], []uint16{
+		tlsGroupX25519MLKEM768, tlsGroupX25519, tlsGroupSecp256r1, tlsGroupSecp384r1, tlsGroupSecp521r1,
+	}) {
+		t.Fatalf("Safari 26.3 supported_groups = %x", groups)
+	}
+	gGroup := groups[0]
+
+	sigAlgs := parseWireU16List(t, extMap[tlsExtSignatureAlgorithms])
+	if !slices.Equal(sigAlgs, []uint16{
+		0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0805,
+		0x0501, 0x0806, 0x0601, 0x0201,
+	}) {
+		t.Fatalf("Safari 26.3 signature_algorithms = %x", sigAlgs)
+	}
+	for _, sa := range sigAlgs {
+		if isTestGREASE(sa) {
+			t.Fatalf("Safari 26.3 signature_algorithms must not include GREASE %#04x", sa)
+		}
+	}
+
+	ks := extMap[tlsExtKeyShare]
+	ksLen := int(binary.BigEndian.Uint16(ks[0:2]))
+	ks = ks[2 : 2+ksLen]
+	type ksEntry struct {
+		grp  uint16
+		data []byte
+	}
+	var shares []ksEntry
+	for len(ks) >= 4 {
+		g := binary.BigEndian.Uint16(ks[0:2])
+		kl := int(binary.BigEndian.Uint16(ks[2:4]))
+		shares = append(shares, ksEntry{grp: g, data: ks[4 : 4+kl]})
+		ks = ks[4+kl:]
+	}
+	if len(shares) != 3 ||
+		shares[0].grp != gGroup || !bytes.Equal(shares[0].data, []byte{0x00}) ||
+		shares[1].grp != tlsGroupX25519MLKEM768 || len(shares[1].data) != 1216 ||
+		shares[2].grp != tlsGroupX25519 || len(shares[2].data) != 32 {
+		t.Fatalf("unexpected Safari 26.3 key_share entries: count=%d", len(shares))
+	}
+	if _, err := mlkem.NewEncapsulationKey768(shares[1].data[:1184]); err != nil {
+		t.Fatalf("invalid ML-KEM-768 encapsulation key: %v", err)
+	}
+	if bytes.Equal(shares[1].data[1184:], shares[2].data) {
+		t.Fatal("Safari 26.3 X25519MLKEM768 must use an independent X25519 key")
+	}
+
+	if got := extMap[tlsExtPSKKeyExchangeModes]; !bytes.Equal(got, []byte{0x01, 0x01}) {
+		t.Fatalf("Safari 26.3 psk_key_exchange_modes = %x", got)
+	}
+	sv := extMap[tlsExtSupportedVersions]
+	if len(sv) != 7 || sv[0] != 0x06 || !isTestGREASE(binary.BigEndian.Uint16(sv[1:3])) ||
+		!bytes.Equal(sv[3:], []byte{0x03, 0x04, 0x03, 0x03}) {
+		t.Fatalf("Safari 26.3 supported_versions = %x", sv)
+	}
+	if got := extMap[tlsExtCompressCertificate]; !bytes.Equal(got, []byte{0x02, 0x00, 0x01}) {
+		t.Fatalf("Safari 26.3 compress_certificate = %x", got)
+	}
+
+	// Verify full handshake and bidirectional encrypted roundtrip.
+	flight, srvCipher, err := ServerHandleTLSClientHello(psk, 1001, 2002, rec, CipherAES128GCM, TLSOptions{
+		Enabled:     true,
+		ServerNames: []string{"www.example.com"},
+	})
+	if err != nil {
+		t.Fatalf("ServerHandleTLSClientHello: %v", err)
+	}
+	cliCipher, err := ch.Complete(SplitTLSRecordsForTCP(flight, 1360)[0], CipherAES128GCM)
+	if err != nil {
+		t.Fatalf("Complete: %v", err)
+	}
+	msg := []byte("safari263-roundtrip-payload")
+	var wire, plain [256]byte
+	n, err := cliCipher.SealInto(wire[:], msg)
+	if err != nil {
+		t.Fatalf("cli SealInto: %v", err)
+	}
+	if got, err := srvCipher.OpenInto(plain[:], wire[:n]); err != nil || !bytes.Equal(got, msg) {
+		t.Fatalf("srv OpenInto: got=%q err=%v", got, err)
+	}
+	n, err = srvCipher.SealInto(wire[:], msg)
+	if err != nil {
+		t.Fatalf("srv SealInto: %v", err)
+	}
+	if got, err := cliCipher.OpenInto(plain[:], wire[:n]); err != nil || !bytes.Equal(got, msg) {
+		t.Fatalf("cli OpenInto: got=%q err=%v", got, err)
 	}
 }

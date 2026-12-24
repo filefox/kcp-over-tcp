@@ -754,7 +754,7 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 	authPayload := pkt.Payload
 	authStartSeq := pkt.Seq
 	if s.cfg.TLS.Enabled {
-		// Reassemble multi-segment / out-of-order TLS ClientHello (e.g. Chrome 155 ~1955B).
+		// Reassemble multi-segment / out-of-order PQ TLS ClientHello (Chrome 155 / Firefox 148 / Safari 26.3 ~1.5-2.0KB).
 		var needMore bool
 		var ackNum uint32
 		var extraOOO map[uint32][]byte
@@ -855,7 +855,7 @@ func isTLSClientHelloStart(payload []byte) (int, bool) {
 }
 
 // ingestTLSClientHello reassembles multi-segment and out-of-order TLS ClientHello
-// records (such as Chrome 155 ~1955B with X25519MLKEM768) while keeping single-segment
+// records (such as Chrome 155 / Firefox 148 / Safari 26.3 ~1.5-2.0KB with X25519MLKEM768) while keeping single-segment
 // handshakes on a zero-allocation fast path.
 func (pe *pendingEntry) ingestTLSClientHello(seq uint32, payload []byte) (out []byte, startSeq uint32, needMore bool, ackNum uint32, extraOOO map[uint32][]byte) {
 	pe.mu.Lock()

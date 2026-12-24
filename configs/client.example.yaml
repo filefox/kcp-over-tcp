@@ -28,7 +28,7 @@ tls:
   enabled: true
   sni: "www.microsoft.com"
   alpn: ["h2", "http/1.1"]
-  # Browser fingerprint preset: chrome (default), firefox, safari
+  # Browser fingerprint preset: chrome (Chrome 155, default), firefox (Firefox 148), safari (Safari 26.3)
   fingerprint: chrome
 
 kcp:

@@ -73,7 +73,10 @@
 ### 3. 加密算法协商与可选 TLS 1.3 伪装（`tls.enabled`）
 - **AEAD 套件与防重放**：`cipher: auto` 在握手阶段自动协商双方支持的套件（`aes-128-gcm` / `aes-256-gcm` / `chacha20-poly1305`），搭配 `AES-256(hpKey, AEADTag)` 头部保护与 RFC 6479 **8128 包** O(1) 防重放环形窗口。
 - **可选 TLS 1.3 伪装**：示例配置与部署脚本默认 `tls.enabled: true`；两端设为 `false` 时直接传输原生 Fake-TCP 加密帧（节省 4 字节记录开销）。开启时提供：
-  - **Chrome 155 `ClientHello` 指纹**（对齐 `utls` `HelloChrome_155` / Xray-core `hellochrome_155`，JA4 `t13d1517h2_8daaf6152771_cb7bf5808d99`）：含 15 个加密套件（+ GREASE）、`X25519MLKEM768 (0x11ec)` 后量子混合密钥共享、`ML-DSA-44/65/87`、`ALPS (0x44cd)`、`trust_anchors (0xca34)`、`GREASE ECH (0xfe0d)`，无 `padding (0x0015)`，分 2 个 TCP 段发送并由服务端有界乱序重组；临时 X25519 公钥位于 `key_share`，PSK HMAC-SHA256 认证标签位于 32 字节 `SessionID`。
+  - **现代后量子 `ClientHello` 指纹**（对齐 `utls` / Xray-core，均在 `X25519` 前携带 `X25519MLKEM768 (0x11ec)`，分 2 个 TCP 段发送并由服务端有界乱序重组；临时 X25519 公钥位于 `key_share`，PSK HMAC-SHA256 认证标签位于 32 字节 `SessionID`）：
+    - **Chrome 155**（`chrome` / `HelloChrome_155` / `hellochrome_155`，JA4 `t13d1517h2_8daaf6152771_cb7bf5808d99`）：15 个加密套件（+ GREASE）、`ML-DSA-44/65/87`、`ALPS (0x44cd)`、`trust_anchors (0xca34)`、`GREASE ECH (0xfe0d)`，无 `padding (0x0015)`。
+    - **Firefox 148**（`firefox` / `HelloFirefox_148` / `hellofirefox_148`，JA4 `t13d1715h2_5b57614c22b0_a54fffd0eb61`）：17 个加密套件、`X25519MLKEM768` 复用 `X25519` + `P-256` 密钥共享、`delegated_credentials (0x0022)`、`record_size_limit (0x001c)`、`zlib/brotli/zstd` 证书压缩、`GREASE ECH (0xfe0d)`。
+    - **Safari 26.3**（`safari` / `HelloSafari_26_3` / `hellosafari_26_3`，JA4 `t13d2013h2_a09f3c656075_7f0f34a4126d`）：20 个加密套件（+ GREASE）、`X25519MLKEM768` + 独立 `X25519`、`zlib` 证书压缩。
   - **1-RTT 鉴权与探测回落**：服务端返回 ~2.9–4.1 KB 的 3 段 `ServerHello + CCS + 加密证书链`（首段自包含认证，保持 1-RTT 零额外延迟）。未认证探测在独占端口下透明回落至 `tls.fallback_addr`（默认 `tls.server_names[0]:443`，设 `"none"` 可关闭）；在 `share_port` 模式下直接透传至宿主机同端口真实服务。
   - **虚拟多段 `17 03 03` TLS Application Data 记录**：大包突发（`≥1000B`）时每 4–7 包声明一个 5–10 KB 记录头，后续包省略 5B 记录头且保持逐包独立 AEAD 解密（零队头阻塞）。
 
@@ -105,7 +108,7 @@
 
 ## 从源码编译
 
-> 仓库内置 `third_party/kcp-go`（已在 `go.mod` 中通过 `replace` 指向），无需额外拉取补丁依赖。可用 `-X main.version=v1.6.2 -X main.commit=<sha> -X main.buildDate=<rfc3339>` 注入版本信息。
+> 仓库内置 `third_party/kcp-go`（已在 `go.mod` 中通过 `replace` 指向），无需额外拉取补丁依赖。可用 `-X main.version=v1.6.3 -X main.commit=<sha> -X main.buildDate=<rfc3339>` 注入版本信息。
 
 ```bash
 git clone https://github.com/filefox/kcp-over-tcp.git && cd kcp-over-tcp

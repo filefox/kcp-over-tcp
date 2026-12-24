@@ -73,7 +73,10 @@
 ### 3. Cipher Negotiation & Optional TLS 1.3 Camouflage (`tls.enabled`)
 - **AEAD & Anti-Replay**: `cipher: auto` negotiates the mutually supported AEAD cipher during handshake (`aes-128-gcm`, `aes-256-gcm`, or `chacha20-poly1305`), paired with `AES-256(hpKey, AEADTag)` header protection and an RFC 6479 **8128-packet** O(1) anti-replay ring window.
 - **Optional TLS 1.3 Camouflage**: Examples and deploy scripts set `tls.enabled: true` by default; setting `false` on both sides switches to native encrypted Fake-TCP frames (saving 4 bytes of record overhead). When enabled:
-  - **Chrome 155 `ClientHello` Fingerprint** (aligned with `utls` `HelloChrome_155` / Xray-core `hellochrome_155`, JA4 `t13d1517h2_8daaf6152771_cb7bf5808d99`): 15 cipher suites (+ GREASE), `X25519MLKEM768 (0x11ec)` hybrid key share, `ML-DSA-44/65/87`, `ALPS (0x44cd)`, `trust_anchors (0xca34)`, `GREASE ECH (0xfe0d)`, no `padding (0x0015)`, sent across 2 TCP segments with bounded server-side out-of-order reassembly. Ephemeral X25519 sits in `key_share` and the PSK HMAC-SHA256 tag in the 32-byte `SessionID`.
+  - **Modern PQ `ClientHello` Fingerprints** (aligned with `utls` / Xray-core, all offering `X25519MLKEM768 (0x11ec)` before `X25519`, spanning 2 TCP segments with bounded server-side out-of-order reassembly; ephemeral X25519 sits in `key_share` and the PSK HMAC-SHA256 tag in the 32-byte `SessionID`):
+    - **Chrome 155** (`chrome` / `HelloChrome_155` / `hellochrome_155`, JA4 `t13d1517h2_8daaf6152771_cb7bf5808d99`): 15 cipher suites (+ GREASE), `ML-DSA-44/65/87`, `ALPS (0x44cd)`, `trust_anchors (0xca34)`, `GREASE ECH (0xfe0d)`, no `padding (0x0015)`.
+    - **Firefox 148** (`firefox` / `HelloFirefox_148` / `hellofirefox_148`, JA4 `t13d1715h2_5b57614c22b0_a54fffd0eb61`): 17 cipher suites, `X25519MLKEM768` reusing `X25519` + `P-256` key share, `delegated_credentials (0x0022)`, `record_size_limit (0x001c)`, `zlib/brotli/zstd` cert compression, `GREASE ECH (0xfe0d)`.
+    - **Safari 26.3** (`safari` / `HelloSafari_26_3` / `hellosafari_26_3`, JA4 `t13d2013h2_a09f3c656075_7f0f34a4126d`): 20 cipher suites (+ GREASE), `X25519MLKEM768` + independent `X25519`, `zlib` cert compression.
   - **1-RTT Auth & Active-Probe Fallback**: Server returns a ~2.9–4.1 KB 3-segment `ServerHello + CCS + Encrypted Cert` flight (Segment 1 is self-contained for 1-RTT auth). On standalone ports, unauthenticated probes relay transparently to `tls.fallback_addr` (default `tls.server_names[0]:443`; `"none"` disables); in `share_port` mode they pass straight through to the co-located kernel TCP service.
   - **Virtual Multi-Segment `17 03 03` TLS Records**: Bulk bursts (`≥1000B`) emit one 5–10 KB record header every 4–7 packets; subsequent packets omit the 5-byte header while keeping independent per-packet AEAD decryption (zero HoL under loss).
 
@@ -105,7 +108,7 @@
 
 ## Build From Source
 
-> Patched `kcp-go` is vendored under `third_party/kcp-go` (wired via `replace` in `go.mod`). Pass `-X main.version=v1.6.2 -X main.commit=<sha> -X main.buildDate=<rfc3339>` to embed release metadata.
+> Patched `kcp-go` is vendored under `third_party/kcp-go` (wired via `replace` in `go.mod`). Pass `-X main.version=v1.6.3 -X main.commit=<sha> -X main.buildDate=<rfc3339>` to embed release metadata.
 
 ```bash
 git clone https://github.com/filefox/kcp-over-tcp.git && cd kcp-over-tcp
