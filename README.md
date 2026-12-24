@@ -2,7 +2,7 @@
 
 # kcp-over-tcp
 
-**High-Performance IPv4/IPv6 KCP-over-FakeTCP Proxy with TLS 1.3 Camouflage, Kernel-Native `:443` Port Sharing, Adaptive FEC & Clash Support**
+**High-Performance IPv4/IPv6 KCP-over-FakeTCP Proxy: Optional TLS 1.3 Camouflage, `:443` Port Sharing, Adaptive FEC & Clash Support**
 
 [![Go Version](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPLv3-blue.svg)](LICENSE)
@@ -15,16 +15,15 @@
 
 ---
 
-`kcp-over-tcp` tunnels **KCP** (ARQ + adaptive Reed-Solomon FEC) inside a **stateful Fake-TCP** transport over **IPv4 / IPv6** with **Xray REALITY-style TLS 1.3 camouflage**, avoiding TCP-over-TCP meltdown and kernel `RST` storms on high-loss or UDP-throttled links.
+`kcp-over-tcp` tunnels **KCP** inside a **stateful Fake-TCP** transport to avoid TCP-over-TCP meltdown and kernel `RST` interference on high-loss or UDP-throttled links, ideal for low-latency cross-network proxying and Clash gateways.
 
 ## Key Features
 
-- **Dual-Stack Fake-TCP Transport**: Full 3-way handshake, RFC 1982 `seq`/`ack`, dynamic window/`PSH`, jittered keepalive, and AEAD-authenticated graceful close (`KFIN`). Supports native IPv4/IPv6 and mixed multi-endpoint gateways with automatic route/NDP MAC discovery and OS RST suppression (`nftables` / `iptables` / `netsh` / `pf`).
-- **Kernel-Native Port Sharing (`share_port: true`, default on Linux `:443`) & Multi-Port (`listen_ports`, `v1.6.2`)**: Pure-Go `NFQUEUE` (`--queue-bypass`) + `conntrack mark` lets `kcp-over-tcp` share `:443` with existing Caddy / Nginx / Xray services. Unauthenticated traffic stays on the kernel TCP stack; set `share_port: false` (or `--no-share-port`) for standalone raw-table mode, and optionally add `listen_ports` for single-process multi-port listening (auto-splitting shared `NFQUEUE` vs. dedicated RST-drop listeners).
-- **Domain `server_addr` & Periodic DNS Hot-Switch (`v1.6.1`)**: Client `server_addr` accepts `domain:port`, bare `domain` (defaults to `:443`), bare IP (defaults to `:443`), `IPv4:port`, or `[IPv6]:port`. Domain endpoints are probed every `dns_refresh_interval` (default `60s`) with round-robin anti-flap and failure resilience; IP changes hot-switch `rawlink`, firewall rules, tunnel pools, and Clash anti-loop rules automatically.
-- **TLS 1.3 Camouflage & Active-Probe Fallback**: Chrome 155 `ClientHello` fingerprint, 1-RTT X25519 + PSK auth, realistic multi-segment `ServerHello` / `17 03 03` record framing, 8128-packet anti-replay window, and transparent fallback (`tls.fallback_addr`) for scanners.
-- **Brutal Pacing, Hybrid `auto_tune`, Adaptive FEC & Auto-Stripe (`v1.6.2`)**: Real-time **BBRv3 / PCC Vivace / GCC Trendline / Diurnal Careful Resume** bandwidth tuning (adapts across daytime vs. evening-peak loss, flat-RTT policers & BGP RTT shifts), `min(server, client)` bandwidth & `max_bandwidth_mbps` negotiation, zero-compute dynamic FEC (`0%–95%`, `kcp.auto_fec` default on, with `ext-loss` rollback), Type-II RS-HARQ repair, and loss/bandwidth/RTT-adaptive `stripe_conns: auto` (`1` pipe when interactive, scaling `1..8` under bulk loss or under-utilized high-RTT links).
-- **Low-Overhead Pipeline & Clash Integration**: Zero-alloc `kcp-go` fast paths, `SYS_SENDMMSG`, in-place AEAD (`aes-128-gcm` / `aes-256-gcm` / `chacha20-poly1305`), shared per-NIC `RawLink` + `ClientMux`, `fastcgo` / static `TPACKET_V3` / Windows Npcap / macOS `/dev/bpf` (Demo), plus VLESS, HTTP, SOCKS5, TCP Forward, and `/clash.yaml` `/merge.yaml` `/proxies.yaml`.
+- **IPv4 / IPv6 Fake-TCP Transport**: Stateful Fake-TCP encapsulation with KCP + Reed-Solomon FEC for stable throughput on lossy or UDP-throttled links.
+- **Optional TLS 1.3 Camouflage & Fallback**: Supports `chrome`/`firefox`/`safari` browser fingerprints and active-probe fallback; set `tls.enabled: false` to disable camouflage and send native encrypted frames directly.
+- **`:443` Port Sharing & Multi-Port Server**: Linux servers enable `share_port: true` by default to coexist with Caddy / Nginx / Xray on `:443`; add `listen_ports` to listen on multiple ports in a single process.
+- **Domain Endpoints & Cross-Platform Clients**: Supports domain `server_addr` (defaulting to `:443` when port is omitted) with periodic DNS refresh across Linux, Windows, and macOS (Demo).
+- **Multi-Protocol Inbounds & Clash Integration**: Built-in VLESS, HTTP, SOCKS5, TCP Forward, and Clash subscription endpoints (`/clash.yaml`, `/merge.yaml`, `/proxies.yaml`).
 
 ---
 
@@ -42,12 +41,10 @@ tar -xzf kcp-over-tcp-linux-amd64.tar.gz && cd kcp-over-tcp-linux-amd64
 sudo ./scripts/deploy.sh server --port 443 --sni www.microsoft.com
 
 # Optional flags:
-#   --auto-bandwidth     Measure upload and auto-set bandwidth_mbps / burst
-#   --no-share-port      Dedicated port using legacy raw-table RST suppression
+#   --auto-bandwidth     Measure upload and write bandwidth_mbps / burst
+#   --no-share-port      Disable port sharing and use a dedicated port
 #   --no-cgo             Use static AF_PACKET binary (for glibc < 2.32 / Alpine)
 ```
-
-> Set `kcp.max_bandwidth_mbps` on both server and client to match your actual port ceiling (e.g., `200`, `300`, `1000`, `2500`) to avoid over-probing on hard-capped links.
 
 ### 2. Client / OpenClash Gateway (Linux)
 
@@ -61,7 +58,7 @@ sudo ./scripts/deploy.sh client \
   --vless-port 10811 \
   --clash-port 18080
 
-# Append more servers to the same process (mixed IPv4/IPv6/domain, per-node PSK/SNI)
+# Append more servers to the same process
 sudo ./scripts/deploy.sh client --append --server '[2001:db8::20]:443' --psk "<SECOND_PSK>" --name hk
 
 # Manage
@@ -96,22 +93,87 @@ sudo ./install-macos.sh uninstall
 
 ---
 
-## Documentation
+## Configuration Guide
 
-| Document | Contents |
+### Core & Network
+
+| Parameter | Side | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `mode` | Both | — | Required: `server` or `client` |
+| `psk` | Both | — | Required: pre-shared key; must match on server and client |
+| `cipher` | Both | `auto` | AEAD cipher: `auto`, `aes-128-gcm`, `aes-256-gcm`, or `chacha20-poly1305` |
+| `listen_addr` | Server | `[::]:443` | Primary listen address and port (e.g., `[::]:443`, `0.0.0.0:443`) |
+| `listen_ports` | Server | empty | Optional extra listen ports (e.g., `[40443]`) for single-process multi-port mode |
+| `share_port` / `share_queue_num` | Server | `true` / `4430` | Linux port sharing and `NFQUEUE` number; set `false` for a dedicated port |
+| `server_addr` | Client | — | Server address: bare domain or IP (default `:443`), `domain:port`, `IPv4:port`, or `[IPv6]:port` |
+| `dns_refresh_interval` | Client | `60s` | Periodic DNS refresh interval for domain endpoints (skipped for literal IPs) |
+| `interface` / `local_ip` / `gateway_mac` | Both | empty | Leave empty for automatic interface, local IP, and gateway MAC discovery |
+| `verify_checksum` | Both | `true` | Verify inbound IP/TCP checksums (set `false` only when debugging NIC offload quirks) |
+| `keepalive_interval` / `session_timeout` | Both | `20s` / `90s` | NAT keepalive interval and idle session timeout |
+| `conn_num` / `stripe_conns` | Client | `1` / `auto` | Connection pool size and striped pipe count; `stripe_conns` accepts `auto`, `1` (single pipe), or `2–8` (fixed) |
+
+### TLS 1.3 Camouflage (`tls.*`)
+
+| Parameter | Side | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `tls.enabled` | Both | `true` in examples/scripts (`false` if omitted in YAML) | **Set `false` to disable TLS 1.3 camouflage** and send native encrypted Fake-TCP frames (saves 4 bytes of record overhead); **must match on server and client** |
+| `tls.sni` | Client | `www.microsoft.com` | SNI sent in TLS `ClientHello` |
+| `tls.server_names` | Server | empty | Allowed SNI allowlist; leave empty to allow any valid SNI |
+| `tls.fallback_addr` | Server | empty | Active-probe fallback target; defaults to `server_names[0]:443`, set `"none"` to disable |
+| `tls.fingerprint` | Client | `chrome` | Browser fingerprint preset: `chrome`, `firefox`, or `safari` |
+| `tls.alpn` | Client | `["h2", "http/1.1"]` | TLS ALPN list |
+
+Disable TLS 1.3 camouflage (set on both server and client):
+
+```yaml
+tls:
+  enabled: false
+```
+
+### KCP, Bandwidth & FEC (`kcp.*`)
+
+| Parameter | Side | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `kcp.mode` | Both | `fast2` (`brutal` recommended) | Congestion control mode: `brutal`, `fast3`, `fast2`, `fast`, or `normal` |
+| `kcp.bandwidth_mbps` | Both | `0` | Initial target wire rate in Mbps (`0` disables wire pacing) |
+| `kcp.max_bandwidth_mbps` | Both | unset | Probe ceiling in Mbps; recommended to match your real port cap (e.g., `200`, `300`, `1000`, `2500`) |
+| `kcp.auto_tune` | Both | `true` in `brutal` mode | Set `false` to pin `bandwidth_mbps` without dynamic probing |
+| `kcp.mtu` | Both | `1350` | KCP MTU in bytes (must fit 1500B Ethernet minus IPv4/IPv6/TLS/FEC overhead) |
+| `kcp.sndwnd` / `kcp.rcvwnd` | Both | `4096` or `8192` in `brutal` (`2048` otherwise) | KCP send and receive window sizes |
+| `kcp.data_shards` / `kcp.parity_shards` | Both | `10` / `3` in examples | Base FEC data/parity shards; set both to `0` to disable FEC |
+| `kcp.auto_fec` | Both | `true` when FEC is enabled | Set `false` to keep the fixed `data_shards` / `parity_shards` ratio |
+| `kcp.fec_memory_path` | Client | auto | Path to FEC/rate memory JSON; set `"none"` to disable persistence |
+| `kcp.brutal_burst_kb` / `kcp.brutal_max_loss` | Both | `48` / `0.50` | Brutal token-bucket burst limit (KB) and max loss compensation ratio |
+
+### Client Inbounds & Multi-Endpoint
+
+| Parameter | Description |
 | :--- | :--- |
-| **[Benchmarks & Version History](docs/benchmarks.md)** | Loss sweeps, peak throughput, CPU/RAM & scaling baselines |
-| **[Architecture & Build Guide](docs/architecture.md)** | Protocol design, Fake-TCP / TLS 1.3 / FEC internals, source builds |
-| **[Bandwidth Sizing & Auto-Tuning](docs/bandwidth-tuning.md)** | `bandwidth_mbps` / `max_bandwidth_mbps`, hybrid day/night `auto_tune` & `bench-bandwidth.sh` |
-| **[Clash Integration & Firewall](docs/clash-and-firewall.md)** | OpenClash / Mihomo setup & OS RST-suppression rules |
+| `socks5` | `listen`, `username`, `password`; defaults to `127.0.0.1:1080` in single-endpoint configs when no other inbound is set |
+| `http` | `listen`, `username`, `password`; local HTTP/HTTPS (`CONNECT`) proxy inbound |
+| `vless` | `listen`, `uuid`; local VLESS inbound (commonly paired with Clash / OpenClash) |
+| `forward` | `listen`, `target`; local TCP port forwarder |
+| `clash_provider` | `listen`, `public_host`; serves `/clash.yaml`, `/merge.yaml`, and `/proxies.yaml` |
+| `endpoints[]` | Multi-endpoint list; each entry may override `server_addr`, `psk`, `cipher`, `tls`, `kcp`, `stripe_conns`, and inbounds (unspecified fields inherit top-level values) |
 
-## Configuration Examples
+### Configuration Examples
 
 - [configs/server.example.yaml](configs/server.example.yaml) — Linux server (`share_port: true`, `[::]:443`, TLS 1.3, Brutal & `auto_fec`)
 - [configs/client.example.yaml](configs/client.example.yaml) — Single-endpoint SOCKS5/HTTP client
 - [configs/client.clash-multi.example.yaml](configs/client.clash-multi.example.yaml) — Multi-endpoint VLESS gateway + OpenClash
 - [configs/client.windows-clash.example.yaml](configs/client.windows-clash.example.yaml) — Windows desktop + Clash
 - [configs/client.macos-clash.example.yaml](configs/client.macos-clash.example.yaml) — macOS desktop (Demo) + Clash
+
+---
+
+## Documentation
+
+| Document | Contents |
+| :--- | :--- |
+| **[Benchmarks & Version History](docs/benchmarks.md)** | Loss sweeps, peak throughput, CPU/RAM & scaling baselines |
+| **[Architecture & Build Guide](docs/architecture.md)** | Protocol architecture, implementation details & source builds |
+| **[Bandwidth Sizing & Auto-Tuning](docs/bandwidth-tuning.md)** | `bandwidth_mbps` / `max_bandwidth_mbps` tuning, `auto_tune` & `bench-bandwidth.sh` |
+| **[Clash Integration & Firewall](docs/clash-and-firewall.md)** | OpenClash / Mihomo setup & OS RST-suppression rules |
 
 ## License
 

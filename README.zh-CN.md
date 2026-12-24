@@ -2,7 +2,7 @@
 
 # kcp-over-tcp
 
-**高性能 IPv4/IPv6 KCP-over-FakeTCP 代理：TLS 1.3 伪装、内核原生 `:443` 端口复用、自适应 FEC 与全平台 Clash 接入**
+**高性能 IPv4/IPv6 KCP-over-FakeTCP 代理：可选 TLS 1.3 伪装、`:443` 端口复用、自适应 FEC 与 Clash 接入**
 
 [![Go Version](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPLv3-blue.svg)](LICENSE)
@@ -15,16 +15,15 @@
 
 ---
 
-`kcp-over-tcp` 将 **KCP**（ARQ + 自适应 Reed-Solomon FEC）封装在 **有状态 Fake-TCP** 传输层中，支持 **IPv4 / IPv6** 与 **Xray REALITY 风格 TLS 1.3 伪装**，在高丢包或 UDP 限速网络下规避 TCP-over-TCP 熔断与内核 `RST` 风暴。
+`kcp-over-tcp` 将 **KCP** 封装在 **有状态 Fake-TCP** 传输层中，在高丢包或 UDP 限速网络下规避 TCP-over-TCP 熔断与内核 `RST` 干扰，适合作为跨网络低延迟代理与 Clash 网关。
 
 ## 核心特性
 
-- **双栈 Fake-TCP 传输**：完整三次握手、RFC 1982 序列号推进、动态窗口/`PSH`、抖动保活及 AEAD 认证优雅关闭（`KFIN`）。支持 IPv4/IPv6 混合多节点与全平台路由/NDP 网关 MAC 自动发现及防 `RST` 规则（`nftables` / `iptables` / `netsh` / `pf`）。
-- **内核原生端口复用（`share_port: true`，Linux `:443` 默认开启）与单进程多端口（`listen_ports`，`v1.6.2`）**：纯 Go `NFQUEUE`（`--queue-bypass`）+ `conntrack mark` 与同端口 Caddy / Nginx / Xray 原生共存。未认证流量原样走内核协议栈；显式设置 `share_port: false`（或 `--no-share-port`）可切回独占端口 raw 表模式，也可通过 `listen_ports` 配置单进程多端口监听（自动拆分共享 `NFQUEUE` 与独占防 `RST` 端口）。
-- **域名 `server_addr` 与定时 DNS 热切换（`v1.6.1`）**：客户端支持 `域名:端口`、纯域名（默认 `:443`）、无端口 IP（默认 `:443`）、`IPv4:端口`、`[IPv6]:端口`。域名节点默认每 `dns_refresh_interval`（`60s`）探测一次，支持轮询防抖与故障保持；IP 变更时自动热切换 `rawlink`、防火墙规则、连接池与 Clash 防环路规则。
-- **TLS 1.3 伪装与主动探测回落**：Chrome 155 `ClientHello` 指纹、1-RTT X25519 + PSK 鉴权、多段 `ServerHello` / `17 03 03` 分帧、8128 包防重放窗口，以及扫描探测透明回落真站（`tls.fallback_addr`）。
-- **Brutal 线速平滑、混合 `auto_tune`、自适应 FEC 与自动条带化（`v1.6.2`）**：融合 **BBRv3 / PCC Vivace / GCC Trendline / 昼夜 Careful Resume** 的实时带宽调优（自动适配白天/晚高峰丢包、硬限速 Policer 与 BGP RTT 切换），双向带宽/`max_bandwidth_mbps` 协商，零空算动态 FEC（`0%–95%`，`kcp.auto_fec` 默认开启，含 `ext-loss` 回滚），Type-II RS-HARQ 增量冗余补包，以及按丢包/带宽/RTT 动态调整的 `stripe_conns: auto`（交互低流量保持 `1` pipe，大流量或高延迟低利用率下自动扩展 `1..8`）。
-- **低开销管线与 Clash 集成**：零分配 `kcp-go` 快路径、`SYS_SENDMMSG`、原地 AEAD（`aes-128-gcm` / `aes-256-gcm` / `chacha20-poly1305`）、按网卡共享 `RawLink` + `ClientMux`，提供 `fastcgo` / 静态 `TPACKET_V3` / Windows Npcap / macOS `/dev/bpf`（Demo），内置 VLESS、HTTP、SOCKS5、TCP 转发及 `/clash.yaml` `/merge.yaml` `/proxies.yaml`。
+- **IPv4 / IPv6 Fake-TCP 传输**：基于 KCP + Reed-Solomon FEC 的有状态 Fake-TCP 封装，在高丢包或 UDP 限速网络下保持稳定吞吐。
+- **可选 TLS 1.3 伪装与探测回落**：支持 `chrome`/`firefox`/`safari` 浏览器指纹与主动探测回落真站；也可设置 `tls.enabled: false` 关闭伪装，直走原生加密帧。
+- **`:443` 端口复用与单进程多端口**：Linux 服务端默认开启 `share_port: true`，可与同端口 Caddy / Nginx / Xray 共存；支持通过 `listen_ports` 单进程监听多个端口。
+- **域名节点与跨平台客户端**：客户端支持域名（省略端口默认 `:443`）与定时 DNS 更新，支持 Linux、Windows 与 macOS（Demo）。
+- **多协议入站与 Clash 集成**：内置 VLESS、HTTP、SOCKS5、TCP 转发及 Clash 订阅（`/clash.yaml`、`/merge.yaml`、`/proxies.yaml`）。
 
 ---
 
@@ -38,16 +37,14 @@
 curl -fLO https://github.com/filefox/kcp-over-tcp/releases/latest/download/kcp-over-tcp-linux-amd64.tar.gz
 tar -xzf kcp-over-tcp-linux-amd64.tar.gz && cd kcp-over-tcp-linux-amd64
 
-# 默认监听 [::]:443 并开启 share_port: true（与 Caddy/Nginx/Xray 原生共存）
+# 默认监听 [::]:443 并开启 share_port: true（与 Caddy/Nginx/Xray 共存）
 sudo ./scripts/deploy.sh server --port 443 --sni www.microsoft.com
 
 # 可选参数：
-#   --auto-bandwidth     自动测速并配置 bandwidth_mbps / burst
-#   --no-share-port      关闭端口复用，使用传统 raw 表防 RST 规则
+#   --auto-bandwidth     自动测速并写入 bandwidth_mbps / burst
+#   --no-share-port      关闭端口复用，独占端口运行
 #   --no-cgo             使用纯 Go 静态版（适用于 glibc < 2.32 / Alpine）
 ```
-
-> 建议在服务端和客户端均显式配置 `kcp.max_bandwidth_mbps`（如 `200`、`300`、`1000`、`2500`）以匹配实际端口上限，避免硬限速线路过度探测。
 
 ### 2. Linux 客户端 / OpenClash 网关
 
@@ -61,7 +58,7 @@ sudo ./scripts/deploy.sh client \
   --vless-port 10811 \
   --clash-port 18080
 
-# 增量追加更多节点（同一进程，支持 IPv4/IPv6/域名混合与独立 PSK/SNI）
+# 追加更多节点到同一进程
 sudo ./scripts/deploy.sh client --append --server '[2001:db8::20]:443' --psk "<第二个PSK>" --name hk
 
 # 状态与卸载
@@ -96,22 +93,87 @@ sudo ./install-macos.sh uninstall
 
 ---
 
-## 文档导航
+## 配置参数指引
 
-| 文档 | 内容 |
+### 基础与网络
+
+| 参数 | 适用端 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `mode` | 双端 | — | 必填：`server` 或 `client` |
+| `psk` | 双端 | — | 必填：预共享密钥，服务端与客户端必须一致 |
+| `cipher` | 双端 | `auto` | AEAD 加密算法：`auto`、`aes-128-gcm`、`aes-256-gcm`、`chacha20-poly1305` |
+| `listen_addr` | 服务端 | `[::]:443` | 主监听地址与端口（如 `[::]:443`、`0.0.0.0:443`） |
+| `listen_ports` | 服务端 | 空 | 可选额外监听端口列表（如 `[40443]`），单进程监听多端口 |
+| `share_port` / `share_queue_num` | 服务端 | `true` / `4430` | Linux 端口复用与 `NFQUEUE` 队列号；设为 `false` 使用独占端口 |
+| `server_addr` | 客户端 | — | 服务端地址：支持纯域名/裸 IP（默认 `:443`）、`域名:端口`、`IPv4:端口`、`[IPv6]:端口` |
+| `dns_refresh_interval` | 客户端 | `60s` | 域名节点的定时 DNS 探测间隔（字面量 IP 不启动探测） |
+| `interface` / `local_ip` / `gateway_mac` | 双端 | 空 | 留空自动发现网卡、本机 IP 与网关 MAC |
+| `verify_checksum` | 双端 | `true` | 是否校验入站 IP/TCP 校验和（仅排查网卡卸载异常时设为 `false`） |
+| `keepalive_interval` / `session_timeout` | 双端 | `20s` / `90s` | NAT 保活间隔与空闲会话超时 |
+| `conn_num` / `stripe_conns` | 客户端 | `1` / `auto` | 连接池数量与条带并发管道数；`stripe_conns` 可设 `auto`、`1`（固定单管道）或 `2–8`（固定并发） |
+
+### TLS 1.3 伪装（`tls.*`）
+
+| 参数 | 适用端 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `tls.enabled` | 双端 | 示例与脚本为 `true`（YAML 省略时为 `false`） | **设为 `false` 可关闭 TLS 1.3 伪装**，直接发送原生 Fake-TCP 加密帧并减少 4 字节记录开销；**服务端与客户端必须保持一致** |
+| `tls.sni` | 客户端 | `www.microsoft.com` | TLS `ClientHello` 中的 SNI 域名 |
+| `tls.server_names` | 服务端 | 空 | 允许的 SNI 白名单，留空则允许任意合法 SNI |
+| `tls.fallback_addr` | 服务端 | 空 | 主动探测回落目标；留空默认 `server_names[0]:443`，设为 `"none"` 关闭回落 |
+| `tls.fingerprint` | 客户端 | `chrome` | 浏览器指纹预设：`chrome`、`firefox`、`safari` |
+| `tls.alpn` | 客户端 | `["h2", "http/1.1"]` | TLS ALPN 列表 |
+
+关闭 TLS 1.3 伪装（两端配置均需设置）：
+
+```yaml
+tls:
+  enabled: false
+```
+
+### KCP、带宽与 FEC（`kcp.*`）
+
+| 参数 | 适用端 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `kcp.mode` | 双端 | `fast2`（推荐 `brutal`） | 拥塞控制模式：`brutal`、`fast3`、`fast2`、`fast`、`normal` |
+| `kcp.bandwidth_mbps` | 双端 | `0` | 初始目标线速（Mbps）；`0` 表示不启用线速平滑 |
+| `kcp.max_bandwidth_mbps` | 双端 | 未设置 | 探测上限（Mbps）；建议两端设为真实端口上限（如 `200`、`300`、`1000`、`2500`） |
+| `kcp.auto_tune` | 双端 | `brutal` 下为 `true` | 设为 `false` 时固定按 `bandwidth_mbps` 发送，不再动态探测调整 |
+| `kcp.mtu` | 双端 | `1350` | KCP MTU 字节数（须满足 1500B 以太网帧及 IPv4/IPv6/TLS/FEC 开销限制） |
+| `kcp.sndwnd` / `kcp.rcvwnd` | 双端 | `brutal` 为 `4096` 或 `8192`（其他 `2048`） | KCP 发送与接收窗口大小 |
+| `kcp.data_shards` / `kcp.parity_shards` | 双端 | 示例为 `10` / `3` | 基础 FEC 数据/校验分片数；两者均设为 `0` 可关闭 FEC |
+| `kcp.auto_fec` | 双端 | 开启 FEC 时为 `true` | 设为 `false` 后固定按 `data_shards` / `parity_shards` 比例发送 |
+| `kcp.fec_memory_path` | 客户端 | 自动路径 | FEC 与速率历史记忆文件路径；设为 `"none"` 关闭持久化 |
+| `kcp.brutal_burst_kb` / `kcp.brutal_max_loss` | 双端 | `48` / `0.50` | Brutal 令牌桶突发上限（KB）与丢包补偿上限 |
+
+### 客户端入站与多节点
+
+| 参数 | 说明 |
 | :--- | :--- |
-| **[性能基准测试与历史演进](docs/benchmarks.zh-CN.md)** | 丢包扫频、极限带宽、CPU/内存与带宽缩放基线 |
-| **[系统架构与源码编译](docs/architecture.zh-CN.md)** | Fake-TCP / TLS 1.3 / FEC 原理与各平台编译指南 |
-| **[带宽调优与昼夜自适应指南](docs/bandwidth-tuning.zh-CN.md)** | `bandwidth_mbps` / `max_bandwidth_mbps`、混合 `auto_tune` 昼夜自适应与 `bench-bandwidth.sh` |
-| **[Clash 集成与防火墙](docs/clash-and-firewall.zh-CN.md)** | OpenClash / Mihomo 接入与防内核 `RST` 规则 |
+| `socks5` | `listen`、`username`、`password`；单节点且未配置其他入站时默认监听 `127.0.0.1:1080` |
+| `http` | `listen`、`username`、`password`；本地 HTTP/HTTPS（`CONNECT`）代理入站 |
+| `vless` | `listen`、`uuid`；本地 VLESS 入站（常用于对接 Clash / OpenClash） |
+| `forward` | `listen`、`target`；本地 TCP 端口转发 |
+| `clash_provider` | `listen`、`public_host`；提供 `/clash.yaml`、`/merge.yaml`、`/proxies.yaml` 订阅服务 |
+| `endpoints[]` | 多节点列表；每项可单独覆写 `server_addr`、`psk`、`cipher`、`tls`、`kcp`、`stripe_conns` 及入站配置，未填字段继承顶层 |
 
-## 配置示例
+### 配置示例
 
 - [configs/server.example.yaml](configs/server.example.yaml) — Linux 服务端（`share_port: true`、`[::]:443`、TLS 1.3、Brutal、`auto_fec`）
 - [configs/client.example.yaml](configs/client.example.yaml) — 单节点 SOCKS5/HTTP 客户端
 - [configs/client.clash-multi.example.yaml](configs/client.clash-multi.example.yaml) — 多节点 VLESS 网关 + OpenClash
 - [configs/client.windows-clash.example.yaml](configs/client.windows-clash.example.yaml) — Windows 桌面端 + Clash
 - [configs/client.macos-clash.example.yaml](configs/client.macos-clash.example.yaml) — macOS 桌面端（Demo）+ Clash
+
+---
+
+## 文档导航
+
+| 文档 | 内容 |
+| :--- | :--- |
+| **[性能基准测试与历史演进](docs/benchmarks.zh-CN.md)** | 丢包扫频、极限带宽、CPU/内存与带宽缩放基线 |
+| **[系统架构与源码编译](docs/architecture.zh-CN.md)** | 协议架构、核心实现细节与各平台编译指南 |
+| **[带宽调优与自适应指南](docs/bandwidth-tuning.zh-CN.md)** | `bandwidth_mbps` / `max_bandwidth_mbps` 调优、`auto_tune` 与 `bench-bandwidth.sh` |
+| **[Clash 集成与防火墙](docs/clash-and-firewall.zh-CN.md)** | OpenClash / Mihomo 接入与防内核 `RST` 规则 |
 
 ## 开源许可
 
