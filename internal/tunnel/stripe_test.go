@@ -763,3 +763,137 @@ kcp:
 		t.Fatalf("sustained 4 Mbps at 25%% loss on 600M expected 8 pipes, got %d", got)
 	}
 }
+
+func TestAutoStripeBandwidthUtilizationAndMarginalGain(t *testing.T) {
+	const mbps = 1_000_000.0 / 8.0
+	cliCfg, err := config.Parse([]byte(`
+mode: client
+psk: "test-psk-auto-stripe-bw"
+cipher: aes-128-gcm
+server_addr: "203.0.113.57:443"
+kcp:
+  mode: brutal
+  bandwidth_mbps: 600
+  max_bandwidth_mbps: 1000
+  data_shards: 10
+  parity_shards: 3
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	pool, err := NewClientPool(func(ctx context.Context) (*faketcp.ClientConn, error) {
+		return nil, context.Canceled
+	}, cliCfg, nil)
+	if err != nil {
+		t.Fatalf("NewClientPool: %v", err)
+	}
+	defer pool.Close()
+
+	pacer := WrapBrutalPacketConnShared(&stubPacketConn{}, cliCfg.KCP, pool.hostPacers).(*PacedPacketConn)
+	defer pacer.Close()
+	addr := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 57), Port: 443}
+	hp := pacer.getPeer(addr).host
+
+	set := func(loss, liveMbps, maxCapMbps float64, srttMs int32) {
+		now := time.Now()
+		hp.mu.Lock()
+		hp.rxRawLossEWMA = loss
+		hp.rxLossHasSample.Store(true)
+		hp.explicitMax = true
+		hp.probeMaxBps = maxCapMbps * mbps
+		hp.ceilingTargetBps = maxCapMbps * mbps
+		hp.knownWireCapBps = 0
+		hp.effectiveTargetBps = maxCapMbps * mbps
+		hp.lastSRTTMs = srttMs
+		hp.congested = false
+		hp.lastRxBps = liveMbps * mbps
+		hp.lastRxAt = now
+		hp.bulkRateStreak = 2
+		hp.mu.Unlock()
+	}
+	resetPool := func() {
+		pool.autoStripeMu.Lock()
+		pool.curAutoStripe.Store(1)
+		pool.lastStripeChange = time.Time{}
+		pool.bwStripePrevPipes = 0
+		pool.bwStripePrevRateMbps = 0
+		pool.bwStripeSteppedAt = time.Time{}
+		pool.bwStripeCeiling = 0
+		pool.bwStripeCeilingUntil = time.Time{}
+		pool.autoStripeMu.Unlock()
+	}
+
+	// (a) High-RTT clean optimized route (optimized 1G trans-Pacific route): 0% loss, srtt=171ms, MaxCap=1000M, bulk 60 Mbps -> 1 -> 3.
+	set(0.0, 60, 1000, 171)
+	if got := pool.activeStripeConns(); got != 3 {
+		t.Fatalf("(a) high-RTT 0%% loss 60/1000M expected 3 pipes, got %d", got)
+	}
+
+	// (b) Marginal gain confirmed (+183% >= +15%) after >=3s/4s -> 3 -> 4 -> 6.
+	pool.autoStripeMu.Lock()
+	pool.bwStripeSteppedAt = time.Now().Add(-5 * time.Second)
+	pool.autoStripeMu.Unlock()
+	set(0.0, 170, 1000, 171)
+	if got := pool.activeStripeConns(); got != 4 {
+		t.Fatalf("(b1) confirmed 60->170 Mbps (util=17%%) expected 3->4 pipes, got %d", got)
+	}
+	pool.autoStripeMu.Lock()
+	pool.bwStripeSteppedAt = time.Now().Add(-5 * time.Second)
+	pool.autoStripeMu.Unlock()
+	set(0.0, 225, 1000, 171)
+	if got := pool.activeStripeConns(); got != 6 {
+		t.Fatalf("(b2) confirmed 170->225 Mbps (util=22.5%%) expected 4->6 pipes, got %d", got)
+	}
+
+	// (c) Marginal gain NOT met (+2% < +15%) -> immediately reverts 6 -> 4 (bypassing 15s hold) and pins ceiling=4.
+	pool.autoStripeMu.Lock()
+	pool.bwStripeSteppedAt = time.Now().Add(-4 * time.Second)
+	pool.lastStripeChange = time.Now()
+	pool.autoStripeMu.Unlock()
+	set(0.0, 230, 1000, 171)
+	if got := pool.activeStripeConns(); got != 4 {
+		t.Fatalf("(c1) flat 225->230 Mbps expected immediate revert 6->4, got %d", got)
+	}
+	pool.autoStripeMu.Lock()
+	pool.bwStripeSteppedAt = time.Now().Add(-5 * time.Second)
+	ceil := pool.bwStripeCeiling
+	pool.autoStripeMu.Unlock()
+	if ceil != 4 {
+		t.Fatalf("(c2) expected bwStripeCeiling=4, got %d", ceil)
+	}
+	if got := pool.activeStripeConns(); got != 4 {
+		t.Fatalf("(c3) subsequent call under ceiling=4 expected 4 pipes, got %d", got)
+	}
+
+	// (d) Already saturated small port (small 200M port): MaxCap=200M, live=124 Mbps (util=62% >= 55%), srtt=38ms -> stays 1.
+	resetPool()
+	set(0.0, 124, 200, 38)
+	if got := pool.activeStripeConns(); got != 1 {
+		t.Fatalf("(d) saturated 124/200M at 38ms expected 1 pipe, got %d", got)
+	}
+
+	// (e) Low-rate streaming (<16 Mbps) on 1000M/40ms/0% -> stays 1.
+	resetPool()
+	set(0.0, 5, 1000, 40)
+	if got := pool.activeStripeConns(); got != 1 {
+		t.Fatalf("(e) low-rate 5/1000M at 40ms expected 1 pipe, got %d", got)
+	}
+
+	// (f) Under-utilized high-RTT 200M port: live=64 Mbps (util=32% < 55%), srtt=158ms -> 1 -> 2.
+	resetPool()
+	set(0.0, 64, 200, 158)
+	if got := pool.activeStripeConns(); got != 2 {
+		t.Fatalf("(f) under-utilized 64/200M at 158ms expected 1->2 pipes, got %d", got)
+	}
+
+	// (g) Low-RTT (35ms) lossy (2.5%) link at cur=4, live=39/1000M must NOT expand 4->6 via bwWant.
+	resetPool()
+	pool.autoStripeMu.Lock()
+	pool.curAutoStripe.Store(4)
+	pool.lastStripeChange = time.Now()
+	pool.autoStripeMu.Unlock()
+	set(0.025, 39, 1000, 35)
+	if got := pool.activeStripeConns(); got != 4 {
+		t.Fatalf("(g) low-RTT 35ms with 2.5%% loss at cur=4 must NOT expand via bwWant, got %d", got)
+	}
+}

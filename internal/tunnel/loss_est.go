@@ -240,8 +240,50 @@ func (pf *phaseFate) Record(phase pacePhase, samples, lost uint64, now time.Time
 	pf.bucket(phase).add(samples, lost, now)
 }
 
+func (pf *phaseFate) ResetDown() {
+	pf.down = phaseBucket{}
+}
+
 func (pf *phaseFate) ResetProbe() {
 	pf.up = phaseBucket{}
+}
+
+// JudgeDown evaluates a completed ProbeDown window against pre-down baseline
+// delivery and loss to distinguish bufferless policers from constant random loss.
+func (pf *phaseFate) JudgeDown(downGain, downDeliv, baseDeliv, baseLoss float64, now time.Time) (policerConfirmed bool, randomConfirmed bool) {
+	if downGain <= 0 || downGain >= 0.95 {
+		return false, false
+	}
+	hasDownLoss := pf.down.samples >= 16 && !pf.down.lastAt.IsZero() && now.Sub(pf.down.lastAt) <= phaseFreshWindow
+	// PCC Vivace delivery-invariance test (tightened against noisy constant random loss).
+	if hasDownLoss {
+		if downGain <= 0.80 && baseLoss >= 0.15 && baseDeliv > 0 && downDeliv >= baseDeliv*0.88 && pf.down.rate() < baseLoss-0.04 {
+			return true, false
+		}
+	} else if downGain <= 0.65 && baseLoss >= 0.20 && baseDeliv > 0 && downDeliv >= baseDeliv*0.90 {
+		return true, false
+	}
+	if hasDownLoss {
+		pDown := pf.down.rate()
+		pVar := pDown
+		if pVar < 0.015 {
+			pVar = 0.015
+		}
+		if pVar > 0.985 {
+			pVar = 0.985
+		}
+		margin := 2.0 * math.Sqrt(pVar*(1.0-pVar)/pf.down.samples)
+		if margin < 0.08 {
+			margin = 0.08
+		}
+		if baseLoss > 0 && pDown+margin < baseLoss && (baseDeliv <= 0 || downDeliv >= baseDeliv*0.78) {
+			return true, false
+		}
+		if pf.down.samples >= phaseMinSamples && pDown >= baseLoss-0.06 && (baseDeliv <= 0 || downDeliv <= baseDeliv*(downGain+0.14)) {
+			return false, true
+		}
+	}
+	return false, false
 }
 
 func (pf *phaseFate) HasDown(now time.Time) bool {
@@ -299,6 +341,13 @@ func (pf *phaseFate) JudgeProbe(probeGain, upDeliv, cruiseDeliv float64, srttInf
 		if pUp > pBase+margin && (cruiseDeliv <= 0 || upDeliv < cruiseDeliv*(1.0+0.5*gainDelta)) {
 			return false, true
 		}
+		severeMargin := 3.0 * se
+		if severeMargin < 0.10 {
+			severeMargin = 0.10
+		}
+		if pUp > pBase+severeMargin && (pUp-pBase) > gainDelta {
+			return false, true
+		}
 	}
 	if cruiseDeliv > 0 && upDeliv < cruiseDeliv*(1.0+0.45*gainDelta) {
 		return false, false
@@ -326,4 +375,181 @@ func decodeLossReportOOB(data []byte) (lossPermille uint16, flags byte, rxExpect
 		return 0, 0, 0, 0, false
 	}
 	return binary.BigEndian.Uint16(data[4:6]), data[3], binary.BigEndian.Uint32(data[6:10]), binary.BigEndian.Uint32(data[10:14]), true
+}
+
+type winMaxSample struct {
+	t time.Time
+	v float64
+}
+
+// winMaxFilter implements a zero-allocation 3-sample Kathleen Nichols /
+// Van Jacobson windowed max-filter (modeled on Linux kernel win_minmax).
+type winMaxFilter struct {
+	s [3]winMaxSample
+}
+
+func (f *winMaxFilter) Reset(now time.Time, v float64) {
+	if v <= 0 || now.IsZero() {
+		f.s = [3]winMaxSample{}
+		return
+	}
+	sample := winMaxSample{t: now, v: v}
+	f.s[0] = sample
+	f.s[1] = sample
+	f.s[2] = sample
+}
+
+func (f *winMaxFilter) Update(now time.Time, v float64, win time.Duration) float64 {
+	if v <= 0 {
+		return f.Max(now, win)
+	}
+	val := winMaxSample{t: now, v: v}
+	if f.s[0].t.IsZero() || v >= f.s[0].v || now.Sub(f.s[2].t) > win {
+		f.Reset(now, v)
+		return v
+	} else if v >= f.s[1].v {
+		f.s[1] = val
+		f.s[2] = val
+	} else if v >= f.s[2].v {
+		f.s[2] = val
+	}
+	dt := now.Sub(f.s[0].t)
+	if dt > win {
+		f.s[0] = f.s[1]
+		f.s[1] = f.s[2]
+		f.s[2] = val
+		if now.Sub(f.s[0].t) > win {
+			f.s[0] = f.s[1]
+			f.s[1] = f.s[2]
+			f.s[2] = val
+		}
+	} else if f.s[1].t.Equal(f.s[0].t) && dt > win/4 {
+		f.s[1] = val
+		f.s[2] = val
+	} else if f.s[2].t.Equal(f.s[1].t) && dt > win/2 {
+		f.s[2] = val
+	}
+	return f.s[0].v
+}
+
+func (f *winMaxFilter) Max(now time.Time, win time.Duration) float64 {
+	for i := range f.s {
+		if !f.s[i].t.IsZero() && now.Sub(f.s[i].t) <= win {
+			return f.s[i].v
+		}
+	}
+	return 0
+}
+
+func (f *winMaxFilter) HasSample(now time.Time, win time.Duration) bool {
+	return f.Max(now, win) > 0
+}
+
+const rttTrendRingSize = 8
+
+type rttTrendSample struct {
+	t     time.Time
+	rttMs float64
+}
+
+// rttTrendEstimator tracks recent SRTT samples for GCC-style delay-gradient
+// slope estimation and Copa-style standing-RTT lookup.
+type rttTrendEstimator struct {
+	buf [rttTrendRingSize]rttTrendSample
+	pos int
+	len int
+}
+
+func (e *rttTrendEstimator) Observe(now time.Time, rttMs int32) {
+	if rttMs <= 0 || now.IsZero() {
+		return
+	}
+	e.buf[e.pos] = rttTrendSample{t: now, rttMs: float64(rttMs)}
+	e.pos = (e.pos + 1) % rttTrendRingSize
+	if e.len < rttTrendRingSize {
+		e.len++
+	}
+}
+
+func (e *rttTrendEstimator) Reset() {
+	e.pos = 0
+	e.len = 0
+}
+
+func (e *rttTrendEstimator) SlopeMsPerSec(now time.Time) (float64, bool) {
+	var xs [rttTrendRingSize]float64
+	var ys [rttTrendRingSize]float64
+	n := 0
+	minX := 0.0
+	maxX := 0.0
+	var t0 time.Time
+	for i := 0; i < e.len; i++ {
+		s := e.buf[i]
+		if s.t.IsZero() || now.Sub(s.t) > 4*time.Second {
+			continue
+		}
+		if n == 0 || s.t.Before(t0) {
+			t0 = s.t
+		}
+		n++
+	}
+	if n < 4 {
+		return 0, false
+	}
+	n = 0
+	for i := 0; i < e.len; i++ {
+		s := e.buf[i]
+		if s.t.IsZero() || now.Sub(s.t) > 4*time.Second {
+			continue
+		}
+		x := s.t.Sub(t0).Seconds()
+		xs[n] = x
+		ys[n] = s.rttMs
+		if n == 0 || x < minX {
+			minX = x
+		}
+		if n == 0 || x > maxX {
+			maxX = x
+		}
+		n++
+	}
+	if n < 4 || maxX-minX < 0.4 {
+		return 0, false
+	}
+	var sumX, sumY float64
+	for i := 0; i < n; i++ {
+		sumX += xs[i]
+		sumY += ys[i]
+	}
+	mx := sumX / float64(n)
+	my := sumY / float64(n)
+	var num, den float64
+	for i := 0; i < n; i++ {
+		dx := xs[i] - mx
+		num += dx * (ys[i] - my)
+		den += dx * dx
+	}
+	if den <= 1e-9 {
+		return 0, false
+	}
+	return num / den, true
+}
+
+func (e *rttTrendEstimator) StandingRTTMs(now time.Time, win time.Duration) (int32, bool) {
+	found := false
+	minRTT := 0.0
+	for i := 0; i < e.len; i++ {
+		s := e.buf[i]
+		if s.t.IsZero() || now.Sub(s.t) > win {
+			continue
+		}
+		if !found || s.rttMs < minRTT {
+			minRTT = s.rttMs
+			found = true
+		}
+	}
+	if !found {
+		return 0, false
+	}
+	return int32(minRTT), true
 }

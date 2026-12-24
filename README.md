@@ -20,10 +20,10 @@
 ## Key Features
 
 - **Dual-Stack Fake-TCP Transport**: Full 3-way handshake, RFC 1982 `seq`/`ack`, dynamic window/`PSH`, jittered keepalive, and AEAD-authenticated graceful close (`KFIN`). Supports native IPv4/IPv6 and mixed multi-endpoint gateways with automatic route/NDP MAC discovery and OS RST suppression (`nftables` / `iptables` / `netsh` / `pf`).
-- **Kernel-Native Port Sharing (`share_port: true`, default on Linux `:443`)**: Pure-Go `NFQUEUE` (`--queue-bypass`) + `conntrack mark` lets `kcp-over-tcp` share `:443` with existing Caddy / Nginx / Xray services. Unauthenticated traffic stays on the kernel TCP stack; set `share_port: false` (or `--no-share-port`) for standalone raw-table mode.
+- **Kernel-Native Port Sharing (`share_port: true`, default on Linux `:443`) & Multi-Port (`listen_ports`, `v1.6.2`)**: Pure-Go `NFQUEUE` (`--queue-bypass`) + `conntrack mark` lets `kcp-over-tcp` share `:443` with existing Caddy / Nginx / Xray services. Unauthenticated traffic stays on the kernel TCP stack; set `share_port: false` (or `--no-share-port`) for standalone raw-table mode, and optionally add `listen_ports` for single-process multi-port listening (auto-splitting shared `NFQUEUE` vs. dedicated RST-drop listeners).
 - **Domain `server_addr` & Periodic DNS Hot-Switch (`v1.6.1`)**: Client `server_addr` accepts `domain:port`, bare `domain` (defaults to `:443`), bare IP (defaults to `:443`), `IPv4:port`, or `[IPv6]:port`. Domain endpoints are probed every `dns_refresh_interval` (default `60s`) with round-robin anti-flap and failure resilience; IP changes hot-switch `rawlink`, firewall rules, tunnel pools, and Clash anti-loop rules automatically.
 - **TLS 1.3 Camouflage & Active-Probe Fallback**: Chrome 155 `ClientHello` fingerprint, 1-RTT X25519 + PSK auth, realistic multi-segment `ServerHello` / `17 03 03` record framing, 8128-packet anti-replay window, and transparent fallback (`tls.fallback_addr`) for scanners.
-- **Brutal Pacing, Adaptive FEC, RS-HARQ & Auto-Stripe**: Wire-rate Brutal pacer with `min(server, client)` bandwidth & `max_bandwidth_mbps` negotiation, zero-compute dynamic FEC (`0%–95%`, `kcp.auto_fec` default on), Type-II RS-HARQ incremental parity repair, and loss-adaptive `stripe_conns: auto` (`1` pipe when interactive, scaling `1..8` under bulk loss).
+- **Brutal Pacing, Hybrid `auto_tune`, Adaptive FEC & Auto-Stripe (`v1.6.2`)**: Real-time **BBRv3 / PCC Vivace / GCC Trendline / Diurnal Careful Resume** bandwidth tuning (adapts across daytime vs. evening-peak loss, flat-RTT policers & BGP RTT shifts), `min(server, client)` bandwidth & `max_bandwidth_mbps` negotiation, zero-compute dynamic FEC (`0%–95%`, `kcp.auto_fec` default on, with `ext-loss` rollback), Type-II RS-HARQ repair, and loss/bandwidth/RTT-adaptive `stripe_conns: auto` (`1` pipe when interactive, scaling `1..8` under bulk loss or under-utilized high-RTT links).
 - **Low-Overhead Pipeline & Clash Integration**: Zero-alloc `kcp-go` fast paths, `SYS_SENDMMSG`, in-place AEAD (`aes-128-gcm` / `aes-256-gcm` / `chacha20-poly1305`), shared per-NIC `RawLink` + `ClientMux`, `fastcgo` / static `TPACKET_V3` / Windows Npcap / macOS `/dev/bpf` (Demo), plus VLESS, HTTP, SOCKS5, TCP Forward, and `/clash.yaml` `/merge.yaml` `/proxies.yaml`.
 
 ---
@@ -102,7 +102,7 @@ sudo ./install-macos.sh uninstall
 | :--- | :--- |
 | **[Benchmarks & Version History](docs/benchmarks.md)** | Loss sweeps, peak throughput, CPU/RAM & scaling baselines |
 | **[Architecture & Build Guide](docs/architecture.md)** | Protocol design, Fake-TCP / TLS 1.3 / FEC internals, source builds |
-| **[Bandwidth Sizing & Tuning](docs/bandwidth-tuning.md)** | `kcp.bandwidth_mbps` sizing & `scripts/bench-bandwidth.sh` |
+| **[Bandwidth Sizing & Auto-Tuning](docs/bandwidth-tuning.md)** | `bandwidth_mbps` / `max_bandwidth_mbps`, hybrid day/night `auto_tune` & `bench-bandwidth.sh` |
 | **[Clash Integration & Firewall](docs/clash-and-firewall.md)** | OpenClash / Mihomo setup & OS RST-suppression rules |
 
 ## Configuration Examples
