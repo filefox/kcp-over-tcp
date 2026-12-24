@@ -8,91 +8,122 @@
 
 ```text
 [Local Apps / Clash Verge / OpenClash]                     [Remote Internet]
-        │ (VLESS TCP/UDP | SOCKS5 | Forward)                       ▲ (TCP / UDP)
+        │ (VLESS / HTTP / SOCKS5 / Forward + Clash)                ▲ (TCP / UDP)
         ▼                                                          │
-  VLESS / SOCKS5 / Forward Inbound                           Target Dialer
+  VLESS / HTTP / SOCKS5 / Forward Inbound                    Target Dialer
         │                                                          ▲
         ▼                                                          │
-  StripedConn (InFlight-Aware Multi-Pipe) ◄── 0x02/0x01 ───► stripeHub / prefixConn
+  StripedConn (0x01/0x02/0x03/0x04)          ◄── Pipes ────► stripeHub / prefixConn
         │                                                          ▲
         ▼                                                          │
-  smux v2 Pool (16M/32M High-BDP + Reconnect) ◄─ Streams ──► smux v2 Server
+  smux v2 Pool (High-BDP + DNS Hot-Switch + Reconnect) ◄───► smux v2 Server
         │                                                          ▲
         ▼                                                          │
-  kcp-go v5 (mode: brutal + FEC + Shared Per-IP Bucket) ◄──► kcp-go Listener
+  kcp-go v5 (brutal + Dynamic FEC + Type-II RS-HARQ) ◄─────► kcp-go Listener
         │                                                          ▲
         ▼                                                          │
-  Brutal Wire Pacer + Adaptive FEC Parity Pruning (Per-IP Shared Bucket + Zero-Delay ACK Bypass)
+  Hybrid auto_tune + Adaptive FEC Pruning (Per-IP Shared Bucket + Zero-Delay ACK Bypass)
         │                                                          ▲
         ▼                                                          │
-  AEAD (AES-256-GCM / ChaCha20) + AES-HP + 8128-Packet Anti-Replay + TLS 1.3 Camouflage
+  AEAD (auto: AES-128/256-GCM / ChaCha20) + AES-HP + 8128 Replay + Optional TLS 1.3 Camouflage
         │                                                          ▲
         ▼                                                          │
-  Stateful Fake-TCP (Zero-Copy 54B Headroom Frame Pool + ClientMux / 4-Tuple Demux)
-        │ (Eth + IPv4 + TCP L2 Frames)                             ▲
+  Dual-Stack Stateful Fake-TCP (IPv4/IPv6, KFIN, ClientMux / Multi-Port Demux)
+        │ (Eth + IPv4/IPv6 + TCP L2 Frames)                        ▲
         ▼                                                          │
-  fastcgo libpcap / Npcap / AF_PACKET / bpf(4) ◄═ Internet (Fake-TCP) ═► fastcgo libpcap / AF_PACKET
-  (+ nftables / iptables / netsh / pf RST suppression)                     (+ nftables / iptables)
+  fastcgo libpcap / Npcap / AF_PACKET / bpf(4) ◄═ Net ═► fastcgo libpcap / AF_PACKET
+  (+ nftables / iptables / netsh / pf RST drop)      (+ NFQUEUE share_port / listen_ports auto-split
+                                                      + nftables / iptables)
 ```
+
+---
+
+## Codebase Layout
+
+| Path | Responsibility |
+| :--- | :--- |
+| `cmd/kcp-over-tcp` | CLI entrypoint, multi-port auto-split (`listen_ports`), DNS hot-switch loop, firewall setup, and version info |
+| `internal/config` | YAML parsing, defaults, domain/IPv4/IPv6 `server_addr` parsing, `listen_ports`, and validation |
+| `internal/rawlink` | Platform L2 backends (`fastcgo` libpcap, `AF_PACKET`, `wpcap.dll`, `/dev/bpf`), cBPF programs, `SYS_SENDMMSG`, and route/MAC discovery |
+| `internal/nfqueue` | Pure-Go zero-CGO Linux `NFQUEUE` (`fail-open bypass`) and `conntrack mark` port sharing |
+| `internal/firewall` | `nftables` / `iptables` / `netsh` / `pf` RST-suppression and multi-port `share_port` rules |
+| `internal/packet` | Ethernet/IPv4/IPv6/TCP frame encoding/decoding and incremental RFC 1071 checksums |
+| `internal/faketcp` | Dual-stack stateful Fake-TCP, `ClientMux`, multi-port server demux, shared-port `SYN-ACK` hijack, fallback relay, and `KFIN` |
+| `internal/crypto` | AEAD session framing, `cipher: auto` negotiation, AES-HP header protection, 8128-packet replay window, and TLS 1.3 camouflage/probe parsing |
+| `internal/tunnel` | KCP session setup, hybrid `auto_tune`, dynamic FEC / Type-II RS-HARQ, `auto-stripe`, `CtrlMagic (0x03)`, and diurnal `fec-memory.json` |
+| `internal/vless` | VLESS inbound server and TCP port forwarding (`forward`) |
+| `internal/httpproxy` | HTTP/HTTPS (`CONNECT`) proxy inbound |
+| `internal/socks5` | SOCKS5 proxy inbound (TCP/UDP) |
+| `internal/clash` | Clash `/clash.yaml`, `/merge.yaml`, and `/proxies.yaml` provider and anti-loop rules |
+| `internal/fastcgo` | `linux/amd64` assembly trampolines (zero `//go:linkname`) |
+| `internal/stats` | Runtime throughput, retransmission, FEC, and connection counters |
 
 ---
 
 ## Protocol & Engineering Deep-Dive
 
-### 1. Stateful Fake-TCP & L3/L4 Header Camouflage
-- Simulates genuine TCP 3-way handshakes (`SYN` / `SYN-ACK` / `ACK` carrying `MSS=1460`, `SACKPerm`, `Window Scale=7`) and advances `seq`/`ack` via RFC 1982 wrap-around arithmetic without introducing Fake-TCP-level retransmission or head-of-line blocking.
-- **L3/L4 Hardening**:
-  - Dynamic `PSH` flags: full-MTU bulk bursts emit pure `ACK`; small/boundary frames (`<1200B` or `>2ms` gap) set `PSH|ACK`.
-  - Naturally varying TCP receive window (`62000–65535`), randomized initial IP ID (including `SYN-ACK`), jittered NAT keepalives (`0.75×–1.50×`), and graceful `FIN|ACK` on close.
+### 1. Dual-Stack Stateful Fake-TCP & Authenticated Close (`KFIN`)
+- Simulates standard IPv4/IPv6 TCP 3-way handshakes (`SYN` / `SYN-ACK` / `ACK` with `MSS=1460`, `SACKPerm`, `Window Scale=7`) and advances `seq`/`ack` via RFC 1982 arithmetic without introducing Fake-TCP-level retransmission or head-of-line blocking.
+- **L3/L4 Hardening & `KFIN`**: Dynamic `PSH` (pure `ACK` on full-MTU bursts, `PSH|ACK` on small packets or `>2ms` gaps), varying TCP receive windows (`62000–65535`), randomized initial IP ID (including `SYN-ACK`), and jittered NAT keepalives (`0.75×–1.50×`). Graceful closes send an AEAD-authenticated `KFIN` frame to reclaim server state immediately while unauthenticated plaintext `FIN`/`RST` packets remain silently dropped.
 
-### 2. Xray REALITY-Style TLS 1.3 Camouflage
-- **Chrome 155 `ClientHello` Fingerprint** (aligned with `refraction-networking/utls` `HelloChrome_155` / Xray-core `hellochrome_155`, JA4 `t13d1517h2_8daaf6152771_cb7bf5808d99`): Includes 15 cipher suites (+ GREASE), `X25519MLKEM768` (`0x11ec`) hybrid key share (real `crypto/mlkem` 768 encapsulation key + independent X25519 key), `ML-DSA-44/65/87` (`0x0904–0x0906`), `SCT (0x0012)`, Brotli `compress_certificate (0x001b)`, new `ALPS (0x44cd)` (omitted when ALPN is single `http/1.1` per Xray #7539), Chrome Root Store `trust_anchors (0xca34)`, BoringSSL `GREASE ECH (0xfe0d)`, randomized Chrome 106+ extension order, and no `padding (0x0015)` (~1923–2019B across 2 TCP segments, verified parseable by Go stdlib `crypto/tls`, with bounded server-side out-of-order reassembly). Ephemeral **X25519** keys are embedded in `key_share`, nonces in `Random`, and PSK HMAC-SHA256 authentication in the 32-byte `SessionID`.
-- **1-RTT Authenticated Handshake & Realistic Flight Volume**: The server responds with a realistic ~2.9–4.1 KB 3-segment TLS 1.3 `ServerHello + CCS + Encrypted Cert` flight while keeping Segment 1 self-contained so authentication still completes in **1 RTT with zero added latency**. The client sends realistic `ChangeCipherSpec + Finished` before KCP data.
-- **Active-Probe REALITY Fallback (`tls.fallback_addr`)**: Unauthenticated probes (`openssl s_client`, `curl`, wrong PSK, disallowed SNI) are transparently relayed from Fake-TCP to a real HTTPS origin (auto-defaulting to `tls.server_names[0]:443`, e.g. `www.microsoft.com:443`; set `"none"` to disable), returning genuine X.509 certificate chains and HTTP/2 responses with graceful `FIN|ACK`. Includes strict TCP out-of-order reassembly and `8192B` GRO-aware capture snaplen to handle modern >1500B post-quantum ML-KEM768 multi-segment `ClientHello` probes cleanly. Authenticated traffic never touches this path (0% overhead).
-- **Virtual Multi-Segment TLS 1.3 Records + Header Protection**: On bulk bursts (`>=1000B`), Packet 1 declares a realistic 4–7 segment (5–10 KB) `17 03 03` TLS Application Data record length and subsequent packets omit the redundant 5-byte header (saving 5 B/pkt while preserving independent per-packet AEAD decryption with zero HoL under loss). Combined with `AES-256(hpKey, AEADTag)` counter masking and an RFC 6479 **8128-packet** O(1) anti-replay ring window.
+### 2. Kernel-Native Port Sharing (`share_port`) & Multi-Port Server (`listen_ports`)
+- **Port Sharing (default on Linux `:443`)**: Pure-Go zero-CGO `NFQUEUE` (`fail-open bypass`) plus `conntrack mark` (`internal/nfqueue`) allows `kcp-over-tcp` to coexist with Caddy / Nginx / Xray on `:443`. Unauthenticated traffic stays on the kernel TCP stack; authenticated handshakes capture outbound kernel `SYN-ACK` (including `CHECKSUM_PARTIAL` offloaded packets) in `readLoop()` to learn `isnS` and L2/L3 tuples before hijacking transparently.
+- **Single-Process Multi-Port Auto-Split (`listen_ports`)**: On Linux startup, `detectKernelTCPListeners` inspects `/proc/net/tcp` and `/proc/net/tcp6`, assigns ports with existing listeners to `SharePorts` (`NFQUEUE`), and routes free ports to standalone raw-table RST suppression while generating unified multi-port cBPF filters, firewall rules, and session mappings.
 
-### 3. Hybrid BBRv3 / PCC Vivace / Brutal Auto-Tuning, Adaptive FEC & Multi-Pipe Striping
-- **Hybrid `auto_tune` Bandwidth & Congestion Controller (enabled by default)**: Shares token-bucket pacing and KCP admission buckets per remote IP with zero-delay pure-ACK bypass inside a `bbrStartup → bbrDrain → bbrProbeBW (Cruise / ProbeDown / ProbeUp / ProbeRTT)` state machine:
-  - **BBRv2/v3 primitives**: 3-sample windowed max-filter (`winMaxFilter`, modeled on Linux `win_minmax`: `10s` TX / `10min` RX), active `PROBE_RTT` (`0.5×` drain), and app-limited `probeUp` guards;
-  - **PCC Vivace + `phaseFate` loss classification**: Combines receiver-side OOB pre-FEC loss reports and a 64-packet 3-sigma step-change tracker (`lossTracker`) with `down/cruise/up` phase buckets to separate genuine random link loss from policer/congestion drops; launches delivery-anchored `ProbeDown` (`0.35–0.80×`) during flat-RTT cruise overload with delivery-invariance and excess-loss utility guards;
-  - **WebRTC GCC Trendline & lossless-RTT protection**: `rttTrendEstimator` (8-sample OLS slope) paired with 4s fast `PROBE_RTT` and a 3s `drain-rtt-rebase` fallback separates evening BGP base-RTT shifts (rebases `minSRTT` and clears stale caps) from lossy standing bufferbloat (trims `×0.94` only when accompanied by loss); strict lossless (`retrans < 1%`, `lossEWMA < 1.5%`, non-RTO, fresh OOB loss `< 2%`) governs `auto_fec` scale-down, while rate-throttling immunity (`losslessRate`) relaxes to post-FEC KCP loss `< 3%`, non-RTO, and fresh OOB loss `< 15%` to skip `queue-bloat`/`rtt-bloat`/`standing-queue` rate cuts and keep `probeUp` advancing, and KCP's BDP `sndwnd` clamps to `2×minSRTT` only when `lossEWMA >= 4%` (otherwise `refSRTT` up to `500ms`);
-  - **Idle Anti-Snap & Diurnal Careful Resume**: Short idles (`<30s`) preserve learned evening caps while extended idles (`>=30s`) clear stale caps and restart `bbrStartup` at `0.85×`; client-side `fec-memory.json` stores 6-slot (4-hour) cross-day EWMA priors validated with Careful Resume Safe Retreat;
-  - **Static fallback & overload protection**: With `auto_tune: false`, falls back to classic Brutal (`1.08 × target × fecFactor / (1 - loss)`) with `×0.85` overload backoff above `55%` sustained loss and `×1.10` recovery below `32%`.
-- **Encrypted Control Negotiation (`CtrlMagic 0x03`)**: Exchanges `bandwidth_mbps`, `max_bandwidth_mbps` (`min(server, client)`), dynamic/extended FEC capability flags, Careful Resume priors, and initial FEC memory inside the encrypted smux tunnel (100% backwards-compatible).
-- **Adaptive FEC Parity Pruning & Extended K=40 Tiers (`kcp.auto_fec`, enabled by default)**:
-  - Uses deterministic 1%-granularity fractional dithering on the lock-free TX hot path before AEAD framing, unlocking dynamic tiers `0% → 10/3 (10–30%) → 20/8 (40%) → 20/12 (50–60%) → 40/x (up to 95%)` plus `tail`/`HARQ` repair when negotiated via `capDynamicFEC`/`capExtFEC`;
-  - **Clean scale-down, `ext-loss` policer rollback & hysteresis**: Smoothly prunes parity down to `0%` on sustained clean flows (saving up to 30% traffic & line rate); both `loss` and K=40 `ext-loss` escalations arm `fecProbeActive` (under BBR fixed wire budgets, `>=22%` relative loss reduction with `>=75%` goodput retained passes, and proven high random-loss links are protected), rolling back FEC, resetting peak/cruise filters, and pinning `knownWireCapBps` on confirmed policer stalls (with monotonic `probeUp` rejection clamping); `ext-down` adds a `4s` post-escalation hold, `2.5s` step spacing, `10%` deadband, and tiered step cap (`10%` at `<=40%`, `15%` above `40%`) to stop 1-second `ext-down`↔`ext-loss` flapping;
-  - **Idle / Sparse Protection (`≥ 12s`)**: Sparse traffic never scales down, and `≥ 12s` without continuous flow restores full configured parity to protect fresh connections.
-  - **100% backwards-compatible** with existing `v1.x` receivers; set `kcp.auto_fec: false` to lock static FEC.
-- **Bandwidth-Utilization & High-RTT-Aware Multi-Pipe Striping (`stripe_conns: 2–8` or `auto`)**: Transparently bonds `N` independent Fake-TCP + KCP tunnels into a single ordered TCP stream, steering chunks away from stalled pipes using real-time KCP in-flight backlog (`txMaxSN - rxUNA`). In `auto` mode, high-RTT high-BDP routes (`SRTT >= 100ms`, `cap >= 300 Mbps`) hold at least `3` pipes during bulk transfer even at `0%` loss, and under-utilized bulk flows (`>= 16 Mbps`, `< 55%` of `max_bandwidth_mbps`) step gradually along `{1,2,3,4,6,8}` with a `+15%` marginal-gain check (reverting with a `60s` ceiling if throughput does not rise). `perPipeBDP` and `senderQueueCap` divide by **active** sessions (`2s` progress window) rather than idle standby slots so standby pipes never starve active `sndwnd`.
+### 3. Cipher Negotiation & Optional TLS 1.3 Camouflage (`tls.enabled`)
+- **AEAD & Anti-Replay**: `cipher: auto` negotiates the mutually supported AEAD cipher during handshake (`aes-128-gcm`, `aes-256-gcm`, or `chacha20-poly1305`), paired with `AES-256(hpKey, AEADTag)` header protection and an RFC 6479 **8128-packet** O(1) anti-replay ring window.
+- **Optional TLS 1.3 Camouflage**: Examples and deploy scripts set `tls.enabled: true` by default; setting `false` on both sides switches to native encrypted Fake-TCP frames (saving 4 bytes of record overhead). When enabled:
+  - **Chrome 155 `ClientHello` Fingerprint** (aligned with `utls` `HelloChrome_155` / Xray-core `hellochrome_155`, JA4 `t13d1517h2_8daaf6152771_cb7bf5808d99`): 15 cipher suites (+ GREASE), `X25519MLKEM768 (0x11ec)` hybrid key share, `ML-DSA-44/65/87`, `ALPS (0x44cd)`, `trust_anchors (0xca34)`, `GREASE ECH (0xfe0d)`, no `padding (0x0015)`, sent across 2 TCP segments with bounded server-side out-of-order reassembly. Ephemeral X25519 sits in `key_share` and the PSK HMAC-SHA256 tag in the 32-byte `SessionID`.
+  - **1-RTT Auth & Active-Probe Fallback**: Server returns a ~2.9–4.1 KB 3-segment `ServerHello + CCS + Encrypted Cert` flight (Segment 1 is self-contained for 1-RTT auth). On standalone ports, unauthenticated probes relay transparently to `tls.fallback_addr` (default `tls.server_names[0]:443`; `"none"` disables); in `share_port` mode they pass straight through to the co-located kernel TCP service.
+  - **Virtual Multi-Segment `17 03 03` TLS Records**: Bulk bursts (`≥1000B`) emit one 5–10 KB record header every 4–7 packets; subsequent packets omit the 5-byte header while keeping independent per-packet AEAD decryption (zero HoL under loss).
 
-### 4. Zero-Allocation Packet Pipeline & Backends
-- **Hot-Path Buffers**: Pooled `[1600]byte` buffers with precomputed 54-byte L2/L3/L4 header templates perform in-place AEAD sealing and incremental RFC 1071 checksums (`0 B/op, 0 allocs/op`).
-- **`fastcgo` Assembly Trampolines (`linux/amd64`, zero `//go:linkname`)**: Cuts libpcap C call overhead from `24.06 ns/op` down to **`3.16 ns/op` (7.6× faster)** with non-blocking `pcap_next_ex` and `unix.Poll` idle sleep.
-- **Pure-Go Zero-CGO Linux Backend (`CGO_ENABLED=0`)**: Native `AF_PACKET` + kernel cBPF with zero `.so`/glibc dependencies (ideal for older glibc `<2.32` / Alpine / low-RAM VPSes, ~20–27% lower RSS).
-- **Zero-CGO Windows Npcap Backend**: Built with `CGO_ENABLED=0` (no MinGW/Npcap SDK needed); dynamically loads `C:\Windows\System32\Npcap\wpcap.dll` via Win32 `syscall.NewLazyDLL` at runtime, maps physical NIC IPv4 to `\Device\NPF_{GUID}`, and skips Clash TUN/Wintun virtual adapters.
-- **Pure-Go macOS `bpf(4)` + `pf` Backend (Demo — Untested on Real Mac)**: Built with `CGO_ENABLED=0` for `darwin/arm64` and `darwin/amd64` (no Xcode/osxcross needed); opens `/dev/bpfN` directly with an in-kernel classic BPF filter and `BIOCSHDRCMPLT`, resolves physical `en*` routes past `utun` interfaces, and suppresses kernel `RST`s under a scoped `com.apple/kcp-over-tcp` `pf` anchor. Client mode only; requires root (`sudo`).
+### 4. Hybrid `auto_tune`, Dynamic FEC / Type-II RS-HARQ & `auto-stripe`
+- **Hybrid `auto_tune` (default in `brutal` mode)**: Shares token-bucket pacing and KCP admission buckets per remote IP with zero-delay pure-ACK bypass inside a `bbrStartup → bbrDrain → bbrProbeBW (Cruise / ProbeDown / ProbeUp / ProbeRTT)` state machine:
+  - **BBRv2/v3**: 3-sample `winMaxFilter` (`10s` TX / `10min` RX), active `PROBE_RTT` (`0.5×` drain), and app-limited `probeUp` guards.
+  - **PCC Vivace + `phaseFate`**: Combines receiver OOB pre-FEC loss reports and a 64-packet 3-sigma step detector (`lossTracker`) with `down/cruise/up` phase buckets to separate random link loss from policer congestion; launches delivery-anchored `ProbeDown` (`0.35–0.80×`) during flat-RTT overload.
+  - **WebRTC GCC Trendline & Low-Residual-Loss RTT Immunity**: `rttTrendEstimator` (8-sample OLS slope) with `4s` fast `PROBE_RTT` and `3s` `drain-rtt-rebase` separates base-RTT shifts from standing queues; strict lossless (`retrans < 1%`, `lossEWMA < 1.5%`, non-RTO, fresh OOB `< 2%`) governs `auto_fec` scale-down, while `losslessRate` relaxes to post-FEC KCP loss `< 3%`, non-RTO, and fresh OOB `< 15%` to prevent `queue-bloat` / `rtt-bloat` / `standing-queue` rate cuts, and KCP's BDP window clamps to `2×minSRTT` only when `lossEWMA >= 4%` (otherwise `refSRTT` up to `500ms`).
+  - **Idle Anti-Snap, Diurnal Careful Resume & Static Fallback**: Short idles (`<30s`) retain learned caps while longer idles (`≥30s`) restart `bbrStartup` at `0.85×`; client `fec-memory.json` keeps 6 (4-hour) cross-day EWMA slots validated with Safe Retreat. Setting `auto_tune: false` reverts to classic Brutal with overload backoff.
+- **Encrypted Control Channel (`CtrlMagic 0x03`) & Warm Streams (`WarmStreamMagic 0x04`)**: Negotiates `bandwidth_mbps`, `max_bandwidth_mbps` (`min(server, client)`), capability flags (`capStripeReinject`, `capWarmStream`, `capDynamicFEC`, `capExtFEC`, `capTailFEC`, `capHARQ`), Careful Resume priors, and initial FEC memory inside smux.
+- **Adaptive FEC & Type-II RS-HARQ**:
+  - Lock-free TX path applies 1%-granularity dithering across `0% → 10/3 (10–30%) → 20/8 (40%) → 20/12 (50–60%) → 40/x (up to 95%)` with `2ms` tail closing; both `loss` and `K=40` `ext-loss` arm `fecProbeActive` rollback checks (`>=22%` relative loss cut with `>=75%` goodput retained passes), `ext-down` adds `4s` hold, `2.5s` spacing, `10%` deadband, and tiered step caps, and `≥12s` idle restores base parity.
+  - **Type-II RS-HARQ (`capHARQ`)**: Uses 10-byte OOB NACKs and bounded TX parity caches to resend unsent parity shards via `typeHARQParity` / `typeHARQTailParity` before falling back to KCP ARQ.
+- **Utilization & High-RTT-Aware `auto-stripe`**: Transparently bonds `N` independent Fake-TCP + KCP tunnels and steers chunks away from backlogged pipes (`txMaxSN - rxUNA`). Interactive flows hold `1` pipe; high-RTT high-BDP routes (`SRTT ≥ 100ms`, `cap ≥ 300 Mbps`) hold `≥3` pipes even at `0%` loss; under-utilized bulk flows (`≥16 Mbps`, `<55%` of `max_bandwidth_mbps`) step along `{1,2,3,4,6,8}` with a `+15%` marginal-gain guard (reverting with a `60s` ceiling if gain is missing). `perPipeBDP` and `senderQueueCap` divide by **active** sessions (`2s` progress window) so idle standby slots never starve active windows.
+
+### 5. Domain Endpoints, DNS Hot-Switch & Multi-Endpoint Clash Gateway
+- Client `server_addr` accepts bare domain or IP (default `:443`), `domain:port`, `IPv4:port`, and `[IPv6]:port`.
+- Domain endpoints refresh every `dns_refresh_interval` (default `60s`) with round-robin anti-flap and failure resilience; IP changes hot-switch shared `RawLink` BPF rules, OS firewall rules, tunnel pools, and Clash Provider `IP-CIDR`/`IP-CIDR6` anti-loop rules without restarting.
+- A single process can aggregate multiple `endpoints[]` across VLESS, HTTP, SOCKS5, and TCP forward inbounds and serve `/clash.yaml`, `/merge.yaml`, and `/proxies.yaml`.
+
+### 6. Zero-Allocation Pipeline & Platform Backends
+- **Hot-Path Buffers**: Pooled `[1600]byte` buffers with 54-byte L2/L3/L4 headroom execute in-place AEAD sealing and incremental checksums, paired with `SYS_SENDMMSG` batching on Linux.
+- **`fastcgo` Assembly Trampolines (`linux/amd64`, zero `//go:linkname`)**: Reduces libpcap CGO overhead from `24.06 ns/op` to `3.16 ns/op` with `unix.Poll` idle sleep.
+- **Pure-Go Zero-CGO Linux Backend (`CGO_ENABLED=0`)**: Native `AF_PACKET` + kernel cBPF for older glibc (`<2.32`), Alpine, and `linux/arm64`.
+- **Windows Npcap Backend**: Zero-CGO build; dynamically loads `wpcap.dll` via `syscall.NewLazyDLL` at runtime and skips virtual TUN/Wintun adapters.
+- **macOS `bpf(4)` + `pf` Backend (Demo — Untested on Real Mac)**: Zero-CGO cross-compile using `/dev/bpfN` and a scoped `com.apple/kcp-over-tcp` `pf` anchor (client mode only, requires `sudo`).
 
 ---
 
 ## Build From Source
 
+> Patched `kcp-go` is vendored under `third_party/kcp-go` (wired via `replace` in `go.mod`). Pass `-X main.version=v1.6.2 -X main.commit=<sha> -X main.buildDate=<rfc3339>` to embed release metadata.
+
 ```bash
 git clone https://github.com/filefox/kcp-over-tcp.git && cd kcp-over-tcp
 
-# 1. Linux fastcgo assembly + libpcap (recommended; requires libpcap-dev & gcc)
+# 1. Linux amd64 fastcgo + libpcap (recommended; requires libpcap-dev & gcc)
 CGO_ENABLED=1 go build -tags pcap -trimpath -ldflags="-s -w" -o kcp-over-tcp ./cmd/kcp-over-tcp
 
-# 2. Linux pure-Go static binary (zero CGO, native AF_PACKET + kernel cBPF)
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o kcp-over-tcp ./cmd/kcp-over-tcp
+# 2. Linux amd64 / arm64 pure-Go static binary (zero CGO, native AF_PACKET + kernel cBPF)
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o kcp-over-tcp-static ./cmd/kcp-over-tcp
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o kcp-over-tcp-linux-arm64 ./cmd/kcp-over-tcp
 
-# 3. Windows amd64 single-file binary (zero CGO build; dynamically loads Npcap wpcap.dll at runtime)
+# 3. Windows amd64 single-file binary (zero CGO build; loads Npcap wpcap.dll at runtime)
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o kcp-over-tcp.exe ./cmd/kcp-over-tcp
 
 # 4. macOS Apple Silicon & Intel client binaries (Demo, zero CGO; /dev/bpf + pf)
 CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o kcp-over-tcp-darwin-arm64 ./cmd/kcp-over-tcp
 CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o kcp-over-tcp-darwin-amd64 ./cmd/kcp-over-tcp
 
-# Run full unit, crypto, Fake-TCP, KCP/Brutal/AutoFEC, SOCKS5, VLESS & E2E race test suite
+# Run full test suite with race detector
 go test -tags pcap ./... -race
 ```
