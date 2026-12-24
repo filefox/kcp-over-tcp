@@ -36,7 +36,9 @@ const (
 	tlsExtSCT                  uint16 = 0x0012 // signed_certificate_timestamp
 	tlsExtPadding              uint16 = 0x0015 // RFC 7685 ClientHello padding
 	tlsExtExtendedMasterSecret uint16 = 0x0017
-	tlsExtCompressCertificate  uint16 = 0x001b // RFC 8879 Brotli cert compression
+	tlsExtCompressCertificate  uint16 = 0x001b // RFC 8879 certificate compression
+	tlsExtRecordSizeLimit      uint16 = 0x001c // RFC 8449 (Firefox 148)
+	tlsExtDelegatedCredentials uint16 = 0x0022 // RFC 9345 (Firefox 148)
 	tlsExtSessionTicket        uint16 = 0x0023
 	tlsExtSupportedVersions    uint16 = 0x002b
 	tlsExtPSKKeyExchangeModes  uint16 = 0x002d
@@ -44,13 +46,24 @@ const (
 	tlsExtALPS                 uint16 = 0x4469 // legacy ALPS codepoint (17513)
 	tlsExtALPSNew              uint16 = 0x44cd // Chrome 133+ / 155 application_settings_new (17613)
 	tlsExtTrustAnchors         uint16 = 0xca34 // draft-ietf-tls-trust-anchor-ids (Chrome 155)
-	tlsExtEncryptedClientHello uint16 = 0xfe0d // GREASE ECH (BoringSSL)
+	tlsExtEncryptedClientHello uint16 = 0xfe0d // GREASE ECH (BoringSSL / NSS)
 	tlsExtRenegotiationInfo    uint16 = 0xff01
 
-	tlsGroupX25519          uint16 = 0x001d
-	tlsGroupSecp256r1       uint16 = 0x0017
-	tlsGroupSecp384r1       uint16 = 0x0018
-	tlsGroupX25519MLKEM768  uint16 = 0x11ec
+	tlsGroupX25519         uint16 = 0x001d
+	tlsGroupSecp256r1      uint16 = 0x0017
+	tlsGroupSecp384r1      uint16 = 0x0018
+	tlsGroupSecp521r1      uint16 = 0x0019
+	tlsGroupFFDHE2048      uint16 = 0x0100
+	tlsGroupFFDHE3072      uint16 = 0x0101
+	tlsGroupX25519MLKEM768 uint16 = 0x11ec
+
+	tlsCertCompZlib   uint16 = 0x0001
+	tlsCertCompBrotli uint16 = 0x0002
+	tlsCertCompZstd   uint16 = 0x0003
+
+	hpkeKDFHKDFSHA256          uint16 = 0x0001
+	hpkeAEADAES128GCM          uint16 = 0x0001
+	hpkeAEADChaCha20Poly1305   uint16 = 0x0003
 
 	tlsSigMLDSA44 uint16 = 0x0904
 	tlsSigMLDSA65 uint16 = 0x0905
@@ -104,17 +117,6 @@ type TLSClientHandshake struct {
 	clientPub   [PubKeyLen]byte
 	clientNonce [NonceLen]byte
 	clientTag   [AuthTagLen]byte
-}
-
-func randomGreasePair() (uint16, uint16) {
-	var b [2]byte
-	_, _ = rand.Read(b[:])
-	g1 := greaseValues[int(b[0])%len(greaseValues)]
-	idx2 := int(b[1]) % len(greaseValues)
-	if greaseValues[idx2] == g1 {
-		idx2 = (idx2 + 1) % len(greaseValues)
-	}
-	return g1, greaseValues[idx2]
 }
 
 func computeTLSClientTag(psk []byte, isnC, isnS uint32, clientPub, clientNonce []byte, sni string) [AuthTagLen]byte {
@@ -404,22 +406,45 @@ func buildTrustAnchorsExtBody() []byte {
 	return body
 }
 
-// buildGREASEECHExtBody emits a BoringSSL-style GREASE encrypted_client_hello
-// (0xfe0d) outer extension matching uTLS BoringGREASEECH().
-func buildGREASEECHExtBody() []byte {
-	var rnd [2]byte
+func buildU16ListExtBody(vals []uint16) []byte {
+	body := make([]byte, 0, 2+len(vals)*2)
+	body = appendU16(body, uint16(len(vals)*2))
+	for _, v := range vals {
+		body = appendU16(body, v)
+	}
+	return body
+}
+
+func buildCompressCertExtBody(algos []uint16) []byte {
+	body := make([]byte, 0, 1+len(algos)*2)
+	body = append(body, byte(len(algos)*2))
+	for _, a := range algos {
+		body = appendU16(body, a)
+	}
+	return body
+}
+
+// buildGREASEECHExtBody emits a GREASE encrypted_client_hello (0xfe0d) outer
+// extension matching uTLS BoringGREASEECH() (Chrome 155) and HelloFirefox_148.
+func buildGREASEECHExtBody(aeadIDs []uint16, payloadLens []int) []byte {
+	var rnd [3]byte
 	_, _ = rand.Read(rnd[:])
-	payloadLen := greaseECHPayloadLens[int(rnd[0])%len(greaseECHPayloadLens)]
-	configID := rnd[1]
+	aeadID := aeadIDs[int(rnd[0])%len(aeadIDs)]
+	payloadLen := payloadLens[int(rnd[1])%len(payloadLens)]
+	configID := rnd[2]
 	body := make([]byte, 0, 1+2+2+1+2+32+2+payloadLen)
-	body = append(body, 0x00)                  // type = outer
-	body = appendU16(body, 0x0001)             // KDF: HKDF-SHA256
-	body = appendU16(body, 0x0001)             // AEAD: AES-128-GCM
-	body = append(body, configID)              // random config_id
-	body = appendU16(body, 32)                 // encapsulated key length
-	encStart := len(body)
-	body = append(body, make([]byte, 32)...)
-	_, _ = rand.Read(body[encStart:])
+	body = append(body, 0x00)                 // type = outer
+	body = appendU16(body, hpkeKDFHKDFSHA256) // KDF: HKDF-SHA256
+	body = appendU16(body, aeadID)            // AEAD
+	body = append(body, configID)             // random config_id
+	body = appendU16(body, 32)                // encapsulated key length
+	if priv, err := ecdh.X25519().GenerateKey(rand.Reader); err == nil {
+		body = append(body, priv.PublicKey().Bytes()...)
+	} else {
+		encStart := len(body)
+		body = append(body, make([]byte, 32)...)
+		_, _ = rand.Read(body[encStart:])
+	}
 	body = appendU16(body, uint16(payloadLen))
 	payStart := len(body)
 	body = append(body, make([]byte, payloadLen)...)
@@ -428,9 +453,12 @@ func buildGREASEECHExtBody() []byte {
 }
 
 // buildX25519MLKEM768Share builds a 1216-byte hybrid key share:
-// valid 1184B ML-KEM-768 encapsulation key || independent 32B X25519 public key.
-func buildX25519MLKEM768Share() []byte {
-	share := make([]byte, 0, 1184+32)
+// valid 1184B ML-KEM-768 encapsulation key || 32B X25519 public key.
+// When reuseX25519 is non-nil (Firefox 148 ReuseHybridAndClassicalKeyShares),
+// it reuses that classical X25519 share; otherwise (Chrome 155, Safari 26.3)
+// it generates an independent ephemeral X25519 public key.
+func buildX25519MLKEM768Share(reuseX25519 *[PubKeyLen]byte) []byte {
+	share := make([]byte, 0, 1184+PubKeyLen)
 	if dk, err := mlkem.GenerateKey768(); err == nil {
 		share = append(share, dk.EncapsulationKey().Bytes()...)
 	} else {
@@ -438,13 +466,25 @@ func buildX25519MLKEM768Share() []byte {
 		_, _ = rand.Read(tmp[:])
 		share = append(share, tmp[:]...)
 	}
-	if priv, err := ecdh.X25519().GenerateKey(rand.Reader); err == nil {
+	if reuseX25519 != nil {
+		share = append(share, reuseX25519[:]...)
+	} else if priv, err := ecdh.X25519().GenerateKey(rand.Reader); err == nil {
 		share = append(share, priv.PublicKey().Bytes()...)
 	} else {
-		var tmp [32]byte
+		var tmp [PubKeyLen]byte
 		_, _ = rand.Read(tmp[:])
 		share = append(share, tmp[:]...)
 	}
+	return share
+}
+
+func buildP256KeyShare() []byte {
+	if priv, err := ecdh.P256().GenerateKey(rand.Reader); err == nil {
+		return priv.PublicKey().Bytes()
+	}
+	share := make([]byte, 65)
+	share[0] = 0x04
+	_, _ = rand.Read(share[1:])
 	return share
 }
 
@@ -465,7 +505,7 @@ func randomGreaseValues() (gCipher, gExt1, gExt2, gGroup, gVer, gSig uint16) {
 }
 
 func buildClientHelloRecord(clientRandom [32]byte, sessionID [32]byte, clientPub [32]byte, opts TLSOptions) []byte {
-	fp := strings.ToLower(opts.Fingerprint)
+	fp := strings.ToLower(strings.TrimSpace(opts.Fingerprint))
 	if fp == "" {
 		fp = "chrome"
 	}
@@ -483,15 +523,17 @@ func buildClientHelloRecord(clientRandom [32]byte, sessionID [32]byte, clientPub
 
 	var suites []uint16
 	switch fp {
-	case "firefox":
+	case "firefox": // HelloFirefox_148 / Xray hellofirefox_148
 		suites = []uint16{
 			tlsCipherAES128GCM, tlsCipherChaCha20Poly1305, tlsCipherAES256GCM,
-			0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030, 0xc013, 0xc014,
+			0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030, 0xc00a, 0xc009,
+			0xc013, 0xc014, 0x009c, 0x009d, 0x002f, 0x0035,
 		}
-	case "safari":
+	case "safari": // HelloSafari_26_3 / Xray hellosafari_26_3
 		suites = []uint16{
-			gCipher, tlsCipherAES128GCM, tlsCipherAES256GCM, tlsCipherChaCha20Poly1305,
-			0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8,
+			gCipher, tlsCipherAES256GCM, tlsCipherChaCha20Poly1305, tlsCipherAES128GCM,
+			0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0xc00a, 0xc009,
+			0xc014, 0xc013, 0x009d, 0x009c, 0x0035, 0x002f, 0xc008, 0xc012, 0x000a,
 		}
 	default: // chrome (HelloChrome_155 / Xray hellochrome_155)
 		suites = []uint16{
@@ -514,100 +556,145 @@ func buildClientHelloRecord(clientRandom [32]byte, sessionID [32]byte, clientPub
 	addMid(tlsExtExtendedMasterSecret, nil)
 	addMid(tlsExtRenegotiationInfo, []byte{0x00})
 
-	// supported_groups
-	var groups []uint16
 	switch fp {
-	case "chrome":
-		groups = []uint16{gGroup, tlsGroupX25519MLKEM768, tlsGroupX25519, tlsGroupSecp256r1, tlsGroupSecp384r1}
-	case "safari":
-		groups = []uint16{gGroup, tlsGroupX25519, tlsGroupSecp256r1, tlsGroupSecp384r1}
-	default:
-		groups = []uint16{tlsGroupX25519, tlsGroupSecp256r1, tlsGroupSecp384r1}
-	}
-	grpBody := make([]byte, 0, 2+len(groups)*2)
-	grpBody = appendU16(grpBody, uint16(len(groups)*2))
-	for _, g := range groups {
-		grpBody = appendU16(grpBody, g)
-	}
-	addMid(tlsExtSupportedGroups, grpBody)
+	case "firefox":
+		// HelloFirefox_148 fixed extension order (no GREASE, no session_ticket,
+		// no psk_key_exchange_modes, no padding, X25519MLKEM768 reuses clientPub).
+		addMid(tlsExtSupportedGroups, buildU16ListExtBody([]uint16{
+			tlsGroupX25519MLKEM768, tlsGroupX25519, tlsGroupSecp256r1,
+			tlsGroupSecp384r1, tlsGroupSecp521r1, tlsGroupFFDHE2048, tlsGroupFFDHE3072,
+		}))
+		addMid(tlsExtECPointFormats, []byte{0x01, 0x00})
+		if alpnBody := buildALPNExtBody(alpn); len(alpnBody) > 2 {
+			addMid(tlsExtALPN, alpnBody)
+		}
+		addMid(tlsExtStatusRequest, []byte{0x01, 0x00, 0x00, 0x00, 0x00})
+		addMid(tlsExtDelegatedCredentials, buildU16ListExtBody([]uint16{0x0403, 0x0503, 0x0603, 0x0203}))
+		addMid(tlsExtSCT, nil)
 
-	// ec_point_formats
-	addMid(tlsExtECPointFormats, []byte{0x01, 0x00})
-	// session_ticket
-	addMid(tlsExtSessionTicket, nil)
-	// alpn
-	if alpnBody := buildALPNExtBody(alpn); len(alpnBody) > 2 {
-		addMid(tlsExtALPN, alpnBody)
-	}
-	// status_request (OCSP)
-	addMid(tlsExtStatusRequest, []byte{0x01, 0x00, 0x00, 0x00, 0x00})
-	// signature_algorithms
-	var sigAlgs []uint16
-	if fp == "chrome" {
-		sigAlgs = []uint16{
+		hybridShare := buildX25519MLKEM768Share(&clientPub)
+		p256Share := buildP256KeyShare()
+		ksEntries := make([]byte, 0, 4+len(hybridShare)+4+PubKeyLen+4+len(p256Share))
+		ksEntries = appendU16(ksEntries, tlsGroupX25519MLKEM768)
+		ksEntries = appendU16(ksEntries, uint16(len(hybridShare)))
+		ksEntries = append(ksEntries, hybridShare...)
+		ksEntries = appendU16(ksEntries, tlsGroupX25519)
+		ksEntries = appendU16(ksEntries, PubKeyLen)
+		ksEntries = append(ksEntries, clientPub[:]...)
+		ksEntries = appendU16(ksEntries, tlsGroupSecp256r1)
+		ksEntries = appendU16(ksEntries, uint16(len(p256Share)))
+		ksEntries = append(ksEntries, p256Share...)
+		ksBody := make([]byte, 0, 2+len(ksEntries))
+		ksBody = appendU16(ksBody, uint16(len(ksEntries)))
+		ksBody = append(ksBody, ksEntries...)
+		addMid(tlsExtKeyShare, ksBody)
+
+		addMid(tlsExtSupportedVersions, []byte{0x04, 0x03, 0x04, 0x03, 0x03})
+		addMid(tlsExtSignatureAlgorithms, buildU16ListExtBody([]uint16{
+			0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806,
+			0x0401, 0x0501, 0x0601, 0x0203, 0x0201,
+		}))
+		addMid(tlsExtRecordSizeLimit, []byte{0x40, 0x01})
+		addMid(tlsExtCompressCertificate, buildCompressCertExtBody([]uint16{
+			tlsCertCompZlib, tlsCertCompBrotli, tlsCertCompZstd,
+		}))
+		addMid(tlsExtEncryptedClientHello, buildGREASEECHExtBody(
+			[]uint16{hpkeAEADAES128GCM, hpkeAEADChaCha20Poly1305},
+			[]int{239}, // uTLS CandidatePayloadLens: 223 + 16 AEAD tag
+		))
+
+	case "safari":
+		// HelloSafari_26_3 fixed extension order (GREASE pinned first/last, no shuffling,
+		// no session_ticket, no padding, no ECH, independent X25519 inside X25519MLKEM768).
+		addMid(tlsExtSupportedGroups, buildU16ListExtBody([]uint16{
+			gGroup, tlsGroupX25519MLKEM768, tlsGroupX25519,
+			tlsGroupSecp256r1, tlsGroupSecp384r1, tlsGroupSecp521r1,
+		}))
+		addMid(tlsExtECPointFormats, []byte{0x01, 0x00})
+		if alpnBody := buildALPNExtBody(alpn); len(alpnBody) > 2 {
+			addMid(tlsExtALPN, alpnBody)
+		}
+		addMid(tlsExtStatusRequest, []byte{0x01, 0x00, 0x00, 0x00, 0x00})
+		// Duplicate 0x0805 (PSSWithSHA384) intentionally mirrors real Safari 26.3 / uTLS HelloSafari_26_3.
+		addMid(tlsExtSignatureAlgorithms, buildU16ListExtBody([]uint16{
+			0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0805,
+			0x0501, 0x0806, 0x0601, 0x0201,
+		}))
+		addMid(tlsExtSCT, nil)
+
+		hybridShare := buildX25519MLKEM768Share(nil)
+		ksEntries := make([]byte, 0, 5+4+len(hybridShare)+4+PubKeyLen)
+		ksEntries = appendU16(ksEntries, gGroup)
+		ksEntries = appendU16(ksEntries, 1)
+		ksEntries = append(ksEntries, 0x00)
+		ksEntries = appendU16(ksEntries, tlsGroupX25519MLKEM768)
+		ksEntries = appendU16(ksEntries, uint16(len(hybridShare)))
+		ksEntries = append(ksEntries, hybridShare...)
+		ksEntries = appendU16(ksEntries, tlsGroupX25519)
+		ksEntries = appendU16(ksEntries, PubKeyLen)
+		ksEntries = append(ksEntries, clientPub[:]...)
+		ksBody := make([]byte, 0, 2+len(ksEntries))
+		ksBody = appendU16(ksBody, uint16(len(ksEntries)))
+		ksBody = append(ksBody, ksEntries...)
+		addMid(tlsExtKeyShare, ksBody)
+
+		addMid(tlsExtPSKKeyExchangeModes, []byte{0x01, 0x01})
+		addMid(tlsExtSupportedVersions, []byte{0x06, byte(gVer >> 8), byte(gVer), 0x03, 0x04, 0x03, 0x03})
+		addMid(tlsExtCompressCertificate, buildCompressCertExtBody([]uint16{tlsCertCompZlib}))
+
+	default:
+		// Chrome 155 (HelloChrome_155 / Xray hellochrome_155)
+		addMid(tlsExtSupportedGroups, buildU16ListExtBody([]uint16{
+			gGroup, tlsGroupX25519MLKEM768, tlsGroupX25519, tlsGroupSecp256r1, tlsGroupSecp384r1,
+		}))
+		addMid(tlsExtECPointFormats, []byte{0x01, 0x00})
+		addMid(tlsExtSessionTicket, nil)
+		if alpnBody := buildALPNExtBody(alpn); len(alpnBody) > 2 {
+			addMid(tlsExtALPN, alpnBody)
+		}
+		addMid(tlsExtStatusRequest, []byte{0x01, 0x00, 0x00, 0x00, 0x00})
+		addMid(tlsExtSignatureAlgorithms, buildU16ListExtBody([]uint16{
 			gSig, tlsSigMLDSA44, tlsSigMLDSA65, tlsSigMLDSA87,
 			0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601,
-		}
-	} else {
-		sigAlgs = []uint16{0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601}
-	}
-	sigBody := make([]byte, 0, 2+len(sigAlgs)*2)
-	sigBody = appendU16(sigBody, uint16(len(sigAlgs)*2))
-	for _, sa := range sigAlgs {
-		sigBody = appendU16(sigBody, sa)
-	}
-	addMid(tlsExtSignatureAlgorithms, sigBody)
-	// Chrome 155 extensions: SCT, Brotli compress_certificate, ALPS new (0x44cd),
-	// Chrome Root Store trust_anchors (0xca34), and BoringGREASEECH (0xfe0d).
-	if fp == "chrome" {
+		}))
 		addMid(tlsExtSCT, nil)
-		addMid(tlsExtCompressCertificate, []byte{0x02, 0x00, 0x02}) // brotli (2)
+		addMid(tlsExtCompressCertificate, buildCompressCertExtBody([]uint16{tlsCertCompBrotli}))
 		// Per Xray-core #7539, Chrome omits ALPS when outer ALPN is solely "http/1.1".
 		if !(len(alpn) == 1 && alpn[0] == "http/1.1") {
 			addMid(tlsExtALPSNew, []byte{0x00, 0x03, 0x02, 'h', '2'})
 		}
 		addMid(tlsExtTrustAnchors, buildTrustAnchorsExtBody())
-		addMid(tlsExtEncryptedClientHello, buildGREASEECHExtBody())
-	}
-	// psk_key_exchange_modes (psk_dhe_ke = 1)
-	addMid(tlsExtPSKKeyExchangeModes, []byte{0x01, 0x01})
-	// supported_versions (TLS 1.3 + TLS 1.2)
-	var svBody []byte
-	if fp == "chrome" {
-		svBody = []byte{0x06, byte(gVer >> 8), byte(gVer), 0x03, 0x04, 0x03, 0x03}
-	} else {
-		svBody = []byte{0x04, 0x03, 0x04, 0x03, 0x03}
-	}
-	addMid(tlsExtSupportedVersions, svBody)
+		addMid(tlsExtEncryptedClientHello, buildGREASEECHExtBody(
+			[]uint16{hpkeAEADAES128GCM},
+			greaseECHPayloadLens[:],
+		))
+		addMid(tlsExtPSKKeyExchangeModes, []byte{0x01, 0x01})
+		addMid(tlsExtSupportedVersions, []byte{0x06, byte(gVer >> 8), byte(gVer), 0x03, 0x04, 0x03, 0x03})
 
-	// key_share (embeds our real ephemeral X25519 public key; Chrome 155 also includes X25519MLKEM768)
-	var ksEntries []byte
-	if useGrease {
+		hybridShare := buildX25519MLKEM768Share(nil)
+		ksEntries := make([]byte, 0, 5+4+len(hybridShare)+4+PubKeyLen)
 		ksEntries = appendU16(ksEntries, gGroup)
 		ksEntries = appendU16(ksEntries, 1)
 		ksEntries = append(ksEntries, 0x00)
-	}
-	if fp == "chrome" {
-		hybridShare := buildX25519MLKEM768Share()
 		ksEntries = appendU16(ksEntries, tlsGroupX25519MLKEM768)
 		ksEntries = appendU16(ksEntries, uint16(len(hybridShare)))
 		ksEntries = append(ksEntries, hybridShare...)
-	}
-	ksEntries = appendU16(ksEntries, tlsGroupX25519)
-	ksEntries = appendU16(ksEntries, PubKeyLen)
-	ksEntries = append(ksEntries, clientPub[:]...)
-	ksBody := make([]byte, 0, 2+len(ksEntries))
-	ksBody = appendU16(ksBody, uint16(len(ksEntries)))
-	ksBody = append(ksBody, ksEntries...)
-	addMid(tlsExtKeyShare, ksBody)
+		ksEntries = appendU16(ksEntries, tlsGroupX25519)
+		ksEntries = appendU16(ksEntries, PubKeyLen)
+		ksEntries = append(ksEntries, clientPub[:]...)
+		ksBody := make([]byte, 0, 2+len(ksEntries))
+		ksBody = appendU16(ksBody, uint16(len(ksEntries)))
+		ksBody = append(ksBody, ksEntries...)
+		addMid(tlsExtKeyShare, ksBody)
 
-	// Chrome 106+ randomly permutes ClientHello extensions per handshake (GREASE stays pinned).
-	if fp == "chrome" && len(midExts) > 1 {
-		var rnd [32]byte
-		_, _ = rand.Read(rnd[:])
-		for i := len(midExts) - 1; i > 0; i-- {
-			j := int(rnd[i%len(rnd)]) % (i + 1)
-			midExts[i], midExts[j] = midExts[j], midExts[i]
+		// Chrome 106+ randomly permutes ClientHello extensions per handshake (GREASE stays pinned).
+		if len(midExts) > 1 {
+			var rnd [32]byte
+			_, _ = rand.Read(rnd[:])
+			for i := len(midExts) - 1; i > 0; i-- {
+				j := int(rnd[i%len(rnd)]) % (i + 1)
+				midExts[i], midExts[j] = midExts[j], midExts[i]
+			}
 		}
 	}
 

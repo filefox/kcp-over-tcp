@@ -839,12 +839,13 @@ func TestActiveProbeOutOfOrderMultiSegment(t *testing.T) {
 	}
 }
 
-func TestChrome155MultiSegmentOutOfOrderAuth(t *testing.T) {
+func runMultiSegmentOutOfOrderAuth(t *testing.T, fp string) {
+	t.Helper()
 	cliLink, srvLink := rawlink.NewMockPair()
 	defer cliLink.Close()
 	defer srvLink.Close()
 	cliEnv, srvEnv := testEnvs()
-	psk := []byte("chrome155-ooo-psk")
+	psk := []byte(fp + "-ooo-psk")
 
 	srv, err := ListenServer(srvLink, ServerConfig{
 		Env:            srvEnv,
@@ -881,14 +882,14 @@ func TestChrome155MultiSegmentOutOfOrderAuth(t *testing.T) {
 		Enabled:     true,
 		SNI:         "www.microsoft.com",
 		ALPN:        []string{"h2", "http/1.1"},
-		Fingerprint: "chrome",
+		Fingerprint: fp,
 		Cipher:      crypto.CipherAES128GCM,
 	})
 	if err != nil {
-		t.Fatalf("NewTLSClientHandshake: %v", err)
+		t.Fatalf("NewTLSClientHandshake(%s): %v", fp, err)
 	}
 	if len(chBytes) <= 1360 {
-		t.Fatalf("expected multi-segment Chrome 155 ClientHello, got %d bytes", len(chBytes))
+		t.Fatalf("expected multi-segment %s ClientHello, got %d bytes", fp, len(chBytes))
 	}
 
 	// Send segment 2 BEFORE segment 1 (WAN reordering).
@@ -927,11 +928,11 @@ func TestChrome155MultiSegmentOutOfOrderAuth(t *testing.T) {
 		}
 	}
 	if cliCipher == nil {
-		t.Fatal("server failed to authenticate out-of-order multi-segment Chrome 155 ClientHello")
+		t.Fatalf("server failed to authenticate out-of-order multi-segment %s ClientHello", fp)
 	}
 
 	// Verify encrypted application data flows cleanly after promotion.
-	want := []byte("post-chrome155-handshake-payload")
+	want := []byte("post-" + fp + "-handshake-payload")
 	nSeal, err := cliCipher.SealInto(buf[packet.FixedHeaderLen:], want)
 	if err != nil {
 		t.Fatalf("SealInto: %v", err)
@@ -950,6 +951,18 @@ func TestChrome155MultiSegmentOutOfOrderAuth(t *testing.T) {
 	}
 	if !bytes.Equal(got[:gn], want) {
 		t.Fatalf("got %q, want %q", got[:gn], want)
+	}
+}
+
+func TestChrome155MultiSegmentOutOfOrderAuth(t *testing.T) {
+	runMultiSegmentOutOfOrderAuth(t, "chrome")
+}
+
+func TestPQFingerprintsMultiSegmentOutOfOrderAuth(t *testing.T) {
+	for _, fp := range []string{"chrome", "firefox", "safari"} {
+		t.Run(fp, func(t *testing.T) {
+			runMultiSegmentOutOfOrderAuth(t, fp)
+		})
 	}
 }
 

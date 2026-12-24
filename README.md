@@ -120,7 +120,7 @@ sudo ./install-macos.sh uninstall
 | `tls.sni` | Client | `www.microsoft.com` | SNI sent in TLS `ClientHello` |
 | `tls.server_names` | Server | empty | Allowed SNI allowlist; leave empty to allow any valid SNI |
 | `tls.fallback_addr` | Server | empty | Active-probe fallback target; defaults to `server_names[0]:443`, set `"none"` to disable |
-| `tls.fingerprint` | Client | `chrome` | Browser fingerprint preset: `chrome`, `firefox`, or `safari` |
+| `tls.fingerprint` | Client | `chrome` | Browser fingerprint preset: `chrome` (Chrome 155), `firefox` (Firefox 148), or `safari` (Safari 26.3) |
 | `tls.alpn` | Client | `["h2", "http/1.1"]` | TLS ALPN list |
 
 Disable TLS 1.3 camouflage (set on both server and client):
