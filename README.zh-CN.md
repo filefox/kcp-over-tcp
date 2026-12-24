@@ -20,10 +20,10 @@
 ## 核心特性
 
 - **双栈 Fake-TCP 传输**：完整三次握手、RFC 1982 序列号推进、动态窗口/`PSH`、抖动保活及 AEAD 认证优雅关闭（`KFIN`）。支持 IPv4/IPv6 混合多节点与全平台路由/NDP 网关 MAC 自动发现及防 `RST` 规则（`nftables` / `iptables` / `netsh` / `pf`）。
-- **内核原生端口复用（`share_port: true`，Linux `:443` 默认开启）**：纯 Go `NFQUEUE`（`--queue-bypass`）+ `conntrack mark` 与同端口 Caddy / Nginx / Xray 原生共存。未认证流量原样走内核协议栈；显式设置 `share_port: false`（或 `--no-share-port`）可切回独占端口 raw 表模式。
+- **内核原生端口复用（`share_port: true`，Linux `:443` 默认开启）与单进程多端口（`listen_ports`，`v1.6.2`）**：纯 Go `NFQUEUE`（`--queue-bypass`）+ `conntrack mark` 与同端口 Caddy / Nginx / Xray 原生共存。未认证流量原样走内核协议栈；显式设置 `share_port: false`（或 `--no-share-port`）可切回独占端口 raw 表模式，也可通过 `listen_ports` 配置单进程多端口监听（自动拆分共享 `NFQUEUE` 与独占防 `RST` 端口）。
 - **域名 `server_addr` 与定时 DNS 热切换（`v1.6.1`）**：客户端支持 `域名:端口`、纯域名（默认 `:443`）、无端口 IP（默认 `:443`）、`IPv4:端口`、`[IPv6]:端口`。域名节点默认每 `dns_refresh_interval`（`60s`）探测一次，支持轮询防抖与故障保持；IP 变更时自动热切换 `rawlink`、防火墙规则、连接池与 Clash 防环路规则。
 - **TLS 1.3 伪装与主动探测回落**：Chrome 155 `ClientHello` 指纹、1-RTT X25519 + PSK 鉴权、多段 `ServerHello` / `17 03 03` 分帧、8128 包防重放窗口，以及扫描探测透明回落真站（`tls.fallback_addr`）。
-- **Brutal 线速平滑、自适应 FEC、RS-HARQ 与自动条带化**：线速令牌桶与双向带宽/`max_bandwidth_mbps` 协商，零空算动态 FEC（`0%–95%`，`kcp.auto_fec` 默认开启），Type-II RS-HARQ 增量冗余补包，以及按丢包/带宽/RTT 动态调整的 `stripe_conns: auto`（交互低流量保持 `1` pipe，大流量自动扩展 `1..8`）。
+- **Brutal 线速平滑、混合 `auto_tune`、自适应 FEC 与自动条带化（`v1.6.2`）**：融合 **BBRv3 / PCC Vivace / GCC Trendline / 昼夜 Careful Resume** 的实时带宽调优（自动适配白天/晚高峰丢包、硬限速 Policer 与 BGP RTT 切换），双向带宽/`max_bandwidth_mbps` 协商，零空算动态 FEC（`0%–95%`，`kcp.auto_fec` 默认开启，含 `ext-loss` 回滚），Type-II RS-HARQ 增量冗余补包，以及按丢包/带宽/RTT 动态调整的 `stripe_conns: auto`（交互低流量保持 `1` pipe，大流量或高延迟低利用率下自动扩展 `1..8`）。
 - **低开销管线与 Clash 集成**：零分配 `kcp-go` 快路径、`SYS_SENDMMSG`、原地 AEAD（`aes-128-gcm` / `aes-256-gcm` / `chacha20-poly1305`）、按网卡共享 `RawLink` + `ClientMux`，提供 `fastcgo` / 静态 `TPACKET_V3` / Windows Npcap / macOS `/dev/bpf`（Demo），内置 VLESS、HTTP、SOCKS5、TCP 转发及 `/clash.yaml` `/merge.yaml` `/proxies.yaml`。
 
 ---
@@ -102,7 +102,7 @@ sudo ./install-macos.sh uninstall
 | :--- | :--- |
 | **[性能基准测试与历史演进](docs/benchmarks.zh-CN.md)** | 丢包扫频、极限带宽、CPU/内存与带宽缩放基线 |
 | **[系统架构与源码编译](docs/architecture.zh-CN.md)** | Fake-TCP / TLS 1.3 / FEC 原理与各平台编译指南 |
-| **[带宽参数调优指南](docs/bandwidth-tuning.zh-CN.md)** | `kcp.bandwidth_mbps` 换算与 `scripts/bench-bandwidth.sh` |
+| **[带宽调优与昼夜自适应指南](docs/bandwidth-tuning.zh-CN.md)** | `bandwidth_mbps` / `max_bandwidth_mbps`、混合 `auto_tune` 昼夜自适应与 `bench-bandwidth.sh` |
 | **[Clash 集成与防火墙](docs/clash-and-firewall.zh-CN.md)** | OpenClash / Mihomo 接入与防内核 `RST` 规则 |
 
 ## 配置示例

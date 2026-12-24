@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -122,9 +123,14 @@ type ClientPool struct {
 	fecNegotiated    atomic.Bool // ensure initial FEC negotiation runs once per pool epoch
 	hostPacers       *HostPacerTable
 	stripeReinject   atomic.Bool
-	curAutoStripe    atomic.Int32
-	autoStripeMu     sync.Mutex
-	lastStripeChange time.Time
+	curAutoStripe        atomic.Int32
+	autoStripeMu         sync.Mutex
+	lastStripeChange     time.Time
+	bwStripePrevPipes    int
+	bwStripePrevRateMbps float64
+	bwStripeSteppedAt    time.Time
+	bwStripeCeiling      int
+	bwStripeCeilingUntil time.Time
 	warmStreamCap    atomic.Bool
 	warmCh           chan warmStreamEntry
 	warmKick         chan struct{}
@@ -487,6 +493,31 @@ func (p *ClientPool) warmerLoop() {
 	}
 }
 
+func nextAutoStripeStep(cur, target int, highBDPRoute bool) int {
+	if target <= cur {
+		return cur
+	}
+	if cur == 1 && target >= 3 && highBDPRoute {
+		return 3
+	}
+	ladder := [...]int{1, 2, 3, 4, 6, 8}
+	for _, n := range ladder {
+		if n > cur {
+			if n > target {
+				n = target
+			}
+			if n > autoStripeMax {
+				n = autoStripeMax
+			}
+			return n
+		}
+	}
+	if target > autoStripeMax {
+		return autoStripeMax
+	}
+	return target
+}
+
 func (p *ClientPool) activeStripeConns() int {
 	if !p.cfg.AutoStripeEnabled() {
 		n := int(p.cfg.StripeConns)
@@ -506,37 +537,118 @@ func (p *ClientPool) activeStripeConns() int {
 	}
 	capMbps := m.WireCapMbps
 	srttMs := m.SRTTMs
+	now := time.Now()
+
+	p.autoStripeMu.Lock()
+	defer p.autoStripeMu.Unlock()
+
 	cur := int(p.curAutoStripe.Load())
 	if cur < 1 {
 		cur = 1
 	}
-	want := 1
-	switch {
-	case !m.HasSample || m.Congested || m.Interactive || (capMbps > 0 && capMbps < 80):
-		want = 1
-	case (loss >= 0.18 || (cur >= 8 && loss >= 0.13)) && capMbps >= 600:
-		want = 8
-	case (loss >= 0.14 || (cur >= 6 && loss >= 0.10)) && capMbps >= 450:
-		want = 6
-	case ((loss >= 0.10 || (cur >= 4 && loss >= 0.07)) && capMbps >= 300) ||
-		((loss >= 0.03 || (cur >= 4 && loss >= 0.02)) && capMbps >= 400 && srttMs >= 100):
-		want = 4
-	case (loss >= 0.06 && (capMbps == 0 || capMbps >= 150)) ||
-		(loss >= 0.045 && capMbps >= 300) ||
-		(loss >= 0.015 && capMbps >= 300 && srttMs >= 100) ||
-		((loss >= 0.003 || (cur >= 3 && loss >= 0.001)) && capMbps >= 400 && srttMs >= 100):
-		want = 3
-	case loss >= 0.045:
-		if cur >= 3 && loss >= 0.055 && (capMbps == 0 || capMbps >= 120) {
-			want = 3
-		} else {
-			want = 2
-		}
-	case loss >= 0.025 && cur >= 2:
-		want = 2
-	default:
-		want = 1
+
+	if !p.bwStripeCeilingUntil.IsZero() && !now.Before(p.bwStripeCeilingUntil) {
+		p.bwStripeCeiling = 0
+		p.bwStripeCeilingUntil = time.Time{}
 	}
+
+	want := 1
+	bwReverted := false
+	refCap := m.MaxCapMbps
+	if refCap <= 0 {
+		refCap = capMbps
+	}
+	if refCap > 1000 {
+		refCap = 1000
+	}
+
+	if !m.HasSample || m.Congested || m.Interactive || (capMbps > 0 && capMbps < 80) {
+		want = 1
+		p.bwStripePrevPipes = 0
+		p.bwStripePrevRateMbps = 0
+	} else {
+		lossWant := 1
+		switch {
+		case (loss >= 0.18 || (cur >= 8 && loss >= 0.13)) && capMbps >= 600:
+			lossWant = 8
+		case (loss >= 0.14 || (cur >= 6 && loss >= 0.10)) && capMbps >= 450:
+			lossWant = 6
+		case ((loss >= 0.10 || (cur >= 4 && loss >= 0.07)) && capMbps >= 300) ||
+			((loss >= 0.03 || (cur >= 4 && loss >= 0.02)) && capMbps >= 400 && srttMs >= 100):
+			lossWant = 4
+		case (loss >= 0.06 && (capMbps == 0 || capMbps >= 150)) ||
+			(loss >= 0.045 && capMbps >= 300) ||
+			(srttMs >= 100 && capMbps >= 300):
+			lossWant = 3
+		case loss >= 0.045:
+			if cur >= 3 && loss >= 0.055 && (capMbps == 0 || capMbps >= 120) {
+				lossWant = 3
+			} else {
+				lossWant = 2
+			}
+		case loss >= 0.025 && cur >= 2:
+			lossWant = 2
+		default:
+			lossWant = 1
+		}
+
+		bwWant := 1
+		if m.LiveRateMbps >= 16.0 && refCap >= 150 {
+			checkBWStep := true
+			if p.bwStripePrevPipes > 0 && cur > p.bwStripePrevPipes {
+				if now.Sub(p.bwStripeSteppedAt) < 3*time.Second {
+					bwWant = cur
+					checkBWStep = false
+				} else if m.LiveRateMbps >= p.bwStripePrevRateMbps*1.15 {
+					p.bwStripePrevPipes = 0
+					p.bwStripePrevRateMbps = 0
+				} else {
+					p.bwStripeCeiling = p.bwStripePrevPipes
+					p.bwStripeCeilingUntil = now.Add(60 * time.Second)
+					bwWant = p.bwStripePrevPipes
+					p.bwStripePrevPipes = 0
+					p.bwStripePrevRateMbps = 0
+					bwReverted = true
+					checkBWStep = false
+				}
+			}
+			if checkBWStep {
+				bwWant = cur
+				if p.bwStripeCeiling > 0 && bwWant > p.bwStripeCeiling {
+					bwWant = p.bwStripeCeiling
+				}
+				util := m.LiveRateMbps / refCap
+				allowBWExpand := srttMs >= 80 || loss < 0.02
+				if allowBWExpand && util < 0.55 &&
+					(p.bwStripeCeiling == 0 || cur < p.bwStripeCeiling) &&
+					(p.bwStripeSteppedAt.IsZero() || now.Sub(p.bwStripeSteppedAt) >= 4*time.Second) {
+					perPipe := m.LiveRateMbps / float64(cur)
+					estNeed := int(math.Ceil((refCap * 0.75) / perPipe))
+					if srttMs < 80 && estNeed > 3 {
+						estNeed = 3
+					}
+					if p.bwStripeCeiling > 0 && estNeed > p.bwStripeCeiling {
+						estNeed = p.bwStripeCeiling
+					}
+					if estNeed > cur {
+						stepped := nextAutoStripeStep(cur, estNeed, srttMs >= 100 && refCap >= 300)
+						if stepped > cur {
+							p.bwStripePrevPipes = cur
+							p.bwStripePrevRateMbps = m.LiveRateMbps
+							p.bwStripeSteppedAt = now
+							bwWant = stepped
+						}
+					}
+				}
+			}
+		}
+
+		want = lossWant
+		if bwWant > want {
+			want = bwWant
+		}
+	}
+
 	if want > len(p.slots) {
 		want = len(p.slots)
 	}
@@ -544,22 +656,16 @@ func (p *ClientPool) activeStripeConns() int {
 		want = autoStripeMax
 	}
 	if want != cur {
-		now := time.Now()
-		p.autoStripeMu.Lock()
-		cur = int(p.curAutoStripe.Load())
-		if want != cur {
-			if want < cur && !m.Congested && !p.lastStripeChange.IsZero() && now.Sub(p.lastStripeChange) < 15*time.Second {
-				want = cur
-			} else {
-				p.curAutoStripe.Store(int32(want))
-				p.lastStripeChange = now
-				if fnPtr := p.fecLogf.Load(); fnPtr != nil && *fnPtr != nil {
-					(*fnPtr)("[auto-stripe] node=%s pipes=%d->%d (loss=%.1f%%, cap=%.0f Mbps, congested=%v)",
-						serverAddr, cur, want, loss*100, capMbps, m.Congested)
-				}
+		if want < cur && !m.Congested && !bwReverted && !p.lastStripeChange.IsZero() && now.Sub(p.lastStripeChange) < 15*time.Second {
+			want = cur
+		} else {
+			p.curAutoStripe.Store(int32(want))
+			p.lastStripeChange = now
+			if fnPtr := p.fecLogf.Load(); fnPtr != nil && *fnPtr != nil {
+				(*fnPtr)("[auto-stripe] node=%s pipes=%d->%d (loss=%.1f%%, rate=%.0f/%.0f Mbps, srtt=%dms, congested=%v)",
+					serverAddr, cur, want, loss*100, m.LiveRateMbps, refCap, srttMs, m.Congested)
 			}
 		}
-		p.autoStripeMu.Unlock()
 	}
 	return want
 }

@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -11,25 +12,63 @@ import (
 )
 
 const (
-	fecMemFreshAge   = 30 * time.Minute
-	fecMemMediumAge  = 24 * time.Hour
-	fecMemMaxAge     = 7 * 24 * time.Hour
+	fecMemFreshAge     = 30 * time.Minute
+	fecMemMediumAge    = 24 * time.Hour
+	fecMemMaxAge       = 7 * 24 * time.Hour
+	diurnalPriorMinAge = 12 * time.Hour
+	diurnalBucketHours = 4
 	// Cap cold-start seeded FEC so a transient past spike (e.g. 95%) never blasts
 	// 1.95x wire overhead from packet #1 and triggers instant queue-bloat collapse.
 	// Live auto-fec can still climb to 95% if sustained loss proves it necessary.
 	fecMemMaxInitPct = 60
 )
 
+// DiurnalSlot stores EWMA-smoothed path metrics for a 4-hour time-of-day window.
+type DiurnalSlot struct {
+	DownBWMbps int   `json:"down_bw_mbps,omitempty"`
+	MinRTTMs   int   `json:"min_rtt_ms,omitempty"`
+	DownFECPct int   `json:"down_fec_pct,omitempty"`
+	LossPct    *int  `json:"loss_pct,omitempty"`
+	Samples    int   `json:"samples,omitempty"`
+	UpdatedAt  int64 `json:"updated_at,omitempty"`
+}
+
 // NodeFECMemory persists the last observed steady-state downlink (server->client)
 // and uplink (client->server) FEC percentages and optional downlink loss percentage
 // for a remote server endpoint.
 type NodeFECMemory struct {
-	DownFECPct int   `json:"down_fec_pct"`
-	UpFECPct   int   `json:"up_fec_pct"`
-	LossPct    *int  `json:"loss_pct,omitempty"`
-	DownBWMbps int   `json:"down_bw_mbps,omitempty"`
-	MinRTTMs   int   `json:"min_rtt_ms,omitempty"`
-	UpdatedAt  int64 `json:"updated_at"`
+	DownFECPct int                    `json:"down_fec_pct"`
+	UpFECPct   int                    `json:"up_fec_pct"`
+	LossPct    *int                   `json:"loss_pct,omitempty"`
+	DownBWMbps int                    `json:"down_bw_mbps,omitempty"`
+	MinRTTMs   int                    `json:"min_rtt_ms,omitempty"`
+	Diurnal    map[string]DiurnalSlot `json:"diurnal,omitempty"`
+	UpdatedAt  int64                  `json:"updated_at"`
+}
+
+func diurnalBucketKey(t time.Time) string {
+	start := (t.Hour() / diurnalBucketHours) * diurnalBucketHours
+	switch start {
+	case 0:
+		return "00-04"
+	case 4:
+		return "04-08"
+	case 8:
+		return "08-12"
+	case 12:
+		return "12-16"
+	case 16:
+		return "16-20"
+	default:
+		return "20-24"
+	}
+}
+
+func blendDiurnalInt(prev, sample int, prevUpdatedAt int64, now time.Time) int {
+	if prev > 0 && prevUpdatedAt > 0 && now.Sub(time.Unix(prevUpdatedAt, 0)) <= fecMemMaxAge {
+		return int(math.Round(0.65*float64(prev) + 0.35*float64(sample)))
+	}
+	return sample
 }
 
 // FECMemoryStore stores per-node FEC memory on disk using atomic temp-file renames.
@@ -146,8 +185,8 @@ func (s *FECMemoryStore) ResolveInitial(serverAddr string, now time.Time, maxPct
 		return 0, 0, false
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	entry, ok := s.nodes[serverAddr]
-	s.mu.Unlock()
 	if !ok || entry.UpdatedAt <= 0 {
 		return 0, 0, false
 	}
@@ -161,9 +200,20 @@ func (s *FECMemoryStore) ResolveInitial(serverAddr string, now time.Time, maxPct
 	if maxPct <= 0 || maxPct > fecMemMaxInitPct {
 		maxPct = fecMemMaxInitPct
 	}
-	return decayFECMemoryPct(entry.DownFECPct, age, maxPct),
-		decayFECMemoryPct(entry.UpFECPct, age, maxPct),
-		true
+	downPct = decayFECMemoryPct(entry.DownFECPct, age, maxPct)
+	upPct = decayFECMemoryPct(entry.UpFECPct, age, maxPct)
+	if age > fecMemFreshAge && entry.Diurnal != nil {
+		if slot, ok := entry.Diurnal[diurnalBucketKey(now)]; ok && slot.UpdatedAt > 0 {
+			slotAge := now.Sub(time.Unix(slot.UpdatedAt, 0))
+			if slotAge >= diurnalPriorMinAge && slotAge <= fecMemMaxAge && slot.DownFECPct > downPct {
+				downPct = slot.DownFECPct
+				if downPct > maxPct {
+					downPct = maxPct
+				}
+			}
+		}
+	}
+	return downPct, upPct, true
 }
 
 // Update records observed steady-state downlink and/or uplink FEC percentages for serverAddr.
@@ -194,7 +244,20 @@ func (s *FECMemoryStore) Update(serverAddr string, downPct, upPct int, hasDown, 
 	nowUnix := now.Unix()
 	changed := !exists || next.DownFECPct != prev.DownFECPct || next.UpFECPct != prev.UpFECPct
 	staleTs := !exists || nowUnix-prev.UpdatedAt >= 300
-	if changed || staleTs {
+	bk := diurnalBucketKey(now)
+	slot, slotExists := prev.Diurnal[bk]
+	slotStale := !slotExists || nowUnix-slot.UpdatedAt >= 300
+	slotChanged := hasDown && (!slotExists || slot.DownFECPct != next.DownFECPct)
+	if changed || staleTs || (hasDown && (slotStale || slotChanged)) {
+		if hasDown {
+			if next.Diurnal == nil {
+				next.Diurnal = make(map[string]DiurnalSlot)
+			}
+			slot.DownFECPct = blendDiurnalInt(slot.DownFECPct, next.DownFECPct, slot.UpdatedAt, now)
+			slot.Samples++
+			slot.UpdatedAt = nowUnix
+			next.Diurnal[bk] = slot
+		}
 		next.UpdatedAt = nowUnix
 		s.nodes[serverAddr] = next
 		s.dirty = true
@@ -249,8 +312,27 @@ func (s *FECMemoryStore) UpdateLoss(serverAddr string, lossPct int, now time.Tim
 	changed := !exists || prev.LossPct == nil || *prev.LossPct != val
 	nowUnix := now.Unix()
 	staleTs := !exists || nowUnix-prev.UpdatedAt >= 300
-	if changed || staleTs {
+	bk := diurnalBucketKey(now)
+	slot, slotExists := prev.Diurnal[bk]
+	slotStale := !slotExists || nowUnix-slot.UpdatedAt >= 300
+	slotChanged := !slotExists || slot.LossPct == nil || *slot.LossPct != val
+	if changed || staleTs || slotStale || slotChanged {
 		next.LossPct = &val
+		if next.Diurnal == nil {
+			next.Diurnal = make(map[string]DiurnalSlot)
+		}
+		prevLoss := 0
+		if slot.LossPct != nil {
+			prevLoss = *slot.LossPct
+		}
+		blendedLoss := blendDiurnalInt(prevLoss, val, slot.UpdatedAt, now)
+		if slot.LossPct == nil {
+			blendedLoss = val
+		}
+		slot.LossPct = &blendedLoss
+		slot.Samples++
+		slot.UpdatedAt = nowUnix
+		next.Diurnal[bk] = slot
 		next.UpdatedAt = nowUnix
 		s.nodes[serverAddr] = next
 		s.dirty = true
@@ -280,34 +362,55 @@ func (s *FECMemoryStore) UpdatePathResume(serverAddr string, downBWMbps, minRTTM
 	changed := !exists || prev.DownBWMbps != downBWMbps || prev.MinRTTMs != minRTTMs
 	nowUnix := now.Unix()
 	staleTs := !exists || nowUnix-prev.UpdatedAt >= 300
-	if changed || staleTs {
+	bk := diurnalBucketKey(now)
+	slot, slotExists := prev.Diurnal[bk]
+	slotStale := !slotExists || nowUnix-slot.UpdatedAt >= 300
+	slotChanged := !slotExists || slot.DownBWMbps != downBWMbps || slot.MinRTTMs != minRTTMs
+	if changed || staleTs || slotStale || slotChanged {
 		next.DownBWMbps = downBWMbps
 		next.MinRTTMs = minRTTMs
+		if next.Diurnal == nil {
+			next.Diurnal = make(map[string]DiurnalSlot)
+		}
+		slot.DownBWMbps = blendDiurnalInt(slot.DownBWMbps, downBWMbps, slot.UpdatedAt, now)
+		slot.MinRTTMs = blendDiurnalInt(slot.MinRTTMs, minRTTMs, slot.UpdatedAt, now)
+		slot.Samples++
+		slot.UpdatedAt = nowUnix
+		next.Diurnal[bk] = slot
 		next.UpdatedAt = nowUnix
 		s.nodes[serverAddr] = next
 		s.dirty = true
 	}
 }
 
-// ResolveResume returns cached (downBWMbps, minRTTMs) if fresh (<= fecMemFreshAge).
+// ResolveResume returns cached (downBWMbps, minRTTMs) if fresh (<= fecMemFreshAge),
+// or a diurnal time-of-day prior from a previous day (12h <= age <= 7d).
 func (s *FECMemoryStore) ResolveResume(serverAddr string, now time.Time) (downBWMbps, minRTTMs int, ok bool) {
 	if s == nil || serverAddr == "" {
 		return 0, 0, false
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	entry, exists := s.nodes[serverAddr]
-	s.mu.Unlock()
-	if !exists || entry.UpdatedAt <= 0 || entry.DownBWMbps < 10 || entry.MinRTTMs <= 0 {
+	if !exists || entry.UpdatedAt <= 0 {
 		return 0, 0, false
 	}
 	age := now.Sub(time.Unix(entry.UpdatedAt, 0))
 	if age < 0 {
 		age = 0
 	}
-	if age > fecMemFreshAge {
-		return 0, 0, false
+	if age <= fecMemFreshAge && entry.DownBWMbps >= 10 && entry.MinRTTMs > 0 {
+		return entry.DownBWMbps, entry.MinRTTMs, true
 	}
-	return entry.DownBWMbps, entry.MinRTTMs, true
+	if entry.Diurnal != nil {
+		if slot, ok := entry.Diurnal[diurnalBucketKey(now)]; ok && slot.UpdatedAt > 0 && slot.DownBWMbps >= 10 && slot.MinRTTMs > 0 {
+			slotAge := now.Sub(time.Unix(slot.UpdatedAt, 0))
+			if slotAge >= diurnalPriorMinAge && slotAge <= fecMemMaxAge {
+				return slot.DownBWMbps, slot.MinRTTMs, true
+			}
+		}
+	}
+	return 0, 0, false
 }
 
 // Save atomically persists dirty memory entries to disk.
@@ -322,7 +425,24 @@ func (s *FECMemoryStore) Save() error {
 	}
 	snapshot := make(map[string]NodeFECMemory, len(s.nodes))
 	for k, v := range s.nodes {
-		snapshot[k] = v
+		cp := v
+		if v.LossPct != nil {
+			lp := *v.LossPct
+			cp.LossPct = &lp
+		}
+		if v.Diurnal != nil {
+			dm := make(map[string]DiurnalSlot, len(v.Diurnal))
+			for bk, slot := range v.Diurnal {
+				sc := slot
+				if slot.LossPct != nil {
+					slp := *slot.LossPct
+					sc.LossPct = &slp
+				}
+				dm[bk] = sc
+			}
+			cp.Diurnal = dm
+		}
+		snapshot[k] = cp
 	}
 	s.dirty = false
 	s.mu.Unlock()

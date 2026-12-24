@@ -10,6 +10,11 @@ cipher: aes-256-gcm
 #   "0.0.0.0:443" (IPv4 only) or specific IP like "203.0.113.10:443" / "[2001:db8::1]:443"
 listen_addr: "[::]:443"
 
+# Optional additional Fake-TCP listen ports (single-process multi-port, v1.6.2+).
+# Ports with an existing listener auto-use share_port NFQUEUE; free ports auto-use dedicated RST-drop.
+# listen_ports:
+#   - 40443
+
 # Kernel-native port sharing (default true on Linux for stealth & coexistence with Caddy/Nginx/Xray on :443).
 # Uses pure-Go NFQUEUE (fail-open bypass) + conntrack mark so unauthenticated traffic reaches the existing
 # service natively in the kernel while authenticated kcp-over-tcp flows are hijacked transparently.

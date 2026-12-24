@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -380,4 +381,161 @@ kcp:
 	if !bytes.Equal(echoed, payload) {
 		t.Fatal("echoed payload mismatch under 35% loss")
 	}
+}
+
+func TestWinMaxFilterAndRTTTrend(t *testing.T) {
+	var f winMaxFilter
+	t0 := time.Unix(1766000000, 0)
+	win := 10 * time.Second
+
+	if got := f.Update(t0, 500, win); got != 500 {
+		t.Fatalf("initial max = %.1f, want 500", got)
+	}
+	if got := f.Update(t0.Add(2*time.Second), 200, win); got != 500 {
+		t.Fatalf("within window max = %.1f, want 500", got)
+	}
+	// After 5s (> win/2) and 11s (> win), the 500M peak expires to newer samples.
+	if got := f.Update(t0.Add(6*time.Second), 150, win); got != 500 {
+		t.Fatalf("at 6s max = %.1f, want 500", got)
+	}
+	if got := f.Update(t0.Add(11*time.Second), 100, win); got >= 500 {
+		t.Fatalf("expected 500M peak to expire after 10s window, got %.1f", got)
+	}
+	if got := f.Update(t0.Add(17*time.Second), 100, win); got != 100 {
+		t.Fatalf("expected window to settle to 100M, got %.1f", got)
+	}
+	f.Reset(t0, 80)
+	if !f.HasSample(t0, win) || f.Max(t0, win) != 80 {
+		t.Fatalf("Reset(80) failed: max=%.1f", f.Max(t0, win))
+	}
+	f.Reset(time.Time{}, 0)
+	if f.HasSample(t0, win) {
+		t.Fatal("expected empty filter after zero Reset")
+	}
+
+	var tr rttTrendEstimator
+	// Growing queue: +20 ms/s slope.
+	for i := 0; i < 6; i++ {
+		tr.Observe(t0.Add(time.Duration(i*300)*time.Millisecond), int32(80+i*6))
+	}
+	nowPos := t0.Add(1500 * time.Millisecond)
+	slope, ok := tr.SlopeMsPerSec(nowPos)
+	if !ok || slope < 15.0 {
+		t.Fatalf("expected positive RTT slope >=15 ms/s, got (%.2f, %v)", slope, ok)
+	}
+	if st, ok := tr.StandingRTTMs(nowPos, 2*time.Second); !ok || st != 80 {
+		t.Fatalf("StandingRTTMs = (%d, %v), want (80, true)", st, ok)
+	}
+
+	// Flat shifted RTT: slope near 0 ms/s.
+	tr.Reset()
+	for i := 0; i < 6; i++ {
+		tr.Observe(t0.Add(time.Duration(i*300)*time.Millisecond), 140)
+	}
+	slope, ok = tr.SlopeMsPerSec(nowPos)
+	if !ok || math.Abs(slope) > 1.0 {
+		t.Fatalf("expected flat RTT slope ~0 ms/s, got (%.2f, %v)", slope, ok)
+	}
+}
+
+func TestPhaseFateJudgeDownAndVivaceProbe(t *testing.T) {
+	now := time.Now()
+	var pf phaseFate
+
+	// 1. Delivery-invariance policer test: cutting rate to 0.50x keeps >=88% delivery.
+	pol, rnd := pf.JudgeDown(0.50, 95, 100, 0.50, now)
+	if !pol || rnd {
+		t.Fatalf("expected delivery-invariance policer confirmation, got pol=%v rnd=%v", pol, rnd)
+	}
+
+	// 2. Loss-relief policer test: loss drops from 50% to 5% while delivery stays >=78%.
+	pf.ResetDown()
+	pf.Record(phaseDown, 40, 2, now)
+	pol, rnd = pf.JudgeDown(0.60, 82, 100, 0.50, now)
+	if !pol || rnd {
+		t.Fatalf("expected loss-relief policer confirmation, got pol=%v rnd=%v", pol, rnd)
+	}
+
+	// 3. Genuine constant random loss (25% -> 25%, delivery drops proportionally).
+	pf.ResetDown()
+	pf.Record(phaseDown, 64, 16, now)
+	pol, rnd = pf.JudgeDown(0.50, 50, 100, 0.25, now)
+	if pol || !rnd {
+		t.Fatalf("expected genuine random loss confirmation, got pol=%v rnd=%v", pol, rnd)
+	}
+
+	// 4. Vivace excess-loss JudgeProbe rejection even when delivery appears to grow slightly.
+	pf.ResetDown()
+	pf.ResetProbe()
+	pf.Record(phaseCruise, 200, 4, now)  // 2% baseline
+	pf.Record(phaseUp, 200, 70, now)     // 35% spike (+33% > gainDelta 20% and > 3*sigma)
+	acc, isPol := pf.JudgeProbe(1.20, 115, 100, false, now)
+	if acc || !isPol {
+		t.Fatalf("expected Vivace excess-loss guard to reject as policer, got acc=%v pol=%v", acc, isPol)
+	}
+
+	// 5. Constant ~40% random loss with noisy delivery invariance must NOT trigger policer confirmation.
+	pf.ResetDown()
+	pf.Record(phaseDown, 64, 26, now) // 40.6%
+	pol, rnd = pf.JudgeDown(0.60, 92, 100, 0.40, now)
+	if pol {
+		t.Fatalf("constant 40%% random loss with noisy delivery must NOT confirm policer, got pol=%v rnd=%v", pol, rnd)
+	}
+}
+
+func TestDiurnalPathMemoryDayNightSeparation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "diurnal-mem.json")
+	st := OpenFECMemoryStore(path)
+	node := "203.0.113.88:443"
+
+	// Day 1 14:00 (slot "12-16"): fast clean 500M / 80ms / 0% FEC.
+	day1Afternoon := time.Date(2026, 12, 20, 14, 0, 0, 0, time.Local)
+	st.Update(node, 0, 0, true, false, day1Afternoon)
+	st.UpdatePathResume(node, 500, 80, day1Afternoon)
+
+	// Day 1 20:30 (slot "20-24"): evening-peak 110M / 145ms / 45% FEC.
+	day1Evening := time.Date(2026, 12, 20, 20, 30, 0, 0, time.Local)
+	st.Update(node, 45, 10, true, true, day1Evening)
+	st.UpdatePathResume(node, 110, 145, day1Evening)
+
+	// Day 2 14:00 overwrites top-level fields with daytime clean metrics.
+	day2Afternoon := time.Date(2026, 12, 21, 14, 0, 0, 0, time.Local)
+	st.Update(node, 0, 0, true, true, day2Afternoon)
+	st.UpdatePathResume(node, 500, 80, day2Afternoon)
+	if err := st.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	reloaded := OpenFECMemoryStore(path)
+	// At Day 2 20:30 (6.5h after Day 2 14:00, 24h after Day 1 20:30), ResolveResume must
+	// pick up the evening diurnal prior (110M, 145ms), NOT the stale daytime 500M/80ms.
+	day2Evening := time.Date(2026, 12, 21, 20, 30, 0, 0, time.Local)
+	bw, rtt, ok := reloaded.ResolveResume(node, day2Evening)
+	if !ok || bw != 110 || rtt != 145 {
+		t.Fatalf("evening ResolveResume = (%d, %d, %v), want (110, 145, true)", bw, rtt, ok)
+	}
+	// ResolveInitial at Day 2 20:30 must include the evening 45% downlink FEC cushion.
+	downFEC, _, hasMem := reloaded.ResolveInitial(node, day2Evening, 60)
+	if !hasMem || downFEC < 45 {
+		t.Fatalf("evening ResolveInitial downFEC = (%d, %v), want (>=45, true)", downFEC, hasMem)
+	}
+
+	// Concurrent read/write/save stress check for Diurnal map race safety.
+	var wg sync.WaitGroup
+	for g := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 25 {
+				ts := day2Evening.Add(time.Duration(i*10) * time.Second)
+				reloaded.UpdatePathResume(node, 110+id+i%5, 140+i%10, ts)
+				reloaded.Update(node, 40+i%10, 10, true, true, ts)
+				reloaded.UpdateLoss(node, 15+i%10, ts)
+				_, _, _ = reloaded.ResolveResume(node, ts)
+				_, _, _ = reloaded.ResolveInitial(node, ts, 60)
+				_ = reloaded.Save()
+			}
+		}(g)
+	}
+	wg.Wait()
 }

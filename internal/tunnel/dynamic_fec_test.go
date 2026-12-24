@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	kcp "github.com/xtaci/kcp-go/v5"
+
 	"kcp-over-tcp/internal/config"
 	"kcp-over-tcp/internal/crypto"
 	"kcp-over-tcp/internal/faketcp"
@@ -491,5 +493,171 @@ func TestFECProbePassesOnGenuineRandomLoss(t *testing.T) {
 	}
 	if gotFEC != 40 || gotCap != 0 || gotTargetMbps != 250 {
 		t.Fatalf("unexpected state after passing probe: fec=%d cap=%.1f target=%.1f", gotFEC, gotCap, gotTargetMbps)
+	}
+}
+
+func TestExtFECPolicerProbeRollback(t *testing.T) {
+	const mbps = 1_000_000.0 / 8.0
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 44), Port: 443}
+	mc := newFakeAckPacketConn(peer)
+	defer mc.Close()
+	autoTuneOn := true
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		MTU:           1350,
+		BandwidthMbps: 300,
+		DataShards:    10,
+		ParityShards:  3,
+		AutoTune:      &autoTuneOn,
+	}
+	pacer := WrapBrutalPacketConn(mc, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+	sess, err := kcp.NewConn2(peer, nil, 10, 3, mc)
+	if err != nil {
+		t.Fatalf("NewConn2: %v", err)
+	}
+	defer sess.Close()
+	pacer.RegisterKCPSession(peer, sess)
+	pacer.EnableSessionFECCaps(peer, sess, true, true, false)
+
+	hp := pacer.getPeer(peer).host
+	now := time.Now()
+	hp.mu.Lock()
+	hp.bbrStarted = true
+	hp.bbrState = bbrProbeBW
+	hp.effectiveTargetBps = 250 * mbps
+	hp.deliveryEWMA = 140 * mbps
+	hp.peerRawLossValid = true
+	hp.peerRawLastAt = now
+	hp.peerRawLoss = 0.28
+	hp.peerSteadyHasSample = true
+	hp.peerSteadyLoss = 0.28
+	hp.randomLossProven = true
+	hp.randomLossEst = 0.28
+	pacer.setActiveFECLocked(hp, 30)
+	pacer.updateWireBpsLocked(hp)
+	hp.winNew = 2000
+	hp.winRetrans = 500
+	hp.winWireBytes = uint64(250 * mbps * 0.3)
+	hp.winAckedSegs.Store(uint64((140 * mbps * 0.3) / pacer.segPayloadB))
+	hp.winStart = now.Add(-300 * time.Millisecond)
+	hp.mu.Unlock()
+
+	// Trigger ext-loss escalation through paceWaitBatch -> must arm fecProbeActive.
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, 1, 64), peer)
+
+	hp.mu.Lock()
+	armed := hp.fecProbeActive
+	afterEscFEC := int(hp.activeFECPct.Load())
+	hp.mu.Unlock()
+	if !armed || afterEscFEC <= 30 {
+		t.Fatalf("expected ext-loss escalation (>30%%) to arm fecProbeActive, got armed=%v fec=%d%%", armed, afterEscFEC)
+	}
+
+	// Simulate 2 consecutive post-settle stalled/overdriven bulk windows -> policer rollback.
+	// At 30%->60% K=40 parity inside a fixed 250M wire cap, parity displaces goodput 140->~114 Mbps.
+	sn := uint32(2)
+	for range 2 {
+		hp.mu.Lock()
+		hp.fecProbeAt = time.Now().Add(-time.Second)
+		hp.winNew = 4000
+		hp.winRetrans = 2000 // 33% residual loss, curTxBps > 1.10 * deliveredBps
+		hp.winWireBytes = uint64(250 * mbps * 0.3)
+		hp.winAckedSegs.Store(uint64((114 * mbps * 0.3) / pacer.segPayloadB))
+		hp.winStart = time.Now().Add(-300 * time.Millisecond)
+		hp.mu.Unlock()
+		_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn, 64), peer)
+		sn++
+	}
+
+	hp.mu.Lock()
+	rbFEC := int(hp.activeFECPct.Load())
+	gotCap := hp.knownWireCapBps / mbps
+	polCap := hp.policerCapActive
+	peakWire := hp.peakDelivWireBps / mbps
+	cruiseEWMA := hp.probeCruiseDelivEWMA / mbps
+	filterMax := hp.bwFilter.Max(time.Now(), txBWFilterWindow) / mbps
+	hp.mu.Unlock()
+	if rbFEC > 20 || !polCap || gotCap <= 0 || gotCap >= 250 {
+		t.Fatalf("expected ext-loss policer rollback (fec<=20%%, polCap=true, cap in (0,250)), got fec=%d%% polCap=%v cap=%.1f",
+			rbFEC, polCap, gotCap)
+	}
+	if peakWire > gotCap*1.01 || cruiseEWMA > gotCap*1.01 || filterMax > gotCap*1.01 {
+		t.Fatalf("expected rollback to reset peak/cruise/bwFilter to <= cap=%.1f, got peak=%.1f cruise=%.1f filter=%.1f",
+			gotCap, peakWire, cruiseEWMA, filterMax)
+	}
+}
+
+func TestExtFECProbePassesWhenParityCutsHighRandomLoss(t *testing.T) {
+	const mbps = 1_000_000.0 / 8.0
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 45), Port: 443}
+	mc := newFakeAckPacketConn(peer)
+	defer mc.Close()
+	autoTuneOn := true
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		MTU:           1350,
+		BandwidthMbps: 300,
+		DataShards:    10,
+		ParityShards:  3,
+		AutoTune:      &autoTuneOn,
+	}
+	pacer := WrapBrutalPacketConn(mc, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+	sess, err := kcp.NewConn2(peer, nil, 10, 3, mc)
+	if err != nil {
+		t.Fatalf("NewConn2: %v", err)
+	}
+	defer sess.Close()
+	pacer.RegisterKCPSession(peer, sess)
+	pacer.EnableSessionFECCaps(peer, sess, true, true, false)
+
+	hp := pacer.getPeer(peer).host
+	now := time.Now()
+	floorBps := overloadFloorMbps * mbps
+
+	// (a) high-loss evening route regression: 65% -> 95% FEC inside fixed BBR wire budget cuts loss 38.7% -> 27.2%
+	//     and retains 21/25 = 84% goodput -> must PASS (no rollback, clear probe).
+	hp.mu.Lock()
+	hp.bbrStarted = true
+	hp.bbrState = bbrProbeBW
+	hp.effectiveTargetBps = 60 * mbps
+	hp.wireBps = 60 * mbps
+	hp.deliveryEWMA = 25 * mbps
+	hp.lossEWMA = 0.387
+	pacer.setActiveFECLocked(hp, 95)
+	pacer.armFECProbeLocked(hp, now, 65, 60*mbps, 0.387, 25*mbps)
+	rbFEC, rbTune := pacer.verifyFECProbeLocked(hp, now.Add(700*time.Millisecond), 0.272, 21*mbps, 60*mbps, true, floorBps, true)
+	active := hp.fecProbeActive
+	gotFEC := int(hp.activeFECPct.Load())
+	gotTarget := hp.effectiveTargetBps / mbps
+	hp.mu.Unlock()
+	if rbFEC.reason != "" || rbTune.reason != "" || active || gotFEC != 95 || gotTarget < 59.9 {
+		t.Fatalf("high-loss evening route parity loss-relief must PASS probe: rbFEC=%+v rbTune=%+v active=%v fec=%d%% target=%.1f",
+			rbFEC, rbTune, active, gotFEC, gotTarget)
+	}
+
+	// (b) Proven high random loss link (fresh phaseDown baseline @38%) must NOT false-rollback
+	//     even if 2 post-settle windows see 36% residual loss with >=75% goodput retained.
+	hp.mu.Lock()
+	hp.fate.ResetDown()
+	hp.fate.Record(phaseDown, 100, 38, now)
+	hp.randomLossProven = true
+	hp.randomLossEst = 0.38
+	hp.deliveryEWMA = 25 * mbps
+	hp.lossEWMA = 0.38
+	pacer.setActiveFECLocked(hp, 95)
+	pacer.armFECProbeLocked(hp, now, 65, 60*mbps, 0.38, 25*mbps)
+	var lastFEC fecChange
+	var lastTune autoTuneChange
+	for i := 1; i <= 2; i++ {
+		lastFEC, lastTune = pacer.verifyFECProbeLocked(hp, now.Add(time.Duration(600+i*250)*time.Millisecond), 0.36, 20*mbps, 60*mbps, true, floorBps, true)
+	}
+	gotFEC2 := int(hp.activeFECPct.Load())
+	polCap2 := hp.policerCapActive
+	hp.mu.Unlock()
+	if lastFEC.reason != "" || lastTune.reason != "" || gotFEC2 != 95 || polCap2 {
+		t.Fatalf("proven high random loss must NOT false-rollback: rbFEC=%+v rbTune=%+v fec=%d%% polCap=%v",
+			lastFEC, lastTune, gotFEC2, polCap2)
 	}
 }
