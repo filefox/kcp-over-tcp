@@ -53,6 +53,10 @@ HTTP_PORT=""
 CLASH_PORT="18080"
 CLASH_PORT_SET="false"
 PUBLIC_HOST=""
+INTERFACE=""
+INTERFACE_SET="false"
+OUTBOUND_INTERFACE=""
+OUTBOUND_INTERFACE_SET="false"
 FW_BACKEND="auto"
 BINARY_PATH=""
 NO_CGO="false"
@@ -102,6 +106,7 @@ Common Options:
   --no-bench                 Skip interactive bandwidth test prompt (use default 250 Mbps, 0 test traffic)
   --stripe-conns <auto|N>    Client single-stream multi-pipe count (alias: --stripe; default: auto [1..3 by loss/cap], 1=off, 2..8=fixed)
   --fw-backend <backend>     auto (default) | nftables | iptables
+  --interface <ifname>       Explicit L2 Ethernet NIC for Fake-TCP capture/injection (alias: --iface; auto if omitted)
   --binary <path>            Use a pre-built kcp-over-tcp binary instead of building from source
   --no-cgo                   Build pure-Go zero-CGO AF_PACKET binary instead of fastcgo+libpcap
   --non-interactive          Fail instead of prompting for missing required options
@@ -109,6 +114,8 @@ Common Options:
 Server Options:
   --listen-ip <ip>           Bind IP (default: "::" dual-stack IPv4+IPv6; or specific IPv4/IPv6)
   --port <port>              Fake-TCP listen port (default: 443)
+  --outbound-interface <if>  Bind server outbound TCP/UDP, fallback, TLS probe & DNS to NIC (alias: --outbound-iface;
+                             supports Ethernet & L3 wg0/tun0; "none" forces OS routing; auto-selected if only one works)
   --share-port               Enable kernel-native port sharing via NFQUEUE bypass (default: on)
   --no-share-port            Disable share_port (use standalone raw-table RST suppression)
   --queue-num <num>          NFQUEUE number for share_port (default: 4430)
@@ -130,6 +137,9 @@ Examples:
 
   # 2. Deploy server using safe 250 Mbps default (zero test traffic; FEC auto-negotiated & memorized)
   sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --no-bench
+
+  # 2b. Deploy server on a multi-NIC host (inbound Fake-TCP on eth0, sole WAN egress on eth1)
+  sudo ./scripts/deploy.sh server --port 443 --interface eth0 --outbound-interface eth1 --no-bench
 
   # 3. Run standalone bandwidth test (server / probe / sweep)
   ./scripts/deploy.sh bench server
@@ -177,6 +187,321 @@ detect_local_ipv6() {
     ip -6 route get 2606:4700:4700::1111 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}' || true
 }
 
+is_ignored_virtual_iface() {
+    case "$1" in
+        lo|docker*|veth*|br-*|virbr*|cni*|flannel*|kube*|calico*|podman*|cilium*|lxc*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+iface_exists() {
+    command -v ip >/dev/null 2>&1 || return 1
+    ip link show dev "$1" >/dev/null 2>&1
+}
+
+iface_is_up() {
+    command -v ip >/dev/null 2>&1 || return 1
+    ip -o link show dev "$1" 2>/dev/null | grep -qE '<([^>]*,)?UP([,>])'
+}
+
+iface_is_ethernet() {
+    command -v ip >/dev/null 2>&1 || return 1
+    ip -o link show dev "$1" 2>/dev/null | grep -q 'link/ether'
+}
+
+iface_ipv4() {
+    command -v ip >/dev/null 2>&1 || return 0
+    ip -4 -o addr show dev "$1" scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]; exit}' || true
+}
+
+iface_ipv6() {
+    command -v ip >/dev/null 2>&1 || return 0
+    ip -6 -o addr show dev "$1" scope global 2>/dev/null | awk '
+        {
+            split($4, a, "/"); ip = a[1]
+            if (ip ~ /^f[cdCD]/) { if (ula == "") ula = ip }
+            else { print ip; found = 1; exit }
+        }
+        END { if (!found && ula != "") print ula }
+    ' || true
+}
+
+detect_default_route_iface() {
+    command -v ip >/dev/null 2>&1 || return 0
+    local d
+    d="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}' || true)"
+    if [ -z "$d" ]; then
+        d="$(ip -6 route get 2606:4700:4700::1111 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}' || true)"
+    fi
+    printf '%s' "$d"
+}
+
+list_candidate_egress_ifaces() {
+    command -v ip >/dev/null 2>&1 || return 0
+    local name ip4 ip6
+    while IFS= read -r name; do
+        [ -n "$name" ] || continue
+        is_ignored_virtual_iface "$name" && continue
+        iface_is_up "$name" || continue
+        ip4="$(iface_ipv4 "$name")"
+        ip6="$(iface_ipv6 "$name")"
+        if [ -n "$ip4" ] || [ -n "$ip6" ]; then
+            printf '%s\n' "$name"
+        fi
+    done < <(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | awk -F'@' '{print $1}')
+}
+
+list_candidate_l2_ifaces() {
+    local name
+    while IFS= read -r name; do
+        [ -n "$name" ] || continue
+        iface_is_ethernet "$name" && printf '%s\n' "$name"
+    done < <(list_candidate_egress_ifaces)
+}
+
+# Returns: 0 = reachable, 1 = unreachable, 2 = unknown (curl unavailable)
+probe_iface_egress() {
+    local name="$1"
+    command -v curl >/dev/null 2>&1 || return 2
+    local ip4 ip6 urls url fam code
+    ip4="$(iface_ipv4 "$name")"
+    ip6="$(iface_ipv6 "$name")"
+    if [ -n "${KCP_EGRESS_PROBE_URLS:-}" ]; then
+        urls="$KCP_EGRESS_PROBE_URLS"
+    elif [ -n "$ip4" ]; then
+        urls="http://1.1.1.1 http://223.5.5.5"
+    elif [ -n "$ip6" ]; then
+        urls="http://[2606:4700:4700::1111]"
+    else
+        return 1
+    fi
+    for url in $urls; do
+        fam=""
+        if [[ "$url" == *"://["* ]]; then
+            fam="-6"
+        elif [ -n "$ip4" ]; then
+            fam="-4"
+        fi
+        code="$(curl --noproxy '*' $fam --interface "$name" --connect-timeout 2 --max-time 3 -s -o /dev/null -w '%{http_code}' "$url" 2>/dev/null || true)"
+        if [[ "$code" =~ ^[0-9]{3}$ ]] && [ "$code" != "000" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+resolve_iface_choice() {
+    local choice="$1"
+    shift
+    local items=("$@")
+    if [[ "$choice" =~ ^[0-9]+$ ]]; then
+        local idx=$((choice - 1))
+        if [ "$idx" -ge 0 ] && [ "$idx" -lt "${#items[@]}" ]; then
+            printf '%s' "${items[$idx]}"
+            return 0
+        fi
+        return 1
+    fi
+    printf '%s' "$choice"
+    return 0
+}
+
+validate_explicit_interfaces() {
+    local mode="$1"
+    if [ "$OUTBOUND_INTERFACE_SET" = "true" ]; then
+        local lc_out
+        lc_out="$(printf '%s' "$OUTBOUND_INTERFACE" | tr '[:upper:]' '[:lower:]')"
+        if [ -z "$lc_out" ] || [ "$lc_out" = "none" ]; then
+            OUTBOUND_INTERFACE=""
+        fi
+    fi
+    if [ "$mode" = "client" ] && [ "$OUTBOUND_INTERFACE_SET" = "true" ] && [ -n "$OUTBOUND_INTERFACE" ]; then
+        fatal "--outbound-interface is only supported in server mode (use --interface in client mode)"
+    fi
+    if [ -n "$INTERFACE" ]; then
+        iface_exists "$INTERFACE" || fatal "Interface '${INTERFACE}' not found."
+        iface_is_up "$INTERFACE" || fatal "Interface '${INTERFACE}' is down."
+        iface_is_ethernet "$INTERFACE" || fatal "Interface '${INTERFACE}' is not an L2 Ethernet interface. Fake-TCP requires Ethernet; use --outbound-interface for L3 tunnels like wg0/tun0."
+    fi
+    if [ -n "$OUTBOUND_INTERFACE" ]; then
+        iface_exists "$OUTBOUND_INTERFACE" || fatal "Outbound interface '${OUTBOUND_INTERFACE}' not found."
+        iface_is_up "$OUTBOUND_INTERFACE" || fatal "Outbound interface '${OUTBOUND_INTERFACE}' is down."
+    fi
+}
+
+print_iface_candidates() {
+    local default_iface="$1" show_probe="$2"
+    shift 2
+    local names=("$@")
+    local i=0 n kind ip4 ip6 tags pstat
+    echo ""
+    echo "Detected network interfaces:"
+    for n in "${names[@]}"; do
+        i=$((i + 1))
+        if iface_is_ethernet "$n"; then kind="L2"; else kind="L3"; fi
+        ip4="$(iface_ipv4 "$n")"
+        ip6="$(iface_ipv6 "$n")"
+        tags=""
+        [ "$n" = "$default_iface" ] && tags="${tags} [default-route]"
+        if [ "$show_probe" = "true" ]; then
+            pstat="${PROBE_STATUS[$n]:-unknown}"
+            tags="${tags} [egress: ${pstat}]"
+        fi
+        printf "  %d) %-14s (%s)  v4=%-15s  v6=%s%s\n" "$i" "$n" "$kind" "${ip4:--}" "${ip6:--}" "$tags"
+    done
+    echo ""
+}
+
+resolve_server_interfaces() {
+    command -v ip >/dev/null 2>&1 || return 0
+    local -a l2_ifaces=() egress_ifaces=() ok_egress_ifaces=()
+    mapfile -t l2_ifaces < <(list_candidate_l2_ifaces)
+    mapfile -t egress_ifaces < <(list_candidate_egress_ifaces)
+    local default_iface
+    default_iface="$(detect_default_route_iface)"
+
+    # If the default route sits on an L3 tunnel (e.g. wg0) and only one L2 NIC exists,
+    # auto-bind Fake-TCP capture/injection to that L2 NIC so rawlink won't fail.
+    if [ "$INTERFACE_SET" != "true" ] && [ -n "$default_iface" ] && ! iface_is_ethernet "$default_iface" && [ "${#l2_ifaces[@]}" -eq 1 ]; then
+        INTERFACE="${l2_ifaces[0]}"
+        info "Default route '${default_iface}' is L3; auto-selected L2 Fake-TCP interface '${INTERFACE}'."
+    fi
+
+    if [ "${#egress_ifaces[@]}" -lt 2 ]; then
+        return 0
+    fi
+
+    declare -A PROBE_STATUS=()
+    local did_probe="false"
+    local default_egress_ok="unknown"
+    if [ "$OUTBOUND_INTERFACE_SET" != "true" ]; then
+        did_probe="true"
+        info "Multiple network interfaces detected (${#egress_ifaces[@]}); probing outbound reachability..."
+        local n rc
+        for n in "${egress_ifaces[@]}"; do
+            if probe_iface_egress "$n"; then
+                rc=0
+            else
+                rc=$?
+            fi
+            case "$rc" in
+                0)
+                    PROBE_STATUS["$n"]="OK"
+                    ok_egress_ifaces+=("$n")
+                    [ "$n" = "$default_iface" ] && default_egress_ok="true"
+                    ;;
+                1)
+                    PROBE_STATUS["$n"]="FAIL"
+                    [ "$n" = "$default_iface" ] && default_egress_ok="false"
+                    ;;
+                *)
+                    PROBE_STATUS["$n"]="unknown"
+                    ;;
+            esac
+        done
+    fi
+
+    local show_table="false"
+    if [ "$NON_INTERACTIVE" != "true" ] && [ -t 0 ]; then
+        if { [ "$INTERFACE_SET" != "true" ] && [ "${#l2_ifaces[@]}" -ge 2 ]; } || [ "$OUTBOUND_INTERFACE_SET" != "true" ]; then
+            show_table="true"
+        fi
+    elif [ "$did_probe" = "true" ]; then
+        show_table="true"
+    fi
+    if [ "$show_table" = "true" ]; then
+        print_iface_candidates "$default_iface" "$did_probe" "${egress_ifaces[@]}"
+    fi
+
+    if [ "$INTERFACE_SET" != "true" ] && [ "$NON_INTERACTIVE" != "true" ] && [ -t 0 ] && [ "${#l2_ifaces[@]}" -ge 2 ]; then
+        local in_choice resolved
+        read -rp "Select Fake-TCP inbound L2 interface [Enter for auto, or number/name]: " in_choice
+        if [ -n "$in_choice" ]; then
+            resolved="$(resolve_iface_choice "$in_choice" "${egress_ifaces[@]}")" || fatal "Invalid interface selection: '${in_choice}'"
+            iface_exists "$resolved" || fatal "Interface '${resolved}' not found."
+            iface_is_up "$resolved" || fatal "Interface '${resolved}' is down."
+            iface_is_ethernet "$resolved" || fatal "Interface '${resolved}' is not an L2 Ethernet interface. Fake-TCP requires Ethernet; use --outbound-interface for L3 tunnels like wg0/tun0."
+            INTERFACE="$resolved"
+            INTERFACE_SET="true"
+        fi
+    fi
+
+    if [ "$OUTBOUND_INTERFACE_SET" != "true" ]; then
+        local rec_out=""
+        if [ "$default_egress_ok" != "true" ] && [ "${#ok_egress_ifaces[@]}" -eq 1 ]; then
+            rec_out="${ok_egress_ifaces[0]}"
+        fi
+
+        if [ "$NON_INTERACTIVE" != "true" ] && [ -t 0 ]; then
+            local out_choice lc_choice resolved
+            if [ -n "$rec_out" ]; then
+                read -rp "Only '${rec_out}' has outbound internet access (default route '${default_iface:-none}' unreachable). Set outbound_interface='${rec_out}'? [Y/n or iface/none]: " out_choice
+                lc_choice="$(printf '%s' "${out_choice:-y}" | tr '[:upper:]' '[:lower:]')"
+                case "$lc_choice" in
+                    y|yes)
+                        OUTBOUND_INTERFACE="$rec_out"
+                        OUTBOUND_INTERFACE_SET="true"
+                        ;;
+                    n|no|none)
+                        OUTBOUND_INTERFACE=""
+                        OUTBOUND_INTERFACE_SET="true"
+                        ;;
+                    *)
+                        resolved="$(resolve_iface_choice "$out_choice" "${egress_ifaces[@]}")" || fatal "Invalid outbound interface selection: '${out_choice}'"
+                        iface_exists "$resolved" || fatal "Outbound interface '${resolved}' not found."
+                        iface_is_up "$resolved" || fatal "Outbound interface '${resolved}' is down."
+                        OUTBOUND_INTERFACE="$resolved"
+                        OUTBOUND_INTERFACE_SET="true"
+                        ;;
+                esac
+            else
+                read -rp "Select server outbound_interface [Enter for auto (OS routing), or number/name]: " out_choice
+                if [ -n "$out_choice" ]; then
+                    lc_choice="$(printf '%s' "$out_choice" | tr '[:upper:]' '[:lower:]')"
+                    if [ "$lc_choice" = "none" ]; then
+                        OUTBOUND_INTERFACE=""
+                        OUTBOUND_INTERFACE_SET="true"
+                    else
+                        resolved="$(resolve_iface_choice "$out_choice" "${egress_ifaces[@]}")" || fatal "Invalid outbound interface selection: '${out_choice}'"
+                        iface_exists "$resolved" || fatal "Outbound interface '${resolved}' not found."
+                        iface_is_up "$resolved" || fatal "Outbound interface '${resolved}' is down."
+                        OUTBOUND_INTERFACE="$resolved"
+                        OUTBOUND_INTERFACE_SET="true"
+                    fi
+                fi
+            fi
+        elif [ -n "$rec_out" ]; then
+            OUTBOUND_INTERFACE="$rec_out"
+            OUTBOUND_INTERFACE_SET="true"
+            warn "Default route '${default_iface:-none}' failed outbound probe; auto-selected sole working egress interface '${rec_out}' (--outbound-interface none disables)."
+        fi
+    fi
+}
+
+resolve_client_interface() {
+    command -v ip >/dev/null 2>&1 || return 0
+    if [ "$APPEND_MODE" = "true" ] || [ "$INTERFACE_SET" = "true" ] || [ "$NON_INTERACTIVE" = "true" ] || [ ! -t 0 ]; then
+        return 0
+    fi
+    local -a l2_ifaces=()
+    mapfile -t l2_ifaces < <(list_candidate_l2_ifaces)
+    if [ "${#l2_ifaces[@]}" -lt 2 ]; then
+        return 0
+    fi
+    local default_iface in_choice resolved
+    default_iface="$(detect_default_route_iface)"
+    print_iface_candidates "$default_iface" "false" "${l2_ifaces[@]}"
+    read -rp "Select Fake-TCP client interface [Enter for auto route to server, or number/name]: " in_choice
+    if [ -n "$in_choice" ]; then
+        resolved="$(resolve_iface_choice "$in_choice" "${l2_ifaces[@]}")" || fatal "Invalid interface selection: '${in_choice}'"
+        iface_exists "$resolved" || fatal "Interface '${resolved}' not found."
+        iface_is_up "$resolved" || fatal "Interface '${resolved}' is down."
+        iface_is_ethernet "$resolved" || fatal "Interface '${resolved}' is not an L2 Ethernet interface."
+        INTERFACE="$resolved"
+        INTERFACE_SET="true"
+    fi
+}
+
 detect_fw_backend() {
     if [ "$FW_BACKEND" != "auto" ]; then
         echo "$FW_BACKEND"
@@ -193,6 +518,22 @@ detect_fw_backend() {
 
 install_pkg_deps() {
     local need_dev="$1"
+    local has_fw="false"
+    if command -v nft >/dev/null 2>&1 || command -v iptables >/dev/null 2>&1 || command -v ip6tables >/dev/null 2>&1; then
+        has_fw="true"
+    fi
+    if [ "$has_fw" = "true" ]; then
+        if [ "$NO_CGO" = "true" ]; then
+            return 0
+        fi
+        if [ "$need_dev" = "false" ] && ldconfig -p 2>/dev/null | grep -q 'libpcap\.so'; then
+            return 0
+        fi
+        if [ "$need_dev" = "true" ] && command -v gcc >/dev/null 2>&1 && { [ -f /usr/include/pcap.h ] || [ -f /usr/include/pcap/pcap.h ]; }; then
+            return 0
+        fi
+    fi
+
     if command -v apt-get >/dev/null 2>&1; then
         info "Installing runtime dependencies via apt-get..."
         DEBIAN_FRONTEND=noninteractive apt-get update -qq
@@ -246,6 +587,12 @@ install_binary() {
         install_pkg_deps "false"
         install -m 0755 "$repo_dir/kcp-over-tcp-fastcgo" "$INSTALL_BIN"
         ok "Installed bundled fastcgo binary ($repo_dir/kcp-over-tcp-fastcgo) to $INSTALL_BIN"
+        return
+    fi
+    if [ "$NO_CGO" = "false" ] && [ ! -f "$repo_dir/go.mod" ] && [ -f "$repo_dir/kcp-over-tcp" ]; then
+        install_pkg_deps "false"
+        install -m 0755 "$repo_dir/kcp-over-tcp" "$INSTALL_BIN"
+        ok "Installed bundled fastcgo binary ($repo_dir/kcp-over-tcp) to $INSTALL_BIN"
         return
     fi
     if [ -f "$repo_dir/kcp-over-tcp-static" ]; then
@@ -333,6 +680,9 @@ maybe_bench_server_bandwidth() {
     local tmp_env="/tmp/.kcp_deploy_bench_$$.env"
     rm -f "$tmp_env"
     local args=("server" "--fec" "${FEC}" "--out-env" "$tmp_env")
+    if [ -n "$OUTBOUND_INTERFACE" ]; then
+        args+=("--interface" "${OUTBOUND_INTERFACE}")
+    fi
     if [ "$BENCH_DETAILED" = "true" ]; then
         args+=("--detailed")
     fi
@@ -373,17 +723,26 @@ maybe_bench_server_bandwidth() {
 deploy_server() {
     require_root
     parse_fec
+    validate_explicit_interfaces server
+    resolve_server_interfaces
     maybe_bench_server_bandwidth
     install_binary
     local fw
     fw="$(detect_fw_backend)"
 
     local listen_addr advertise_ip advertise_ip6
+    advertise_ip=""
     advertise_ip6=""
     if [ -z "$LISTEN_IP" ]; then
         listen_addr="[::]:${PORT}"
-        advertise_ip="$(detect_local_ipv4 2>/dev/null || true)"
-        advertise_ip6="$(detect_local_ipv6 2>/dev/null || true)"
+        if [ -n "$INTERFACE" ]; then
+            advertise_ip="$(iface_ipv4 "$INTERFACE")"
+            advertise_ip6="$(iface_ipv6 "$INTERFACE")"
+        fi
+        if [ -z "$advertise_ip" ] && [ -z "$advertise_ip6" ]; then
+            advertise_ip="$(detect_local_ipv4 2>/dev/null || true)"
+            advertise_ip6="$(detect_local_ipv6 2>/dev/null || true)"
+        fi
         if [ -z "$advertise_ip" ] && [ -n "$advertise_ip6" ]; then
             advertise_ip="[${advertise_ip6}]"
             advertise_ip6=""
@@ -405,17 +764,25 @@ deploy_server() {
     [[ "$BANDWIDTH_MBPS" =~ ^[0-9]+$ ]] || fatal "Invalid --bandwidth-mbps '$BANDWIDTH_MBPS' (must be integer >= 0)"
 
     mkdir -p "$CONFIG_DIR"
-    if [ -f "$CONFIG_DIR/server.yaml" ]; then
-        cp "$CONFIG_DIR/server.yaml" "$CONFIG_DIR/server.yaml.bak.$(date +%s)"
-    fi
+    local tmp_cfg="$CONFIG_DIR/server.yaml.tmp.$$"
+    trap 'rm -f "$tmp_cfg"' RETURN
 
-    cat > "$CONFIG_DIR/server.yaml" <<EOF
+    {
+        cat <<EOF
 mode: server
 psk: "${PSK}"
 cipher: ${CIPHER}
 listen_addr: "${listen_addr}"
 share_port: ${SHARE_PORT}
 share_queue_num: ${SHARE_QUEUE_NUM}
+EOF
+        if [ -n "$INTERFACE" ]; then
+            echo "interface: \"$(yaml_escape "$INTERFACE")\""
+        fi
+        if [ -n "$OUTBOUND_INTERFACE" ]; then
+            echo "outbound_interface: \"$(yaml_escape "$OUTBOUND_INTERFACE")\""
+        fi
+        cat <<EOF
 verify_checksum: true
 pending_limit: 4096
 pending_timeout: 5s
@@ -436,6 +803,17 @@ kcp:
   brutal_max_loss: ${BRUTAL_MAX_LOSS}
   brutal_burst_kb: ${BRUTAL_BURST_KB}
 EOF
+    } > "$tmp_cfg"
+
+    local val_err
+    if ! val_err="$("$INSTALL_BIN" firewall-rules -c "$tmp_cfg" --mode server --os linux --backend "$fw" 2>&1 >/dev/null)"; then
+        fatal "Generated server config failed validation (existing config untouched): ${val_err}"
+    fi
+
+    if [ -f "$CONFIG_DIR/server.yaml" ]; then
+        cp "$CONFIG_DIR/server.yaml" "$CONFIG_DIR/server.yaml.bak.$(date +%s)"
+    fi
+    mv "$tmp_cfg" "$CONFIG_DIR/server.yaml"
     chmod 0600 "$CONFIG_DIR/server.yaml"
 
     local fw_args=""
@@ -475,6 +853,8 @@ EOF
     ok "KCP-over-FakeTCP Server deployed and running!"
     echo "------------------------------------------------------------------"
     echo "  Listen Addr : ${listen_addr}"
+    echo "  Inbound NIC : ${INTERFACE:-auto}"
+    echo "  Outbound NIC: ${OUTBOUND_INTERFACE:-auto (OS routing)}"
     echo "  PSK         : ${PSK}"
     echo "  Cipher      : ${CIPHER}"
     echo "  TLS 1.3 SNI : ${SNI} (enabled=${TLS_ENABLED})"
@@ -742,6 +1122,7 @@ EOF
 deploy_client() {
     require_root
     parse_fec
+    validate_explicit_interfaces client
 
     local cfg_file="$CONFIG_DIR/client.yaml"
     if [ "$APPEND_MODE" = "false" ] && [ -f "$cfg_file" ] && [ "$NON_INTERACTIVE" != "true" ] && [ -t 0 ]; then
@@ -755,6 +1136,10 @@ deploy_client() {
         info "No existing ${cfg_file} found; creating a new client config."
         APPEND_MODE="false"
     fi
+    if [ "$APPEND_MODE" = "true" ] && [ "$INTERFACE_SET" = "true" ]; then
+        warn "--interface is a top-level setting in client.yaml and is not modified during --append; edit top-level 'interface:' directly if needed."
+    fi
+    resolve_client_interface
 
     if [ "$APPEND_MODE" = "true" ] && [ -z "$BINARY_PATH" ] && [ "$NO_CGO" = "false" ] && [ -x "$INSTALL_BIN" ]; then
         ok "Using existing binary at $INSTALL_BIN"
@@ -899,6 +1284,9 @@ deploy_client() {
     else
         if [ -z "$PUBLIC_HOST" ]; then
             PUBLIC_HOST="$(detect_local_ipv4)"
+            if [ -z "$PUBLIC_HOST" ] && [ -n "$INTERFACE" ]; then
+                PUBLIC_HOST="$(iface_ipv4 "$INTERFACE")"
+            fi
             [ -n "$PUBLIC_HOST" ] || PUBLIC_HOST="127.0.0.1"
         fi
         if [ -n "$VLESS_PORT" ] && [ -z "$VLESS_UUID" ]; then
@@ -914,6 +1302,11 @@ deploy_client() {
 mode: client
 psk: "${esc_psk}"
 cipher: ${CIPHER}
+EOF
+            if [ -n "$INTERFACE" ]; then
+                echo "interface: \"$(yaml_escape "$INTERFACE")\""
+            fi
+            cat <<EOF
 verify_checksum: true
 keepalive_interval: 20s
 conn_num: ${eff_conn_num}
@@ -957,6 +1350,9 @@ EOF
 
     if [ -z "$PUBLIC_HOST" ]; then
         PUBLIC_HOST="$(detect_local_ipv4)"
+        if [ -z "$PUBLIC_HOST" ] && [ -n "$INTERFACE" ]; then
+            PUBLIC_HOST="$(iface_ipv4 "$INTERFACE")"
+        fi
         [ -n "$PUBLIC_HOST" ] || PUBLIC_HOST="127.0.0.1"
     fi
 
@@ -1012,6 +1408,7 @@ EOF
     echo "------------------------------------------------------------------"
     echo "  Node Name     : ${NODE_NAME}"
     echo "  Remote Server : ${SERVER_ADDR}"
+    [ -n "$INTERFACE" ]   && echo "  Interface     : ${INTERFACE}"
     [ -n "$VLESS_PORT" ]  && echo "  VLESS Inbound : ${PUBLIC_HOST}:${VLESS_PORT} (UUID: ${VLESS_UUID})"
     [ -n "$SOCKS5_PORT" ] && echo "  SOCKS5 Inbound: ${PUBLIC_HOST}:${SOCKS5_PORT}"
     [ -n "$HTTP_PORT" ]   && echo "  HTTP Inbound  : http://127.0.0.1:${HTTP_PORT}"
@@ -1114,6 +1511,8 @@ while [ $# -gt 0 ]; do
         --http-port)      HTTP_PORT="$2"; shift 2 ;;
         --clash-port)     CLASH_PORT="$2"; CLASH_PORT_SET="true"; shift 2 ;;
         --public-host)    PUBLIC_HOST="$2"; shift 2 ;;
+        --interface|--iface) INTERFACE="$2"; INTERFACE_SET="true"; shift 2 ;;
+        --outbound-interface|--outbound-iface) OUTBOUND_INTERFACE="$2"; OUTBOUND_INTERFACE_SET="true"; shift 2 ;;
         --fw-backend)     FW_BACKEND="$2"; shift 2 ;;
         --binary)         BINARY_PATH="$2"; shift 2 ;;
         --no-cgo)         NO_CGO="true"; shift ;;

@@ -42,6 +42,8 @@ sudo ./scripts/deploy.sh server --port 443 --sni www.microsoft.com
 
 # Optional flags:
 #   --auto-bandwidth     Measure upload and write bandwidth_mbps / burst
+#   --interface <nic>    Explicit L2 Ethernet NIC for Fake-TCP capture/injection
+#   --outbound-interface <nic>  Bind server egress (TCP/UDP, fallback, TLS probe, DNS) on multi-NIC hosts
 #   --no-share-port      Disable port sharing and use a dedicated port
 #   --no-cgo             Use static AF_PACKET binary (for glibc < 2.32 / Alpine)
 ```

@@ -42,6 +42,8 @@ sudo ./scripts/deploy.sh server --port 443 --sni www.microsoft.com
 
 # 可选参数：
 #   --auto-bandwidth     自动测速并写入 bandwidth_mbps / burst
+#   --interface <nic>    显式指定 Fake-TCP 收发的二层以太网网卡
+#   --outbound-interface <nic>  多网卡服务器上指定出口绑定网卡（TCP/UDP、探测回落、TLS 采样与 DNS）
 #   --no-share-port      关闭端口复用，独占端口运行
 #   --no-cgo             使用纯 Go 静态版（适用于 glibc < 2.32 / Alpine）
 ```

@@ -40,6 +40,7 @@ param(
     [int]$ConnNum = 0,
     [Alias("Stripe")]
     [string]$StripeConns = "auto",
+    [string]$Interface = "",
     [string]$ConfigFile = "",
     [string]$BinaryPath = "",
     [string]$DownloadUrl = "",
@@ -707,13 +708,21 @@ function Write-ClientConfig {
     }
 
     $finalYaml = ""
+    $ifaceVal = $Interface.Trim()
     if ($script:UseAppend) {
+        if ($ifaceVal -ne "") {
+            Write-Warn "-Interface is a top-level setting in client.yaml and is not modified during -Append."
+        }
         $finalYaml = Insert-EndpointsIntoYaml $existingYaml $epSnippet.ToString()
     } else {
         $sb = New-Object System.Text.StringBuilder
         [void]$sb.AppendLine("mode: client")
         [void]$sb.AppendLine("psk: `"$escPSK`"")
         [void]$sb.AppendLine("cipher: $Cipher")
+        if ($ifaceVal -ne "") {
+            $escIface = ConvertTo-YamlString $ifaceVal
+            [void]$sb.AppendLine("interface: `"$escIface`"")
+        }
         [void]$sb.AppendLine("verify_checksum: true")
         [void]$sb.AppendLine("keepalive_interval: 20s")
         [void]$sb.AppendLine("conn_num: $effConnNum")
