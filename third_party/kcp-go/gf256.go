@@ -79,6 +79,17 @@ func detectStreamFECProfile() StreamFECProfile {
 	return StreamFECProfileFast
 }
 
+// DetectStreamFECProfile returns the runtime-selected StreamFEC CPU profile.
+func DetectStreamFECProfile() StreamFECProfile {
+	return detectStreamFECProfile()
+}
+
+// StreamFECWindowForProfile returns (maxWindow, maxWindowHighFEC) for profile p.
+func StreamFECWindowForProfile(p StreamFECProfile) (maxWindow, maxWindowHighFEC int) {
+	pp := paramsForStreamFECProfile(p)
+	return pp.maxWindow, pp.maxWindowHighFEC
+}
+
 // gf256 tables over primitive polynomial x^8 + x^4 + x^3 + x^2 + 1 (0x11d), generator alpha = 2.
 var (
 	gfExp        [512]byte
@@ -87,6 +98,7 @@ var (
 	gfMulTable   [256][256]byte
 	gfSplitLow   [256][16]byte
 	gfSplitHigh  [256][16]byte
+	gfAffine     [256]uint64
 	gf16MaskInit = [16]byte{
 		0x0f, 0x0f, 0x0f, 0x0f, 0x0f, 0x0f, 0x0f, 0x0f,
 		0x0f, 0x0f, 0x0f, 0x0f, 0x0f, 0x0f, 0x0f, 0x0f,
@@ -95,6 +107,7 @@ var (
 	// Test/benchmark override knobs to emulate older CPUs on modern hardware.
 	gf256ForceScalar atomic.Bool
 	gf256ForceSSSE3  atomic.Bool
+	gf256ForceAVX2   atomic.Bool
 )
 
 func init() {
@@ -125,6 +138,16 @@ func init() {
 			gfSplitLow[c][nib] = gfMulTable[c][nib]
 			gfSplitHigh[c][nib] = gfMulTable[c][nib<<4]
 		}
+		var mat uint64
+		for j := 0; j < 8; j++ {
+			prod := gfMulTable[c][1<<uint(j)]
+			for b := 0; b < 8; b++ {
+				if prod&(1<<uint(b)) != 0 {
+					mat |= uint64(1) << uint((7-b)*8+j)
+				}
+			}
+		}
+		gfAffine[c] = mat
 	}
 }
 
@@ -214,5 +237,53 @@ func gfMulAdd2SliceGeneric(dst, srcA, srcB []byte, cA, cB byte) {
 	}
 }
 
-func hasAVX2() bool  { return cpuid.CPU.Has(cpuid.AVX2) }
-func hasSSSE3() bool { return cpuid.CPU.Has(cpuid.SSSE3) }
+// gfMulAdd1to2SliceGeneric computes dst0[i] ^= c0*src[i] and dst1[i] ^= c1*src[i]
+// in a single pass over src.
+func gfMulAdd1to2SliceGeneric(dst0, dst1, src []byte, c0, c1 byte) {
+	if c0 == 0 {
+		gfMulAddSliceGeneric(dst1, src, c1)
+		return
+	}
+	if c1 == 0 {
+		gfMulAddSliceGeneric(dst0, src, c0)
+		return
+	}
+	n := len(src)
+	if n == 0 {
+		return
+	}
+	if c0 == 1 {
+		subtle.XORBytes(dst0[:n], dst0[:n], src)
+		gfMulAddSliceGeneric(dst1, src, c1)
+		return
+	}
+	if c1 == 1 {
+		subtle.XORBytes(dst1[:n], dst1[:n], src)
+		gfMulAddSliceGeneric(dst0, src, c0)
+		return
+	}
+	t0 := &gfMulTable[c0]
+	t1 := &gfMulTable[c1]
+	i := 0
+	for ; i+4 <= n; i += 4 {
+		v0, v1, v2, v3 := src[i], src[i+1], src[i+2], src[i+3]
+		dst0[i] ^= t0[v0]
+		dst1[i] ^= t1[v0]
+		dst0[i+1] ^= t0[v1]
+		dst1[i+1] ^= t1[v1]
+		dst0[i+2] ^= t0[v2]
+		dst1[i+2] ^= t1[v2]
+		dst0[i+3] ^= t0[v3]
+		dst1[i+3] ^= t1[v3]
+	}
+	for ; i < n; i++ {
+		v := src[i]
+		dst0[i] ^= t0[v]
+		dst1[i] ^= t1[v]
+	}
+}
+
+func hasAVX2() bool      { return cpuid.CPU.Has(cpuid.AVX2) }
+func hasSSSE3() bool     { return cpuid.CPU.Has(cpuid.SSSE3) }
+func hasGFNI() bool      { return cpuid.CPU.Has(cpuid.AVX2) && cpuid.CPU.Has(cpuid.GFNI) }
+func hasARM64SHA3() bool { return cpuid.CPU.Has(cpuid.SHA3) }

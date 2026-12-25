@@ -539,3 +539,168 @@ func TestDiurnalPathMemoryDayNightSeparation(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestExactBinomialAndFisherPrimitives(t *testing.T) {
+	// Fixes old 3-sigma false positive: 5/64 at 2% has tail ~0.0092 > 5e-4.
+	if binomTooMany(64, 5, 0.02) {
+		t.Fatal("binomTooMany(64, 5, 0.02) must be false")
+	}
+	if !binomTooMany(64, 7, 0.02) {
+		t.Fatal("binomTooMany(64, 7, 0.02) must be true")
+	}
+	if binomChanged(64, 1, 0) || binomChanged(64, 2, 0) {
+		t.Fatal("binomChanged(64, 1|2, 0) must be false")
+	}
+	if !binomChanged(64, 3, 0) {
+		t.Fatal("binomChanged(64, 3, 0) must be true")
+	}
+	if p := fisherMoreThan(100, 42, 100, 20); p >= 0.01 {
+		t.Fatalf("fisherMoreThan(100,42,100,20) = %.6f, want < 0.01", p)
+	}
+	if p := fisherMoreThan(100, 20, 100, 20); p <= 0.4 {
+		t.Fatalf("fisherMoreThan(100,20,100,20) = %.6f, want > 0.4", p)
+	}
+	if got := wilsonUpperLoss(0.05, 0, 0.80); got != 0.05 {
+		t.Fatalf("wilsonUpperLoss(seen=0) = %.4f, want 0.05", got)
+	}
+	if got := wilsonUpperLoss(0, 64, 0.80); got != 0 {
+		t.Fatalf("wilsonUpperLoss(p=0) = %.4f, want 0", got)
+	}
+	uSmall := wilsonUpperLoss(0.05, 48, 0.80)
+	uLarge := wilsonUpperLoss(0.05, 512, 0.80)
+	if !(uSmall > uLarge && uLarge > 0.05) {
+		t.Fatalf("expected uSmall(%.4f) > uLarge(%.4f) > 0.05", uSmall, uLarge)
+	}
+	if got := wilsonUpperLoss(0.74, 16, 2.0); got > 0.75 {
+		t.Fatalf("wilsonUpperLoss exceeded 0.75 cap: %.4f", got)
+	}
+}
+
+func TestLossTrackerBurstLevel(t *testing.T) {
+	// Distributed ~10% loss (every 10th packet lost) -> BurstLevel 0.
+	var ltDist lossTracker
+	for i := 1; i <= 64; i++ {
+		if i%10 == 0 {
+			ltDist.Observe(0, 1)
+		} else {
+			ltDist.Observe(1, 0)
+		}
+	}
+	if got := ltDist.BurstLevel(); got != 0 {
+		t.Fatalf("distributed loss BurstLevel = %d, want 0", got)
+	}
+
+	// Clustered bursts of 4 consecutive losses (8 lost / 64 = 12.5%) -> BurstLevel >= 1.
+	var ltBurst lossTracker
+	for range 20 {
+		ltBurst.Observe(1, 0)
+	}
+	ltBurst.Observe(0, 4)
+	for range 20 {
+		ltBurst.Observe(1, 0)
+	}
+	ltBurst.Observe(0, 4)
+	for range 16 {
+		ltBurst.Observe(1, 0)
+	}
+	if got := ltBurst.BurstLevel(); got < 1 {
+		t.Fatalf("clustered burst loss BurstLevel = %d, want >= 1", got)
+	}
+	if ltBurst.Seen() != 64 {
+		t.Fatalf("expected Seen() = 64, got %d", ltBurst.Seen())
+	}
+}
+
+func TestRxSeenWindow256Bit(t *testing.T) {
+	var w rxSeenWindow
+	w.Reset()
+	if !w.Has(0) || w.Has(1) || w.Has(-1) || w.Has(256) {
+		t.Fatal("unexpected initial Has() state after Reset")
+	}
+
+	// Shift across 64-bit word boundaries: 1, 63, 64, 65, 128, 200.
+	w.Shift(1)
+	if !w.Has(0) || !w.Has(1) || w.Has(2) {
+		t.Fatalf("after Shift(1): Has(0,1,2) = (%v,%v,%v)", w.Has(0), w.Has(1), w.Has(2))
+	}
+	w.Shift(63)
+	if !w.Has(0) || !w.Has(63) || !w.Has(64) || w.Has(65) {
+		t.Fatalf("after Shift(63): Has(0,63,64,65) = (%v,%v,%v,%v)", w.Has(0), w.Has(63), w.Has(64), w.Has(65))
+	}
+	w.Shift(64)
+	if !w.Has(0) || !w.Has(64) || !w.Has(127) || !w.Has(128) || w.Has(129) {
+		t.Fatalf("after Shift(64): unexpected bits")
+	}
+	w.Set(200)
+	if !w.Has(200) {
+		t.Fatal("Set(200) did not persist")
+	}
+	w.Shift(65) // 128+65=193 (kept), 200+65=265 (evicted)
+	if !w.Has(0) || !w.Has(65) || !w.Has(193) || w.Has(200) {
+		t.Fatalf("after Shift(65): Has(0,65,193,200) = (%v,%v,%v,%v)", w.Has(0), w.Has(65), w.Has(193), w.Has(200))
+	}
+	w.Shift(256)
+	if !w.Has(0) || w.Has(1) || w.Has(65) || w.Has(193) {
+		t.Fatal("Shift(256) must reset to bit 0 only")
+	}
+}
+
+func TestOWDTrackerAndOOBV2Codec(t *testing.T) {
+	// 1. OOB v1/v2 round-trip compatibility.
+	v1 := encodeLossReportOOB(125, 0x02, 1000, 125)
+	p, fl, exp, lost, q, slope, hasOWD, ok := decodeLossReportOOBAny(v1[:])
+	if !ok || hasOWD || p != 125 || fl != 0x02 || exp != 1000 || lost != 125 || q != 0 || slope != 0 {
+		t.Fatalf("v1 decode mismatch: p=%d fl=%d exp=%d lost=%d q=%d slope=%v has=%v ok=%v", p, fl, exp, lost, q, slope, hasOWD, ok)
+	}
+	v2 := encodeLossReportOOBV2(250, 0x01, 2048, 512, 37, 14.3, true)
+	p, fl, exp, lost, q, slope, hasOWD, ok = decodeLossReportOOBAny(v2[:])
+	if !ok || !hasOWD || p != 250 || fl != 0x01 || exp != 2048 || lost != 512 || q != 37 || math.Abs(slope-14.3) > 0.15 {
+		t.Fatalf("v2 decode mismatch: p=%d fl=%d exp=%d lost=%d q=%d slope=%.2f has=%v ok=%v", p, fl, exp, lost, q, slope, hasOWD, ok)
+	}
+	v2No := encodeLossReportOOBV2(10, 0, 100, 1, 0, 0, false)
+	_, _, _, _, _, _, hasOWD, ok = decodeLossReportOOBAny(v2No[:])
+	if !ok || hasOWD {
+		t.Fatalf("v2 invalid OWD decode mismatch: has=%v ok=%v", hasOWD, ok)
+	}
+
+	// 2. owdTracker: flat queue (0ms), standing queue (+40ms), rising GCC slope (>10ms/s), clock jump re-anchor.
+	var owd owdTracker
+	t0 := time.Now()
+	const baseOffset = uint32(50000)
+	for i := 0; i < 6; i++ {
+		at := t0.Add(time.Duration(i*250) * time.Millisecond)
+		pktTS := uint32(1000 + i*250)
+		owd.Observe(at, pktTS+baseOffset, pktTS)
+	}
+	if !owd.HasSample() || owd.QueueMs() > 2 {
+		t.Fatalf("expected flat OWD queue ~0ms, got has=%v q=%d", owd.HasSample(), owd.QueueMs())
+	}
+
+	// Inject +40ms standing queue.
+	for i := 6; i < 16; i++ {
+		at := t0.Add(time.Duration(i*250) * time.Millisecond)
+		pktTS := uint32(1000 + i*250)
+		owd.Observe(at, pktTS+baseOffset+40, pktTS)
+	}
+	if owd.QueueMs() < 32 {
+		t.Fatalf("expected standing queue ~40ms, got %dms", owd.QueueMs())
+	}
+
+	// Inject rising queue ramp (+20ms/s -> GCC slope > 10 ms/s).
+	owd.Reset()
+	for i := 0; i < 10; i++ {
+		at := t0.Add(time.Duration(i*250) * time.Millisecond)
+		pktTS := uint32(2000 + i*250)
+		owd.Observe(at, pktTS+baseOffset+uint32(i*5), pktTS)
+	}
+	if owd.SlopeMsPerSec() <= 10.0 {
+		t.Fatalf("expected rising GCC slope > 10 ms/s, got %.2f", owd.SlopeMsPerSec())
+	}
+
+	// Sudden peer clock restart (>60s jump) re-anchors cleanly to 0ms.
+	jumpAt := t0.Add(5 * time.Second)
+	owd.Observe(jumpAt, 900000, 1000)
+	if owd.QueueMs() != 0 {
+		t.Fatalf("expected re-anchor queue=0ms after clock jump, got %d", owd.QueueMs())
+	}
+}

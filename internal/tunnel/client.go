@@ -282,6 +282,10 @@ func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isRecon
 			continue
 		}
 		ApplyKCPConfig(kcpSess, p.cfg.KCP)
+		fecOn := p.cfg.KCP.DataShards > 0 && p.cfg.KCP.ParityShards > 0
+		if safeMTU := fakeConn.SafeKCPMTU(fecOn); safeMTU > 0 && (p.cfg.KCP.MTU == 0 || safeMTU < p.cfg.KCP.MTU) {
+			kcpSess.SetMtu(safeMTU)
+		}
 		if paced != nil {
 			if fnPtr := p.fecLogf.Load(); fnPtr != nil && *fnPtr != nil {
 				paced.SetLogf(*fnPtr)
@@ -329,6 +333,7 @@ func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isRecon
 			caps |= capDynamicFEC | capExtFEC | capTailFEC | capHARQ | capStreamFEC
 		}
 		remoteAddr := fakeConn.RemoteAddr()
+		var streamFECNegotiated atomic.Bool
 		go func() {
 			negotiateClientCapabilities(smuxSess, caps, func(agreed byte) {
 				if agreed&capStripeReinject != 0 {
@@ -341,6 +346,7 @@ func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isRecon
 						agreed&capTailFEC != 0,
 					)
 					if agreed&capStreamFEC != 0 {
+						streamFECNegotiated.Store(true)
 						paced.EnableSessionStreamFEC(remoteAddr, kcpSess, true)
 					}
 				}
@@ -373,8 +379,8 @@ func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isRecon
 						if hasMem {
 							mode = "memory"
 						}
-						(*fnPtr)("[auto-fec] node=%s negotiated (%s, dynamic=%v, max=%d%%, init down=%d%% up=%d%%)",
-							memKey, mode, dynamic, maxPct, effDown, appliedUp)
+						(*fnPtr)("[auto-fec] node=%s negotiated (%s, dynamic=%v, stream_fec=%v, max=%d%%, init down=%d%% up=%d%%)",
+							memKey, mode, dynamic, streamFECNegotiated.Load(), maxPct, effDown, appliedUp)
 					}
 				})
 			}

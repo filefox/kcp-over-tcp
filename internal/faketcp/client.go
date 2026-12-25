@@ -66,6 +66,7 @@ type ClientConn struct {
 	lastTxNano         atomic.Int64
 	lastRxNano         atomic.Int64
 	lastChallengeAckNs atomic.Int64
+	peerMSS            atomic.Uint32
 	stackProfile       tcpStackProfile
 	winTrack           tcpWindowTracker
 
@@ -573,6 +574,9 @@ func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[pac
 		}
 		if (pkt.Flags&(packet.FlagSYN|packet.FlagACK)) == (packet.FlagSYN|packet.FlagACK) && pkt.Ack == c.isnC+1 {
 			offer := packet.ParseTCPOptions(pkt.Options)
+			if offer.MSS > 0 {
+				c.peerMSS.Store(uint32(offer.MSS))
+			}
 			c.winTrack.setNegotiatedScale(c.stackProfile.wscale, offer.Scale)
 			select {
 			case c.synAckCh <- pkt.Seq:
@@ -810,6 +814,37 @@ func (c *ClientConn) Close() error {
 
 func (c *ClientConn) LocalAddr() net.Addr  { return c.localAddr }
 func (c *ClientConn) RemoteAddr() net.Addr { return c.remoteAddr }
+
+// PeerMSS returns the TCP MSS observed in the peer's SYN-ACK (0 if absent).
+func (c *ClientConn) PeerMSS() int {
+	return int(c.peerMSS.Load())
+}
+
+// SafeKCPMTU computes the largest non-fragmenting KCP MTU from the peer's
+// passively learned (possibly middlebox-clamped) SYN-ACK MSS. Returns 0 if no
+// MSS option was seen.
+func (c *ClientConn) SafeKCPMTU(fecEnabled bool) int {
+	pmss := int(c.peerMSS.Load())
+	if pmss <= 0 {
+		return 0
+	}
+	eff := c.tpl.MaxTCPPayload()
+	if pmss < eff {
+		eff = pmss
+	}
+	overhead := packet.AEADHeaderLen + packet.AEADTagLen
+	if c.cfg.TLS.Enabled {
+		overhead = packet.TLSDataHeaderLen + packet.AEADTagLen
+	}
+	if fecEnabled {
+		overhead += 10
+	}
+	mtu := eff - overhead
+	if mtu < 512 {
+		mtu = 512
+	}
+	return mtu
+}
 
 func (c *ClientConn) SetDeadline(t time.Time) error {
 	c.readDL.Set(t)

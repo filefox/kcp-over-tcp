@@ -117,6 +117,10 @@ func (s *Server) Serve(ctx context.Context) error {
 			return err
 		}
 		ApplyKCPConfig(kcpSess, s.cfg.KCP)
+		fecOn := s.cfg.KCP.DataShards > 0 && s.cfg.KCP.ParityShards > 0
+		if safeMTU := s.conn.SafeKCPMTU(kcpSess.RemoteAddr(), fecOn); safeMTU > 0 && (s.cfg.KCP.MTU == 0 || safeMTU < s.cfg.KCP.MTU) {
+			kcpSess.SetMtu(safeMTU)
+		}
 		go s.serveSession(ctx, kcpSess)
 	}
 }

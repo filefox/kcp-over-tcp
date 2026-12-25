@@ -86,6 +86,7 @@ type activePeer struct {
 	lastSeen         atomic.Int64
 	lastTxNano       atomic.Int64
 	ipID             atomic.Uint32
+	peerMSS          uint16
 	winTrack         tcpWindowTracker
 }
 
@@ -596,6 +597,7 @@ func (s *ServerConn) HandleSharePacket(nfqID uint32, rawIP []byte) {
 	tpl := pe.tpl
 	srcMAC := pe.srcMAC
 	peerScale := pe.peerOffer.Scale
+	peerMSS := pe.peerOffer.MSS
 	pe.mu.Unlock()
 	all := append(held, nfqHeldPkt{id: nfqID, seq: pkt.Seq})
 
@@ -625,6 +627,7 @@ func (s *ServerConn) HandleSharePacket(nfqID uint32, rawIP []byte) {
 		sndNxt:           authSeq + uint32(len(serverAuth)),
 		authSeq:          authSeq,
 		cachedServerAuth: serverAuth,
+		peerMSS:          peerMSS,
 	}
 	peer.rcvNxtAtomic.Store(rcvNxt)
 	peer.hasCachedAuth.Store(len(serverAuth) > 0)
@@ -819,6 +822,7 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 		sndNxt:           authSeq + uint32(len(serverAuth)),
 		authSeq:          authSeq,
 		cachedServerAuth: serverAuth,
+		peerMSS:          pe.peerOffer.MSS,
 	}
 	peer.rcvNxtAtomic.Store(rcvNxt)
 	peer.hasCachedAuth.Store(len(serverAuth) > 0)
@@ -1274,6 +1278,53 @@ func (s *ServerConn) Close() error {
 }
 
 func (s *ServerConn) LocalAddr() net.Addr { return s.localAddr }
+
+func (s *ServerConn) activePeerByAddr(addr net.Addr) *activePeer {
+	pa, ok := addr.(*PeerAddr)
+	if !ok || pa == nil {
+		return nil
+	}
+	snap := s.activeSnap.Load()
+	if snap == nil {
+		return nil
+	}
+	key := PeerKey{IP: pa.IP.Unmap(), Port: pa.Port, LocalPort: pa.LocalPort}
+	return (*snap)[key]
+}
+
+// PeerMSS returns the TCP MSS observed in addr's SYN packet (0 if unavailable).
+func (s *ServerConn) PeerMSS(addr net.Addr) int {
+	peer := s.activePeerByAddr(addr)
+	if peer == nil {
+		return 0
+	}
+	return int(peer.peerMSS)
+}
+
+// SafeKCPMTU computes the largest non-fragmenting KCP MTU for addr from the
+// passively learned SYN MSS. Returns 0 if unavailable or no MSS was offered.
+func (s *ServerConn) SafeKCPMTU(addr net.Addr, fecEnabled bool) int {
+	peer := s.activePeerByAddr(addr)
+	if peer == nil || peer.peerMSS == 0 {
+		return 0
+	}
+	eff := peer.tpl.MaxTCPPayload()
+	if int(peer.peerMSS) < eff {
+		eff = int(peer.peerMSS)
+	}
+	overhead := packet.AEADHeaderLen + packet.AEADTagLen
+	if s.cfg.TLS.Enabled {
+		overhead = packet.TLSDataHeaderLen + packet.AEADTagLen
+	}
+	if fecEnabled {
+		overhead += 10
+	}
+	mtu := eff - overhead
+	if mtu < 512 {
+		mtu = 512
+	}
+	return mtu
+}
 
 func (s *ServerConn) SetDeadline(t time.Time) error {
 	s.readDL.Set(t)

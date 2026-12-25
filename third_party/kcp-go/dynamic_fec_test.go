@@ -458,3 +458,44 @@ func TestFECDecoderLargeTierNoUnboundedInversionCache(t *testing.T) {
 			inuseGrowth, objGrowth)
 	}
 }
+
+func TestResidualLossAndMinFECParityForResidual(t *testing.T) {
+	if got := ResidualLoss(0, 40, 0); got != 0 {
+		t.Fatalf("ResidualLoss(0) = %v, want 0", got)
+	}
+	if got := ResidualLoss(1, 40, 10); got != 1 {
+		t.Fatalf("ResidualLoss(1) = %v, want 1", got)
+	}
+	if got := ResidualLoss(0.1, 0, 5); got != 0 {
+		t.Fatalf("ResidualLoss(k=0) = %v, want 0", got)
+	}
+	if got := ResidualLoss(0.1, 40, 10); got >= ResidualLoss(0.1, 40, 5) {
+		t.Fatalf("expected ResidualLoss to decrease monotonically with parity")
+	}
+
+	for _, tc := range []struct {
+		k    int
+		loss float64
+		want int
+	}{
+		{24, 0.01, 1}, {24, 0.05, 4}, {24, 0.10, 7}, {24, 0.20, 13}, {24, 0.30, 20},
+		{36, 0.01, 1}, {36, 0.05, 5}, {36, 0.10, 9}, {36, 0.20, 17}, {36, 0.30, 27},
+		{40, 0.01, 1}, {40, 0.05, 5}, {40, 0.10, 9}, {40, 0.20, 19}, {40, 0.30, 30},
+		{44, 0.01, 1}, {44, 0.05, 5}, {44, 0.10, 10}, {44, 0.20, 20}, {44, 0.30, 32},
+	} {
+		got := MinFECParityForResidual(tc.k, tc.loss, 0.005, tc.k)
+		if got != tc.want {
+			t.Fatalf("MinFECParityForResidual(k=%d, loss=%.2f) = %d, want %d", tc.k, tc.loss, got, tc.want)
+		}
+		if res := ResidualLoss(tc.loss, tc.k, got); res > 0.005 {
+			t.Fatalf("ResidualLoss(k=%d, loss=%.2f, r=%d) = %.6f > 0.005", tc.k, tc.loss, got, res)
+		}
+	}
+	if got := MinFECParityForResidual(40, 0.004, 0.005, 40); got != 0 {
+		t.Fatalf("expected 0 parity below 0.5%% loss, got %d", got)
+	}
+	if w, wh := StreamFECWindowForProfile(StreamFECProfileScalar); w != 12 || wh != 14 {
+		t.Fatalf("StreamFECWindowForProfile(Scalar) = (%d,%d), want (12,14)", w, wh)
+	}
+	_ = DetectStreamFECProfile()
+}

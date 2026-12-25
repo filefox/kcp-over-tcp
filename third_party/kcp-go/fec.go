@@ -138,6 +138,71 @@ func MinFECParityForConfidence(k int, loss float64, conf float64, maxP int) int 
 	return maxP
 }
 
+var fecLogFactTable [128]float64
+
+func init() {
+	for i := range fecLogFactTable {
+		fecLogFactTable[i], _ = math.Lgamma(float64(i) + 1.0)
+	}
+}
+
+func fecLogFact(n int) float64 {
+	if n >= 0 && n < len(fecLogFactTable) {
+		return fecLogFactTable[n]
+	}
+	v, _ := math.Lgamma(float64(n) + 1.0)
+	return v
+}
+
+// ResidualLoss returns the expected fraction of source symbols left unrecovered
+// for a block of k source symbols and r MDS parity symbols under independent
+// erasure probability p.
+func ResidualLoss(p float64, k, r int) float64 {
+	if k <= 0 || p <= 0 {
+		return 0
+	}
+	if p >= 1 {
+		return 1
+	}
+	if r < 0 {
+		r = 0
+	}
+	n := k + r
+	lp, lq := math.Log(p), math.Log1p(-p)
+	lgN := fecLogFact(n)
+	s := 0.0
+	for j := r + 1; j <= n; j++ {
+		s += math.Exp(lgN-fecLogFact(j)-fecLogFact(n-j)+float64(j)*lp+float64(n-j)*lq) * float64(j)
+	}
+	return s / float64(n)
+}
+
+// MinFECParityForResidual returns the smallest parity count r in [0, maxP]
+// such that ResidualLoss(loss, k, r) <= targetResidual, using binary search.
+func MinFECParityForResidual(k int, loss float64, targetResidual float64, maxP int) int {
+	if k <= 0 || maxP <= 0 || loss < 0.005 {
+		return 0
+	}
+	if loss > 0.75 {
+		loss = 0.75
+	}
+	if targetResidual < 1e-5 {
+		targetResidual = 1e-5
+	} else if targetResidual > 0.25 {
+		targetResidual = 0.25
+	}
+	lo, hi := 1, maxP
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		if ResidualLoss(loss, k, mid) <= targetResidual {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	return lo
+}
+
 // kcpFrameHasPush reports whether a raw KCP payload frame contains at least one PUSH segment.
 func kcpFrameHasPush(frame []byte) bool {
 	for len(frame) >= IKCP_OVERHEAD {

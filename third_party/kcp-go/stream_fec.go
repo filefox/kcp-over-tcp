@@ -11,7 +11,7 @@ import (
 const (
 	streamEncRingSlots = 64
 	streamEncRingMask  = streamEncRingSlots - 1
-	streamDecRingSlots = 128
+	streamDecRingSlots = 64
 	streamDecRingMask  = streamDecRingSlots - 1
 	streamMaxOutBufs   = 4
 	streamMaxCauchyID  = 126
@@ -123,6 +123,8 @@ type streamFECEncoder struct {
 	xorHighWater int
 	winStart     uint32
 	winLen       int
+	harqStart    uint32
+	harqLen      int
 	nextSeq      uint32
 	lastXOREnd   uint32
 	hasLastXOR   bool
@@ -204,17 +206,41 @@ func (enc *streamFECEncoder) maxWindowForPct(pct int) int {
 	return pp.maxWindow
 }
 
+func (enc *streamFECEncoder) resetWindowLocked() {
+	for i := 0; i < enc.harqLen; i++ {
+		s := &enc.slots[(enc.harqStart+uint32(i))&streamEncRingMask]
+		s.valid = false
+		s.length = 0
+		s.hasKCPSN = false
+	}
+	for i := 0; i < enc.winLen; i++ {
+		s := &enc.slots[(enc.winStart+uint32(i))&streamEncRingMask]
+		s.valid = false
+		s.length = 0
+		s.hasKCPSN = false
+	}
+	if enc.xorHighWater > 0 {
+		clear(enc.xorAcc[:enc.xorHighWater])
+		enc.xorHighWater = 0
+	}
+	enc.winLen = 0
+	enc.harqLen = 0
+	enc.hasLastXOR = false
+	enc.repairCredit = 0
+	enc.unprotected = 0
+	enc.tailSealed = true
+}
+
 func (enc *streamFECEncoder) evictOldestLocked() {
 	if enc.winLen <= 0 {
 		return
 	}
 	slot := &enc.slots[enc.winStart&streamEncRingMask]
-	if slot.valid && slot.length > 0 {
+	if slot.valid && slot.seq == enc.winStart && slot.length > 0 {
 		subtle.XORBytes(enc.xorAcc[:slot.length], enc.xorAcc[:slot.length], slot.buf[:slot.length])
 	}
-	slot.valid = false
-	slot.length = 0
-	slot.hasKCPSN = false
+	// Keep the slot bytes intact in the 64-slot ring for extended HARQ retention
+	// until overwritten 64 packets later.
 	enc.winStart++
 	enc.winLen--
 	if enc.winLen == 0 {
@@ -266,82 +292,106 @@ func (enc *streamFECEncoder) windowMaxLenLocked() int {
 	return maxLen
 }
 
-func (enc *streamFECEncoder) emitRepairLocked(dst []byte, flags uint8, maxOutSize int) []byte {
-	if enc.winLen <= 0 || enc.winLen > 128 {
+func (enc *streamFECEncoder) emitCauchyRangeLocked(dst []byte, flags uint8, startSeq uint32, winLen int, maxOutSize int) []byte {
+	if winLen <= 0 || winLen > 128 {
 		return nil
 	}
-	maxLen := enc.windowMaxLenLocked()
+	maxLen := 0
+	for i := 0; i < winLen; i++ {
+		seq := startSeq + uint32(i)
+		slot := &enc.slots[seq&streamEncRingMask]
+		if slot.valid && slot.seq == seq && slot.length > maxLen {
+			maxLen = slot.length
+		}
+	}
 	hdrEnd := enc.headerOffset + streamRepairHeaderSize
 	if maxLen < 2 || hdrEnd+maxLen > maxOutSize || hdrEnd+maxLen > len(dst) {
 		return nil
 	}
-
-	var repairID uint8
 	payload := dst[hdrEnd : hdrEnd+maxLen]
+	repairID := enc.nextCauchyIDLocked()
+	hasFirst := false
+	havePending := false
+	var pendingSrc []byte
+	var pendingC byte
+	for i := 0; i < winLen; i++ {
+		seq := startSeq + uint32(i)
+		slot := &enc.slots[seq&streamEncRingMask]
+		if !slot.valid || slot.seq != seq || slot.length == 0 {
+			continue
+		}
+		c := streamCoeff(repairID, seq)
+		src := slot.buf[:slot.length]
+		if !hasFirst {
+			gfMulSlice(payload[:len(src)], src, c)
+			if len(src) < maxLen {
+				clear(payload[len(src):maxLen])
+			}
+			hasFirst = true
+		} else if !havePending {
+			pendingSrc = src
+			pendingC = c
+			havePending = true
+		} else {
+			nCommon := len(pendingSrc)
+			if len(src) < nCommon {
+				nCommon = len(src)
+			}
+			gfMulAdd2Slice(payload[:nCommon], pendingSrc[:nCommon], src[:nCommon], pendingC, c)
+			if len(pendingSrc) > nCommon {
+				gfMulAddSlice(payload[nCommon:len(pendingSrc)], pendingSrc[nCommon:], pendingC)
+			} else if len(src) > nCommon {
+				gfMulAddSlice(payload[nCommon:len(src)], src[nCommon:], c)
+			}
+			havePending = false
+		}
+	}
+	if !hasFirst {
+		clear(payload)
+	} else if havePending {
+		gfMulAddSlice(payload[:len(pendingSrc)], pendingSrc, pendingC)
+	}
+	if flags == 0 {
+		enc.cauchyRepairs.Add(1)
+	}
+	hdr := dst[enc.headerOffset:hdrEnd]
+	binary.LittleEndian.PutUint32(hdr[0:4], startSeq)
+	binary.LittleEndian.PutUint16(hdr[4:6], uint16(flags)<<8|typeStreamRepair)
+	hdr[6] = byte(winLen)
+	hdr[7] = repairID
+	binary.LittleEndian.PutUint16(hdr[8:10], uint16(maxLen))
+	return dst[:hdrEnd+maxLen]
+}
+
+func (enc *streamFECEncoder) emitRepairLocked(dst []byte, flags uint8, maxOutSize int) []byte {
+	if enc.winLen <= 0 || enc.winLen > 128 {
+		return nil
+	}
 	endSeq := enc.winStart + uint32(enc.winLen-1)
 
 	// Use the O(1) rolling XOR accumulator whenever a proactive repair starts
 	// strictly after the previous XOR repair's coverage (disjoint XOR intervals,
 	// zero GF multiplies on both TX and single-loss RX).
 	if flags == 0 && (!enc.hasLastXOR || _itimediff(enc.lastXOREnd, enc.winStart) < 0) {
-		repairID = 0
+		maxLen := enc.windowMaxLenLocked()
+		hdrEnd := enc.headerOffset + streamRepairHeaderSize
+		if maxLen < 2 || hdrEnd+maxLen > maxOutSize || hdrEnd+maxLen > len(dst) {
+			return nil
+		}
+		payload := dst[hdrEnd : hdrEnd+maxLen]
 		copy(payload, enc.xorAcc[:maxLen])
 		enc.lastXOREnd = endSeq
 		enc.hasLastXOR = true
 		enc.xorRepairs.Add(1)
-	} else {
-		repairID = enc.nextCauchyIDLocked()
-		hasFirst := false
-		havePending := false
-		var pendingSrc []byte
-		var pendingC byte
-		for i := 0; i < enc.winLen; i++ {
-			seq := enc.winStart + uint32(i)
-			slot := &enc.slots[seq&streamEncRingMask]
-			if !slot.valid || slot.length == 0 {
-				continue
-			}
-			c := streamCoeff(repairID, seq)
-			src := slot.buf[:slot.length]
-			if !hasFirst {
-				gfMulSlice(payload[:len(src)], src, c)
-				if len(src) < maxLen {
-					clear(payload[len(src):maxLen])
-				}
-				hasFirst = true
-			} else if !havePending {
-				pendingSrc = src
-				pendingC = c
-				havePending = true
-			} else {
-				nCommon := len(pendingSrc)
-				if len(src) < nCommon {
-					nCommon = len(src)
-				}
-				gfMulAdd2Slice(payload[:nCommon], pendingSrc[:nCommon], src[:nCommon], pendingC, c)
-				if len(pendingSrc) > nCommon {
-					gfMulAddSlice(payload[nCommon:len(pendingSrc)], pendingSrc[nCommon:], pendingC)
-				} else if len(src) > nCommon {
-					gfMulAddSlice(payload[nCommon:len(src)], src[nCommon:], c)
-				}
-				havePending = false
-			}
-		}
-		if !hasFirst {
-			clear(payload)
-		} else if havePending {
-			gfMulAddSlice(payload[:len(pendingSrc)], pendingSrc, pendingC)
-		}
-		enc.cauchyRepairs.Add(1)
+		hdr := dst[enc.headerOffset:hdrEnd]
+		binary.LittleEndian.PutUint32(hdr[0:4], enc.winStart)
+		binary.LittleEndian.PutUint16(hdr[4:6], uint16(flags)<<8|typeStreamRepair)
+		hdr[6] = byte(enc.winLen)
+		hdr[7] = 0
+		binary.LittleEndian.PutUint16(hdr[8:10], uint16(maxLen))
+		return dst[:hdrEnd+maxLen]
 	}
-
-	hdr := dst[enc.headerOffset:hdrEnd]
-	binary.LittleEndian.PutUint32(hdr[0:4], enc.winStart)
-	binary.LittleEndian.PutUint16(hdr[4:6], uint16(flags)<<8|typeStreamRepair)
-	hdr[6] = byte(enc.winLen)
-	hdr[7] = repairID
-	binary.LittleEndian.PutUint16(hdr[8:10], uint16(maxLen))
-	return dst[:hdrEnd+maxLen]
+	return enc.emitCauchyRangeLocked(dst, flags, enc.winStart, enc.winLen, maxOutSize)
 }
 
 // encode tags data packet b with typeStreamData (0x00f7), updates the sliding
@@ -367,9 +417,13 @@ func (enc *streamFECEncoder) encode(b []byte, maxOutSize int) [][]byte {
 		binary.LittleEndian.PutUint16(b[enc.headerOffset+4:], uint16(fecTierBypass)<<8|typeData)
 		binary.LittleEndian.PutUint16(b[enc.payloadOffset:], uint16(len(b[enc.payloadOffset:])))
 		enc.mu.Lock()
-		enc.repairCredit = 0
-		enc.unprotected = 0
-		enc.tailSealed = true
+		if enc.winLen > 0 || enc.harqLen > 0 {
+			enc.resetWindowLocked()
+		} else {
+			enc.repairCredit = 0
+			enc.unprotected = 0
+			enc.tailSealed = true
+		}
 		enc.mu.Unlock()
 		return nil
 	}
@@ -386,13 +440,13 @@ func (enc *streamFECEncoder) encode(b []byte, maxOutSize int) [][]byte {
 	defer enc.mu.Unlock()
 
 	if pct <= 0 {
+		if enc.winLen > 0 || enc.harqLen > 0 {
+			enc.resetWindowLocked()
+		}
 		seq := enc.nextSeq
 		enc.nextSeq++
 		binary.LittleEndian.PutUint32(b[enc.headerOffset:], seq)
 		binary.LittleEndian.PutUint16(b[enc.headerOffset+4:], typeStreamData)
-		enc.repairCredit = 0
-		enc.unprotected = 0
-		enc.tailSealed = true
 		return nil
 	}
 
@@ -408,6 +462,12 @@ func (enc *streamFECEncoder) encode(b []byte, maxOutSize int) [][]byte {
 	binary.LittleEndian.PutUint32(b[enc.headerOffset:], seq)
 	binary.LittleEndian.PutUint16(b[enc.headerOffset+4:], typeStreamData)
 
+	if enc.harqLen == 0 {
+		enc.harqStart = seq
+	} else if enc.harqLen >= streamEncRingSlots {
+		enc.harqStart++
+		enc.harqLen--
+	}
 	slot := &enc.slots[seq&streamEncRingMask]
 	slot.valid = true
 	slot.seq = seq
@@ -415,6 +475,11 @@ func (enc *streamFECEncoder) encode(b []byte, maxOutSize int) [][]byte {
 	slot.kcpMaxSN = kcpMaxSN
 	slot.hasKCPSN = hasKCPSN
 	copy(slot.buf[:plen], payload[:plen])
+	enc.harqLen++
+	if enc.winLen+1 > enc.harqLen {
+		enc.harqStart = enc.winStart
+		enc.harqLen = enc.winLen + 1
+	}
 
 	if plen > enc.xorHighWater {
 		clear(enc.xorAcc[enc.xorHighWater:plen])
@@ -461,6 +526,73 @@ func (enc *streamFECEncoder) HasPendingTail() bool {
 	return pending
 }
 
+func (enc *streamFECEncoder) emit2CauchyRangeLocked(dst0, dst1 []byte, flags uint8, startSeq uint32, winLen int, maxOutSize int) ([]byte, []byte) {
+	if winLen <= 0 || winLen > streamDecRingSlots {
+		return nil, nil
+	}
+	maxLen := 0
+	for i := 0; i < winLen; i++ {
+		seq := startSeq + uint32(i)
+		slot := &enc.slots[seq&streamEncRingMask]
+		if slot.valid && slot.seq == seq && slot.length > maxLen {
+			maxLen = slot.length
+		}
+	}
+	hdrEnd := enc.headerOffset + streamRepairHeaderSize
+	if maxLen < 2 || hdrEnd+maxLen > maxOutSize || hdrEnd+maxLen > len(dst0) || hdrEnd+maxLen > len(dst1) {
+		return nil, nil
+	}
+	p0 := dst0[hdrEnd : hdrEnd+maxLen]
+	p1 := dst1[hdrEnd : hdrEnd+maxLen]
+	id0 := enc.nextCauchyIDLocked()
+	id1 := enc.nextCauchyIDLocked()
+	hasFirst := false
+	for i := 0; i < winLen; i++ {
+		seq := startSeq + uint32(i)
+		slot := &enc.slots[seq&streamEncRingMask]
+		if !slot.valid || slot.seq != seq || slot.length == 0 {
+			continue
+		}
+		c0 := streamCoeff(id0, seq)
+		c1 := streamCoeff(id1, seq)
+		src := slot.buf[:slot.length]
+		if !hasFirst {
+			gfMulSlice(p0[:len(src)], src, c0)
+			if len(src) < maxLen {
+				clear(p0[len(src):maxLen])
+			}
+			gfMulSlice(p1[:len(src)], src, c1)
+			if len(src) < maxLen {
+				clear(p1[len(src):maxLen])
+			}
+			hasFirst = true
+		} else {
+			gfMulAdd1to2Slice(p0[:len(src)], p1[:len(src)], src, c0, c1)
+		}
+	}
+	if !hasFirst {
+		clear(p0)
+		clear(p1)
+	}
+	if flags == 0 {
+		enc.cauchyRepairs.Add(2)
+	}
+	flagWord := uint16(flags)<<8 | typeStreamRepair
+	hdr0 := dst0[enc.headerOffset:hdrEnd]
+	binary.LittleEndian.PutUint32(hdr0[0:4], startSeq)
+	binary.LittleEndian.PutUint16(hdr0[4:6], flagWord)
+	hdr0[6] = byte(winLen)
+	hdr0[7] = id0
+	binary.LittleEndian.PutUint16(hdr0[8:10], uint16(maxLen))
+	hdr1 := dst1[enc.headerOffset:hdrEnd]
+	binary.LittleEndian.PutUint32(hdr1[0:4], startSeq)
+	binary.LittleEndian.PutUint16(hdr1[4:6], flagWord)
+	hdr1[6] = byte(winLen)
+	hdr1[7] = id1
+	binary.LittleEndian.PutUint16(hdr1[8:10], uint16(maxLen))
+	return dst0[:hdrEnd+maxLen], dst1[:hdrEnd+maxLen]
+}
+
 func (enc *streamFECEncoder) flushTail(maxOutSize int) [][]byte {
 	pct := int(enc.fecPct.Load())
 	if pct <= 0 {
@@ -501,10 +633,21 @@ func (enc *streamFECEncoder) flushTail(maxOutSize int) [][]byte {
 		return nil
 	}
 	nOut := 0
-	for i := 0; i < nTail && nOut < streamMaxOutBufs; i++ {
+	for nOut < nTail && nOut < streamMaxOutBufs {
+		canXOR := !enc.hasLastXOR || _itimediff(enc.lastXOREnd, enc.winStart) < 0
+		if nTail-nOut >= 2 && nOut+1 < streamMaxOutBufs && !canXOR {
+			r0, r1 := enc.emit2CauchyRangeLocked(enc.outBufs[nOut][:], enc.outBufs[nOut+1][:], 0, enc.winStart, enc.winLen, maxOutSize)
+			if r0 != nil && r1 != nil {
+				nOut += 2
+				enc.tailRepairs.Add(2)
+				continue
+			}
+		}
 		if rep := enc.emitRepairLocked(enc.outBufs[nOut][:], 0, maxOutSize); rep != nil {
 			nOut++
 			enc.tailRepairs.Add(1)
+		} else {
+			break
 		}
 	}
 	if nOut == 0 {
@@ -525,23 +668,52 @@ func (enc *streamFECEncoder) takeHARQRepairs(targetSeq uint32, missing int, maxO
 	}
 	enc.mu.Lock()
 	defer enc.mu.Unlock()
-	if enc.winLen <= 0 {
+	if enc.harqLen <= 0 {
 		return nil
 	}
-	endSeq := enc.winStart + uint32(enc.winLen-1)
-	if _itimediff(targetSeq, enc.winStart) < 0 || _itimediff(targetSeq, endSeq) > 0 {
+	harqEnd := enc.harqStart + uint32(enc.harqLen-1)
+	if _itimediff(targetSeq, enc.harqStart) < 0 || _itimediff(targetSeq, harqEnd) > 0 {
 		return nil
+	}
+	var hStart uint32
+	var hLen int
+	if enc.winLen > 0 && _itimediff(targetSeq, enc.winStart) >= 0 && _itimediff(targetSeq, enc.winStart+uint32(enc.winLen-1)) <= 0 {
+		hStart = enc.winStart
+		hLen = enc.winLen
+	} else {
+		maxWin := paramsForStreamFECProfile(enc.effectiveProfile()).maxWindow
+		avail := int(_itimediff(harqEnd, targetSeq)) + 1
+		hStart = targetSeq
+		hLen = avail
+		if hLen > maxWin {
+			hLen = maxWin
+		}
 	}
 	out := make([][]byte, 0, missing)
-	for i := 0; i < missing; i++ {
+	for i := 0; i < missing; {
+		if i+1 < missing {
+			buf0 := defaultBufferPool.Get()
+			buf1 := defaultBufferPool.Get()
+			r0, r1 := enc.emit2CauchyRangeLocked(buf0, buf1, streamRepairFlagHARQ, hStart, hLen, maxOutSize)
+			if r0 != nil && r1 != nil {
+				enc.harqRepairs.Add(2)
+				out = append(out, r0, r1)
+				i += 2
+				continue
+			}
+			defaultBufferPool.Put(buf0)
+			defaultBufferPool.Put(buf1)
+			break
+		}
 		buf := defaultBufferPool.Get()
-		rep := enc.emitRepairLocked(buf, streamRepairFlagHARQ, maxOutSize)
+		rep := enc.emitCauchyRangeLocked(buf, streamRepairFlagHARQ, hStart, hLen, maxOutSize)
 		if rep == nil {
 			defaultBufferPool.Put(buf)
 			break
 		}
 		enc.harqRepairs.Add(1)
 		out = append(out, rep)
+		i++
 	}
 	if len(out) == 0 {
 		return nil
@@ -563,35 +735,33 @@ func (enc *streamFECEncoder) activeWindow() int {
 type streamDecSlot struct {
 	present bool
 	seq     uint32
-	data    []byte // pooled from defaultBufferPool; includes 2-byte SIZE prefix
+	length  int
+	buf     [maxPacketSize]byte // flat inline ring: zero sync.Pool ops on RX hot path
 }
 
 type streamEq struct {
 	coeffs [streamDecRingSlots]byte
 	seqs   [streamDecRingSlots]uint32
-	mask   [2]uint64
+	mask   uint64
 	nnz    int
 	maxLen int
 	data   [maxPacketSize]byte
 }
 
 func (eq *streamEq) reset() {
-	for m := 0; m < 2; m++ {
-		w := eq.mask[m]
-		for w != 0 {
-			bit := bits.TrailingZeros64(w)
-			idx := (m << 6) | bit
-			eq.coeffs[idx] = 0
-			w &= w - 1
-		}
-		eq.mask[m] = 0
+	w := eq.mask
+	for w != 0 {
+		bit := bits.TrailingZeros64(w)
+		eq.coeffs[bit] = 0
+		w &= w - 1
 	}
+	eq.mask = 0
 	eq.nnz = 0
 	eq.maxLen = 0
 }
 
 func (eq *streamEq) hasSlot(slot int) bool {
-	return eq.mask[slot>>6]&(uint64(1)<<(slot&63)) != 0
+	return eq.mask&(uint64(1)<<uint(slot)) != 0
 }
 
 func (eq *streamEq) setTerm(slot int, seq uint32, c byte) {
@@ -599,9 +769,9 @@ func (eq *streamEq) setTerm(slot int, seq uint32, c byte) {
 		eq.clearTerm(slot)
 		return
 	}
-	bit := uint64(1) << (slot & 63)
-	if eq.mask[slot>>6]&bit == 0 {
-		eq.mask[slot>>6] |= bit
+	bit := uint64(1) << uint(slot)
+	if eq.mask&bit == 0 {
+		eq.mask |= bit
 		eq.nnz++
 	}
 	eq.coeffs[slot] = c
@@ -609,38 +779,33 @@ func (eq *streamEq) setTerm(slot int, seq uint32, c byte) {
 }
 
 func (eq *streamEq) clearTerm(slot int) {
-	bit := uint64(1) << (slot & 63)
-	if eq.mask[slot>>6]&bit != 0 {
-		eq.mask[slot>>6] &^= bit
+	bit := uint64(1) << uint(slot)
+	if eq.mask&bit != 0 {
+		eq.mask &^= bit
 		eq.coeffs[slot] = 0
 		eq.nnz--
 	}
 }
 
 func (eq *streamEq) firstSlot() int {
-	if eq.mask[0] != 0 {
-		return bits.TrailingZeros64(eq.mask[0])
+	if eq.mask == 0 {
+		return -1
 	}
-	if eq.mask[1] != 0 {
-		return 64 + bits.TrailingZeros64(eq.mask[1])
-	}
-	return -1
+	return bits.TrailingZeros64(eq.mask)
 }
 
 func (eq *streamEq) minSeq() (uint32, bool) {
 	found := false
 	var minS uint32
-	for m := 0; m < 2; m++ {
-		w := eq.mask[m]
-		for w != 0 {
-			bit := bits.TrailingZeros64(w)
-			s := eq.seqs[(m<<6)|bit]
-			if !found || _itimediff(s, minS) < 0 {
-				minS = s
-				found = true
-			}
-			w &= w - 1
+	w := eq.mask
+	for w != 0 {
+		bit := bits.TrailingZeros64(w)
+		s := eq.seqs[bit]
+		if !found || _itimediff(s, minS) < 0 {
+			minS = s
+			found = true
 		}
+		w &= w - 1
 	}
 	return minS, found
 }
@@ -675,27 +840,24 @@ func (eq *streamEq) addScaled(src *streamEq, f byte) {
 	if src.maxLen > 0 {
 		gfMulAddSlice(eq.data[:src.maxLen], src.data[:src.maxLen], f)
 	}
-	for m := 0; m < 2; m++ {
-		w := src.mask[m]
-		for w != 0 {
-			bit := bits.TrailingZeros64(w)
-			idx := (m << 6) | bit
-			var delta byte
-			if f == 1 {
-				delta = src.coeffs[idx]
-			} else {
-				delta = gfMul(f, src.coeffs[idx])
-			}
-			if delta != 0 {
-				nc := eq.coeffs[idx] ^ delta
-				if nc == 0 {
-					eq.clearTerm(idx)
-				} else {
-					eq.setTerm(idx, src.seqs[idx], nc)
-				}
-			}
-			w &= w - 1
+	w := src.mask
+	for w != 0 {
+		idx := bits.TrailingZeros64(w)
+		var delta byte
+		if f == 1 {
+			delta = src.coeffs[idx]
+		} else {
+			delta = gfMul(f, src.coeffs[idx])
 		}
+		if delta != 0 {
+			nc := eq.coeffs[idx] ^ delta
+			if nc == 0 {
+				eq.clearTerm(idx)
+			} else {
+				eq.setTerm(idx, src.seqs[idx], nc)
+			}
+		}
+		w &= w - 1
 	}
 }
 
@@ -707,7 +869,7 @@ type streamHarqNackReq struct {
 type streamFECDecoder struct {
 	ring      [streamDecRingSlots]streamDecSlot
 	pivots    [streamDecRingSlots]*streamEq
-	pivotMask [2]uint64
+	pivotMask uint64
 	activeEqs int
 	freeEqs   []*streamEq
 
@@ -715,6 +877,7 @@ type streamFECDecoder struct {
 	firstSeq        uint32
 	newestSeq       uint32
 	profileOverride atomic.Uint32
+	harqWaitMs      atomic.Uint32
 
 	// HARQ gap tracking
 	gapValid      bool
@@ -736,6 +899,19 @@ func newStreamFECDecoder() *streamFECDecoder {
 
 func (dec *streamFECDecoder) SetProfile(p StreamFECProfile) {
 	dec.profileOverride.Store(uint32(p))
+}
+
+func (dec *streamFECDecoder) SetHARQWaitMs(ms uint32) {
+	if ms == 0 {
+		dec.harqWaitMs.Store(0)
+		return
+	}
+	if ms < harqTailWaitMs {
+		ms = harqTailWaitMs
+	} else if ms > 80 {
+		ms = 80
+	}
+	dec.harqWaitMs.Store(ms)
 }
 
 func (dec *streamFECDecoder) effectiveParams() streamFECProfileParams {
@@ -767,39 +943,32 @@ func (dec *streamFECDecoder) removePivot(p int) *streamEq {
 		return nil
 	}
 	dec.pivots[p] = nil
-	dec.pivotMask[p>>6] &^= uint64(1) << (p & 63)
+	dec.pivotMask &^= uint64(1) << uint(p)
 	dec.activeEqs--
 	return eq
 }
 
 func (dec *streamFECDecoder) storePivot(p int, eq *streamEq) {
 	dec.pivots[p] = eq
-	dec.pivotMask[p>>6] |= uint64(1) << (p & 63)
+	dec.pivotMask |= uint64(1) << uint(p)
 	dec.activeEqs++
 }
 
 func (dec *streamFECDecoder) clear() {
 	for i := range dec.ring {
-		if dec.ring[i].present {
-			if dec.ring[i].data != nil {
-				defaultBufferPool.Put(dec.ring[i].data)
-			}
-			dec.ring[i] = streamDecSlot{}
-		}
+		dec.ring[i].present = false
+		dec.ring[i].length = 0
 	}
-	for m := 0; m < 2; m++ {
-		w := dec.pivotMask[m]
-		for w != 0 {
-			bit := bits.TrailingZeros64(w)
-			idx := (m << 6) | bit
-			if eq := dec.pivots[idx]; eq != nil {
-				dec.freeEq(eq)
-				dec.pivots[idx] = nil
-			}
-			w &= w - 1
+	w := dec.pivotMask
+	for w != 0 {
+		idx := bits.TrailingZeros64(w)
+		if eq := dec.pivots[idx]; eq != nil {
+			dec.freeEq(eq)
+			dec.pivots[idx] = nil
 		}
-		dec.pivotMask[m] = 0
+		w &= w - 1
 	}
+	dec.pivotMask = 0
 	dec.activeEqs = 0
 	dec.hasNewest = false
 	dec.gapValid = false
@@ -812,18 +981,15 @@ func (dec *streamFECDecoder) retireSeqFromPivots(slot int, oldSeq uint32) {
 	}
 	var toDrop [streamDecRingSlots]int
 	nDrop := 0
-	for m := 0; m < 2; m++ {
-		w := dec.pivotMask[m]
-		for w != 0 {
-			bit := bits.TrailingZeros64(w)
-			p := (m << 6) | bit
-			eq := dec.pivots[p]
-			if eq != nil && eq.hasSlot(slot) && eq.seqs[slot] == oldSeq {
-				toDrop[nDrop] = p
-				nDrop++
-			}
-			w &= w - 1
+	w := dec.pivotMask
+	for w != 0 {
+		p := bits.TrailingZeros64(w)
+		eq := dec.pivots[p]
+		if eq != nil && eq.hasSlot(slot) && eq.seqs[slot] == oldSeq {
+			toDrop[nDrop] = p
+			nDrop++
 		}
+		w &= w - 1
 	}
 	for i := 0; i < nDrop; i++ {
 		if eq := dec.removePivot(toDrop[i]); eq != nil {
@@ -855,8 +1021,8 @@ func (dec *streamFECDecoder) advanceNewest(seq uint32) {
 		evSeq := (dec.newestSeq + uint32(i+1)) - uint32(streamDecRingSlots)
 		slot := int(evSeq & streamDecRingMask)
 		if dec.ring[slot].present && dec.ring[slot].seq == evSeq {
-			defaultBufferPool.Put(dec.ring[slot].data)
-			dec.ring[slot] = streamDecSlot{}
+			dec.ring[slot].present = false
+			dec.ring[slot].length = 0
 		}
 		dec.retireSeqFromPivots(slot, evSeq)
 	}
@@ -872,21 +1038,18 @@ func (dec *streamFECDecoder) evictOldestPivot() {
 	}
 	bestP := -1
 	var bestSeq uint32
-	for m := 0; m < 2; m++ {
-		w := dec.pivotMask[m]
-		for w != 0 {
-			bit := bits.TrailingZeros64(w)
-			p := (m << 6) | bit
-			if eq := dec.pivots[p]; eq != nil {
-				if ms, ok := eq.minSeq(); ok {
-					if bestP < 0 || _itimediff(ms, bestSeq) < 0 {
-						bestP = p
-						bestSeq = ms
-					}
+	w := dec.pivotMask
+	for w != 0 {
+		p := bits.TrailingZeros64(w)
+		if eq := dec.pivots[p]; eq != nil {
+			if ms, ok := eq.minSeq(); ok {
+				if bestP < 0 || _itimediff(ms, bestSeq) < 0 {
+					bestP = p
+					bestSeq = ms
 				}
 			}
-			w &= w - 1
 		}
+		w &= w - 1
 	}
 	if bestP >= 0 {
 		if eq := dec.removePivot(bestP); eq != nil {
@@ -898,7 +1061,7 @@ func (dec *streamFECDecoder) evictOldestPivot() {
 func (dec *streamFECDecoder) hasKnown(seq uint32) ([]byte, bool) {
 	slot := &dec.ring[seq&streamDecRingMask]
 	if slot.present && slot.seq == seq {
-		return slot.data, true
+		return slot.buf[:slot.length], true
 	}
 	return nil, false
 }
@@ -909,18 +1072,14 @@ func (dec *streamFECDecoder) storeKnown(seq uint32, payload []byte) {
 	if slot.present && slot.seq == seq {
 		return
 	}
-	if slot.present && slot.data != nil {
-		defaultBufferPool.Put(slot.data)
-	}
 	n := len(payload)
 	if n > maxPacketSize {
 		n = maxPacketSize
 	}
-	buf := defaultBufferPool.Get()[:n]
-	copy(buf, payload[:n])
+	copy(slot.buf[:n], payload[:n])
 	slot.present = true
 	slot.seq = seq
-	slot.data = buf
+	slot.length = n
 }
 
 // substituteKnown eliminates a newly known packet `seq` from all active pivots
@@ -932,18 +1091,15 @@ func (dec *streamFECDecoder) substituteKnown(seq uint32, known []byte, solvedQue
 	slot := int(seq & streamDecRingMask)
 	var hit [streamDecRingSlots]int
 	nHit := 0
-	for m := 0; m < 2; m++ {
-		w := dec.pivotMask[m]
-		for w != 0 {
-			bit := bits.TrailingZeros64(w)
-			p := (m << 6) | bit
-			eq := dec.pivots[p]
-			if eq != nil && eq.hasSlot(slot) && eq.seqs[slot] == seq {
-				hit[nHit] = p
-				nHit++
-			}
-			w &= w - 1
+	w := dec.pivotMask
+	for w != 0 {
+		p := bits.TrailingZeros64(w)
+		eq := dec.pivots[p]
+		if eq != nil && eq.hasSlot(slot) && eq.seqs[slot] == seq {
+			hit[nHit] = p
+			nHit++
 		}
+		w &= w - 1
 	}
 	for i := 0; i < nHit; i++ {
 		p := hit[i]
@@ -1006,7 +1162,7 @@ func (dec *streamFECDecoder) finishSolved(solvedQueue []*streamEq, recovered [][
 		recovered = append(recovered, out)
 
 		// Cascade using the stored ring copy before recycling eq.
-		stored := dec.ring[seq&streamDecRingMask].data
+		stored := dec.ring[seq&streamDecRingMask].buf[:sz]
 		dec.freeEq(eq)
 		dec.substituteKnown(seq, stored, &solvedQueue)
 	}
@@ -1033,20 +1189,17 @@ func (dec *streamFECDecoder) integrateEquation(eq *streamEq, pp streamFECProfile
 	}
 
 	// Reduce incoming equation against existing RREF pivots.
-	for m := 0; m < 2; m++ {
-		w := dec.pivotMask[m]
-		for w != 0 {
-			bit := bits.TrailingZeros64(w)
-			p := (m << 6) | bit
-			if eq.hasSlot(p) {
-				piv := dec.pivots[p]
-				if piv != nil && piv.seqs[p] == eq.seqs[p] {
-					f := eq.coeffs[p]
-					eq.addScaled(piv, f)
-				}
+	w := dec.pivotMask
+	for w != 0 {
+		p := bits.TrailingZeros64(w)
+		if eq.hasSlot(p) {
+			piv := dec.pivots[p]
+			if piv != nil && piv.seqs[p] == eq.seqs[p] {
+				f := eq.coeffs[p]
+				eq.addScaled(piv, f)
 			}
-			w &= w - 1
 		}
+		w &= w - 1
 	}
 
 	if eq.nnz == 0 {
@@ -1085,14 +1238,11 @@ func (dec *streamFECDecoder) integrateEquation(eq *streamEq, pp streamFECProfile
 		if eq.maxLen > 0 {
 			gfMulSlice(eq.data[:eq.maxLen], eq.data[:eq.maxLen], inv)
 		}
-		for m := 0; m < 2; m++ {
-			w := eq.mask[m]
-			for w != 0 {
-				bit := bits.TrailingZeros64(w)
-				idx := (m << 6) | bit
-				eq.coeffs[idx] = gfMul(eq.coeffs[idx], inv)
-				w &= w - 1
-			}
+		w := eq.mask
+		for w != 0 {
+			idx := bits.TrailingZeros64(w)
+			eq.coeffs[idx] = gfMul(eq.coeffs[idx], inv)
+			w &= w - 1
 		}
 	}
 	// Sanity: slot pNew must not already be occupied after reduction.
@@ -1105,22 +1255,19 @@ func (dec *streamFECDecoder) integrateEquation(eq *streamEq, pp streamFECProfile
 	// Back-substitute eq into all existing pivots containing pNew.
 	var affected [streamDecRingSlots]int
 	nAff := 0
-	for m := 0; m < 2; m++ {
-		w := dec.pivotMask[m]
-		for w != 0 {
-			bit := bits.TrailingZeros64(w)
-			q := (m << 6) | bit
-			if q == pNew {
-				w &= w - 1
-				continue
-			}
-			peq := dec.pivots[q]
-			if peq != nil && peq.hasSlot(pNew) && peq.seqs[pNew] == eq.seqs[pNew] {
-				affected[nAff] = q
-				nAff++
-			}
+	w = dec.pivotMask
+	for w != 0 {
+		q := bits.TrailingZeros64(w)
+		if q == pNew {
 			w &= w - 1
+			continue
 		}
+		peq := dec.pivots[q]
+		if peq != nil && peq.hasSlot(pNew) && peq.seqs[pNew] == eq.seqs[pNew] {
+			affected[nAff] = q
+			nAff++
+		}
+		w &= w - 1
 	}
 	for i := 0; i < nAff; i++ {
 		q := affected[i]
@@ -1174,7 +1321,8 @@ func (dec *streamFECDecoder) decode(in fecPacket) [][]byte {
 			return nil
 		}
 		var solvedQueue []*streamEq
-		dec.substituteKnown(seq, dec.ring[seq&streamDecRingMask].data, &solvedQueue)
+		slot := &dec.ring[seq&streamDecRingMask]
+		dec.substituteKnown(seq, slot.buf[:slot.length], &solvedQueue)
 		if len(solvedQueue) == 0 {
 			return nil
 		}
@@ -1195,7 +1343,7 @@ func (dec *streamFECDecoder) decode(in fecPacket) [][]byte {
 	winLen := int(in[6])
 	repairID := in[7]
 	maxLen := int(binary.LittleEndian.Uint16(in[8:10]))
-	if winLen <= 0 || winLen > 128 || repairID > streamMaxCauchyID || maxLen < 2 || maxLen > maxPacketSize || streamRepairHeaderSize+maxLen > len(in) {
+	if winLen <= 0 || winLen > streamDecRingSlots || repairID > streamMaxCauchyID || maxLen < 2 || maxLen > maxPacketSize || streamRepairHeaderSize+maxLen > len(in) {
 		return nil
 	}
 	DefaultSnmp.increaseFECParityShards()
@@ -1213,6 +1361,26 @@ func (dec *streamFECDecoder) decode(in fecPacket) [][]byte {
 	}
 
 	pp := dec.effectiveParams()
+
+	// Fast metadata pre-scan: avoid allocEq, payload copy, and GF/XOR math
+	// when the repair window already has 0 missing packets (common on live links)
+	// or exceeds maxSolveUnknowns.
+	missingCnt := 0
+	for i := 0; i < winLen; i++ {
+		seq := baseSeq + uint32(i)
+		if _, ok := dec.hasKnown(seq); !ok {
+			missingCnt++
+			if missingCnt > pp.maxSolveUnknowns {
+				dec.skippedOverCap.Add(1)
+				return nil
+			}
+		}
+	}
+	if missingCnt == 0 {
+		DefaultSnmp.increaseFECFullShardSet()
+		return nil
+	}
+
 	eq := dec.allocEq()
 	eq.maxLen = maxLen
 	copy(eq.data[:maxLen], in[streamRepairHeaderSize:streamRepairHeaderSize+maxLen])
@@ -1311,7 +1479,11 @@ func (dec *streamFECDecoder) collectHARQNacks(nowMs uint32, srttMs uint32, out [
 		dec.harqRequested = 0
 		return out
 	}
-	if _itimediff(nowMs, dec.gapFirstMs) < harqTailWaitMs {
+	waitMs := int32(dec.harqWaitMs.Load())
+	if waitMs < harqTailWaitMs {
+		waitMs = harqTailWaitMs
+	}
+	if _itimediff(nowMs, dec.gapFirstMs) < waitMs {
 		return out
 	}
 	if dec.harqRequested >= harqMaxRounds {

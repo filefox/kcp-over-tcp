@@ -39,6 +39,7 @@ func TestGF256SliceKernelsAndAliasing(t *testing.T) {
 	defer func() {
 		gf256ForceScalar.Store(false)
 		gf256ForceSSSE3.Store(false)
+		gf256ForceAVX2.Store(false)
 	}()
 
 	rng := rand.New(rand.NewSource(42))
@@ -47,10 +48,12 @@ func TestGF256SliceKernelsAndAliasing(t *testing.T) {
 		name   string
 		scalar bool
 		ssse3  bool
+		avx2   bool
 	}{
-		{"scalar", true, false},
-		{"ssse3", false, true},
-		{"native", false, false},
+		{"scalar", true, false, false},
+		{"ssse3", false, true, false},
+		{"avx2", false, false, true},
+		{"native", false, false, false},
 	}
 
 	for _, length := range lengths {
@@ -73,6 +76,7 @@ func TestGF256SliceKernelsAndAliasing(t *testing.T) {
 				for _, m := range modes {
 					gf256ForceScalar.Store(m.scalar)
 					gf256ForceSSSE3.Store(m.ssse3)
+					gf256ForceAVX2.Store(m.avx2)
 
 					gotAdd := append([]byte(nil), initDst...)
 					gfMulAddSlice(gotAdd, src, cb)
@@ -123,10 +127,44 @@ func TestGF256SliceKernelsAndAliasing(t *testing.T) {
 				for _, m := range modes {
 					gf256ForceScalar.Store(m.scalar)
 					gf256ForceSSSE3.Store(m.ssse3)
+					gf256ForceAVX2.Store(m.avx2)
 					got := append([]byte(nil), initDst...)
 					gfMulAdd2Slice(got, srcA, srcB, cp[0], cp[1])
 					if !bytes.Equal(got, want) {
 						t.Fatalf("gfMulAdd2Slice mode=%s len=%d off=%d c=(%d,%d) mismatch",
+							m.name, length, off, cp[0], cp[1])
+					}
+				}
+			}
+		}
+	}
+
+	// Verify dual-destination gfMulAdd1to2Slice across all ISA tiers.
+	for _, length := range lengths {
+		srcBase := make([]byte, length+15)
+		d0Base := make([]byte, length+15)
+		d1Base := make([]byte, length+15)
+		rng.Read(srcBase)
+		rng.Read(d0Base)
+		rng.Read(d1Base)
+		for _, off := range []int{0, 1, 3, 7} {
+			src := srcBase[off : off+length]
+			init0 := d0Base[off : off+length]
+			init1 := d1Base[off : off+length]
+			for _, cp := range coeffPairs {
+				want0 := append([]byte(nil), init0...)
+				want1 := append([]byte(nil), init1...)
+				gfMulAddSliceGeneric(want0, src, cp[0])
+				gfMulAddSliceGeneric(want1, src, cp[1])
+				for _, m := range modes {
+					gf256ForceScalar.Store(m.scalar)
+					gf256ForceSSSE3.Store(m.ssse3)
+					gf256ForceAVX2.Store(m.avx2)
+					got0 := append([]byte(nil), init0...)
+					got1 := append([]byte(nil), init1...)
+					gfMulAdd1to2Slice(got0, got1, src, cp[0], cp[1])
+					if !bytes.Equal(got0, want0) || !bytes.Equal(got1, want1) {
+						t.Fatalf("gfMulAdd1to2Slice mode=%s len=%d off=%d c=(%d,%d) mismatch",
 							m.name, length, off, cp[0], cp[1])
 					}
 				}
@@ -258,6 +296,80 @@ func BenchmarkGF256MulAdd_1350B(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			subtle.XORBytes(dst, dst, src)
+		}
+	})
+}
+
+func BenchmarkGF256Kernels(b *testing.B) {
+	dst0 := make([]byte, 1350)
+	dst1 := make([]byte, 1350)
+	src := make([]byte, 1350)
+	for i := range src {
+		src[i] = byte(i*17 + 5)
+	}
+	defer func() {
+		gf256ForceScalar.Store(false)
+		gf256ForceSSSE3.Store(false)
+		gf256ForceAVX2.Store(false)
+	}()
+
+	b.Run("MulAdd_GFNI", func(b *testing.B) {
+		if !hasGFNI() {
+			b.Skip("no GFNI")
+		}
+		gf256ForceScalar.Store(false)
+		gf256ForceSSSE3.Store(false)
+		gf256ForceAVX2.Store(false)
+		b.SetBytes(1350)
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			gfMulAddSlice(dst0, src, 0x5a)
+		}
+	})
+	b.Run("MulAdd_AVX2", func(b *testing.B) {
+		if !hasAVX2() {
+			b.Skip("no AVX2")
+		}
+		gf256ForceScalar.Store(false)
+		gf256ForceSSSE3.Store(false)
+		gf256ForceAVX2.Store(true)
+		b.SetBytes(1350)
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			gfMulAddSlice(dst0, src, 0x5a)
+		}
+	})
+	b.Run("MulAdd_SSSE3", func(b *testing.B) {
+		if !hasSSSE3() {
+			b.Skip("no SSSE3")
+		}
+		gf256ForceScalar.Store(false)
+		gf256ForceSSSE3.Store(true)
+		gf256ForceAVX2.Store(false)
+		b.SetBytes(1350)
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			gfMulAddSlice(dst0, src, 0x5a)
+		}
+	})
+	b.Run("MulAdd_Scalar", func(b *testing.B) {
+		gf256ForceScalar.Store(true)
+		gf256ForceSSSE3.Store(false)
+		gf256ForceAVX2.Store(false)
+		b.SetBytes(1350)
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			gfMulAddSlice(dst0, src, 0x5a)
+		}
+	})
+	b.Run("MulAdd1to2_Native", func(b *testing.B) {
+		gf256ForceScalar.Store(false)
+		gf256ForceSSSE3.Store(false)
+		gf256ForceAVX2.Store(false)
+		b.SetBytes(1350 * 2)
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			gfMulAdd1to2Slice(dst0, dst1, src, 0x5a, 0xa5)
 		}
 	})
 }

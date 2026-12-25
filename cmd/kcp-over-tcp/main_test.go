@@ -579,6 +579,7 @@ func TestMemLimitParsers(t *testing.T) {
 
 type sharedRouteLink struct {
 	rxCh   chan []byte
+	doneCh chan struct{}
 	txFn   func([]byte) error
 	closed atomic.Bool
 }
@@ -587,11 +588,12 @@ func (l *sharedRouteLink) ZeroCopyReadPacketData() ([]byte, error) {
 	if l.closed.Load() {
 		return nil, io.EOF
 	}
-	pkt, ok := <-l.rxCh
-	if !ok {
+	select {
+	case <-l.doneCh:
 		return nil, io.EOF
+	case pkt := <-l.rxCh:
+		return pkt, nil
 	}
-	return pkt, nil
 }
 
 func (l *sharedRouteLink) WritePacketData(data []byte) error {
@@ -606,7 +608,7 @@ func (l *sharedRouteLink) Close() error {
 	if l.closed.Swap(true) {
 		return nil
 	}
-	close(l.rxCh)
+	close(l.doneCh)
 	return nil
 }
 
@@ -630,7 +632,8 @@ func TestSharedClientMuxMultipleServers(t *testing.T) {
 	srvLinks := make([]*sharedRouteLink, 2)
 	var cliLink *sharedRouteLink
 	cliLink = &sharedRouteLink{
-		rxCh: make(chan []byte, 4096),
+		rxCh:   make(chan []byte, 4096),
+		doneCh: make(chan struct{}),
 		txFn: func(pkt []byte) error {
 			if len(pkt) < 34 {
 				return nil
@@ -652,7 +655,8 @@ func TestSharedClientMuxMultipleServers(t *testing.T) {
 	}
 	for i := range srvLinks {
 		srvLinks[i] = &sharedRouteLink{
-			rxCh: make(chan []byte, 4096),
+			rxCh:   make(chan []byte, 4096),
+			doneCh: make(chan struct{}),
 			txFn: func(pkt []byte) error {
 				if cliLink.closed.Load() {
 					return nil
