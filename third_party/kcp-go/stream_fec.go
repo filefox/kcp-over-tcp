@@ -94,6 +94,7 @@ type streamEncSlot struct {
 	valid    bool
 	seq      uint32
 	length   int
+	zeroedTo int
 	kcpMaxSN uint32
 	hasKCPSN bool
 	buf      [maxPacketSize]byte
@@ -211,12 +212,14 @@ func (enc *streamFECEncoder) resetWindowLocked() {
 		s := &enc.slots[(enc.harqStart+uint32(i))&streamEncRingMask]
 		s.valid = false
 		s.length = 0
+		s.zeroedTo = 0
 		s.hasKCPSN = false
 	}
 	for i := 0; i < enc.winLen; i++ {
 		s := &enc.slots[(enc.winStart+uint32(i))&streamEncRingMask]
 		s.valid = false
 		s.length = 0
+		s.zeroedTo = 0
 		s.hasKCPSN = false
 	}
 	if enc.xorHighWater > 0 {
@@ -293,77 +296,48 @@ func (enc *streamFECEncoder) windowMaxLenLocked() int {
 }
 
 func (enc *streamFECEncoder) emitCauchyRangeLocked(dst []byte, flags uint8, startSeq uint32, winLen int, maxOutSize int) []byte {
-	if winLen <= 0 || winLen > 128 {
+	if winLen <= 0 || winLen > streamEncRingSlots {
 		return nil
 	}
+	var srcSlots [streamEncRingSlots]*streamEncSlot
+	var srcPtrs [streamEncRingSlots]*byte
+	var c0 [streamEncRingSlots]byte
+	nSrc := 0
 	maxLen := 0
-	for i := 0; i < winLen; i++ {
-		seq := startSeq + uint32(i)
-		slot := &enc.slots[seq&streamEncRingMask]
-		if slot.valid && slot.seq == seq && slot.length > maxLen {
-			maxLen = slot.length
-		}
-	}
-	hdrEnd := enc.headerOffset + streamRepairHeaderSize
-	if maxLen < 2 || hdrEnd+maxLen > maxOutSize || hdrEnd+maxLen > len(dst) {
-		return nil
-	}
-	maxLenPad := (maxLen + 31) &^ 31
-	usePad := maxLenPad <= maxPacketSize && hdrEnd+maxLenPad <= len(dst)
-	effMaxLen := maxLen
-	if usePad {
-		effMaxLen = maxLenPad
-	}
-	payload := dst[hdrEnd : hdrEnd+effMaxLen]
 	repairID := enc.nextCauchyIDLocked()
-	hasFirst := false
-	havePending := false
-	var pendingSrc []byte
-	var pendingC byte
 	for i := 0; i < winLen; i++ {
 		seq := startSeq + uint32(i)
 		slot := &enc.slots[seq&streamEncRingMask]
 		if !slot.valid || slot.seq != seq || slot.length == 0 {
 			continue
 		}
-		c := streamCoeff(repairID, seq)
-		srcLen := slot.length
-		if usePad {
-			srcLen = (srcLen + 31) &^ 31
-			if srcLen > maxLenPad {
-				srcLen = maxLenPad
-			}
+		if slot.length > maxLen {
+			maxLen = slot.length
 		}
-		src := slot.buf[:srcLen]
-		if !hasFirst {
-			gfMulSlice(payload[:len(src)], src, c)
-			if len(src) < effMaxLen {
-				clear(payload[len(src):effMaxLen])
-			}
-			hasFirst = true
-		} else if !havePending {
-			pendingSrc = src
-			pendingC = c
-			havePending = true
-		} else {
-			nCommon := len(pendingSrc)
-			if len(src) < nCommon {
-				nCommon = len(src)
-			}
-			gfMulAdd2Slice(payload[:nCommon], pendingSrc[:nCommon], src[:nCommon], pendingC, c)
-			if len(pendingSrc) > nCommon {
-				gfMulAddSlice(payload[nCommon:len(pendingSrc)], pendingSrc[nCommon:], pendingC)
-			} else if len(src) > nCommon {
-				gfMulAddSlice(payload[nCommon:len(src)], src[nCommon:], c)
-			}
-			havePending = false
+		srcSlots[nSrc] = slot
+		srcPtrs[nSrc] = &slot.buf[0]
+		c0[nSrc] = streamCoeff(repairID, seq)
+		nSrc++
+	}
+	hdrEnd := enc.headerOffset + streamRepairHeaderSize
+	if maxLen < 2 || hdrEnd+maxLen > maxOutSize || hdrEnd+maxLen > len(dst) {
+		return nil
+	}
+	maxLenPad := (maxLen + 63) &^ 63
+	usePad := maxLenPad <= maxPacketSize && hdrEnd+maxLenPad <= len(dst)
+	effLen := maxLen
+	if usePad {
+		effLen = maxLenPad
+	}
+	for i := 0; i < nSrc; i++ {
+		slot := srcSlots[i]
+		if slot.zeroedTo < effLen {
+			clear(slot.buf[slot.zeroedTo:effLen])
+			slot.zeroedTo = effLen
 		}
 	}
-	if !hasFirst {
-		clear(payload)
-	} else if havePending {
-		gfMulAddSlice(payload[:len(pendingSrc)], pendingSrc, pendingC)
-	}
+	payload := dst[hdrEnd : hdrEnd+effLen]
+	gfCauchy1Slice(payload, srcPtrs[:nSrc], c0[:nSrc], effLen)
 	if flags == 0 {
 		enc.cauchyRepairs.Add(1)
 	}
@@ -488,13 +462,14 @@ func (enc *streamFECEncoder) encode(b []byte, maxOutSize int) [][]byte {
 	slot.kcpMaxSN = kcpMaxSN
 	slot.hasKCPSN = hasKCPSN
 	copy(slot.buf[:plen], payload[:plen])
-	pad := (plen + 31) &^ 31
+	pad := (plen + 63) &^ 63
 	if pad > maxPacketSize {
 		pad = maxPacketSize
 	}
 	if pad > plen {
 		clear(slot.buf[plen:pad])
 	}
+	slot.zeroedTo = pad
 	enc.harqLen++
 	if enc.winLen+1 > enc.harqLen {
 		enc.harqStart = enc.winStart
@@ -562,66 +537,52 @@ func (enc *streamFECEncoder) HasPendingTail() bool {
 }
 
 func (enc *streamFECEncoder) emit2CauchyRangeLocked(dst0, dst1 []byte, flags uint8, startSeq uint32, winLen int, maxOutSize int) ([]byte, []byte) {
-	if winLen <= 0 || winLen > streamDecRingSlots {
+	if winLen <= 0 || winLen > streamEncRingSlots {
 		return nil, nil
 	}
+	var srcSlots [streamEncRingSlots]*streamEncSlot
+	var srcPtrs [streamEncRingSlots]*byte
+	var c0 [streamEncRingSlots]byte
+	var c1 [streamEncRingSlots]byte
+	nSrc := 0
 	maxLen := 0
-	for i := 0; i < winLen; i++ {
-		seq := startSeq + uint32(i)
-		slot := &enc.slots[seq&streamEncRingMask]
-		if slot.valid && slot.seq == seq && slot.length > maxLen {
-			maxLen = slot.length
-		}
-	}
-	hdrEnd := enc.headerOffset + streamRepairHeaderSize
-	if maxLen < 2 || hdrEnd+maxLen > maxOutSize || hdrEnd+maxLen > len(dst0) || hdrEnd+maxLen > len(dst1) {
-		return nil, nil
-	}
-	maxLenPad := (maxLen + 31) &^ 31
-	usePad := maxLenPad <= maxPacketSize && hdrEnd+maxLenPad <= len(dst0) && hdrEnd+maxLenPad <= len(dst1)
-	effMaxLen := maxLen
-	if usePad {
-		effMaxLen = maxLenPad
-	}
-	p0 := dst0[hdrEnd : hdrEnd+effMaxLen]
-	p1 := dst1[hdrEnd : hdrEnd+effMaxLen]
 	id0 := enc.nextCauchyIDLocked()
 	id1 := enc.nextCauchyIDLocked()
-	hasFirst := false
 	for i := 0; i < winLen; i++ {
 		seq := startSeq + uint32(i)
 		slot := &enc.slots[seq&streamEncRingMask]
 		if !slot.valid || slot.seq != seq || slot.length == 0 {
 			continue
 		}
-		c0 := streamCoeff(id0, seq)
-		c1 := streamCoeff(id1, seq)
-		srcLen := slot.length
-		if usePad {
-			srcLen = (srcLen + 31) &^ 31
-			if srcLen > maxLenPad {
-				srcLen = maxLenPad
-			}
+		if slot.length > maxLen {
+			maxLen = slot.length
 		}
-		src := slot.buf[:srcLen]
-		if !hasFirst {
-			gfMulSlice(p0[:len(src)], src, c0)
-			if len(src) < effMaxLen {
-				clear(p0[len(src):effMaxLen])
-			}
-			gfMulSlice(p1[:len(src)], src, c1)
-			if len(src) < effMaxLen {
-				clear(p1[len(src):effMaxLen])
-			}
-			hasFirst = true
-		} else {
-			gfMulAdd1to2Slice(p0[:len(src)], p1[:len(src)], src, c0, c1)
+		srcSlots[nSrc] = slot
+		srcPtrs[nSrc] = &slot.buf[0]
+		c0[nSrc] = streamCoeff(id0, seq)
+		c1[nSrc] = streamCoeff(id1, seq)
+		nSrc++
+	}
+	hdrEnd := enc.headerOffset + streamRepairHeaderSize
+	if maxLen < 2 || hdrEnd+maxLen > maxOutSize || hdrEnd+maxLen > len(dst0) || hdrEnd+maxLen > len(dst1) {
+		return nil, nil
+	}
+	maxLenPad := (maxLen + 63) &^ 63
+	usePad := maxLenPad <= maxPacketSize && hdrEnd+maxLenPad <= len(dst0) && hdrEnd+maxLenPad <= len(dst1)
+	effLen := maxLen
+	if usePad {
+		effLen = maxLenPad
+	}
+	for i := 0; i < nSrc; i++ {
+		slot := srcSlots[i]
+		if slot.zeroedTo < effLen {
+			clear(slot.buf[slot.zeroedTo:effLen])
+			slot.zeroedTo = effLen
 		}
 	}
-	if !hasFirst {
-		clear(p0)
-		clear(p1)
-	}
+	p0 := dst0[hdrEnd : hdrEnd+effLen]
+	p1 := dst1[hdrEnd : hdrEnd+effLen]
+	gfCauchy2Slice(p0, p1, srcPtrs[:nSrc], c0[:nSrc], c1[:nSrc], effLen)
 	if flags == 0 {
 		enc.cauchyRepairs.Add(2)
 	}

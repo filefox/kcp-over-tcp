@@ -4378,4 +4378,295 @@ func TestStreamFECColdConvergeAndCleanFastRespectXORGuard(t *testing.T) {
 	}
 }
 
+func TestDynamicWriteBatchRunCapScaling(t *testing.T) {
+	if got := maxRunBytesFor(nil); got != 24*1024 {
+		t.Fatalf("nil host run cap = %d, want %d", got, 24*1024)
+	}
+	hp := &hostPacer{}
+	hp.wireBpsAtomic.Store(80 * 1_000_000 / 8)
+	hp.congestedAtomic.Store(false)
+	if got := maxRunBytesFor(hp); got != 24*1024 {
+		t.Fatalf("80Mbps uncongested run cap = %d, want %d", got, 24*1024)
+	}
+	hp.wireBpsAtomic.Store(400 * 1_000_000 / 8)
+	if got := maxRunBytesFor(hp); got != 37500 {
+		t.Fatalf("400Mbps uncongested run cap = %d, want 37500", got)
+	}
+	hp.wireBpsAtomic.Store(1200 * 1_000_000 / 8)
+	if got := maxRunBytesFor(hp); got != 96*1024 {
+		t.Fatalf("1200Mbps uncongested run cap = %d, want %d", got, 96*1024)
+	}
+	hp.congestedAtomic.Store(true)
+	if got := maxRunBytesFor(hp); got != 24*1024 {
+		t.Fatalf("1000Mbps congested run cap = %d, want %d", got, 24*1024)
+	}
+}
+
+func TestBufferedStartupHystartExitAndColdCleanStep(t *testing.T) {
+	const mbps = 1_000_000.0 / 8.0
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 245), Port: 40443}
+	mc := newFakeAckPacketConn(peer)
+	defer mc.Close()
+	autoFEC := true
+	autoTune := true
+	cfg := config.KCPConfig{
+		Mode:             "brutal",
+		MTU:              1350,
+		DataShards:       10,
+		ParityShards:     3,
+		AutoFEC:          &autoFEC,
+		AutoTune:         &autoTune,
+		BandwidthMbps:    100,
+		MaxBandwidthMbps: 1000,
+	}
+	pacer := WrapBrutalPacketConn(mc, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+	sess, err := kcp.NewConn2(peer, nil, 10, 3, mc)
+	if err != nil {
+		t.Fatalf("NewConn2: %v", err)
+	}
+	defer sess.Close()
+	pacer.RegisterKCPSession(peer, sess)
+	hp := pacer.getPeer(peer).host
+
+	// 1. Cold-start ext-clean before any prior ext-loss steps down by 15% (30 -> 15).
+	t0 := time.Now()
+	hp.mu.Lock()
+	hp.extFEC.Store(true)
+	hp.streamFEC.Store(true)
+	hp.activeFECPct.Store(30)
+	hp.peerRawLossValid = true
+	hp.peerRawLastAt = t0
+	hp.peerRawLoss = 0.0
+	hp.lossEWMA = 0.0
+	hp.winNew = 64
+	_ = pacer.updateAutoFECLocked(hp, t0, 0.0, true, false, true)
+	hp.peerRawLastAt = t0.Add(250 * time.Millisecond)
+	chg := pacer.updateAutoFECLocked(hp, t0.Add(250*time.Millisecond), 0.0, true, false, true)
+	hp.mu.Unlock()
+	if chg.reason != "ext-clean" || chg.newPct != 15 {
+		t.Fatalf("expected cold-start ext-clean 30->15, got %+v", chg)
+	}
+
+	// 2. Startup keeps cleanCap = clamp(wire*0.0015, 24 KiB, 512 KiB) and maxRunBytesFor <= maxBurst/2.
+	for _, tc := range []struct {
+		mbps float64
+		want float64
+	}{
+		{400, 400 * mbps * 0.0015},
+		{1000, 1000 * mbps * 0.0015},
+		{2500, 2500 * mbps * 0.0015},
+	} {
+		hp.mu.Lock()
+		hp.bbrStarted = true
+		hp.bbrState = bbrStartup
+		hp.knownWireCapBps = 0
+		hp.congested = false
+		hp.peerRawLoss = 0.0
+		hp.lossEWMA = 0.0
+		wb := tc.mbps * mbps
+		hp.wireBpsAtomic.Store(int64(wb))
+		hp.congestedAtomic.Store(false)
+		burst := pacer.hostBurstForLocked(hp, wb)
+		hp.mu.Unlock()
+		if burst != tc.want {
+			t.Fatalf("%.0fMbps startup burst = %.0f, want %.0f", tc.mbps, burst, tc.want)
+		}
+		if runCap := maxRunBytesFor(hp); runCap > int(burst/2) {
+			t.Fatalf("%.0fMbps maxRunBytesFor (%d) > maxBurst/2 (%d)", tc.mbps, runCap, int(burst/2))
+		}
+	}
+
+	// 3. Severe buffered queue during bbrStartup triggers hystartExit even with 0% loss and clean forward OWD.
+	if _, err := sess.Write([]byte("s")); err != nil {
+		t.Fatalf("sess.Write: %v", err)
+	}
+	var ts uint32
+	select {
+	case pkt := <-mc.txCh:
+		if len(pkt) >= 20 {
+			ts = binary.LittleEndian.Uint32(pkt[16:20])
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for probe packet")
+	}
+	seedAt := time.Now()
+	for range 30 {
+		curTS := ts + uint32(time.Since(seedAt).Milliseconds())
+		mc.rxCh <- makeFECACKPkt(sess.GetConv(), curTS-260, 0, 1)
+		time.Sleep(1 * time.Millisecond)
+	}
+	dl := time.Now().Add(time.Second)
+	for sess.GetSRTT() < 235 && time.Now().Before(dl) {
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	now := time.Now()
+	baseTele := sess.GetTelemetry()
+	hp.mu.Lock()
+	hp.sessTelemetry[sess] = baseTele
+	hp.bbrStarted = true
+	hp.bbrState = bbrStartup
+	hp.startupCapBps = 220 * mbps
+	hp.effectiveTargetBps = 220 * mbps
+	hp.minSRTTMs = 120
+	hp.minSRTTAt = now
+	hp.rttBloatStreak = 2
+	hp.peerOWDValid = true
+	hp.peerOWDAt = now
+	hp.peerFwdQueueMs = 2
+	hp.peerFwdSlope = 0.0
+	hp.lossEWMA = 0.0
+	hp.winNew = 2000
+	hp.winRetrans = 0
+	hp.winWireBytes = uint64(220 * mbps * 0.25)
+	hp.winAckedSegs.Store(uint64((75 * mbps * 0.25) / pacer.segPayloadB))
+	hp.winStart = now.Add(-250 * time.Millisecond)
+	hp.lastFlowAt = now.Add(-50 * time.Millisecond)
+	hp.lastFlowNs.Store(hp.lastFlowAt.UnixNano())
+	pacer.updateWireBpsLocked(hp)
+	hp.mu.Unlock()
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, 10, 64), peer)
+
+	hp.mu.Lock()
+	gotState := hp.bbrState
+	gotTarget := hp.effectiveTargetBps / mbps
+	hp.mu.Unlock()
+	if gotState != bbrDrain || gotTarget >= 150.0 {
+		t.Fatalf("expected buffered startup severe RTT to enter bbrDrain (<150M), got state=%d target=%.1fM", gotState, gotTarget)
+	}
+}
+
+func TestOOBLossReportMonotonicAndReorderUnderflowGuard(t *testing.T) {
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 246), Port: 40443}
+	mc := newFakeAckPacketConn(peer)
+	defer mc.Close()
+	autoFEC := true
+	autoTune := true
+	cfg := config.KCPConfig{
+		Mode:             "brutal",
+		MTU:              1350,
+		DataShards:       10,
+		ParityShards:     3,
+		AutoFEC:          &autoFEC,
+		AutoTune:         &autoTune,
+		BandwidthMbps:    300,
+		MaxBandwidthMbps: 1000,
+	}
+	pacer := WrapBrutalPacketConn(mc, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+	sess, err := kcp.NewConn2(peer, nil, 10, 3, mc)
+	if err != nil {
+		t.Fatalf("NewConn2: %v", err)
+	}
+	defer sess.Close()
+	pacer.RegisterKCPSession(peer, sess)
+	hp := pacer.getPeer(peer).host
+
+	// 1. Sender-side guard: rxLost decreasing (2 -> 0) while rxExp advances (500 -> 600)
+	// must NOT underflow uint32 dLost and spike peerSteadyLoss to 100% / ext-loss to 95%.
+	now := time.Now()
+	hp.mu.Lock()
+	hp.extFEC.Store(true)
+	hp.streamFEC.Store(true)
+	hp.activeFECPct.Store(15)
+	hp.peerRawLossValid = true
+	hp.peerRawLastAt = now
+	hp.peerRawLoss = 0.004
+	hp.peerRawExp = 500
+	hp.peerRawLost = 2
+	hp.peerSteadyInit = true
+	hp.peerSteadyHasSample = true
+	hp.peerSteadyLoss = 0.004
+	hp.peerSteadyExp = 500
+	hp.peerSteadyLost = 2
+	hp.peerWinInit = true
+	hp.peerWinExp = 500
+	hp.peerWinLost = 2
+	// Simulate reordered packet causing peer to report lower cumulative lost (0 < 2).
+	hp.peerRawLoss = 0.0
+	hp.peerRawExp = 600
+	hp.peerRawLost = 0
+	hp.winNew = 100
+	hp.winRetrans = 0
+	hp.winWireBytes = 135000
+	hp.winStart = now.Add(-250 * time.Millisecond)
+	hp.lastFlowAt = now.Add(-50 * time.Millisecond)
+	hp.lastFlowNs.Store(hp.lastFlowAt.UnixNano())
+	hp.mu.Unlock()
+
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, 1, 1200), peer)
+
+	hp.mu.Lock()
+	steadyLoss := hp.peerSteadyLoss
+	steadyLost := hp.peerSteadyLost
+	activeFEC := hp.activeFECPct.Load()
+	hp.mu.Unlock()
+	if math.Abs(steadyLoss-0.003) > 1e-6 {
+		t.Fatalf("expected peerSteadyLoss=0.003 (0.75*0.004+0.25*0.0) after reordered OOB lost drop, got %.4f", steadyLoss)
+	}
+	if steadyLost != 0 {
+		t.Fatalf("expected peerSteadyLost=0 baseline update, got %d", steadyLost)
+	}
+	if activeFEC > 15 {
+		t.Fatalf("expected no ext-loss spike above 15%%, got %d%%", activeFEC)
+	}
+
+	// 2. Receiver-side monotonicity: SubtractReorder lowers rxLossTracker.Totals().lost,
+	// yet maybeSendOOBLossReport must clamp emitted lost monotonically.
+	for {
+		select {
+		case <-mc.txCh:
+		default:
+			goto drained
+		}
+	}
+drained:
+	readOOB := func() (exp, lost uint32) {
+		t.Helper()
+		select {
+		case pkt := <-mc.txCh:
+			if len(pkt) < 12+lossReportOOBLen {
+				t.Fatalf("OOB packet too short: %d", len(pkt))
+			}
+			_, _, e, l, _, _, _, ok := decodeLossReportOOBAny(pkt[12:])
+			if !ok {
+				t.Fatalf("decodeLossReportOOBAny failed on len=%d payload=%x", len(pkt)-12, pkt[12:])
+			}
+			return e, l
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for OOB loss report")
+			return 0, 0
+		}
+	}
+
+	hp.mu.Lock()
+	hp.rxLossTracker = lossTracker{}
+	hp.rxLossTracker.Observe(98, 2)
+	hp.rxRawLossEWMA = hp.rxLossTracker.Loss()
+	hp.rxLossHasSample.Store(true)
+	hp.lastOOBSentValid = false
+	hp.lastOOBSentNs.Store(0)
+	hp.mu.Unlock()
+
+	pacer.maybeSendOOBLossReport(hp, now.UnixNano())
+	exp1, lost1 := readOOB()
+	if exp1 != 100 || lost1 != 2 {
+		t.Fatalf("first OOB = (exp=%d, lost=%d), want (100, 2)", exp1, lost1)
+	}
+
+	hp.mu.Lock()
+	hp.rxLossTracker.SubtractReorder(2)
+	hp.rxLossTracker.Observe(100, 0)
+	hp.rxRawLossEWMA = hp.rxLossTracker.Loss()
+	hp.lastOOBSentNs.Store(now.Add(-200 * time.Millisecond).UnixNano())
+	hp.mu.Unlock()
+
+	pacer.maybeSendOOBLossReport(hp, now.UnixNano())
+	exp2, lost2 := readOOB()
+	if exp2 != 200 || lost2 != 2 {
+		t.Fatalf("second OOB = (exp=%d, lost=%d), want monotonic (200, 2)", exp2, lost2)
+	}
+}
+
 var _ = kcp.DefaultSnmp

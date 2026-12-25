@@ -495,3 +495,404 @@ loop_gfni_add1to2:
 done_gfni_add1to2:
 	VZEROUPPER
 	RET
+
+// func gfCauchy2GFNI(dst0, dst1 *byte, srcs **byte, c0, c1 *byte, aff *uint64, nSrc, nBytes int)
+// Cache-line-tiled (64B) multi-source Cauchy dual-output kernel using AVX2+GFNI.
+// nBytes must be a positive multiple of 64; nSrc must be > 0.
+TEXT ·gfCauchy2GFNI(SB), NOSPLIT, $0-64
+	MOVQ dst0+0(FP), DI
+	MOVQ dst1+8(FP), SI
+	MOVQ srcs+16(FP), R8
+	MOVQ c0+24(FP), R9
+	MOVQ c1+32(FP), R10
+	MOVQ aff+40(FP), R11
+	MOVQ nSrc+48(FP), R12
+	MOVQ nBytes+56(FP), R13
+
+	TESTQ R12, R12
+	JZ    done_cauchy2_gfni
+	TESTQ R13, R13
+	JZ    done_cauchy2_gfni
+	XORQ  BX, BX
+
+outer_cauchy2_gfni:
+	VPXOR Y0, Y0, Y0
+	VPXOR Y1, Y1, Y1
+	VPXOR Y2, Y2, Y2
+	VPXOR Y3, Y3, Y3
+	XORQ  CX, CX
+
+inner_cauchy2_gfni:
+	MOVQ           (R8)(CX*8), DX
+	VMOVDQU        (DX)(BX*1), Y4
+	VMOVDQU        32(DX)(BX*1), Y5
+	MOVBLZX        (R9)(CX*1), AX
+	VPBROADCASTQ   (R11)(AX*8), Y6
+	MOVBLZX        (R10)(CX*1), AX
+	VPBROADCASTQ   (R11)(AX*8), Y7
+	VGF2P8AFFINEQB $0, Y6, Y4, Y8
+	VPXOR          Y8, Y0, Y0
+	VGF2P8AFFINEQB $0, Y6, Y5, Y9
+	VPXOR          Y9, Y1, Y1
+	VGF2P8AFFINEQB $0, Y7, Y4, Y10
+	VPXOR          Y10, Y2, Y2
+	VGF2P8AFFINEQB $0, Y7, Y5, Y11
+	VPXOR          Y11, Y3, Y3
+	INCQ           CX
+	CMPQ           CX, R12
+	JB             inner_cauchy2_gfni
+
+	VMOVDQU Y0, (DI)(BX*1)
+	VMOVDQU Y1, 32(DI)(BX*1)
+	VMOVDQU Y2, (SI)(BX*1)
+	VMOVDQU Y3, 32(SI)(BX*1)
+	ADDQ    $64, BX
+	CMPQ    BX, R13
+	JB      outer_cauchy2_gfni
+
+done_cauchy2_gfni:
+	VZEROUPPER
+	RET
+
+// func gfCauchy1GFNI(dst *byte, srcs **byte, c0 *byte, aff *uint64, nSrc, nBytes int)
+// Cache-line-tiled (64B) multi-source Cauchy single-output kernel using AVX2+GFNI.
+TEXT ·gfCauchy1GFNI(SB), NOSPLIT, $0-48
+	MOVQ dst+0(FP), DI
+	MOVQ srcs+8(FP), R8
+	MOVQ c0+16(FP), R9
+	MOVQ aff+24(FP), R11
+	MOVQ nSrc+32(FP), R12
+	MOVQ nBytes+40(FP), R13
+
+	TESTQ R12, R12
+	JZ    done_cauchy1_gfni
+	TESTQ R13, R13
+	JZ    done_cauchy1_gfni
+	XORQ  BX, BX
+
+outer_cauchy1_gfni:
+	VPXOR Y0, Y0, Y0
+	VPXOR Y1, Y1, Y1
+	XORQ  CX, CX
+
+inner_cauchy1_gfni:
+	MOVQ           (R8)(CX*8), DX
+	VMOVDQU        (DX)(BX*1), Y4
+	VMOVDQU        32(DX)(BX*1), Y5
+	MOVBLZX        (R9)(CX*1), AX
+	VPBROADCASTQ   (R11)(AX*8), Y6
+	VGF2P8AFFINEQB $0, Y6, Y4, Y8
+	VPXOR          Y8, Y0, Y0
+	VGF2P8AFFINEQB $0, Y6, Y5, Y9
+	VPXOR          Y9, Y1, Y1
+	INCQ           CX
+	CMPQ           CX, R12
+	JB             inner_cauchy1_gfni
+
+	VMOVDQU Y0, (DI)(BX*1)
+	VMOVDQU Y1, 32(DI)(BX*1)
+	ADDQ    $64, BX
+	CMPQ    BX, R13
+	JB      outer_cauchy1_gfni
+
+done_cauchy1_gfni:
+	VZEROUPPER
+	RET
+
+// func gfCauchy2AVX2(dst0, dst1 *byte, srcs **byte, c0, c1 *byte, tbl *byte, nSrc, nBytes int)
+// Cache-line-tiled (64B) multi-source Cauchy dual-output kernel using AVX2 VPSHUFB.
+// tbl points to gfSplitPair[0][0] (32 bytes per coefficient: 16B low, 16B high).
+TEXT ·gfCauchy2AVX2(SB), NOSPLIT, $0-64
+	MOVQ dst0+0(FP), DI
+	MOVQ dst1+8(FP), SI
+	MOVQ srcs+16(FP), R8
+	MOVQ c0+24(FP), R9
+	MOVQ c1+32(FP), R10
+	MOVQ tbl+40(FP), R11
+	MOVQ nSrc+48(FP), R12
+	MOVQ nBytes+56(FP), R13
+
+	TESTQ R12, R12
+	JZ    done_cauchy2_avx2
+	TESTQ R13, R13
+	JZ    done_cauchy2_avx2
+	LEAQ           ·gf16MaskInit(SB), AX
+	VBROADCASTI128 (AX), Y15
+	XORQ           BX, BX
+
+outer_cauchy2_avx2:
+	VPXOR Y0, Y0, Y0
+	VPXOR Y1, Y1, Y1
+	VPXOR Y2, Y2, Y2
+	VPXOR Y3, Y3, Y3
+	XORQ  CX, CX
+
+inner_cauchy2_avx2:
+	MOVQ           (R8)(CX*8), DX
+	VMOVDQU        (DX)(BX*1), Y4
+	VPSRLQ         $4, Y4, Y5
+	VPAND          Y15, Y4, Y4
+	VPAND          Y15, Y5, Y5
+	VMOVDQU        32(DX)(BX*1), Y6
+	VPSRLQ         $4, Y6, Y7
+	VPAND          Y15, Y6, Y6
+	VPAND          Y15, Y7, Y7
+
+	MOVBLZX        (R9)(CX*1), AX
+	SHLQ           $5, AX
+	VBROADCASTI128 (R11)(AX*1), Y8
+	VBROADCASTI128 16(R11)(AX*1), Y9
+	VPSHUFB        Y4, Y8, Y10
+	VPSHUFB        Y5, Y9, Y11
+	VPXOR          Y11, Y10, Y10
+	VPXOR          Y10, Y0, Y0
+	VPSHUFB        Y6, Y8, Y12
+	VPSHUFB        Y7, Y9, Y13
+	VPXOR          Y13, Y12, Y12
+	VPXOR          Y12, Y1, Y1
+
+	MOVBLZX        (R10)(CX*1), AX
+	SHLQ           $5, AX
+	VBROADCASTI128 (R11)(AX*1), Y8
+	VBROADCASTI128 16(R11)(AX*1), Y9
+	VPSHUFB        Y4, Y8, Y10
+	VPSHUFB        Y5, Y9, Y11
+	VPXOR          Y11, Y10, Y10
+	VPXOR          Y10, Y2, Y2
+	VPSHUFB        Y6, Y8, Y12
+	VPSHUFB        Y7, Y9, Y13
+	VPXOR          Y13, Y12, Y12
+	VPXOR          Y12, Y3, Y3
+
+	INCQ CX
+	CMPQ CX, R12
+	JB   inner_cauchy2_avx2
+
+	VMOVDQU Y0, (DI)(BX*1)
+	VMOVDQU Y1, 32(DI)(BX*1)
+	VMOVDQU Y2, (SI)(BX*1)
+	VMOVDQU Y3, 32(SI)(BX*1)
+	ADDQ    $64, BX
+	CMPQ    BX, R13
+	JB      outer_cauchy2_avx2
+
+done_cauchy2_avx2:
+	VZEROUPPER
+	RET
+
+// func gfCauchy1AVX2(dst *byte, srcs **byte, c0 *byte, tbl *byte, nSrc, nBytes int)
+// Cache-line-tiled (64B) multi-source Cauchy single-output kernel using AVX2 VPSHUFB.
+TEXT ·gfCauchy1AVX2(SB), NOSPLIT, $0-48
+	MOVQ dst+0(FP), DI
+	MOVQ srcs+8(FP), R8
+	MOVQ c0+16(FP), R9
+	MOVQ tbl+24(FP), R11
+	MOVQ nSrc+32(FP), R12
+	MOVQ nBytes+40(FP), R13
+
+	TESTQ R12, R12
+	JZ    done_cauchy1_avx2
+	TESTQ R13, R13
+	JZ    done_cauchy1_avx2
+	LEAQ           ·gf16MaskInit(SB), AX
+	VBROADCASTI128 (AX), Y15
+	XORQ           BX, BX
+
+outer_cauchy1_avx2:
+	VPXOR Y0, Y0, Y0
+	VPXOR Y1, Y1, Y1
+	XORQ  CX, CX
+
+inner_cauchy1_avx2:
+	MOVQ           (R8)(CX*8), DX
+	VMOVDQU        (DX)(BX*1), Y4
+	VPSRLQ         $4, Y4, Y5
+	VPAND          Y15, Y4, Y4
+	VPAND          Y15, Y5, Y5
+	VMOVDQU        32(DX)(BX*1), Y6
+	VPSRLQ         $4, Y6, Y7
+	VPAND          Y15, Y6, Y6
+	VPAND          Y15, Y7, Y7
+
+	MOVBLZX        (R9)(CX*1), AX
+	SHLQ           $5, AX
+	VBROADCASTI128 (R11)(AX*1), Y8
+	VBROADCASTI128 16(R11)(AX*1), Y9
+	VPSHUFB        Y4, Y8, Y10
+	VPSHUFB        Y5, Y9, Y11
+	VPXOR          Y11, Y10, Y10
+	VPXOR          Y10, Y0, Y0
+	VPSHUFB        Y6, Y8, Y12
+	VPSHUFB        Y7, Y9, Y13
+	VPXOR          Y13, Y12, Y12
+	VPXOR          Y12, Y1, Y1
+
+	INCQ CX
+	CMPQ CX, R12
+	JB   inner_cauchy1_avx2
+
+	VMOVDQU Y0, (DI)(BX*1)
+	VMOVDQU Y1, 32(DI)(BX*1)
+	ADDQ    $64, BX
+	CMPQ    BX, R13
+	JB      outer_cauchy1_avx2
+
+done_cauchy1_avx2:
+	VZEROUPPER
+	RET
+
+// func gfCauchy2SSSE3(dst0, dst1 *byte, srcs **byte, c0, c1 *byte, tbl *byte, nSrc, nBytes int)
+// Tiled (32B) multi-source Cauchy dual-output kernel using SSSE3 PSHUFB.
+// nBytes must be a positive multiple of 32.
+TEXT ·gfCauchy2SSSE3(SB), NOSPLIT, $0-64
+	MOVQ dst0+0(FP), DI
+	MOVQ dst1+8(FP), SI
+	MOVQ srcs+16(FP), R8
+	MOVQ c0+24(FP), R9
+	MOVQ c1+32(FP), R10
+	MOVQ tbl+40(FP), R11
+	MOVQ nSrc+48(FP), R12
+	MOVQ nBytes+56(FP), R13
+
+	TESTQ R12, R12
+	JZ    done_cauchy2_ssse3
+	TESTQ R13, R13
+	JZ    done_cauchy2_ssse3
+	LEAQ  ·gf16MaskInit(SB), AX
+	MOVOU (AX), X15
+	XORQ  BX, BX
+
+outer_cauchy2_ssse3:
+	PXOR X0, X0
+	PXOR X1, X1
+	PXOR X2, X2
+	PXOR X3, X3
+	XORQ CX, CX
+
+inner_cauchy2_ssse3:
+	MOVQ   (R8)(CX*8), DX
+	MOVOU  (DX)(BX*1), X4
+	MOVO   X4, X5
+	PSRLQ  $4, X5
+	PAND   X15, X4
+	PAND   X15, X5
+	MOVOU  16(DX)(BX*1), X6
+	MOVO   X6, X7
+	PSRLQ  $4, X7
+	PAND   X15, X6
+	PAND   X15, X7
+
+	MOVBLZX (R9)(CX*1), AX
+	SHLQ    $5, AX
+	MOVOU   (R11)(AX*1), X8
+	MOVOU   16(R11)(AX*1), X9
+	MOVO    X8, X10
+	MOVO    X9, X11
+	MOVO    X8, X12
+	MOVO    X9, X13
+	PSHUFB  X4, X10
+	PSHUFB  X5, X11
+	PXOR    X11, X10
+	PXOR    X10, X0
+	PSHUFB  X6, X12
+	PSHUFB  X7, X13
+	PXOR    X13, X12
+	PXOR    X12, X1
+
+	MOVBLZX (R10)(CX*1), AX
+	SHLQ    $5, AX
+	MOVOU   (R11)(AX*1), X8
+	MOVOU   16(R11)(AX*1), X9
+	MOVO    X8, X10
+	MOVO    X9, X11
+	MOVO    X8, X12
+	MOVO    X9, X13
+	PSHUFB  X4, X10
+	PSHUFB  X5, X11
+	PXOR    X11, X10
+	PXOR    X10, X2
+	PSHUFB  X6, X12
+	PSHUFB  X7, X13
+	PXOR    X13, X12
+	PXOR    X12, X3
+
+	INCQ CX
+	CMPQ CX, R12
+	JB   inner_cauchy2_ssse3
+
+	MOVOU X0, (DI)(BX*1)
+	MOVOU X1, 16(DI)(BX*1)
+	MOVOU X2, (SI)(BX*1)
+	MOVOU X3, 16(SI)(BX*1)
+	ADDQ  $32, BX
+	CMPQ  BX, R13
+	JB    outer_cauchy2_ssse3
+
+done_cauchy2_ssse3:
+	RET
+
+// func gfCauchy1SSSE3(dst *byte, srcs **byte, c0 *byte, tbl *byte, nSrc, nBytes int)
+// Tiled (32B) multi-source Cauchy single-output kernel using SSSE3 PSHUFB.
+TEXT ·gfCauchy1SSSE3(SB), NOSPLIT, $0-48
+	MOVQ dst+0(FP), DI
+	MOVQ srcs+8(FP), R8
+	MOVQ c0+16(FP), R9
+	MOVQ tbl+24(FP), R11
+	MOVQ nSrc+32(FP), R12
+	MOVQ nBytes+40(FP), R13
+
+	TESTQ R12, R12
+	JZ    done_cauchy1_ssse3
+	TESTQ R13, R13
+	JZ    done_cauchy1_ssse3
+	LEAQ  ·gf16MaskInit(SB), AX
+	MOVOU (AX), X15
+	XORQ  BX, BX
+
+outer_cauchy1_ssse3:
+	PXOR X0, X0
+	PXOR X1, X1
+	XORQ CX, CX
+
+inner_cauchy1_ssse3:
+	MOVQ   (R8)(CX*8), DX
+	MOVOU  (DX)(BX*1), X4
+	MOVO   X4, X5
+	PSRLQ  $4, X5
+	PAND   X15, X4
+	PAND   X15, X5
+	MOVOU  16(DX)(BX*1), X6
+	MOVO   X6, X7
+	PSRLQ  $4, X7
+	PAND   X15, X6
+	PAND   X15, X7
+
+	MOVBLZX (R9)(CX*1), AX
+	SHLQ    $5, AX
+	MOVOU   (R11)(AX*1), X8
+	MOVOU   16(R11)(AX*1), X9
+	MOVO    X8, X10
+	MOVO    X9, X11
+	MOVO    X8, X12
+	MOVO    X9, X13
+	PSHUFB  X4, X10
+	PSHUFB  X5, X11
+	PXOR    X11, X10
+	PXOR    X10, X0
+	PSHUFB  X6, X12
+	PSHUFB  X7, X13
+	PXOR    X13, X12
+	PXOR    X12, X1
+
+	INCQ CX
+	CMPQ CX, R12
+	JB   inner_cauchy1_ssse3
+
+	MOVOU X0, (DI)(BX*1)
+	MOVOU X1, 16(DI)(BX*1)
+	ADDQ  $32, BX
+	CMPQ  BX, R13
+	JB    outer_cauchy1_ssse3
+
+done_cauchy1_ssse3:
+	RET

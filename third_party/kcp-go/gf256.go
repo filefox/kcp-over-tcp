@@ -4,6 +4,7 @@ import (
 	"crypto/subtle"
 	"runtime"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/klauspost/cpuid/v2"
 )
@@ -98,6 +99,7 @@ var (
 	gfMulTable   [256][256]byte
 	gfSplitLow   [256][16]byte
 	gfSplitHigh  [256][16]byte
+	gfSplitPair  [256][32]byte
 	gfAffine     [256]uint64
 	gf16MaskInit = [16]byte{
 		0x0f, 0x0f, 0x0f, 0x0f, 0x0f, 0x0f, 0x0f, 0x0f,
@@ -138,6 +140,8 @@ func init() {
 			gfSplitLow[c][nib] = gfMulTable[c][nib]
 			gfSplitHigh[c][nib] = gfMulTable[c][nib<<4]
 		}
+		copy(gfSplitPair[c][0:16], gfSplitLow[c][:])
+		copy(gfSplitPair[c][16:32], gfSplitHigh[c][:])
 		var mat uint64
 		for j := 0; j < 8; j++ {
 			prod := gfMulTable[c][1<<uint(j)]
@@ -280,6 +284,35 @@ func gfMulAdd1to2SliceGeneric(dst0, dst1, src []byte, c0, c1 byte) {
 		v := src[i]
 		dst0[i] ^= t0[v]
 		dst1[i] ^= t1[v]
+	}
+}
+
+func gfCauchy1SliceGeneric(dst []byte, srcs []*byte, c0 []byte, nBytes int) {
+	if nBytes == 0 || len(srcs) == 0 {
+		if nBytes > 0 {
+			clear(dst[:nBytes])
+		}
+		return
+	}
+	gfMulSliceGeneric(dst[:nBytes], unsafe.Slice(srcs[0], nBytes), c0[0])
+	for i := 1; i < len(srcs); i++ {
+		gfMulAddSliceGeneric(dst[:nBytes], unsafe.Slice(srcs[i], nBytes), c0[i])
+	}
+}
+
+func gfCauchy2SliceGeneric(dst0, dst1 []byte, srcs []*byte, c0, c1 []byte, nBytes int) {
+	if nBytes == 0 || len(srcs) == 0 {
+		if nBytes > 0 {
+			clear(dst0[:nBytes])
+			clear(dst1[:nBytes])
+		}
+		return
+	}
+	s0 := unsafe.Slice(srcs[0], nBytes)
+	gfMulSliceGeneric(dst0[:nBytes], s0, c0[0])
+	gfMulSliceGeneric(dst1[:nBytes], s0, c1[0])
+	for i := 1; i < len(srcs); i++ {
+		gfMulAdd1to2SliceGeneric(dst0[:nBytes], dst1[:nBytes], unsafe.Slice(srcs[i], nBytes), c0[i], c1[i])
 	}
 }
 

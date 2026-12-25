@@ -373,3 +373,152 @@ func BenchmarkGF256Kernels(b *testing.B) {
 		}
 	})
 }
+
+func TestGF256CauchyFusedMatchesReference(t *testing.T) {
+	defer func() {
+		gf256ForceScalar.Store(false)
+		gf256ForceSSSE3.Store(false)
+		gf256ForceAVX2.Store(false)
+	}()
+
+	const maxSrc = 44
+	const maxBytes = 1455
+	var srcBufs [maxSrc][maxBytes]byte
+	var srcPtrs [maxSrc]*byte
+	var c0 [maxSrc]byte
+	var c1 [maxSrc]byte
+	for i := 0; i < maxSrc; i++ {
+		srcPtrs[i] = &srcBufs[i][0]
+		c0[i] = streamCoeff(1, uint32(i+1))
+		c1[i] = streamCoeff(2, uint32(i+1))
+		if i == 5 {
+			c0[i] = 1
+		}
+		if i == 7 {
+			c1[i] = 0
+		}
+		for j := 0; j < maxBytes; j++ {
+			srcBufs[i][j] = byte((i*37 + j*13 + 11) ^ (j >> 2))
+		}
+	}
+
+	modes := []struct {
+		name  string
+		avail bool
+		scal  bool
+		ssse3 bool
+		avx2  bool
+	}{
+		{"Scalar", true, true, false, false},
+		{"SSSE3", hasSSSE3(), false, true, false},
+		{"AVX2", hasAVX2(), false, false, true},
+		{"GFNI", hasGFNI(), false, false, false},
+	}
+
+	ref1 := make([]byte, maxBytes)
+	ref2a := make([]byte, maxBytes)
+	ref2b := make([]byte, maxBytes)
+	got1 := make([]byte, maxBytes)
+	got2a := make([]byte, maxBytes)
+	got2b := make([]byte, maxBytes)
+
+	for _, nSrc := range []int{1, 2, 7, 28, 44} {
+		for _, nBytes := range []int{16, 32, 64, 128, 1350, 1408, 1455} {
+			gfCauchy1SliceGeneric(ref1[:nBytes], srcPtrs[:nSrc], c0[:nSrc], nBytes)
+			gfCauchy2SliceGeneric(ref2a[:nBytes], ref2b[:nBytes], srcPtrs[:nSrc], c0[:nSrc], c1[:nSrc], nBytes)
+			for _, m := range modes {
+				if !m.avail {
+					continue
+				}
+				gf256ForceScalar.Store(m.scal)
+				gf256ForceSSSE3.Store(m.ssse3)
+				gf256ForceAVX2.Store(m.avx2)
+
+				for j := 0; j < nBytes; j++ {
+					got1[j] = 0xAA
+					got2a[j] = 0x55
+					got2b[j] = 0xCC
+				}
+				gfCauchy1Slice(got1[:nBytes], srcPtrs[:nSrc], c0[:nSrc], nBytes)
+				gfCauchy2Slice(got2a[:nBytes], got2b[:nBytes], srcPtrs[:nSrc], c0[:nSrc], c1[:nSrc], nBytes)
+				if !bytes.Equal(got1[:nBytes], ref1[:nBytes]) {
+					t.Fatalf("gfCauchy1Slice mismatch mode=%s nSrc=%d nBytes=%d", m.name, nSrc, nBytes)
+				}
+				if !bytes.Equal(got2a[:nBytes], ref2a[:nBytes]) || !bytes.Equal(got2b[:nBytes], ref2b[:nBytes]) {
+					t.Fatalf("gfCauchy2Slice mismatch mode=%s nSrc=%d nBytes=%d", m.name, nSrc, nBytes)
+				}
+			}
+		}
+	}
+
+	gf256ForceScalar.Store(false)
+	gf256ForceSSSE3.Store(false)
+	gf256ForceAVX2.Store(false)
+	if allocs := testing.AllocsPerRun(20, func() {
+		gfCauchy1Slice(got1[:1408], srcPtrs[:28], c0[:28], 1408)
+		gfCauchy2Slice(got2a[:1408], got2b[:1408], srcPtrs[:28], c0[:28], c1[:28], 1408)
+	}); allocs != 0 {
+		t.Fatalf("expected 0 allocs/op for fused Cauchy kernels, got %.1f", allocs)
+	}
+}
+
+func BenchmarkGF256Cauchy28(b *testing.B) {
+	const nSrc = 28
+	const nBytes = 1408 // 22 * 64B (typical 1350B KCP packet padded to 64B)
+	var srcBufs [nSrc][nBytes]byte
+	var srcPtrs [nSrc]*byte
+	var c0 [nSrc]byte
+	var c1 [nSrc]byte
+	for i := 0; i < nSrc; i++ {
+		srcPtrs[i] = &srcBufs[i][0]
+		c0[i] = streamCoeff(1, uint32(i+1))
+		c1[i] = streamCoeff(2, uint32(i+1))
+		for j := 0; j < nBytes; j++ {
+			srcBufs[i][j] = byte(i*19 + j*7 + 3)
+		}
+	}
+	dst0 := make([]byte, nBytes)
+	dst1 := make([]byte, nBytes)
+	defer func() {
+		gf256ForceScalar.Store(false)
+		gf256ForceSSSE3.Store(false)
+		gf256ForceAVX2.Store(false)
+	}()
+
+	run2 := func(name string, ok bool, scal, ssse3, avx2 bool) {
+		b.Run(name, func(b *testing.B) {
+			if !ok {
+				b.Skip("unsupported ISA")
+			}
+			gf256ForceScalar.Store(scal)
+			gf256ForceSSSE3.Store(ssse3)
+			gf256ForceAVX2.Store(avx2)
+			b.SetBytes(nBytes * 2)
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				gfCauchy2Slice(dst0, dst1, srcPtrs[:], c0[:], c1[:], nBytes)
+			}
+		})
+	}
+	run1 := func(name string, ok bool, scal, ssse3, avx2 bool) {
+		b.Run(name, func(b *testing.B) {
+			if !ok {
+				b.Skip("unsupported ISA")
+			}
+			gf256ForceScalar.Store(scal)
+			gf256ForceSSSE3.Store(ssse3)
+			gf256ForceAVX2.Store(avx2)
+			b.SetBytes(nBytes)
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				gfCauchy1Slice(dst0, srcPtrs[:], c0[:], nBytes)
+			}
+		})
+	}
+
+	run2("Cauchy2_GFNI", hasGFNI(), false, false, false)
+	run2("Cauchy2_AVX2", hasAVX2(), false, false, true)
+	run2("Cauchy2_SSSE3", hasSSSE3(), false, true, false)
+	run1("Cauchy1_GFNI", hasGFNI(), false, false, false)
+	run1("Cauchy1_AVX2", hasAVX2(), false, false, true)
+}
