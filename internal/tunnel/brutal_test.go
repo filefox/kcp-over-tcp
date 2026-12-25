@@ -4669,4 +4669,209 @@ drained:
 	}
 }
 
+func TestPerSessionIntervalAndACKNoDelayIsolation(t *testing.T) {
+	const mbps = 1_000_000.0 / 8.0
+	mc := &stubPacketConn{}
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		MTU:           1350,
+		DataShards:    10,
+		ParityShards:  3,
+		BandwidthMbps: 300,
+		BrutalMaxLoss: 0.50,
+		BrutalBurstKB: 48,
+	}
+	pacer := WrapBrutalPacketConn(mc, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+
+	peerBulk := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 120), Port: 41001}
+	peerLight := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 120), Port: 41002}
+	sessBulk, err := kcp.NewConn2(peerBulk, nil, 10, 3, mc)
+	if err != nil {
+		t.Fatalf("NewConn2 bulk: %v", err)
+	}
+	defer sessBulk.Close()
+	sessLight, err := kcp.NewConn2(peerLight, nil, 10, 3, mc)
+	if err != nil {
+		t.Fatalf("NewConn2 light: %v", err)
+	}
+	defer sessLight.Close()
+
+	ApplyKCPConfig(sessBulk, cfg)
+	ApplyKCPConfig(sessLight, cfg)
+	pacer.RegisterKCPSession(peerBulk, sessBulk)
+	pacer.RegisterKCPSession(peerLight, sessLight)
+
+	hp := pacer.getPeer(peerBulk).host
+	hp.mu.Lock()
+	hp.sessTxBps[sessBulk] = 5 * 1024 * 1024
+	hp.sessTxBps[sessLight] = 0
+	hp.mu.Unlock()
+
+	pacer.applyKCPWindowAndInterval(hp, []*kcp.UDPSession{sessBulk, sessLight}, 180, 5, 300*mbps, 5*1024*1024, 0.0, 180, 0, 10, true, false)
+
+	hp.mu.Lock()
+	bulkInt := hp.sessAppliedInt[sessBulk]
+	bulkACK := hp.sessAppliedACK[sessBulk]
+	lightInt := hp.sessAppliedInt[sessLight]
+	lightACK := hp.sessAppliedACK[sessLight]
+	hp.mu.Unlock()
+
+	if bulkInt != 35 {
+		t.Fatalf("expected bulk session interval capped at 35ms (180/4 clamped), got %dms", bulkInt)
+	}
+	if bulkACK {
+		t.Fatalf("expected bulk session ACKNoDelay=false, got true")
+	}
+	if lightInt != 10 {
+		t.Fatalf("expected light sibling session interval=10ms, got %dms", lightInt)
+	}
+	if !lightACK {
+		t.Fatalf("expected light sibling session ACKNoDelay=true, got false")
+	}
+
+	// Registering a 3rd sibling session while host has bulk state must still start at 10ms / ACKNoDelay=true.
+	peerThird := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 120), Port: 41003}
+	sessThird, err := kcp.NewConn2(peerThird, nil, 10, 3, mc)
+	if err != nil {
+		t.Fatalf("NewConn2 third: %v", err)
+	}
+	defer sessThird.Close()
+	ApplyKCPConfig(sessThird, cfg)
+	pacer.RegisterKCPSession(peerThird, sessThird)
+
+	hp.mu.Lock()
+	thirdInt := hp.sessAppliedInt[sessThird]
+	thirdACK := hp.sessAppliedACK[sessThird]
+	hp.mu.Unlock()
+	if thirdInt != 10 || !thirdACK {
+		t.Fatalf("expected newly registered sibling to start at interval=10ms ACKNoDelay=true, got int=%d ack=%v", thirdInt, thirdACK)
+	}
+}
+
+func TestExtCleanHoldsXORGuardUnderResidualLoss(t *testing.T) {
+	stub := &stubPacketConn{}
+	autoFEC := true
+	autoTuneOn := true
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		MTU:           1350,
+		DataShards:    10,
+		ParityShards:  3,
+		BandwidthMbps: 200,
+		AutoFEC:       &autoFEC,
+		AutoTune:      &autoTuneOn,
+	}
+	pacer := WrapBrutalPacketConn(stub, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 248), Port: 443}
+	pacer.EnableHostDynamicFEC(peer)
+	hp := pacer.getPeer(peer).host
+
+	t0 := time.Now()
+	hp.mu.Lock()
+	defer hp.mu.Unlock()
+	hp.extFEC.Store(true)
+	hp.streamFEC.Store(true)
+	hp.activeFECPct.Store(15)
+	hp.peerRawLossValid = true
+	hp.peerSteadyHasSample = true
+	hp.peerSteadySeen = 512
+	hp.fecCleanPkts = 2000
+	hp.peerSteadyLoss = 0.004 // 0.4% residual WAN loss
+	hp.lossEWMA = 0.004
+	hp.winNew = 128
+
+	// Step 1: 15% -> 4% pure-XOR guard (must NOT leap straight to 0% even with fecCleanPkts=2000).
+	hp.peerRawLastAt = t0
+	_ = pacer.updateAutoFECLocked(hp, t0, 0.004, true, false, true)
+	hp.peerRawLastAt = t0.Add(250 * time.Millisecond)
+	c1 := pacer.updateAutoFECLocked(hp, t0.Add(250*time.Millisecond), 0.004, true, false, true)
+	if c1.reason != "ext-clean" || c1.newPct != streamFECCleanXORGuardPct {
+		t.Fatalf("expected 15->%d%% pure-XOR guard under 0.4%% loss, got %+v active=%d", streamFECCleanXORGuardPct, c1, hp.activeFECPct.Load())
+	}
+
+	// Step 2: hold at 4% while residual loss stays at 0.4% (>= 0.2%).
+	for i := 0; i < 4; i++ {
+		at := t0.Add(time.Duration(2500+i*500) * time.Millisecond)
+		hp.peerRawLastAt = at
+		cHold := pacer.updateAutoFECLocked(hp, at, 0.004, true, false, true)
+		if cHold.newPct != 0 || hp.activeFECPct.Load() != streamFECCleanXORGuardPct {
+			t.Fatalf("expected hold at %d%% under 0.4%% residual loss, got %+v active=%d", streamFECCleanXORGuardPct, cHold, hp.activeFECPct.Load())
+		}
+	}
+
+	// Step 3: true zero loss (0.0%) cleanly drops 4% -> 0%.
+	hp.peerSteadyLoss = 0.0
+	hp.lossEWMA = 0.0
+	tClean := t0.Add(6 * time.Second)
+	hp.peerRawLastAt = tClean
+	_ = pacer.updateAutoFECLocked(hp, tClean, 0.0, true, false, true)
+	hp.peerRawLastAt = tClean.Add(250 * time.Millisecond)
+	cZero := pacer.updateAutoFECLocked(hp, tClean.Add(250*time.Millisecond), 0.0, true, false, true)
+	if cZero.reason != "ext-clean" || cZero.newPct != 0 {
+		t.Fatalf("expected %d->0%% under true zero loss, got %+v active=%d", streamFECCleanXORGuardPct, cZero, hp.activeFECPct.Load())
+	}
+}
+
+func TestStablePathRespectsStreamFECXORGuard(t *testing.T) {
+	stub := &stubPacketConn{}
+	autoFEC := true
+	autoTuneOn := true
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		MTU:           1350,
+		DataShards:    10,
+		ParityShards:  3,
+		BandwidthMbps: 200,
+		AutoFEC:       &autoFEC,
+		AutoTune:      &autoTuneOn,
+	}
+	pacer := WrapBrutalPacketConn(stub, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+	pacer.fecDownWarmup = 0
+	pacer.fecDownStep = 10 * time.Millisecond
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 249), Port: 443}
+	pacer.EnableHostDynamicFEC(peer)
+	hp := pacer.getPeer(peer).host
+
+	t0 := time.Now()
+	hp.mu.Lock()
+	defer hp.mu.Unlock()
+	hp.streamFEC.Store(true)
+	hp.extFEC.Store(false) // exercise section-2 "stable" path directly
+	hp.fecColdFastConverge = false
+	hp.fecWarmupDone = true
+	hp.activeFECPct.Store(5)
+	hp.lossEWMA = 0.003 // 0.3% residual loss (<1% stable threshold, >=0.2% trueZero threshold)
+	hp.winNew = 64
+	hp.fecDownSince = t0.Add(-20 * time.Millisecond)
+
+	// 1. Step 5% -> 4% (clamped at streamFECCleanXORGuardPct).
+	c1 := pacer.updateAutoFECLocked(hp, t0, 0.003, true, false, false)
+	if c1.reason != "stable" || c1.newPct != streamFECCleanXORGuardPct {
+		t.Fatalf("expected stable 5->%d%% under 0.3%% loss, got %+v active=%d", streamFECCleanXORGuardPct, c1, hp.activeFECPct.Load())
+	}
+
+	// 2. Subsequent windows at 0.3% loss MUST hold at 4%.
+	for i := 1; i <= 3; i++ {
+		at := t0.Add(time.Duration(i*50) * time.Millisecond)
+		cHold := pacer.updateAutoFECLocked(hp, at, 0.003, true, false, false)
+		if cHold.newPct != 0 || hp.activeFECPct.Load() != streamFECCleanXORGuardPct {
+			t.Fatalf("expected stable hold at %d%% under 0.3%% loss, got %+v active=%d", streamFECCleanXORGuardPct, cHold, hp.activeFECPct.Load())
+		}
+	}
+
+	// 3. True zero loss (0.0%) cleanly steps 4% -> 3% -> 2% -> 1% -> 0%.
+	hp.lossEWMA = 0.0
+	at := t0.Add(250 * time.Millisecond)
+	for want := streamFECCleanXORGuardPct - 1; want >= 0; want-- {
+		c := pacer.updateAutoFECLocked(hp, at, 0.0, true, false, false)
+		if c.reason != "stable" || c.newPct != want {
+			t.Fatalf("expected stable drop to %d%% under 0.0%% loss, got %+v active=%d", want, c, hp.activeFECPct.Load())
+		}
+		at = at.Add(20 * time.Millisecond)
+	}
+}
+
 var _ = kcp.DefaultSnmp

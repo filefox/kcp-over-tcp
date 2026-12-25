@@ -168,7 +168,7 @@ func (s *Server) serveSession(ctx context.Context, kcpSess *kcp.UDPSession) {
 	var loadFn func() int
 	if s.paced != nil && peerAddr != nil {
 		peerKey := peerAddr.String()
-		loadFn = func() int { return s.paced.InFlight(peerKey) }
+		loadFn = func() int { return s.paced.PeerBusyScore(peerKey) }
 	}
 
 	for {

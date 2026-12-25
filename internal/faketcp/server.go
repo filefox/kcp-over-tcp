@@ -30,8 +30,9 @@ type ServerConfig struct {
 	PSK            []byte
 	Cipher         string
 	TLS            crypto.TLSOptions
-	FallbackAddr   string // optional real HTTPS fallback target for unauthenticated active probes
-	VerifyChecksum bool
+	FallbackAddr      string // optional real HTTPS fallback target for unauthenticated active probes
+	OutboundInterface string // optional egress interface name for fallback dials
+	VerifyChecksum    bool
 	PendingLimit   int
 	PendingTimeout time.Duration
 	SessionTimeout time.Duration

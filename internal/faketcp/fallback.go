@@ -1,12 +1,14 @@
 package faketcp
 
 import (
+	"context"
 	"io"
 	"net"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"kcp-over-tcp/internal/netbind"
 	"kcp-over-tcp/internal/packet"
 )
 
@@ -246,7 +248,19 @@ func (s *ServerConn) runFallback(fp *fallbackPeer) {
 		return
 	}
 
-	up, err := net.DialTimeout("tcp", s.cfg.FallbackAddr, fallbackDialTimeout)
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), fallbackDialTimeout)
+	go func() {
+		select {
+		case <-fp.doneCh:
+			dialCancel()
+		case <-s.doneCh:
+			dialCancel()
+		case <-dialCtx.Done():
+		}
+	}()
+	dialer := netbind.NewDialer(fallbackDialTimeout, s.cfg.OutboundInterface)
+	up, err := dialer.DialContext(dialCtx, "tcp", s.cfg.FallbackAddr)
+	dialCancel()
 	if err != nil {
 		s.sendFallbackFIN(fp)
 		return

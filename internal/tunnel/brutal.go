@@ -108,6 +108,10 @@ type peerSession struct {
 	rxHasPendingOWD     bool
 	rxPendingOWDRxMs    uint32
 	rxPendingOWDPktTS   uint32
+	rxBytesWin          atomic.Uint64
+	rxRatePkts          atomic.Uint64
+	lastRxRateNs        atomic.Int64
+	rxBpsAtomic         atomic.Int64
 	lastActiveNs        atomic.Int64
 	host         *hostPacer
 }
@@ -213,6 +217,11 @@ type hostPacer struct {
 	sessions             map[*kcp.UDPSession]struct{}
 	sessTelemetry        map[*kcp.UDPSession]kcp.SessionTelemetry
 	sessLastActive       map[*kcp.UDPSession]time.Time
+	sessLastBulkAt       map[*kcp.UDPSession]time.Time
+	sessPeer             map[*kcp.UDPSession]*peerSession
+	sessTxBps            map[*kcp.UDPSession]float64
+	sessAppliedInt       map[*kcp.UDPSession]int
+	sessAppliedACK       map[*kcp.UDPSession]bool
 	activeSessCount      int
 	sessCaps             map[*kcp.UDPSession]uint8
 	srttSeeded           atomic.Bool
@@ -1376,12 +1385,11 @@ func (p *PacedPacketConn) updateAutoFECLocked(hp *hostPacer, now time.Time, samp
 			if hp.streamFEC.Load() {
 				guardPct = streamFECCleanXORGuardPct
 			}
+			trueZeroLoss := pPhys < 0.002 && sampleLoss < 0.002 && hp.lossEWMA < 0.002
 			if cur > guardPct && next < guardPct {
-				if hp.fecCleanPkts < zeroPktsNeeded || backoff > 0 {
-					next = guardPct
-				}
+				next = guardPct
 			} else if cur <= guardPct {
-				holdZero := hp.fecCleanPkts < zeroPktsNeeded
+				holdZero := !trueZeroLoss || hp.fecCleanPkts < zeroPktsNeeded
 				if !holdZero && backoff > 0 && !hp.fecExtUpAt.IsZero() {
 					zShift := backoff - 1
 					if zShift > 2 {
@@ -1637,6 +1645,23 @@ func (p *PacedPacketConn) updateAutoFECLocked(hp *hostPacer, now time.Time, samp
 				hp.fecColdFastConverge = false
 				return chg
 			}
+			var stableTrueZero bool
+			if reason == "stable" && hp.streamFEC.Load() {
+				pPhysStable := sampleLoss
+				if hp.peerRawLossValid && !hp.peerRawLastAt.IsZero() && now.Sub(hp.peerRawLastAt) <= 5*time.Second {
+					pObs := hp.peerRawLoss
+					if hp.peerSteadyHasSample {
+						pObs = hp.peerSteadyLoss
+					}
+					if pObs > pPhysStable {
+						pPhysStable = pObs
+					}
+				}
+				stableTrueZero = pPhysStable < 0.002 && sampleLoss < 0.002 && hp.lossEWMA < 0.002
+				if cur <= streamFECCleanXORGuardPct && !stableTrueZero {
+					return chg
+				}
+			}
 			next := cur - stepDelta
 			if next < 0 {
 				next = 0
@@ -1644,6 +1669,8 @@ func (p *PacedPacketConn) updateAutoFECLocked(hp *hostPacer, now time.Time, samp
 			if reason == "cold-converge" && hp.streamFEC.Load() && next < streamFECCleanXORGuardPct {
 				next = streamFECCleanXORGuardPct
 				hp.fecColdFastConverge = false
+			} else if reason == "stable" && hp.streamFEC.Load() && cur > streamFECCleanXORGuardPct && next < streamFECCleanXORGuardPct {
+				next = streamFECCleanXORGuardPct
 			}
 			p.setActiveFECLocked(hp, next)
 			hp.fecDownSince = now
@@ -1829,6 +1856,11 @@ func (p *PacedPacketConn) newHostPacerLocked(hk string, now time.Time) *hostPace
 		sessions:           make(map[*kcp.UDPSession]struct{}),
 		sessTelemetry:      make(map[*kcp.UDPSession]kcp.SessionTelemetry),
 		sessLastActive:     make(map[*kcp.UDPSession]time.Time),
+		sessLastBulkAt:     make(map[*kcp.UDPSession]time.Time),
+		sessPeer:           make(map[*kcp.UDPSession]*peerSession),
+		sessTxBps:          make(map[*kcp.UDPSession]float64),
+		sessAppliedInt:     make(map[*kcp.UDPSession]int),
+		sessAppliedACK:     make(map[*kcp.UDPSession]bool),
 		sessCaps:           make(map[*kcp.UDPSession]uint8),
 	}
 	hp.activeFECPct.Store(int32(p.maxFECPct))
@@ -2399,6 +2431,8 @@ func (p *PacedPacketConn) RegisterKCPSession(addr net.Addr, sess *kcp.UDPSession
 
 	hp.mu.Lock()
 	hp.sessions[sess] = struct{}{}
+	hp.sessPeer[sess] = ps
+	hp.sessTxBps[sess] = 0
 	// Never inherit host-level dynamic/ext/tail FEC flags onto a new session before it negotiates ctrlOpCaps.
 	hp.sessCaps[sess] = 0
 	if p.autoTune && !hp.bbrStarted {
@@ -2427,8 +2461,14 @@ func (p *PacedPacketConn) RegisterKCPSession(addr net.Addr, sess *kcp.UDPSession
 	b := hp.kcpBucket
 	wireBps := hp.wireBps
 	appliedWnd := hp.appliedWnd
-	appliedInt := hp.appliedInterval
-	appliedACKNoDelay := hp.appliedACKNoDelay
+	initInt := hp.appliedInterval
+	initACKNoDelay := hp.appliedACKNoDelay
+	if len(hp.sessions) >= 2 {
+		initInt = p.baseInterval
+		initACKNoDelay = !p.fixedACKNoDelay && p.autoTune
+	}
+	hp.sessAppliedInt[sess] = initInt
+	hp.sessAppliedACK[sess] = initACKNoDelay
 	sessionCount := activePipesForHostLocked(hp, len(hp.sessions))
 	fecPct := int(hp.activeFECPct.Load())
 	tailPermille := p.tailLossPermilleLocked(hp)
@@ -2485,11 +2525,11 @@ func (p *PacedPacketConn) RegisterKCPSession(addr net.Addr, sess *kcp.UDPSession
 			}
 			sess.SetWindowSize(coldSnd, coldRcv)
 		}
-		if !p.fixedInterval && appliedInt > 0 && appliedInt != p.baseInterval {
-			sess.SetNoDelay(1, appliedInt, p.baseResend, 1)
+		if !p.fixedInterval && initInt > 0 && initInt != p.baseInterval {
+			sess.SetNoDelay(1, initInt, p.baseResend, 1)
 		}
 		if !p.fixedACKNoDelay {
-			sess.SetACKNoDelay(appliedACKNoDelay)
+			sess.SetACKNoDelay(initACKNoDelay)
 		}
 	}
 }
@@ -2510,6 +2550,11 @@ func (p *PacedPacketConn) UnregisterKCPSession(addr net.Addr, sess *kcp.UDPSessi
 	delete(hp.sessions, sess)
 	delete(hp.sessTelemetry, sess)
 	delete(hp.sessLastActive, sess)
+	delete(hp.sessLastBulkAt, sess)
+	delete(hp.sessPeer, sess)
+	delete(hp.sessTxBps, sess)
+	delete(hp.sessAppliedInt, sess)
+	delete(hp.sessAppliedACK, sess)
 	if hp.activeSessCount > len(hp.sessions) {
 		hp.activeSessCount = len(hp.sessions)
 	}
@@ -3120,18 +3165,36 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 				deltaFast += cur.FastRetransSegs
 				deltaEarly += cur.EarlyRetransSegs
 			}
+			if elapsedSec > 0 {
+				sessBps := float64(dBytes) / elapsedSec
+				prevBps := hp.sessTxBps[s]
+				if sessBps > prevBps {
+					hp.sessTxBps[s] = sessBps
+				} else {
+					hp.sessTxBps[s] = 0.70*prevBps + 0.30*sessBps
+				}
+			}
 			if dBytes > 0 || dSegs > 0 || cur.SenderQueueLen > 0 {
 				hp.sessLastActive[s] = now
+			}
+			if dBytes >= 8192 || dSegs >= 8 || cur.SenderQueueLen > 0 {
+				hp.sessLastBulkAt[s] = now
 			}
 			hp.sessTelemetry[s] = cur
 		}
 		activeSess := 0
+		activeHeavy := 0
 		for s := range hp.sessions {
 			if t := hp.sessLastActive[s]; !t.IsZero() && now.Sub(t) <= 2*time.Second {
 				activeSess++
 			}
+			if t := hp.sessLastBulkAt[s]; !t.IsZero() && now.Sub(t) <= 2*time.Second {
+				activeHeavy++
+			}
 		}
-		if activeSess > 0 {
+		if activeHeavy > 0 {
+			hp.activeSessCount = activeHeavy
+		} else if activeSess > 0 {
 			hp.activeSessCount = activeSess
 		} else if hp.activeSessCount > len(hp.sessions) {
 			hp.activeSessCount = len(hp.sessions)
@@ -5163,12 +5226,12 @@ func (p *PacedPacketConn) applyKCPWindowAndInterval(hp *hostPacer, sessions []*k
 		wantRcv = maxSafeKCPWindow
 	}
 
-	bulkInt := int(avgSRTT) / 2
+	bulkInt := int(avgSRTT) / 4
 	if bulkInt < 25 {
 		bulkInt = 25
 	}
-	if bulkInt > 90 {
-		bulkInt = 90
+	if bulkInt > 35 {
+		bulkInt = 35
 	}
 	enterBulk := txBps >= 4*1024*1024 && avgSRTT >= 50 && curLossEWMA < 0.035
 	stayBulkCond := avgSRTT >= 40 && curLossEWMA < 0.05
@@ -5262,20 +5325,79 @@ func (p *PacedPacketConn) applyKCPWindowAndInterval(hp *hostPacer, sessions []*k
 			needACK = true
 		}
 	}
+	var intUpdates [8]int
+	var ackUpdates [8]bool
+	var needIntSess [8]bool
+	var needACKSess [8]bool
+	anySessUpdate := needWnd
+	nowNs := now.UnixNano()
+	if len(sessions) == 1 {
+		s := sessions[0]
+		if needInt {
+			hp.sessAppliedInt[s] = wantInt
+			intUpdates[0] = wantInt
+			needIntSess[0] = true
+			anySessUpdate = true
+		}
+		if needACK {
+			hp.sessAppliedACK[s] = wantACKNoDelay
+			ackUpdates[0] = wantACKNoDelay
+			needACKSess[0] = true
+			anySessUpdate = true
+		}
+	} else {
+		nLim := len(sessions)
+		if nLim > len(intUpdates) {
+			nLim = len(intUpdates)
+		}
+		for i := 0; i < nLim; i++ {
+			s := sessions[i]
+			peerRx := peerRxBpsFromPS(hp.sessPeer[s], nowNs)
+			sBulk := hp.sessTxBps[s] >= 512*1024 || peerRx >= 512*1024
+			if !p.fixedInterval {
+				sInt := p.baseInterval
+				if sBulk {
+					sInt = wantInt
+				}
+				if sInt > 0 {
+					prevInt, ok := hp.sessAppliedInt[s]
+					if !ok || prevInt != sInt {
+						hp.sessAppliedInt[s] = sInt
+						intUpdates[i] = sInt
+						needIntSess[i] = true
+						anySessUpdate = true
+					}
+				}
+			}
+			if !p.fixedACKNoDelay && p.autoTune {
+				sACK := true
+				if sBulk {
+					sACK = wantACKNoDelay
+				}
+				prevACK, ok := hp.sessAppliedACK[s]
+				if !ok || prevACK != sACK {
+					hp.sessAppliedACK[s] = sACK
+					ackUpdates[i] = sACK
+					needACKSess[i] = true
+					anySessUpdate = true
+				}
+			}
+		}
+	}
 	hp.mu.Unlock()
 
-	if !needWnd && !needInt && !needACK {
+	if !anySessUpdate {
 		return
 	}
-	for _, s := range sessions {
+	for i, s := range sessions {
 		if needWnd {
 			s.SetWindowSize(wantSnd, wantRcv)
 		}
-		if needInt {
-			s.SetNoDelay(1, wantInt, p.baseResend, 1)
+		if i < len(needIntSess) && needIntSess[i] {
+			s.SetNoDelay(1, intUpdates[i], p.baseResend, 1)
 		}
-		if needACK {
-			s.SetACKNoDelay(wantACKNoDelay)
+		if i < len(needACKSess) && needACKSess[i] {
+			s.SetACKNoDelay(ackUpdates[i])
 		}
 	}
 }
@@ -6154,6 +6276,24 @@ func (p *PacedPacketConn) recordIncomingPacketWithTSForPeer(ps *peerSession, una
 			}
 		}
 	}
+	if pktBytes > 0 {
+		ps.rxBytesWin.Add(uint64(pktBytes))
+		if ps.rxRatePkts.Add(1)&15 == 0 {
+			if nowNs == 0 {
+				nowNs = time.Now().UnixNano()
+			}
+			prevRateNs := ps.lastRxRateNs.Load()
+			if prevRateNs == 0 {
+				ps.lastRxRateNs.CompareAndSwap(0, nowNs)
+			} else if nowNs-prevRateNs >= 250_000_000 && ps.lastRxRateNs.CompareAndSwap(prevRateNs, nowNs) {
+				rxB := ps.rxBytesWin.Swap(0)
+				dtSec := float64(nowNs-prevRateNs) / 1e9
+				if dtSec > 0 {
+					ps.rxBpsAtomic.Store(int64(float64(rxB) / dtSec))
+				}
+			}
+		}
+	}
 	if p.autoTune && pktBytes > 0 {
 		ps.host.rxBytesWin.Add(uint64(pktBytes))
 		if ps.host.rxPktsWin.Add(1)&63 == 0 {
@@ -6192,6 +6332,7 @@ func (p *PacedPacketConn) recordIncomingPacketWithTSForPeer(ps *peerSession, una
 				needRxACK := false
 				wantRxACK := ps.host.appliedACKNoDelay
 				var rxSessBuf [8]*kcp.UDPSession
+				var rxACKVals [8]bool
 				rxNSess := 0
 				if !p.fixedACKNoDelay && p.autoTune {
 					recentTxBps := 0.0
@@ -6212,12 +6353,40 @@ func (p *PacedPacketConn) recordIncomingPacketWithTSForPeer(ps *peerSession, una
 					}
 					if wantRxACK != ps.host.appliedACKNoDelay {
 						ps.host.appliedACKNoDelay = wantRxACK
-						needRxACK = true
+					}
+					rxNowNs := rxNow.UnixNano()
+					if len(ps.host.sessions) <= 1 {
 						for s := range ps.host.sessions {
-							rxSessBuf[rxNSess] = s
-							rxNSess++
-							if rxNSess == len(rxSessBuf) {
-								break
+							prevACK, ok := ps.host.sessAppliedACK[s]
+							if !ok || prevACK != wantRxACK {
+								ps.host.sessAppliedACK[s] = wantRxACK
+								rxSessBuf[rxNSess] = s
+								rxACKVals[rxNSess] = wantRxACK
+								rxNSess++
+								needRxACK = true
+								if rxNSess == len(rxSessBuf) {
+									break
+								}
+							}
+						}
+					} else {
+						for s := range ps.host.sessions {
+							peerRx := peerRxBpsFromPS(ps.host.sessPeer[s], rxNowNs)
+							sBulk := peerRx >= 512*1024 || ps.host.sessTxBps[s] >= 512*1024
+							sACK := true
+							if sBulk {
+								sACK = wantRxACK
+							}
+							prevACK, ok := ps.host.sessAppliedACK[s]
+							if !ok || prevACK != sACK {
+								ps.host.sessAppliedACK[s] = sACK
+								rxSessBuf[rxNSess] = s
+								rxACKVals[rxNSess] = sACK
+								rxNSess++
+								needRxACK = true
+								if rxNSess == len(rxSessBuf) {
+									break
+								}
 							}
 						}
 					}
@@ -6225,13 +6394,48 @@ func (p *PacedPacketConn) recordIncomingPacketWithTSForPeer(ps *peerSession, una
 				ps.host.mu.Unlock()
 				if needRxACK {
 					for i := 0; i < rxNSess; i++ {
-						rxSessBuf[i].SetACKNoDelay(wantRxACK)
+						rxSessBuf[i].SetACKNoDelay(rxACKVals[i])
 					}
 				}
 				p.maybeExpandRxWindow(ps.host, rxBps)
 			}
 		}
 	}
+}
+
+func peerRxBpsFromPS(ps *peerSession, nowNs int64) float64 {
+	if ps == nil {
+		return 0
+	}
+	lastNs := ps.lastRxRateNs.Load()
+	if lastNs == 0 || nowNs-lastNs > 2_000_000_000 {
+		return 0
+	}
+	bps := ps.rxBpsAtomic.Load()
+	if bps <= 0 {
+		return 0
+	}
+	return float64(bps)
+}
+
+// PeerRxBps returns the recent per-peer receive throughput (bytes/sec) or 0 if stale (>2s).
+func (p *PacedPacketConn) PeerRxBps(addr string) float64 {
+	p.peersMu.RLock()
+	ps := p.peers[addr]
+	p.peersMu.RUnlock()
+	return peerRxBpsFromPS(ps, time.Now().UnixNano())
+}
+
+// PeerBusyScore returns a bidirectional pipe load score combining TX in-flight segments
+// and recent RX throughput so StripedConn avoids both TX-stalled and RX-saturated pipes.
+func (p *PacedPacketConn) PeerBusyScore(addr string) int {
+	return p.InFlight(addr) + int(p.PeerRxBps(addr)/16384.0)
+}
+
+// IsPeerBulk reports whether peer addr is currently carrying sustained bulk traffic
+// (>=128 TX segments in flight or >=2 MiB/s RX).
+func (p *PacedPacketConn) IsPeerBulk(addr string) bool {
+	return p.InFlight(addr) >= 128 || p.PeerRxBps(addr) >= 2*1024*1024
 }
 
 // InFlight returns the estimated number of unacknowledged KCP packets currently

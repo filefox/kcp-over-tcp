@@ -845,3 +845,38 @@ listen_ports: [443, 9443]
 		}
 	}
 }
+
+func TestOutboundInterfaceValidation(t *testing.T) {
+	// Valid in server mode (trimmed).
+	cfgSrv, err := Parse([]byte("mode: server\npsk: s\nlisten_addr: \"[::]:443\"\noutbound_interface: \" eth1 \"\n"))
+	if err != nil {
+		t.Fatalf("Parse server: %v", err)
+	}
+	if cfgSrv.OutboundInterface != "eth1" {
+		t.Fatalf("OutboundInterface = %q, want eth1", cfgSrv.OutboundInterface)
+	}
+	if err := cfgSrv.Validate("server"); err != nil {
+		t.Fatalf("Validate(server) failed: %v", err)
+	}
+
+	// Rejected in client mode.
+	cfgCli, err := Parse([]byte("mode: client\npsk: s\nserver_addr: 203.0.113.10:443\noutbound_interface: eth1\n"))
+	if err != nil {
+		t.Fatalf("Parse client: %v", err)
+	}
+	if err := cfgCli.Validate("client"); err == nil {
+		t.Fatal("expected Validate(client) to reject outbound_interface")
+	}
+
+	// Rejected with NUL byte.
+	cfgNul := &Config{
+		Mode:              "server",
+		PSK:               "s",
+		ListenAddr:        "[::]:443",
+		OutboundInterface: "eth1\x00bad",
+	}
+	cfgNul.applyDefaults()
+	if err := cfgNul.Validate("server"); err == nil {
+		t.Fatal("expected Validate(server) to reject NUL byte in outbound_interface")
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -895,5 +896,282 @@ kcp:
 	set(0.025, 39, 1000, 35)
 	if got := pool.activeStripeConns(); got != 4 {
 		t.Fatalf("(g) low-RTT 35ms with 2.5%% loss at cur=4 must NOT expand via bwWant, got %d", got)
+	}
+}
+
+func TestClientPoolAutoStripeNonBlockingExpansion(t *testing.T) {
+	cliLink, srvLink := rawlink.NewMockPair()
+	cliEnv := rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       netip.MustParseAddr("192.168.100.41"),
+		LocalMAC:      [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x91},
+		GatewayMAC:    [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}
+	srvEnv := rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       netip.MustParseAddr("203.0.113.41"),
+		LocalMAC:      [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}
+	srvCfg, _ := config.Parse([]byte("psk: nb-stripe-psk\nserver_addr: 203.0.113.41:443\nlisten_addr: 203.0.113.41:443\nkcp:\n  mode: brutal\n  bandwidth_mbps: 250\n"))
+	srvConn, err := faketcp.ListenServer(srvLink, faketcp.ServerConfig{
+		Env: srvEnv, ListenPort: 443, PSK: []byte(srvCfg.PSK), Cipher: srvCfg.Cipher, VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("ListenServer: %v", err)
+	}
+	srv, err := NewServer(srvConn, srvCfg, func(stream net.Conn) {
+		defer stream.Close()
+		_, _ = io.Copy(stream, stream)
+		if cw, ok := stream.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Serve(ctx) }()
+	defer srv.Close()
+
+	mux := faketcp.NewClientMux(cliLink, true)
+	defer mux.Close()
+	defer srvLink.Close()
+
+	cliCfg, _ := config.Parse([]byte("psk: nb-stripe-psk\nserver_addr: 203.0.113.41:443\nkcp:\n  mode: brutal\n  bandwidth_mbps: 250\n  fec_memory_path: none\n"))
+	var dialCount atomic.Int32
+	pool, err := NewClientPool(func(dctx context.Context) (*faketcp.ClientConn, error) {
+		if dialCount.Add(1) > 1 {
+			select {
+			case <-time.After(400 * time.Millisecond):
+			case <-dctx.Done():
+				return nil, dctx.Err()
+			}
+		}
+		return faketcp.DialClientOnMux(dctx, mux, faketcp.ClientConfig{
+			Env: cliEnv, ServerIP: srvEnv.LocalIP, ServerPort: 443,
+			PSK: []byte(cliCfg.PSK), Cipher: cliCfg.Cipher, VerifyChecksum: true, HandshakeTimeout: 4 * time.Second,
+		})
+	}, cliCfg, nil)
+	if err != nil {
+		t.Fatalf("NewClientPool: %v", err)
+	}
+	defer pool.Close()
+
+	// Warm up slot[0] first.
+	st0, err := pool.OpenStream(ctx)
+	if err != nil {
+		t.Fatalf("OpenStream 0: %v", err)
+	}
+	_ = st0.Close()
+
+	// Force auto-stripe target to 3 pipes (10% loss on 250M).
+	pool.hostPacers.mu.Lock()
+	hp := pool.hostPacers.hosts["203.0.113.41"]
+	pool.hostPacers.mu.Unlock()
+	if hp == nil {
+		t.Fatal("expected hostPacer for 203.0.113.41")
+	}
+	hp.mu.Lock()
+	hp.rxRawLossEWMA = 0.10
+	hp.rxLossHasSample.Store(true)
+	hp.knownWireCapBps = 250 * 1_000_000.0 / 8.0
+	hp.congested = false
+	hp.mu.Unlock()
+	if got := pool.activeStripeConns(); got != 3 {
+		t.Fatalf("expected activeStripeConns=3, got %d", got)
+	}
+
+	// OpenStream must return immediately (<100ms) on slot[0] while slot[1..2] dial in background (400ms).
+	t0 := time.Now()
+	stFast, err := pool.OpenStream(ctx)
+	elapsed := time.Since(t0)
+	if err != nil {
+		t.Fatalf("OpenStream fast: %v", err)
+	}
+	defer stFast.Close()
+	if elapsed >= 100*time.Millisecond {
+		t.Fatalf("OpenStream blocked for %v waiting for background expansion", elapsed)
+	}
+	if _, isStriped := stFast.(*StripedConn); isStriped {
+		t.Fatalf("expected single-pipe fallback while slot[1..2] still dialing")
+	}
+
+	// Wait for background slotDialerLoop to bring slot[1] and slot[2] up.
+	dl := time.Now().Add(2 * time.Second)
+	for time.Now().Before(dl) {
+		h1, _, _ := pool.slots[1].inspect()
+		h2, _, _ := pool.slots[2].inspect()
+		if h1 && h2 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	h1, _, _ := pool.slots[1].inspect()
+	h2, _, _ := pool.slots[2].inspect()
+	if !h1 || !h2 {
+		t.Fatalf("expected background dialer to establish slot[1..2], got h1=%v h2=%v", h1, h2)
+	}
+
+	// Subsequent OpenStream gets a full 3-pipe StripedConn.
+	stFull, err := pool.OpenStream(ctx)
+	if err != nil {
+		t.Fatalf("OpenStream full: %v", err)
+	}
+	defer stFull.Close()
+	sc, ok := stFull.(*StripedConn)
+	if !ok || len(sc.pipes) != 3 {
+		t.Fatalf("expected 3-pipe *StripedConn after expansion, got %T", stFull)
+	}
+}
+
+func TestClientPoolIsolatesBulkSlotAndUsesExpressLane(t *testing.T) {
+	cliLink, srvLink := rawlink.NewMockPair()
+	cliEnv := rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       netip.MustParseAddr("192.168.100.42"),
+		LocalMAC:      [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x92},
+		GatewayMAC:    [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}
+	srvEnv := rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       netip.MustParseAddr("203.0.113.42"),
+		LocalMAC:      [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}
+	srvCfg, _ := config.Parse([]byte("psk: iso-psk\nserver_addr: 203.0.113.42:443\nlisten_addr: 203.0.113.42:443\nkcp:\n  mode: brutal\n  bandwidth_mbps: 250\n"))
+	srvConn, err := faketcp.ListenServer(srvLink, faketcp.ServerConfig{
+		Env: srvEnv, ListenPort: 443, PSK: []byte(srvCfg.PSK), Cipher: srvCfg.Cipher, VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("ListenServer: %v", err)
+	}
+	srv, err := NewServer(srvConn, srvCfg, func(stream net.Conn) {
+		defer stream.Close()
+		_, _ = io.Copy(stream, stream)
+		if cw, ok := stream.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Serve(ctx) }()
+	defer srv.Close()
+
+	mux := faketcp.NewClientMux(cliLink, true)
+	defer mux.Close()
+	defer srvLink.Close()
+
+	cliCfg, _ := config.Parse([]byte("psk: iso-psk\nserver_addr: 203.0.113.42:443\nkcp:\n  mode: brutal\n  bandwidth_mbps: 250\n  fec_memory_path: none\n"))
+	pool, err := NewClientPool(func(dctx context.Context) (*faketcp.ClientConn, error) {
+		return faketcp.DialClientOnMux(dctx, mux, faketcp.ClientConfig{
+			Env: cliEnv, ServerIP: srvEnv.LocalIP, ServerPort: 443,
+			PSK: []byte(cliCfg.PSK), Cipher: cliCfg.Cipher, VerifyChecksum: true, HandshakeTimeout: 4 * time.Second,
+		})
+	}, cliCfg, nil)
+	if err != nil {
+		t.Fatalf("NewClientPool: %v", err)
+	}
+	defer pool.Close()
+
+	// Pre-dial slots 0..3.
+	for i := 0; i < 4; i++ {
+		if err := pool.ensureSlotDialed(ctx, pool.slots[i]); err != nil {
+			t.Fatalf("ensureSlotDialed[%d]: %v", i, err)
+		}
+	}
+	markBulk := func(idx int, bulk bool) {
+		sl := pool.slots[idx]
+		addr := sl.fakeConn.RemoteAddr().String()
+		sl.paced.peersMu.RLock()
+		ps := sl.paced.peers[addr]
+		sl.paced.peersMu.RUnlock()
+		if ps == nil {
+			t.Fatalf("missing peerSession for slot[%d]", idx)
+		}
+		if bulk {
+			ps.lastRxRateNs.Store(time.Now().UnixNano())
+			ps.rxBpsAtomic.Store(4 * 1024 * 1024)
+		} else {
+			ps.lastRxRateNs.Store(0)
+			ps.rxBpsAtomic.Store(0)
+		}
+	}
+	numStreams := func(idx int) int {
+		pool.slots[idx].mu.Lock()
+		defer pool.slots[idx].mu.Unlock()
+		return pool.slots[idx].smuxSess.NumStreams()
+	}
+
+	// Part A: stripeN=3, slot[0] bulk, slot[1..2] clean -> OpenStream excludes slot[0] and uses slot[1..2].
+	pool.hostPacers.mu.Lock()
+	hp := pool.hostPacers.hosts["203.0.113.42"]
+	pool.hostPacers.mu.Unlock()
+	hp.mu.Lock()
+	hp.rxRawLossEWMA = 0.10
+	hp.rxLossHasSample.Store(true)
+	hp.knownWireCapBps = 250 * 1_000_000.0 / 8.0
+	hp.congested = false
+	hp.mu.Unlock()
+	markBulk(0, true)
+	markBulk(1, false)
+	markBulk(2, false)
+	markBulk(3, false)
+
+	b0, b1, b2 := numStreams(0), numStreams(1), numStreams(2)
+	stA, err := pool.OpenStream(ctx)
+	if err != nil {
+		t.Fatalf("Part A OpenStream: %v", err)
+	}
+	defer stA.Close()
+	scA, ok := stA.(*StripedConn)
+	if !ok || len(scA.pipes) != 2 {
+		t.Fatalf("Part A expected 2-pipe *StripedConn excluding bulk slot[0], got %T", stA)
+	}
+	if numStreams(0) != b0 {
+		t.Fatalf("Part A leaked stream onto bulk slot[0]: before=%d after=%d", b0, numStreams(0))
+	}
+	if numStreams(1) != b1+1 || numStreams(2) != b2+1 {
+		t.Fatalf("Part A expected +1 on slot[1..2], got slot1 %d->%d slot2 %d->%d", b1, numStreams(1), b2, numStreams(2))
+	}
+
+	// Part B1: stripeN=3, slot[0..2] all bulk, slot[3] express clean -> routes directly to slot[3].
+	markBulk(1, true)
+	markBulk(2, true)
+	b3 := numStreams(3)
+	stB1, err := pool.OpenStream(ctx)
+	if err != nil {
+		t.Fatalf("Part B1 OpenStream: %v", err)
+	}
+	defer stB1.Close()
+	if _, isStriped := stB1.(*StripedConn); isStriped {
+		t.Fatalf("Part B1 expected single-pipe express stream on slot[3]")
+	}
+	if numStreams(3) != b3+1 {
+		t.Fatalf("Part B1 expected stream on express slot[3], got %d->%d", b3, numStreams(3))
+	}
+
+	// Part B2: stripeN=1, slot[0] bulk, slot[1] clean -> routes directly to slot[1].
+	hp.mu.Lock()
+	hp.rxRawLossEWMA = 0.0
+	hp.congested = true
+	hp.mu.Unlock()
+	if got := pool.activeStripeConns(); got != 1 {
+		t.Fatalf("Part B2 expected activeStripeConns=1, got %d", got)
+	}
+	markBulk(1, false)
+	b0, b1 = numStreams(0), numStreams(1)
+	stB2, err := pool.OpenStream(ctx)
+	if err != nil {
+		t.Fatalf("Part B2 OpenStream: %v", err)
+	}
+	defer stB2.Close()
+	if numStreams(0) != b0 {
+		t.Fatalf("Part B2 leaked stream onto bulk slot[0]: %d->%d", b0, numStreams(0))
+	}
+	if numStreams(1) != b1+1 {
+		t.Fatalf("Part B2 expected express stream on slot[1]: %d->%d", b1, numStreams(1))
 	}
 }

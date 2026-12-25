@@ -90,6 +90,7 @@ type Config struct {
 	PSK               string              `yaml:"psk"`
 	Cipher            string              `yaml:"cipher"`
 	Interface         string              `yaml:"interface"`
+	OutboundInterface string              `yaml:"outbound_interface,omitempty"`
 	LocalIP           string              `yaml:"local_ip"`
 	GatewayMAC        string              `yaml:"gateway_mac"`
 	ServerAddr        string              `yaml:"server_addr"`
@@ -233,6 +234,7 @@ func Parse(data []byte) (*Config, error) {
 
 func (c *Config) applyDefaults() {
 	c.Cipher = strings.ToLower(strings.TrimSpace(c.Cipher))
+	c.OutboundInterface = strings.TrimSpace(c.OutboundInterface)
 	if c.Cipher == "" {
 		c.Cipher = DefaultCipher
 	}
@@ -491,6 +493,14 @@ func (c *Config) Validate(mode string) error {
 	}
 	if c.SharePort != nil && *c.SharePort && mode != "server" {
 		return errors.New("share_port is only supported in server mode")
+	}
+	if c.OutboundInterface != "" {
+		if mode != "server" {
+			return errors.New("outbound_interface is only supported in server mode; use interface in client mode")
+		}
+		if strings.ContainsRune(c.OutboundInterface, 0) {
+			return errors.New("outbound_interface must not contain NUL byte")
+		}
 	}
 	if c.ClashProvider.Listen != "" {
 		if _, _, err := net.SplitHostPort(c.ClashProvider.Listen); err != nil {

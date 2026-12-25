@@ -24,6 +24,9 @@ share_queue_num: 4430
 
 # Optional manual overrides (leave empty for automatic interface discovery)
 interface: ""
+# Optional egress interface binding for server-side outbound TCP/UDP, fallback, and TLS probe traffic
+# (useful on multi-NIC hosts where only one interface has internet access; leave empty to use OS routing)
+outbound_interface: ""
 local_ip: ""
 
 verify_checksum: true
