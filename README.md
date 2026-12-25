@@ -19,7 +19,7 @@
 
 ## Key Features
 
-- **IPv4 / IPv6 Fake-TCP Transport**: Stateful Fake-TCP encapsulation with KCP + Reed-Solomon FEC for stable throughput on lossy or UDP-throttled links.
+- **IPv4 / IPv6 Fake-TCP Transport & `StreamFEC` (`v1.6.4`)**: Stateful Fake-TCP encapsulation with KCP + sliding-window **Extended Cauchy + rolling XOR `StreamFEC`** (multi-ISA `GFNI` / `AVX2` / `SSSE3` / `NEON+EOR3` / `Scalar` kernels, zero-pool 64-slot decoder, automatic fallback to legacy RS + Type-II HARQ), adaptive 256-bit RACK reordering, and OWD directional RTT separation.
 - **Optional TLS 1.3 Camouflage & Fallback**: Supports `chrome`/`firefox`/`safari` browser fingerprints and active-probe fallback; set `tls.enabled: false` to disable camouflage and send native encrypted frames directly.
 - **`:443` Port Sharing & Multi-Port Server**: Linux servers enable `share_port: true` by default to coexist with Caddy / Nginx / Xray on `:443`; add `listen_ports` to listen on multiple ports in a single process.
 - **Domain Endpoints & Cross-Platform Clients**: Supports domain `server_addr` (defaulting to `:443` when port is omitted) with periodic DNS refresh across Linux, Windows, and macOS (Demo).
@@ -166,11 +166,22 @@ tls:
 
 ---
 
+## Referenced Open-Source Protocols & Standards
+
+`kcp-over-tcp` synthesizes and adapts mechanisms from the following open-source protocols, projects, and RFCs (detailed module mapping: [docs/architecture.md](docs/architecture.md#referenced-open-source-protocols--research)):
+
+- **Transport & Framing**: [KCP](https://github.com/xtaci/kcp-go) (`third_party/kcp-go`), [smux](https://github.com/xtaci/smux), [Hysteria Brutal](https://v2.hysteria.network/), RFC 1982 (serial number arithmetic), RFC 1071 (incremental checksum), RFC 6479 (anti-replay bitmap).
+- **Forward Error Correction**: **Tetrys (RFC 9407)** (on-the-fly sliding-window coding), **[Tsubasa](https://github.com/AFK-in-RL/tsubasa)** (rolling XOR/Cauchy ideas & low-CPU adaptive sizing), **WebRTC FlexFEC/ULPFEC** & **Tambur (NSDI '23)** (residual-loss sizing & burst-aware coding), [`klauspost/reedsolomon`](https://github.com/klauspost/reedsolomon) (legacy block RS & GF(2⁸) SIMD), Type-II Hybrid ARQ.
+- **Loss Detection, Congestion Control & MTU**: **TCP RACK-TLP (RFC 8985)** (adaptive reorder holdback), **QUIC Recovery (RFC 9002)** & **DPLPMTUD (RFC 8899)** (MTU blackhole clamp), **BBRv2/v3** & **Careful Resume**, **PCC Vivace (NSDI '18)**, **WebRTC GCC** (Trendline slope & OWD queue filter), **LEDBAT++ (RFC 6817)** (one-way delay baseline).
+- **Camouflage & Inbounds**: **uTLS / Xray-core** (post-quantum TLS 1.3 `X25519MLKEM768` ClientHello fingerprints), **VLESS**, SOCKS5 (RFC 1928), HTTP `CONNECT`.
+
+---
+
 ## Documentation
 
 | Document | Contents |
 | :--- | :--- |
-| **[Benchmarks & Version History](docs/benchmarks.md)** | Loss sweeps, peak throughput, CPU/RAM & scaling baselines |
+| **[Benchmarks](docs/benchmarks.md)** | Loss sweeps, peak throughput, Cold/Warm/Wait-30s lifecycle, CPU/RAM & live WAN |
 | **[Architecture & Build Guide](docs/architecture.md)** | Protocol architecture, implementation details & source builds |
 | **[Bandwidth Sizing & Auto-Tuning](docs/bandwidth-tuning.md)** | `bandwidth_mbps` / `max_bandwidth_mbps` tuning, `auto_tune` & `bench-bandwidth.sh` |
 | **[Clash Integration & Firewall](docs/clash-and-firewall.md)** | OpenClash / Mihomo setup & OS RST-suppression rules |

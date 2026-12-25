@@ -19,10 +19,10 @@
   smux v2 Pool (High-BDP + DNS Hot-Switch + Reconnect) ◄───► smux v2 Server
         │                                                          ▲
         ▼                                                          │
-  kcp-go v5 (brutal + Dynamic FEC + Type-II RS-HARQ) ◄─────► kcp-go Listener
+  kcp-go v5 (brutal + StreamFEC + RS-HARQ fallback) ◄─────► kcp-go Listener
         │                                                          ▲
         ▼                                                          │
-  Hybrid auto_tune + Adaptive FEC Pruning (Per-IP Shared Bucket + Zero-Delay ACK Bypass)
+  Hybrid auto_tune + Adaptive FEC (RACK + OWD v2 + Per-IP Bucket + Zero-Delay ACK Bypass)
         │                                                          ▲
         ▼                                                          │
   AEAD (auto: AES-128/256-GCM / ChaCha20) + AES-HP + 8128 Replay + Optional TLS 1.3 Camouflage
@@ -86,10 +86,14 @@
   - **PCC Vivace + `phaseFate`**: Combines receiver OOB pre-FEC loss reports and a 64-packet 3-sigma step detector (`lossTracker`) with `down/cruise/up` phase buckets to separate random link loss from policer congestion; launches delivery-anchored `ProbeDown` (`0.35–0.80×`) during flat-RTT overload.
   - **WebRTC GCC Trendline & Low-Residual-Loss RTT Immunity**: `rttTrendEstimator` (8-sample OLS slope) with `4s` fast `PROBE_RTT` and `3s` `drain-rtt-rebase` separates base-RTT shifts from standing queues; strict lossless (`retrans < 1%`, `lossEWMA < 1.5%`, non-RTO, fresh OOB `< 2%`) governs `auto_fec` scale-down, while `losslessRate` relaxes to post-FEC KCP loss `< 3%`, non-RTO, and fresh OOB `< 15%` to prevent `queue-bloat` / `rtt-bloat` / `standing-queue` rate cuts, and KCP's BDP window clamps to `2×minSRTT` only when `lossEWMA >= 4%` (otherwise `refSRTT` up to `500ms`).
   - **Idle Anti-Snap, Diurnal Careful Resume & Static Fallback**: Short idles (`<30s`) retain learned caps while longer idles (`≥30s`) restart `bbrStartup` at `0.85×`; client `fec-memory.json` keeps 6 (4-hour) cross-day EWMA slots validated with Safe Retreat. Setting `auto_tune: false` reverts to classic Brutal with overload backoff.
-- **Encrypted Control Channel (`CtrlMagic 0x03`) & Warm Streams (`WarmStreamMagic 0x04`)**: Negotiates `bandwidth_mbps`, `max_bandwidth_mbps` (`min(server, client)`), capability flags (`capStripeReinject`, `capWarmStream`, `capDynamicFEC`, `capExtFEC`, `capTailFEC`, `capHARQ`), Careful Resume priors, and initial FEC memory inside smux.
-- **Adaptive FEC & Type-II RS-HARQ**:
-  - Lock-free TX path applies 1%-granularity dithering across `0% → 10/3 (10–30%) → 20/8 (40%) → 20/12 (50–60%) → 40/x (up to 95%)` with `2ms` tail closing; both `loss` and `K=40` `ext-loss` arm `fecProbeActive` rollback checks (`>=22%` relative loss cut with `>=75%` goodput retained passes), `ext-down` adds `4s` hold, `2.5s` spacing, `10%` deadband, and tiered step caps, and `≥12s` idle restores base parity.
-  - **Type-II RS-HARQ (`capHARQ`)**: Uses 10-byte OOB NACKs and bounded TX parity caches to resend unsent parity shards via `typeHARQParity` / `typeHARQTailParity` before falling back to KCP ARQ.
+- **Encrypted Control Channel (`CtrlMagic 0x03`) & Warm Streams (`WarmStreamMagic 0x04`)**: Negotiates `bandwidth_mbps`, `max_bandwidth_mbps` (`min(server, client)`), capability flags (`capStripeReinject`, `capWarmStream`, `capDynamicFEC`, `capExtFEC`, `capTailFEC`, `capHARQ`, `capStreamFEC`), Careful Resume priors, and initial FEC memory inside smux.
+- **Sliding-Window `StreamFEC` (`capStreamFEC = 0x40`, `v1.6.4`) & RS-HARQ Fallback**:
+  - **Extended Cauchy + Rolling XOR Encoding**: Uses disjoint rolling XOR accumulators (`O(1)`, zero GF multiplies) whenever intervals do not overlap, falling back to Extended Cauchy (`GF(2⁸)`) with **cache-line-tiled 1-call SIMD kernels** (`gfCauchy{1,2}{GFNI,AVX2,SSSE3}` with 64B padding) and **pair-fused dual-output emission** (`emit2CauchyRangeLocked` / `gfMulAdd1to2Slice`, `pct >= 35%`, cutting L2 window reads in half).
+  - **Zero-Pool Flat 64-Slot Decoder & Fast-Path Pre-Scan**: `streamDecRingSlots = 64` inline buffers eliminate `sync.Pool` churn (`0 allocs/op` on RX hot path); metadata pre-scan skips matrix/GF work when `missingCnt == 0` (`23–61 ns/op`). Retains all 64 encoder slots for decoupled `harqStart`/`harqLen` coverage (`2.3×–3×` wider HARQ window at zero extra RAM).
+  - **Multi-ISA GF(2⁸) Kernels (Pure Go, Zero CGO)**: Runtime dispatch across `AVX2+GFNI` (`VGF2P8AFFINEQB`), `AVX2`, `SSSE3`, `ARM64 NEON+EOR3` (`VEOR3`), `NEON`, and pure `Scalar` with CPU-aware window profiles (`Scalar=24 / LowCPU=36 / Fast=44 / RS=40`).
+  - **Statistical Sizing & Anti-Oscillation**: Combines exact one-sided binomial/Fisher tests (`lossTracker` + `phaseFate`), Wilson upper confidence (`z=0.35`) + `MinFECParityForResidual(targetResidual=0.020)`, burst-aware effective `K`, a **`4%` pure-XOR guard** enforced across `ext-clean`, `clean-fast`, and `cold-converge`, and exponential clean-drop backoff (`600<<backoff` clean packets before `4% → 0%`).
+  - **256-Bit RACK Adaptive Reorder Window, OWD v2 Cross-Guard & Passive MSS/Blackhole Clamp**: `rxSeenWindow` (`rxMaxReorderDist = 240`) holds reordering gaps up to `clamp(0.75×minSRTT, 15ms, 80ms)` with decay after 32 clean flushes and couples wait time into `SetStreamFECHARQWaitMs`. Backward-compatible 18-byte `lossReportOOBV2` reports monotonic cumulative loss (plus sender-side unsigned underflow guards against reorder deductions) and carries forward KCP `ts` OWD queue depth + GCC slope to exempt reverse-only RTT bloat from blocking `ext-loss` scaling. Fake-TCP passively captures peer SYN/SYN-ACK `MSS` (`SafeKCPMTU`) and applies RFC 8899 blackhole clamp (`1200`) after 2 consecutive zero-ACK retransmit windows.
+  - **Legacy Fallback & Type-II RS-HARQ**: Automatically falls back to block RS tiers (`0% → 10/3 → 20/8 → 20/12 → 40/x`, up to `95%`) + OOB v1 (`14B`) when speaking with older peers, preserving 10-byte OOB NACK `typeHARQParity` / `typeHARQTailParity` repair before KCP ARQ.
 - **Utilization & High-RTT-Aware `auto-stripe`**: Transparently bonds `N` independent Fake-TCP + KCP tunnels and steers chunks away from backlogged pipes (`txMaxSN - rxUNA`). Interactive flows hold `1` pipe; high-RTT high-BDP routes (`SRTT ≥ 100ms`, `cap ≥ 300 Mbps`) hold `≥3` pipes even at `0%` loss; under-utilized bulk flows (`≥16 Mbps`, `<55%` of `max_bandwidth_mbps`) step along `{1,2,3,4,6,8}` with a `+15%` marginal-gain guard (reverting with a `60s` ceiling if gain is missing). `perPipeBDP` and `senderQueueCap` divide by **active** sessions (`2s` progress window) so idle standby slots never starve active windows.
 
 ### 5. Domain Endpoints, DNS Hot-Switch & Multi-Endpoint Clash Gateway
@@ -98,7 +102,7 @@
 - A single process can aggregate multiple `endpoints[]` across VLESS, HTTP, SOCKS5, and TCP forward inbounds and serve `/clash.yaml`, `/merge.yaml`, and `/proxies.yaml`.
 
 ### 6. Zero-Allocation Pipeline & Platform Backends
-- **Hot-Path Buffers**: Pooled `[1600]byte` buffers with 54-byte L2/L3/L4 headroom execute in-place AEAD sealing and incremental checksums, paired with `SYS_SENDMMSG` batching on Linux.
+- **Hot-Path Buffers & Adaptive Batching**: Pooled `[1600]byte` buffers with 54-byte L2/L3/L4 headroom execute in-place AEAD sealing and incremental checksums, paired with dynamic `WriteBatch` burst scaling (`24–96 KiB`, bounded to `≤ cleanCap / 2`) and `SYS_SENDMMSG` batching on Linux.
 - **`fastcgo` Assembly Trampolines (`linux/amd64`, zero `//go:linkname`)**: Reduces libpcap CGO overhead from `24.06 ns/op` to `3.16 ns/op` with `unix.Poll` idle sleep.
 - **Pure-Go Zero-CGO Linux Backend (`CGO_ENABLED=0`)**: Native `AF_PACKET` + kernel cBPF for older glibc (`<2.32`), Alpine, and `linux/arm64`.
 - **Windows Npcap Backend**: Zero-CGO build; dynamically loads `wpcap.dll` via `syscall.NewLazyDLL` at runtime and skips virtual TUN/Wintun adapters.
@@ -106,9 +110,29 @@
 
 ---
 
+## Referenced Open-Source Protocols & Research
+
+| Protocol / Project / RFC | Mechanism Adopted / Adapted | Primary Module |
+| :--- | :--- | :--- |
+| **[KCP](https://github.com/xtaci/kcp-go)** & **[smux](https://github.com/xtaci/smux)** | Reliable low-latency ARQ (`fast2`/`fast3`/`brutal`) and stream multiplexing | `third_party/kcp-go`, `internal/tunnel` |
+| **Tetrys (RFC 9407)** | On-the-fly sliding-window erasure coding & incremental matrix decoding | `third_party/kcp-go/stream_fec.go` |
+| **[Tsubasa](https://github.com/AFK-in-RL/tsubasa)** | Rolling XOR / Cauchy window coding concepts & low-CPU adaptive sizing | `third_party/kcp-go/stream_fec.go`, `internal/tunnel/brutal.go` |
+| **WebRTC FlexFEC/ULPFEC & Tambur (NSDI '23)** | Burst-aware window sizing & residual-loss-constrained parity solving | `third_party/kcp-go/fec.go`, `internal/tunnel/brutal.go` |
+| **[`klauspost/reedsolomon`](https://github.com/klauspost/reedsolomon)** | GF(2⁸) SIMD split-table structure & legacy block RS tiers (`10/3`..`40/x`) | `third_party/kcp-go/gf256*.{go,s}`, `fec.go` |
+| **TCP RACK-TLP (RFC 8985)** | Time-based adaptive reorder holdback (`rxSeenWindow` 256-bit, `15–80ms`) | `internal/tunnel/loss_est.go`, `internal/tunnel/brutal.go` |
+| **QUIC Recovery (RFC 9002) & DPLPMTUD (RFC 8899)** | Loss-window pacing guards & zero-ACK MTU blackhole clamp (`1200`) | `internal/tunnel/brutal.go`, `internal/faketcp/` |
+| **BBRv2/v3 & IETF Careful Resume** | `Startup/Drain/ProbeBW/ProbeRTT`, `winMaxFilter`, diurnal prior validation | `internal/tunnel/brutal.go`, `loss_est.go` |
+| **PCC Vivace (NSDI '18)** | Utility-oriented phase probing (`phaseFate`: exact binomial & Fisher tests) | `internal/tunnel/loss_est.go` |
+| **WebRTC GCC & LEDBAT++ (RFC 6817)** | Trendline OLS slope & monotonic OWD min-filter cross-guard (`lossReportOOBV2`) | `internal/tunnel/loss_est.go`, `internal/tunnel/brutal.go` |
+| **[Hysteria Brutal](https://v2.hysteria.network/)** | Loss-compensated wire-rate token-bucket pacing with ACK bypass | `internal/tunnel/brutal.go` |
+| **uTLS / Xray-core & VLESS** | PQ TLS 1.3 `X25519MLKEM768` fingerprints (Chrome/Firefox/Safari) & VLESS inbound | `internal/crypto/tls_camouflage.go`, `internal/vless/` |
+| **RFC 6479 / RFC 1982 / RFC 1071** | O(1) 8128-pkt anti-replay bitmap, serial wraparound & incremental checksums | `internal/crypto/`, `internal/faketcp/`, `internal/packet/` |
+
+---
+
 ## Build From Source
 
-> Patched `kcp-go` is vendored under `third_party/kcp-go` (wired via `replace` in `go.mod`). Pass `-X main.version=v1.6.3 -X main.commit=<sha> -X main.buildDate=<rfc3339>` to embed release metadata.
+> Patched `kcp-go` is vendored under `third_party/kcp-go` (wired via `replace` in `go.mod`). Pass `-X main.version=v1.6.4 -X main.commit=<sha> -X main.buildDate=<rfc3339>` to embed release metadata.
 
 ```bash
 git clone https://github.com/filefox/kcp-over-tcp.git && cd kcp-over-tcp
