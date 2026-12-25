@@ -52,6 +52,7 @@ Modes:
              --detailed           Detailed mode: uses Ookla speedtest if installed, else longer
                                   sustained curl upload (~90 MiB) for stricter port verification
              --upload-mb <N>      Initial curl upload payload MiB (default: 3)
+             --interface <ifname> Bind outbound test traffic to a specific egress interface (alias: --outbound-interface)
              --out-env <path>     Write machine-readable BENCH_* recommendations to a file
 
   probe    Run on your client (read-only, never edits config) to measure RTT/loss and pure
@@ -118,12 +119,18 @@ round_bw() {
 run_single_upload() {
   local mb="$1"
   local max_sec="${2:-15}"
+  local iface="${3:-}"
   local tmp_zero="/tmp/.kcp_bw_up_$$.bin"
   trap 'rm -f "$tmp_zero"' RETURN
   dd if=/dev/zero of="$tmp_zero" bs=1M count="$mb" status=none
 
+  local -a curl_iface=()
+  if [[ -n "$iface" ]]; then
+    curl_iface=(--interface "$iface")
+  fi
+
   local raw sz tt tp
-  raw=$(curl -4 --http1.1 -H "Expect:" -s -o /dev/null --connect-timeout 6 --max-time "$max_sec" \
+  raw=$(curl -4 "${curl_iface[@]}" --http1.1 -H "Expect:" -s -o /dev/null --connect-timeout 6 --max-time "$max_sec" \
     -X POST --data-binary @"$tmp_zero" \
     -H "Content-Type: application/octet-stream" \
     -w '%{size_upload} %{time_total} %{time_pretransfer}' \
@@ -143,6 +150,7 @@ run_single_upload() {
 measure_upload_curl_light() {
   local init_mb="$1"
   local detailed="${2:-0}"
+  local iface="${3:-}"
   local drain_mb="16"
   local steady_hi="24"
   if [[ "$detailed" == "1" ]]; then
@@ -152,7 +160,7 @@ measure_upload_curl_light() {
   fi
 
   local mbps used_mib tx min_mbps max_mbps
-  read -r mbps used_mib tx <<< "$(run_single_upload "$init_mb" 12)"
+  read -r mbps used_mib tx <<< "$(run_single_upload "$init_mb" 12 "$iface")"
   min_mbps="$mbps"
   max_mbps="$mbps"
   info "  [1/3] quick probe  (${used_mib} MiB in ${tx}s pure tx): ${mbps} Mbps" >&2
@@ -161,7 +169,7 @@ measure_upload_curl_light() {
   if [[ "$detailed" == "1" ]] || awk -v m="$mbps" 'BEGIN { exit !(m > 60) }'; then
     # Stage 2a: drain cloud hypervisor NIC burst bucket (typically 10-15 MB)
     local mbps_d used_d tx_d
-    read -r mbps_d used_d tx_d <<< "$(run_single_upload "$drain_mb" 20)"
+    read -r mbps_d used_d tx_d <<< "$(run_single_upload "$drain_mb" 20 "$iface")"
     info "  [2/3] burst drain  (${used_d} MiB in ${tx_d}s pure tx): ${mbps_d} Mbps" >&2
     used_mib=$(awk -v a="$used_mib" -v b="$used_d" 'BEGIN { printf "%.2f", a + b }')
     if awk -v m="$mbps_d" 'BEGIN { exit !(m > 0.5) }'; then
@@ -175,7 +183,7 @@ measure_upload_curl_light() {
       steady_mb="10"
     fi
     local mbps_s used_s tx_s
-    read -r mbps_s used_s tx_s <<< "$(run_single_upload "$steady_mb" 25)"
+    read -r mbps_s used_s tx_s <<< "$(run_single_upload "$steady_mb" 25 "$iface")"
     info "  [3/3] steady-state (${used_s} MiB in ${tx_s}s pure tx): ${mbps_s} Mbps" >&2
     used_mib=$(awk -v a="$used_mib" -v b="$used_s" 'BEGIN { printf "%.2f", a + b }')
     if awk -v m="$mbps_s" 'BEGIN { exit !(m > 0.5) }'; then
@@ -194,13 +202,18 @@ measure_upload_curl_light() {
 }
 
 measure_upload_speedtest() {
+  local iface="${1:-}"
+  local -a st_iface=()
+  if [[ -n "$iface" ]]; then
+    st_iface=("--interface=${iface}")
+  fi
   if command -v speedtest >/dev/null 2>&1; then
     local ver
     ver=$(speedtest --version 2>&1 || true)
     if echo "$ver" | grep -qi "Ookla"; then
       warn "Running Ookla speedtest CLI (opt-in; may consume 100-400 MiB on fast ports)..." >&2
       local out
-      out=$(speedtest --accept-license --accept-gdpr --format=json 2>/dev/null || true)
+      out=$(speedtest --accept-license --accept-gdpr "${st_iface[@]}" --format=json 2>/dev/null || true)
       if [[ -n "$out" ]] && echo "$out" | grep -q '"upload"'; then
         local up down srv
         up=$(echo "$out" | awk -F'"upload":\\{"bandwidth":' 'NF>1{split($2,a,","); printf "%.1f", (a[1]*8)/1000000}')
@@ -237,6 +250,7 @@ cmd_server() {
   local detailed="0"
   local upload_mb="3"
   local out_env=""
+  local iface=""
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -245,11 +259,19 @@ cmd_server() {
       --method)     method="$2"; shift 2 ;;
       --detailed)   detailed="1"; shift ;;
       --upload-mb)  upload_mb="$2"; shift 2 ;;
+      --interface|--outbound-interface) iface="$2"; shift 2 ;;
       --out-env)    out_env="$2"; shift 2 ;;
       -h|--help)    usage; exit 0 ;;
       *)            err "Unknown option for server mode: $1"; exit 1 ;;
     esac
   done
+
+  if [[ -n "$iface" ]] && command -v ip >/dev/null 2>&1; then
+    if ! ip link show dev "$iface" >/dev/null 2>&1; then
+      err "Interface '$iface' not found."
+      exit 1
+    fi
+  fi
 
   need_cmd curl
   need_cmd awk
@@ -267,24 +289,25 @@ cmd_server() {
   fi
 
   echo -e "${BOLD}=== kcp-over-tcp Lightweight Server Bandwidth Sizing Tool ===${NC}"
-  info "FEC=${ds}/${ps} (FEC factor=${fec_factor}x) | Method=${method}$( (( detailed )) && echo " (detailed)" ) | Local downlink=${local_down:-not specified}"
+  info "FEC=${ds}/${ps} (FEC factor=${fec_factor}x) | Method=${method}$( (( detailed )) && echo " (detailed)" ) | Interface=${iface:-auto} | Local downlink=${local_down:-not specified}"
 
   local res="" vps_up="" used_mib="" min_run="" max_run=""
   if [[ "$method" == "speedtest" ]]; then
-    res=$(measure_upload_speedtest) || { err "speedtest CLI unavailable or failed; use default --method curl"; exit 1; }
+    res=$(measure_upload_speedtest "$iface") || { err "speedtest CLI unavailable or failed; use default --method curl"; exit 1; }
     read -r vps_up used_mib <<< "$res"
     min_run="$vps_up"; max_run="$vps_up"
   elif [[ "$detailed" == "1" ]]; then
-    if res=$(measure_upload_speedtest); then
+    if res=$(measure_upload_speedtest "$iface"); then
       read -r vps_up used_mib <<< "$res"
       min_run="$vps_up"; max_run="$vps_up"
     else
       info "Ookla speedtest not found; running extended sustained curl test (~90 MiB)..."
-      res=$(measure_upload_curl_light "$upload_mb" 1)
-      read -r vps_up used_mib min_run max_run <<< "$res"
+      res=$(measure_upload_curl_light "$upload_mb" 1 "$iface")
+      read -r vps_up used_mib min_run max_mbps_tmp <<< "$res"
+      max_run="$max_mbps_tmp"
     fi
   else
-    res=$(measure_upload_curl_light "$upload_mb" 0)
+    res=$(measure_upload_curl_light "$upload_mb" 0 "$iface")
     read -r vps_up used_mib min_run max_run <<< "$res"
   fi
 
@@ -331,6 +354,11 @@ cmd_server() {
   fi
   echo ""
 
+  local deploy_iface_arg=""
+  if [[ -n "$iface" ]]; then
+    deploy_iface_arg=" --outbound-interface ${iface}"
+  fi
+
   local tier final_bw final_stripe="auto" final_wnd="4096" final_max_loss="0.50" final_burst_kb="48"
   tier=$(awk -v u="$eff_port" 'BEGIN { if (u <= 50) print "tiny"; else if (u <= 350) print "medium"; else print "large" }')
 
@@ -351,7 +379,7 @@ cmd_server() {
     echo -e "    bandwidth_mbps: ${BOLD}${nofec_bw}${NC} | stripe_conns: ${BOLD}auto${NC} | FEC: 0/0 (or 10/2 for mild loss)"
     echo ""
     echo "  Suggested deploy command:"
-    echo "    sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec ${ds}/${ps} --bandwidth ${safe_bw}"
+    echo "    sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec ${ds}/${ps} --bandwidth ${safe_bw}${deploy_iface_arg}"
     echo "  Suggested server.yaml kcp block for small/lossy VPS:"
     echo "    kcp: { mode: brutal, mtu: 1350, sndwnd: 1024, rcvwnd: 1024, data_shards: ${ds}, parity_shards: ${ps}, bandwidth_mbps: ${safe_bw}, brutal_max_loss: 0.30, brutal_burst_kb: 16 }"
     echo "  Optional client sweep (~12-16 MiB total, auto early-stop):"
@@ -369,7 +397,7 @@ cmd_server() {
     echo -e "    bandwidth_mbps: ${BOLD}${clean_bw}${NC}   |   stripe_conns: ${BOLD}auto${NC}   |   FEC: ${ds}/${ps}"
     echo ""
     echo "  Suggested deploy command:"
-    echo "    sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec ${ds}/${ps} --bandwidth ${safe_bw}"
+    echo "    sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec ${ds}/${ps} --bandwidth ${safe_bw}${deploy_iface_arg}"
   else
     # Large-port VPS (> 350 Mbps): set recommended server wire-rate ceiling to ~90% of
     # measured steady-state port capacity.
@@ -392,7 +420,7 @@ cmd_server() {
     echo -e "    bandwidth_mbps: ${BOLD}${cons_bw}${NC}   |   stripe_conns: ${BOLD}auto${NC}   |   FEC: ${ds}/${ps}"
     echo ""
     echo "  Suggested deploy command:"
-    echo "    sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec ${ds}/${ps} --bandwidth ${rec_bw}"
+    echo "    sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec ${ds}/${ps} --bandwidth ${rec_bw}${deploy_iface_arg}"
     echo "  Optional client inflection sweep (~16-24 MiB total, auto early-stop; no server edit needed):"
     echo "    sudo ./scripts/bench-bandwidth.sh sweep --proxy socks5h://127.0.0.1:1080 --rates \"${s1},${s2},${s3},${s4}\" --size-mb 6"
   fi
