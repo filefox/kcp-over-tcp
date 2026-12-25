@@ -1215,7 +1215,7 @@ func (p *PacedPacketConn) verifyFECProbeLocked(hp *hostPacer, now time.Time, sam
 }
 
 const (
-	extTargetResidualLoss          = 0.005
+	extTargetResidualLoss          = 0.020
 	streamFECCleanXORGuardPct      = 4
 	extCleanBaseZeroPkts    uint64 = 600
 )
@@ -1258,7 +1258,7 @@ func (p *PacedPacketConn) extDesiredFECPctLocked(hp *hostPacer, pPhys, sampleLos
 			seen = 128
 		}
 	}
-	pSized := wilsonUpperLoss(pPhys, seen, 0.80)
+	pSized := wilsonUpperLoss(pPhys, seen, 0.35)
 	kEff := p.extEffectiveBlockKLocked(hp)
 	maxP := (kEff*maxPct + 99) / 100
 	if maxP > kEff {
@@ -1272,7 +1272,7 @@ func (p *PacedPacketConn) extDesiredFECPctLocked(hp *hostPacer, pPhys, sampleLos
 	if wantPct < 5 && pPhys >= 0.005 {
 		wantPct = 5
 	}
-	if sampleLoss >= 0.08 && hp.lossEWMA >= 0.08 {
+	if !hp.streamFEC.Load() && sampleLoss >= 0.08 && hp.lossEWMA >= 0.08 {
 		wantPct += 5
 	}
 	if !hp.peerSteadyHasSample && wantPct > 60 {
@@ -2716,12 +2716,12 @@ func (p *PacedPacketConn) hostBurstForLocked(hp *hostPacer, wireBps float64) flo
 	if !clean {
 		return base
 	}
-	cleanCap := wireBps * 0.0005 // ~0.5ms of wire rate
-	if cleanCap < 16*1024 {
-		cleanCap = 16 * 1024
-	}
-	if cleanCap > 24*1024 {
+	cleanCap := wireBps * 0.0015 // ~1.5ms of wire rate
+	if cleanCap < 24*1024 {
 		cleanCap = 24 * 1024
+	}
+	if cleanCap > 256*1024 {
+		cleanCap = 256 * 1024
 	}
 	if base > cleanCap {
 		return cleanCap

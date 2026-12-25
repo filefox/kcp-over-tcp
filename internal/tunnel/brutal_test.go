@@ -2570,7 +2570,7 @@ func TestProbeAcceptHeadroomCapAndCleanRouteBurst(t *testing.T) {
 	defer pacer.Close()
 	hp := pacer.getPeer(peer).host
 
-	// 1. Clean non-congested route tightens token burst to <= 24 KiB (vs 300 KiB raw burstFor).
+	// 1. Clean non-congested route tightens token burst to 1.5ms wire rate (<= 256 KiB, vs 300 KiB raw burstFor).
 	wire600 := 600.0 * 1_000_000.0 / 8.0
 	hp.mu.Lock()
 	hp.congested = false
@@ -2579,9 +2579,10 @@ func TestProbeAcceptHeadroomCapAndCleanRouteBurst(t *testing.T) {
 	hp.peerRawLoss = 0.004
 	cleanBurst := pacer.hostBurstForLocked(hp, wire600)
 	fullBurst := pacer.burstFor(wire600)
-	if cleanBurst != 24*1024 {
+	wantClean := wire600 * 0.0015
+	if cleanBurst != wantClean {
 		hp.mu.Unlock()
-		t.Fatalf("expected clean 600M burst clamped to 24 KiB, got %.0f (full=%.0f)", cleanBurst, fullBurst)
+		t.Fatalf("expected clean 600M burst clamped to %.0f, got %.0f (full=%.0f)", wantClean, cleanBurst, fullBurst)
 	}
 	if cleanBurst >= fullBurst {
 		hp.mu.Unlock()
@@ -3789,14 +3790,14 @@ func TestExtFECHysteresisPreventsRapidDownFlapping(t *testing.T) {
 	hp.policerCapActive = false
 	hp.fecProbeActive = false
 
-	// 1. Trigger ext-loss escalation (15% -> >=30%).
+	// 1. Trigger ext-loss escalation (15% -> >=25% with extTargetResidualLoss=0.020, z=0.35).
 	esc := pacer.updateAutoFECLocked(hp, t0, 0.14, true, false, true)
 	if esc.reason == "" {
 		esc = pacer.updateAutoFECLocked(hp, t0.Add(250*time.Millisecond), 0.14, true, false, true)
 	}
-	if esc.reason != "ext-loss" || esc.newPct < 30 {
+	if esc.reason != "ext-loss" || esc.newPct < 25 {
 		hp.mu.Unlock()
-		t.Fatalf("expected ext-loss escalation >=30%%, got %+v", esc)
+		t.Fatalf("expected ext-loss escalation >=25%%, got %+v", esc)
 	}
 	hp.activeFECPct.Store(30)
 
@@ -3993,14 +3994,14 @@ func TestExtCleanAntiOscillationBackoffAndXORGuard(t *testing.T) {
 	hp.randomLossProven = true
 	hp.winNew = 128
 
-	// 1. Trigger ext-loss escalation -> >=30%.
+	// 1. Trigger ext-loss escalation -> >=28% (StreamFEC extTargetResidualLoss=0.020, z=0.35).
 	esc := pacer.updateAutoFECLocked(hp, t0, 0.14, true, false, true)
 	if esc.reason == "" {
 		esc = pacer.updateAutoFECLocked(hp, t0.Add(250*time.Millisecond), 0.14, true, false, true)
 	}
-	if esc.reason != "ext-loss" || esc.newPct < 30 {
+	if esc.reason != "ext-loss" || esc.newPct < 28 {
 		hp.mu.Unlock()
-		t.Fatalf("expected ext-loss escalation >=30%%, got %+v", esc)
+		t.Fatalf("expected ext-loss escalation >=28%%, got %+v", esc)
 	}
 	hp.activeFECPct.Store(30)
 

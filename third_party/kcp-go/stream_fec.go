@@ -308,7 +308,13 @@ func (enc *streamFECEncoder) emitCauchyRangeLocked(dst []byte, flags uint8, star
 	if maxLen < 2 || hdrEnd+maxLen > maxOutSize || hdrEnd+maxLen > len(dst) {
 		return nil
 	}
-	payload := dst[hdrEnd : hdrEnd+maxLen]
+	maxLenPad := (maxLen + 31) &^ 31
+	usePad := maxLenPad <= maxPacketSize && hdrEnd+maxLenPad <= len(dst)
+	effMaxLen := maxLen
+	if usePad {
+		effMaxLen = maxLenPad
+	}
+	payload := dst[hdrEnd : hdrEnd+effMaxLen]
 	repairID := enc.nextCauchyIDLocked()
 	hasFirst := false
 	havePending := false
@@ -321,11 +327,18 @@ func (enc *streamFECEncoder) emitCauchyRangeLocked(dst []byte, flags uint8, star
 			continue
 		}
 		c := streamCoeff(repairID, seq)
-		src := slot.buf[:slot.length]
+		srcLen := slot.length
+		if usePad {
+			srcLen = (srcLen + 31) &^ 31
+			if srcLen > maxLenPad {
+				srcLen = maxLenPad
+			}
+		}
+		src := slot.buf[:srcLen]
 		if !hasFirst {
 			gfMulSlice(payload[:len(src)], src, c)
-			if len(src) < maxLen {
-				clear(payload[len(src):maxLen])
+			if len(src) < effMaxLen {
+				clear(payload[len(src):effMaxLen])
 			}
 			hasFirst = true
 		} else if !havePending {
@@ -475,6 +488,13 @@ func (enc *streamFECEncoder) encode(b []byte, maxOutSize int) [][]byte {
 	slot.kcpMaxSN = kcpMaxSN
 	slot.hasKCPSN = hasKCPSN
 	copy(slot.buf[:plen], payload[:plen])
+	pad := (plen + 31) &^ 31
+	if pad > maxPacketSize {
+		pad = maxPacketSize
+	}
+	if pad > plen {
+		clear(slot.buf[plen:pad])
+	}
 	enc.harqLen++
 	if enc.winLen+1 > enc.harqLen {
 		enc.harqStart = enc.winStart
@@ -492,7 +512,22 @@ func (enc *streamFECEncoder) encode(b []byte, maxOutSize int) [][]byte {
 
 	enc.repairCredit += pct
 	nOut := 0
-	for enc.repairCredit >= 100 && nOut < streamMaxOutBufs {
+	for nOut < streamMaxOutBufs {
+		canXOR := !enc.hasLastXOR || _itimediff(enc.lastXOREnd, enc.winStart) < 0
+		if pct >= 35 && !canXOR {
+			if enc.repairCredit < 200 || nOut+1 >= streamMaxOutBufs {
+				break
+			}
+			r0, r1 := enc.emit2CauchyRangeLocked(enc.outBufs[nOut][:], enc.outBufs[nOut+1][:], 0, enc.winStart, enc.winLen, maxOutSize)
+			enc.repairCredit -= 200
+			if r0 != nil && r1 != nil {
+				nOut += 2
+			}
+			continue
+		}
+		if enc.repairCredit < 100 {
+			break
+		}
 		rep := enc.emitRepairLocked(enc.outBufs[nOut][:], 0, maxOutSize)
 		enc.repairCredit -= 100
 		if rep != nil {
@@ -542,8 +577,14 @@ func (enc *streamFECEncoder) emit2CauchyRangeLocked(dst0, dst1 []byte, flags uin
 	if maxLen < 2 || hdrEnd+maxLen > maxOutSize || hdrEnd+maxLen > len(dst0) || hdrEnd+maxLen > len(dst1) {
 		return nil, nil
 	}
-	p0 := dst0[hdrEnd : hdrEnd+maxLen]
-	p1 := dst1[hdrEnd : hdrEnd+maxLen]
+	maxLenPad := (maxLen + 31) &^ 31
+	usePad := maxLenPad <= maxPacketSize && hdrEnd+maxLenPad <= len(dst0) && hdrEnd+maxLenPad <= len(dst1)
+	effMaxLen := maxLen
+	if usePad {
+		effMaxLen = maxLenPad
+	}
+	p0 := dst0[hdrEnd : hdrEnd+effMaxLen]
+	p1 := dst1[hdrEnd : hdrEnd+effMaxLen]
 	id0 := enc.nextCauchyIDLocked()
 	id1 := enc.nextCauchyIDLocked()
 	hasFirst := false
@@ -555,15 +596,22 @@ func (enc *streamFECEncoder) emit2CauchyRangeLocked(dst0, dst1 []byte, flags uin
 		}
 		c0 := streamCoeff(id0, seq)
 		c1 := streamCoeff(id1, seq)
-		src := slot.buf[:slot.length]
+		srcLen := slot.length
+		if usePad {
+			srcLen = (srcLen + 31) &^ 31
+			if srcLen > maxLenPad {
+				srcLen = maxLenPad
+			}
+		}
+		src := slot.buf[:srcLen]
 		if !hasFirst {
 			gfMulSlice(p0[:len(src)], src, c0)
-			if len(src) < maxLen {
-				clear(p0[len(src):maxLen])
+			if len(src) < effMaxLen {
+				clear(p0[len(src):effMaxLen])
 			}
 			gfMulSlice(p1[:len(src)], src, c1)
-			if len(src) < maxLen {
-				clear(p1[len(src):maxLen])
+			if len(src) < effMaxLen {
+				clear(p1[len(src):effMaxLen])
 			}
 			hasFirst = true
 		} else {
