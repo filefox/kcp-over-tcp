@@ -57,6 +57,10 @@ const (
 	typeTailParity     = 0xf4 // FEC packet type: shortened-RS tail-closing parity shard (byte 6 = actualData)
 	typeHARQParity     = 0xf5 // FEC packet type: HARQ repair parity shard (non-prunable)
 	typeHARQTailParity = 0xf6 // FEC packet type: HARQ repair shortened-RS tail parity shard (non-prunable)
+	typeStreamData         = 0xf7 // FEC packet type: sliding-window StreamFEC data packet
+	typeStreamRepair       = 0xf8 // FEC packet type: sliding-window StreamFEC repair packet
+	streamRepairHeaderSize = 10   // baseSeq(4B) + flag(2B) + winLen(1B) + repairID(1B) + maxLen(2B)
+	streamRepairFlagHARQ   = 1    // high byte of typeStreamRepair flag for on-demand HARQ repair (0x01f8)
 	maxDynamicFECTier  = 7    // 0=base, 1=20/8, 2=20/12, 3=bypass(0x03f1), 4=40/10, 5=40/18, 6=40/28, 7=40/38
 	fecTierBypass     = 3    // 0x03f1: explicit 0% FEC data packet (receiver skips fecDecoder completely)
 	maxShardSets      = 3    // discard sets more than this many shard-set intervals behind the newest
@@ -161,6 +165,12 @@ func parseFECFlag(raw uint16) (baseType uint16, tier uint8, ok bool) {
 	}
 	if b == typeData && t == fecTierBypass {
 		return typeData, fecTierBypass, true
+	}
+	if b == typeStreamData && t == 0 {
+		return typeStreamData, 0, true
+	}
+	if b == typeStreamRepair && (t == 0 || t == streamRepairFlagHARQ) {
+		return typeStreamRepair, t, true
 	}
 	if (b == typeData || b == typeParity || b == typeTailParity || b == typeHARQParity || b == typeHARQTailParity) && t <= maxDynamicFECTier && t != fecTierBypass {
 		return b, t, true

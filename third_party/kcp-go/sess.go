@@ -198,6 +198,15 @@ type (
 		harqBuf     [4]harqNackReq
 		harqStats   harqCacheStats
 
+		// Sliding-window StreamFEC (optional, negotiated via capStreamFEC)
+		streamFECEnabled atomic.Bool
+		streamFECEnc     atomic.Pointer[streamFECEncoder]
+		streamFECDecoder *streamFECDecoder
+		streamFECProfile atomic.Uint32
+		kcpSndUna        atomic.Uint32
+		hasKcpSndUna     atomic.Bool
+		streamHarqBuf    [2]streamHarqNackReq
+
 		// updaterSuspended reports whether the periodic update() loop is suspended because
 		// there are no outstanding KCP segments, the remote window is open, and
 		// no probes or ACKs are pending. resumeUpdate() clears the flag and schedules
@@ -659,6 +668,9 @@ func (s *UDPSession) doClose() {
 	// same mutex and cannot enqueue. After active senders finish below, the
 	// queue can be safely discarded.
 	s.mutex.Lock()
+	if s.streamFECDecoder != nil {
+		s.streamFECDecoder.clear()
+	}
 	s.mutex.Unlock()
 
 	s.sender.postProcessCalls.Wait()
@@ -818,6 +830,9 @@ func (s *UDPSession) SetFECBypassMarker(enable bool) {
 	if s.fecEncoder != nil {
 		s.fecEncoder.SetBypassMarker(enable)
 	}
+	if senc := s.streamFECEnc.Load(); senc != nil {
+		senc.SetBypassMarker(enable)
+	}
 }
 
 // SetFECIdleReset configures the idle duration after which a skipped FEC encoder
@@ -842,6 +857,9 @@ func (s *UDPSession) SetFECTailFlush(enable bool) {
 	if s.fecEncoder != nil {
 		s.fecEncoder.SetTailFlush(enable)
 	}
+	if senc := s.streamFECEnc.Load(); senc != nil {
+		senc.SetTailFlush(enable)
+	}
 }
 
 // SetFECTailLossPermille sets the estimated physical loss (0..750 permille) for tail parity sizing.
@@ -849,6 +867,116 @@ func (s *UDPSession) SetFECTailLossPermille(permille uint32) {
 	if s.fecEncoder != nil {
 		s.fecEncoder.SetTailLossPermille(permille)
 	}
+	if senc := s.streamFECEnc.Load(); senc != nil {
+		senc.SetTailLossPermille(permille)
+	}
+}
+
+// SetStreamFECEnabled toggles sliding-window StreamFEC encoding for outgoing packets.
+// Only enable after negotiating capStreamFEC with the peer.
+func (s *UDPSession) SetStreamFECEnabled(enable bool) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if enable && s.fecEncoder != nil {
+		senc := s.streamFECEnc.Load()
+		if senc == nil {
+			senc = newStreamFECEncoder(s.fecEncoder.headerOffset)
+			senc.SetBypassMarker(s.fecEncoder.bypassMarker.Load())
+			senc.SetTailFlush(s.fecEncoder.tailFlushEnabled.Load())
+			senc.SetTailLossPermille(s.fecEncoder.tailLossPermille.Load())
+			senc.SetProfile(StreamFECProfile(s.streamFECProfile.Load()))
+			s.streamFECEnc.Store(senc)
+		}
+		s.streamFECEnabled.Store(true)
+		return
+	}
+	s.streamFECEnabled.Store(false)
+}
+
+// SetStreamFECPct sets the active target redundancy percentage (0..95) for StreamFEC.
+func (s *UDPSession) SetStreamFECPct(pct int) {
+	if senc := s.streamFECEnc.Load(); senc != nil {
+		senc.SetFECPct(pct)
+	}
+}
+
+// SetStreamFECProfile configures the CPU/window complexity profile for StreamFEC.
+func (s *UDPSession) SetStreamFECProfile(profile StreamFECProfile) {
+	s.streamFECProfile.Store(uint32(profile))
+	if senc := s.streamFECEnc.Load(); senc != nil {
+		senc.SetProfile(profile)
+	}
+	s.mutex.Lock()
+	if s.streamFECDecoder != nil {
+		s.streamFECDecoder.SetProfile(profile)
+	}
+	s.mutex.Unlock()
+}
+
+// StreamFECStats returns a snapshot of per-session sliding-window StreamFEC counters.
+func (s *UDPSession) StreamFECStats() StreamFECStats {
+	var st StreamFECStats
+	if senc := s.streamFECEnc.Load(); senc != nil {
+		st.XORRepairs = senc.xorRepairs.Load()
+		st.CauchyRepairs = senc.cauchyRepairs.Load()
+		st.HARQRepairs = senc.harqRepairs.Load()
+		st.TailRepairs = senc.tailRepairs.Load()
+		st.ActiveWindow = senc.activeWindow()
+		st.Profile = senc.effectiveProfile()
+	} else {
+		p := StreamFECProfile(s.streamFECProfile.Load())
+		if p == StreamFECProfileAuto {
+			p = detectStreamFECProfile()
+		}
+		st.Profile = p
+	}
+	s.mutex.Lock()
+	if s.streamFECDecoder != nil {
+		st.RecoveredPkts = s.streamFECDecoder.recoveredPkts.Load()
+		st.SkippedOverCap = s.streamFECDecoder.skippedOverCap.Load()
+		st.ActiveEqs = s.streamFECDecoder.activeEqs
+	}
+	s.mutex.Unlock()
+	return st
+}
+
+// HandleStreamHARQNack emits up to `missing` fresh StreamFEC Cauchy repair packets
+// covering `targetSeq` directly from the live encoder window.
+func (s *UDPSession) HandleStreamHARQNack(targetSeq uint32, missing uint16) int {
+	if !s.harqEnabled.Load() || !s.streamFECEnabled.Load() {
+		return 0
+	}
+	senc := s.streamFECEnc.Load()
+	if senc == nil {
+		return 0
+	}
+	s.harqStats.nacksReceived.Add(1)
+	maxOut := maxPacketSize
+	if ac, ok := s.block.(*aeadCrypt); ok {
+		maxOut -= ac.Overhead()
+	}
+	s.mutex.Lock()
+	closed := s.isClosed()
+	s.mutex.Unlock()
+	if closed {
+		return 0
+	}
+	repairs := senc.takeHARQRepairs(targetSeq, int(missing), maxOut)
+	if len(repairs) == 0 {
+		return 0
+	}
+	queued := 0
+	for _, buf := range repairs {
+		if s.sender.queue.push(sendRequest{buffer: buf, harqRepair: true, enqMs: currentMs()}) {
+			queued++
+		} else {
+			defaultBufferPool.Put(buf)
+		}
+	}
+	if queued > 0 {
+		s.kickSender()
+	}
+	return queued
 }
 
 type harqCacheStats struct {
@@ -950,6 +1078,9 @@ func (s *UDPSession) hasPendingHARQGroupsLocked() bool {
 			return true
 		}
 	}
+	if s.streamFECDecoder != nil && s.streamFECDecoder.hasPendingGap() {
+		return true
+	}
 	return false
 }
 
@@ -975,6 +1106,15 @@ func (s *UDPSession) collectAndSendHARQNacksLocked(includeNewest bool) {
 		pkt := EncodeHARQNackOOB(rq.tier, rq.shardID, rq.missing)
 		if s.sendOOBLocked(pkt[:]) == nil {
 			s.harqStats.nacksSent.Add(1)
+		}
+	}
+	if s.streamFECDecoder != nil && s.streamFECDecoder.hasNewest {
+		sReqs := s.streamFECDecoder.collectHARQNacks(nowMs, srtt, s.streamHarqBuf[:0])
+		for _, rq := range sReqs {
+			pkt := EncodeStreamHARQNackOOB(rq.targetSeq, rq.missing)
+			if s.sendOOBLocked(pkt[:]) == nil {
+				s.harqStats.nacksSent.Add(1)
+			}
 		}
 	}
 }
@@ -1205,8 +1345,21 @@ func (s *UDPSession) postProcess(w *txWorker) (more bool) {
 				s.notifyWriteEvent()
 			}
 			if s.fecEncoder != nil {
+				var senc *streamFECEncoder
+				if s.streamFECEnabled.Load() {
+					senc = s.streamFECEnc.Load()
+				}
+				hasPending := false
+				tailEnabled := false
+				if senc != nil {
+					hasPending = senc.HasPendingTail()
+					tailEnabled = senc.TailFlushEnabled()
+				} else {
+					hasPending = s.fecEncoder.HasPendingTail()
+					tailEnabled = s.fecEncoder.TailFlushEnabled()
+				}
 				flushedTail := false
-				if s.tailFlushPending.Swap(false) && s.fecEncoder.HasPendingTail() {
+				if s.tailFlushPending.Swap(false) && hasPending {
 					if due := s.tailFlushDue.Load(); due > 0 && time.Now().UnixNano() >= due {
 						s.tailFlushDue.Store(0)
 						flushedTail = true
@@ -1214,7 +1367,16 @@ func (s *UDPSession) postProcess(w *txWorker) (more bool) {
 						if ac, ok := s.block.(*aeadCrypt); ok {
 							maxOut -= ac.Overhead()
 						}
-						if ecc := s.fecEncoder.flushTail(maxOut); len(ecc) > 0 {
+						var ecc [][]byte
+						if senc != nil {
+							if s.hasKcpSndUna.Load() {
+								senc.SetAckedKCPSN(s.kcpSndUna.Load())
+							}
+							ecc = senc.flushTail(maxOut)
+						} else {
+							ecc = s.fecEncoder.flushTail(maxOut)
+						}
+						if len(ecc) > 0 {
 							s.encryptECC(ecc)
 							for k := range ecc {
 								bts := defaultBufferPool.Get()[:len(ecc[k])]
@@ -1231,10 +1393,15 @@ func (s *UDPSession) postProcess(w *txWorker) (more bool) {
 							s.sendTx(w, bytesToSend)
 							bytesToSend = 0
 						}
+						if senc != nil {
+							hasPending = senc.HasPendingTail()
+						} else {
+							hasPending = s.fecEncoder.HasPendingTail()
+						}
 					}
 				}
 				if !flushedTail {
-					if processedAny && s.fecEncoder.TailFlushEnabled() && s.fecEncoder.HasPendingTail() {
+					if processedAny && tailEnabled && hasPending {
 						nowNs := time.Now().UnixNano()
 						newDue := nowNs + int64(2*time.Millisecond)
 						oldDue := s.tailFlushDue.Load()
@@ -1242,7 +1409,7 @@ func (s *UDPSession) postProcess(w *txWorker) (more bool) {
 						if oldDue == 0 || newDue-oldDue > 500_000 {
 							s.armTailTimer(2 * time.Millisecond)
 						}
-					} else if !s.fecEncoder.HasPendingTail() {
+					} else if !hasPending {
 						s.tailFlushDue.Store(0)
 					} else if due := s.tailFlushDue.Load(); due > 0 {
 						if rem := time.Duration(due - time.Now().UnixNano()); rem > 0 {
@@ -1266,7 +1433,22 @@ func (s *UDPSession) postProcess(w *txWorker) (more bool) {
 		// --- Stage 1: FEC encoding ---
 		if s.fecEncoder != nil && !harqRepair {
 			if !oob {
-				ecc = s.fecEncoder.encode(buf, maxFECEncodeLatency)
+				if s.streamFECEnabled.Load() {
+					if senc := s.streamFECEnc.Load(); senc != nil {
+						if s.hasKcpSndUna.Load() {
+							senc.SetAckedKCPSN(s.kcpSndUna.Load())
+						}
+						maxOut := maxPacketSize
+						if ac, ok := s.block.(*aeadCrypt); ok {
+							maxOut -= ac.Overhead()
+						}
+						ecc = senc.encode(buf, maxOut)
+					} else {
+						ecc = s.fecEncoder.encode(buf, maxFECEncodeLatency)
+					}
+				} else {
+					ecc = s.fecEncoder.encode(buf, maxFECEncodeLatency)
+				}
 			} else {
 				s.fecEncoder.encodeOOB(buf)
 			}
@@ -1715,6 +1897,10 @@ func (s *UDPSession) kcpInput(data []byte) {
 				s.HandleHARQNack(tier, shardID, missing)
 				return
 			}
+			if targetSeq, missing, ok := DecodeStreamHARQNackOOB(payload); ok {
+				s.HandleStreamHARQNack(targetSeq, missing)
+				return
+			}
 		}
 		if callback := s.callbackForOOB.Load(); callback != nil {
 			// Data layout: | FEC header (fecPacketHeaderSize) | conv (4B) | OOB payload |
@@ -1722,7 +1908,7 @@ func (s *UDPSession) kcpInput(data []byte) {
 		}
 		return
 	}
-	if isFEC && (baseType == typeData || baseType == typeParity || baseType == typeTailParity || baseType == typeHARQParity || baseType == typeHARQTailParity) && len(data) < fecPacketHeaderSize {
+	if isFEC && (baseType == typeData || baseType == typeParity || baseType == typeTailParity || baseType == typeHARQParity || baseType == typeHARQTailParity || baseType == typeStreamData || baseType == typeStreamRepair) && len(data) < fecPacketHeaderSize {
 		DefaultSnmp.increaseInErrs()
 		return
 	}
@@ -1741,13 +1927,46 @@ func (s *UDPSession) kcpInput(data []byte) {
 	defer s.resumeUpdateMode(ackOnly, iv)
 	defer s.mutex.Unlock()
 
-	if isFEC && (baseType == typeData || baseType == typeParity || baseType == typeTailParity || baseType == typeHARQParity || baseType == typeHARQTailParity) {
+	if isFEC && (baseType == typeStreamData || baseType == typeStreamRepair) {
+		if s.streamFECDecoder == nil {
+			s.streamFECDecoder = newStreamFECDecoder()
+			s.streamFECDecoder.SetProfile(StreamFECProfile(s.streamFECProfile.Load()))
+		}
+		var kcpInErrors uint64
+		if baseType == typeStreamData {
+			if ret := s.kcp.Input(data[fecPacketHeaderSize:], IKCP_PACKET_REGULAR, s.ackNoDelay); ret != 0 {
+				kcpInErrors++
+			}
+		}
+		recovers := s.streamFECDecoder.decode(fecPacket(data))
+		for _, r := range recovers {
+			if len(r) >= 2 {
+				sz := binary.LittleEndian.Uint16(r)
+				if int(sz) <= len(r) && sz >= 2 {
+					if ret := s.kcp.Input(r[2:sz], IKCP_PACKET_FEC, s.ackNoDelay); ret != 0 {
+						kcpInErrors++
+					}
+				}
+			}
+			defaultBufferPool.Put(r)
+		}
+		if kcpInErrors > 0 {
+			DefaultSnmp.addKCPInErrors(kcpInErrors)
+		}
+		s.kcpSndUna.Store(s.kcp.snd_una)
+		s.hasKcpSndUna.Store(true)
+		if s.harqEnabled.Load() {
+			s.collectAndSendHARQNacksLocked(false)
+		}
+	} else if isFEC && (baseType == typeData || baseType == typeParity || baseType == typeTailParity || baseType == typeHARQParity || baseType == typeHARQTailParity) {
 		// Explicit 0% FEC bypass packet (0x03f1): feed directly into KCP without
 		// touching fecDecoder (zero buffer-pool copy and zero ring-slot churn).
 		if baseType == typeData && tier == fecTierBypass {
 			if ret := s.kcp.Input(data[fecPacketHeaderSize:], IKCP_PACKET_REGULAR, s.ackNoDelay); ret != 0 {
 				DefaultSnmp.addKCPInErrors(1)
 			}
+			s.kcpSndUna.Store(s.kcp.snd_una)
+			s.hasKcpSndUna.Store(true)
 		} else {
 			var kcpInErrors uint64
 			f := fecPacket(data)
@@ -1800,6 +2019,8 @@ func (s *UDPSession) kcpInput(data []byte) {
 			if kcpInErrors > 0 {
 				DefaultSnmp.addKCPInErrors(kcpInErrors)
 			}
+			s.kcpSndUna.Store(s.kcp.snd_una)
+			s.hasKcpSndUna.Store(true)
 			if s.harqEnabled.Load() {
 				s.collectAndSendHARQNacksLocked(false)
 			}
@@ -1809,6 +2030,8 @@ func (s *UDPSession) kcpInput(data []byte) {
 		if ret := s.kcp.Input(data, IKCP_PACKET_REGULAR, s.ackNoDelay); ret != 0 {
 			DefaultSnmp.addKCPInErrors(1)
 		}
+		s.kcpSndUna.Store(s.kcp.snd_una)
+		s.hasKcpSndUna.Store(true)
 	}
 
 	if s.kcp.PeekSize() > 0 {

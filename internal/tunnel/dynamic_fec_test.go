@@ -3,6 +3,7 @@ package tunnel
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"io"
 	"net"
 	"net/netip"
@@ -659,5 +660,83 @@ func TestExtFECProbePassesWhenParityCutsHighRandomLoss(t *testing.T) {
 	if lastFEC.reason != "" || lastTune.reason != "" || gotFEC2 != 95 || polCap2 {
 		t.Fatalf("proven high random loss must NOT false-rollback: rbFEC=%+v rbTune=%+v fec=%d%% polCap=%v",
 			lastFEC, lastTune, gotFEC2, polCap2)
+	}
+}
+
+func TestStreamFECCapNegotiationAndPacketInspection(t *testing.T) {
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 77), Port: 443}
+	mc := newFakeAckPacketConn(peer)
+	defer mc.Close()
+	autoFEC := true
+	autoTune := true
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		BandwidthMbps: 200,
+		DataShards:    10,
+		ParityShards:  3,
+		AutoFEC:       &autoFEC,
+		AutoTune:      &autoTune,
+	}
+	pacer := WrapBrutalPacketConn(mc, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+
+	// Build synthetic StreamFEC data (0x00f7), proactive repair (0x00f8), and HARQ repair (0x01f8) packets.
+	dataPkt := make([]byte, fecHeaderLen+2+24)
+	binary.LittleEndian.PutUint32(dataPkt[0:4], 42)
+	binary.LittleEndian.PutUint16(dataPkt[4:6], fecTypeStreamData)
+	binary.LittleEndian.PutUint16(dataPkt[6:8], 26)
+	dataPkt[8+4] = kcpCmdPush
+	binary.LittleEndian.PutUint32(dataPkt[8+12:8+16], 1001)
+	binary.LittleEndian.PutUint32(dataPkt[8+16:8+20], 999)
+
+	isACK, isPush, sn, isParity, _, _, _, _ := pacer.inspectOutgoing(dataPkt)
+	if isACK || !isPush || sn != 1001 || isParity {
+		t.Fatalf("inspectOutgoing(0x00f7) = ack=%v push=%v sn=%d parity=%v", isACK, isPush, sn, isParity)
+	}
+	una, hasUNA, isFECData, isFECParity, isBypass, inPush, pushSN := pacer.inspectIncoming(dataPkt)
+	if !hasUNA || una != 999 || !isFECData || isFECParity || isBypass || !inPush || pushSN != 1001 {
+		t.Fatalf("inspectIncoming(0x00f7) = una=%d(%v) data=%v parity=%v bypass=%v push=%v(%d)",
+			una, hasUNA, isFECData, isFECParity, isBypass, inPush, pushSN)
+	}
+
+	repPkt := make([]byte, 20)
+	binary.LittleEndian.PutUint16(repPkt[4:6], fecTypeStreamRepair)
+	isACK, isPush, _, isParity, _, _, _, _ = pacer.inspectOutgoing(repPkt)
+	if isACK || isPush || isParity {
+		t.Fatalf("inspectOutgoing(0x00f8) must not be pruned: ack=%v push=%v parity=%v", isACK, isPush, isParity)
+	}
+	_, _, isFECData, isFECParity, _, _, _ = pacer.inspectIncoming(repPkt)
+	if isFECData || !isFECParity {
+		t.Fatalf("inspectIncoming(0x00f8) want isFECParity=true, got data=%v parity=%v", isFECData, isFECParity)
+	}
+
+	harqPkt := make([]byte, 20)
+	binary.LittleEndian.PutUint16(harqPkt[4:6], fecTypeStreamHARQ)
+	_, _, isFECData, isFECParity, _, _, _ = pacer.inspectIncoming(harqPkt)
+	if isFECData || isFECParity {
+		t.Fatalf("inspectIncoming(0x01f8) want data=false parity=false, got data=%v parity=%v", isFECData, isFECParity)
+	}
+
+	// Verify per-session EnableSessionStreamFEC unlocks 95% without affecting legacy sibling session.
+	sessStream, err := kcp.NewConn2(peer, nil, 10, 3, mc)
+	if err != nil {
+		t.Fatalf("NewConn2 stream: %v", err)
+	}
+	defer sessStream.Close()
+	sessLegacy, err := kcp.NewConn2(peer, nil, 10, 3, mc)
+	if err != nil {
+		t.Fatalf("NewConn2 legacy: %v", err)
+	}
+	defer sessLegacy.Close()
+
+	pacer.RegisterKCPSession(peer, sessStream)
+	pacer.RegisterKCPSession(peer, sessLegacy)
+	pacer.EnableSessionStreamFEC(peer, sessStream, true)
+
+	if got := pacer.SessionMaxFECPct(peer, sessStream); got != extMaxFECPct {
+		t.Fatalf("stream session max FEC = %d%%, want %d%%", got, extMaxFECPct)
+	}
+	if got := pacer.SessionMaxFECPct(peer, sessLegacy); got != pacer.maxFECPct {
+		t.Fatalf("legacy sibling max FEC = %d%%, want %d%%", got, pacer.maxFECPct)
 	}
 }
