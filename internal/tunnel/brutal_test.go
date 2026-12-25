@@ -3961,4 +3961,420 @@ func TestLosslessRateProtectionBreaksFrozenLossEWMASpiral(t *testing.T) {
 	}
 }
 
+func TestExtCleanAntiOscillationBackoffAndXORGuard(t *testing.T) {
+	stub := &stubPacketConn{}
+	autoFEC := true
+	autoTuneOn := true
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		MTU:           1350,
+		DataShards:    10,
+		ParityShards:  3,
+		BandwidthMbps: 100,
+		AutoFEC:       &autoFEC,
+		AutoTune:      &autoTuneOn,
+	}
+	pacer := WrapBrutalPacketConn(stub, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 238), Port: 443}
+	pacer.EnableHostDynamicFEC(peer)
+	hp := pacer.getPeer(peer).host
+
+	t0 := time.Now()
+	hp.mu.Lock()
+	hp.extFEC.Store(true)
+	hp.streamFEC.Store(true)
+	hp.activeFECPct.Store(15)
+	hp.peerRawLossValid = true
+	hp.peerRawLastAt = t0
+	hp.peerSteadyHasSample = true
+	hp.peerSteadyLoss = 0.14
+	hp.peerSteadySeen = 256
+	hp.randomLossProven = true
+	hp.winNew = 128
+
+	// 1. Trigger ext-loss escalation -> >=30%.
+	esc := pacer.updateAutoFECLocked(hp, t0, 0.14, true, false, true)
+	if esc.reason == "" {
+		esc = pacer.updateAutoFECLocked(hp, t0.Add(250*time.Millisecond), 0.14, true, false, true)
+	}
+	if esc.reason != "ext-loss" || esc.newPct < 30 {
+		hp.mu.Unlock()
+		t.Fatalf("expected ext-loss escalation >=30%%, got %+v", esc)
+	}
+	hp.activeFECPct.Store(30)
+
+	// 2. Clean windows within 4s post-ext-loss cooldown must NOT drop.
+	hp.peerSteadyLoss = 0.0
+	hp.lossEWMA = 0.0
+	hp.winNew = 40
+	for i := 0; i < 3; i++ {
+		at := t0.Add(time.Duration(1250+i*100) * time.Millisecond)
+		hp.peerRawLastAt = at
+		if chg := pacer.updateAutoFECLocked(hp, at, 0.0, true, false, true); chg.newPct != 0 || hp.activeFECPct.Load() != 30 {
+			hp.mu.Unlock()
+			t.Fatalf("ext-clean bypassed 4s cooldown: %+v active=%d", chg, hp.activeFECPct.Load())
+		}
+	}
+
+	// 3. After 4s cooldown, step down smoothly: 30 -> 20 -> 10 -> 4 (pure-XOR guard).
+	stepAt := func(base time.Time) fecChange {
+		var c fecChange
+		for i := 0; i < 2; i++ {
+			at := base.Add(time.Duration(i*250) * time.Millisecond)
+			hp.peerRawLastAt = at
+			c = pacer.updateAutoFECLocked(hp, at, 0.0, true, false, true)
+		}
+		return c
+	}
+	if c := stepAt(t0.Add(4500 * time.Millisecond)); c.reason != "ext-clean" || c.newPct != 20 {
+		hp.mu.Unlock()
+		t.Fatalf("expected 30->20 ext-clean, got %+v active=%d", c, hp.activeFECPct.Load())
+	}
+	if c := stepAt(t0.Add(6500 * time.Millisecond)); c.reason != "ext-clean" || c.newPct != 10 {
+		hp.mu.Unlock()
+		t.Fatalf("expected 20->10 ext-clean, got %+v active=%d", c, hp.activeFECPct.Load())
+	}
+	if c := stepAt(t0.Add(8500 * time.Millisecond)); c.reason != "ext-clean" || c.newPct != streamFECCleanXORGuardPct {
+		hp.mu.Unlock()
+		t.Fatalf("expected 10->%d pure-XOR guard, got %+v active=%d", streamFECCleanXORGuardPct, c, hp.activeFECPct.Load())
+	}
+
+	// 4. While fecCleanPkts < 600, must hold at 4% pure-XOR guard.
+	if c := stepAt(t0.Add(10500 * time.Millisecond)); c.reason != "" || hp.activeFECPct.Load() != streamFECCleanXORGuardPct {
+		hp.mu.Unlock()
+		t.Fatalf("expected hold at %d%% guard with fecCleanPkts=%d, got %+v active=%d",
+			streamFECCleanXORGuardPct, hp.fecCleanPkts, c, hp.activeFECPct.Load())
+	}
+
+	// 5. Once fecCleanPkts >= 600, drops 4 -> 0.
+	hp.winNew = 100
+	if c := stepAt(t0.Add(12500 * time.Millisecond)); c.reason != "ext-clean" || c.newPct != 0 {
+		hp.mu.Unlock()
+		t.Fatalf("expected %d->0 ext-clean once cleanPkts>=600, got %+v active=%d cleanPkts=%d",
+			streamFECCleanXORGuardPct, c, hp.activeFECPct.Load(), hp.fecCleanPkts)
+	}
+
+	// 6. Trigger ext-loss within 45s -> fecCleanBackoff increments to 1, cooldown doubles to 8s.
+	t1 := t0.Add(15 * time.Second)
+	hp.peerSteadyLoss = 0.14
+	hp.peerRawLastAt = t1
+	hp.winNew = 128
+	esc2 := pacer.updateAutoFECLocked(hp, t1, 0.14, true, false, true)
+	if esc2.reason == "" {
+		hp.peerRawLastAt = t1.Add(250 * time.Millisecond)
+		esc2 = pacer.updateAutoFECLocked(hp, t1.Add(250*time.Millisecond), 0.14, true, false, true)
+	}
+	if esc2.reason != "ext-loss" || hp.fecCleanBackoff != 1 {
+		hp.mu.Unlock()
+		t.Fatalf("expected ext-loss backoff=1, got chg=%+v backoff=%d", esc2, hp.fecCleanBackoff)
+	}
+
+	// 7. 5s..6s after t1 (>4s, <8s doubled cooldown) must NOT drop.
+	hp.peerSteadyLoss = 0.0
+	hp.lossEWMA = 0.0
+	hp.winNew = 128
+	for i := 0; i < 3; i++ {
+		at := t1.Add(time.Duration(5000+i*250) * time.Millisecond)
+		hp.peerRawLastAt = at
+		if chg := pacer.updateAutoFECLocked(hp, at, 0.0, true, false, true); chg.newPct != 0 {
+			hp.mu.Unlock()
+			t.Fatalf("expected doubled 8s cooldown to block ext-clean at +%.2fs, got %+v",
+				at.Sub(t1).Seconds(), chg)
+		}
+	}
+	if need := extCleanBaseZeroPkts << hp.fecCleanBackoff; need != 1200 {
+		hp.mu.Unlock()
+		t.Fatalf("expected doubled zeroPktsNeeded=1200, got %d", need)
+	}
+	hp.mu.Unlock()
+}
+
+func TestExtDesiredFECWilsonAndBurstSizing(t *testing.T) {
+	stub := &stubPacketConn{}
+	autoFEC := true
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		MTU:           1350,
+		DataShards:    10,
+		ParityShards:  3,
+		BandwidthMbps: 100,
+		AutoFEC:       &autoFEC,
+	}
+	pacer := WrapBrutalPacketConn(stub, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 239), Port: 443}
+	pacer.EnableHostDynamicFEC(peer)
+	hp := pacer.getPeer(peer).host
+
+	hp.mu.Lock()
+	defer hp.mu.Unlock()
+	hp.extFEC.Store(true)
+	hp.streamFEC.Store(true)
+	hp.peerSteadyHasSample = true
+	hp.peerBurstLevel = 0
+
+	hp.peerSteadySeen = 48
+	smallPct := pacer.extDesiredFECPctLocked(hp, 0.05, 0.0, 95)
+	hp.peerSteadySeen = 512
+	largePct := pacer.extDesiredFECPctLocked(hp, 0.05, 0.0, 95)
+	if smallPct <= largePct {
+		t.Fatalf("expected Wilson upper bound smallSeen(48)=%d%% > largeSeen(512)=%d%%", smallPct, largePct)
+	}
+
+	hp.peerBurstLevel = 0
+	noBurstPct := pacer.extDesiredFECPctLocked(hp, 0.10, 0.0, 95)
+	hp.peerBurstLevel = 2
+	burstPct := pacer.extDesiredFECPctLocked(hp, 0.10, 0.0, 95)
+	if burstPct <= noBurstPct {
+		t.Fatalf("expected burstLevel=2 (%d%%) > burstLevel=0 (%d%%) at 10%% loss", burstPct, noBurstPct)
+	}
+}
+
+func TestRACKAdaptiveReorderWindowAbsorbsWideECMPReordering(t *testing.T) {
+	stub := &stubPacketConn{}
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		MTU:           1350,
+		DataShards:    10,
+		ParityShards:  3,
+		BandwidthMbps: 600,
+	}
+	pacer := WrapBrutalPacketConn(stub, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 240), Port: 40443}
+	ps := pacer.getPeer(peer)
+	ps.host.minSRTTMsAtomic.Store(150) // maxAgeNs = 80ms
+
+	// 1. Seed sn=1..5, jump to sn=106 (100-packet ECMP gap), backdate gap epoch by 15ms.
+	for sn := uint32(1); sn <= 5; sn++ {
+		pacer.recordIncomingPacketForPeer(ps, 0, 1300, false, false, false, false, true, sn)
+	}
+	pacer.recordIncomingPacketForPeer(ps, 0, 1300, false, false, false, false, true, 106)
+	ps.rxSNMu.Lock()
+	oldTs := time.Now().UnixNano() - 15_000_000
+	for b := uint32(6 >> 3); b <= uint32(106>>3); b++ {
+		ps.rxEpochNs[b&31] = oldTs
+	}
+	ps.rxSNMu.Unlock()
+
+	for sn := uint32(6); sn <= 105; sn++ {
+		pacer.recordIncomingPacketForPeer(ps, 0, 1300, false, false, false, false, true, sn)
+	}
+	ps.rxSNMu.Lock()
+	wndPkts := ps.rxReordWndPkts
+	wndMs := ps.rxReordWndMs
+	ps.rxSNMu.Unlock()
+	if wndPkts < 100 || wndMs < 20 {
+		t.Fatalf("expected adapted reorder window >= (100 pkts, 20 ms), got (%d pkts, %d ms)", wndPkts, wndMs)
+	}
+
+	// Flush subsequent clean packets -> 0% physical loss & HARQ wait coupled above 12ms.
+	for sn := uint32(107); sn <= 140; sn++ {
+		pacer.recordIncomingPacketForPeer(ps, 0, 1300, false, false, false, false, true, sn)
+	}
+	if pct, ok := pacer.HostObservedLossPct(peer); !ok || pct != 0 {
+		t.Fatalf("expected 0%% observed loss after 100-pkt ECMP reorder, got (%d%%, %v)", pct, ok)
+	}
+	if waitMs := ps.host.rxReordWaitMs.Load(); waitMs <= 12 {
+		t.Fatalf("expected coupled rxReordWaitMs > 12ms, got %d", waitMs)
+	}
+
+	// 2. Subsequent 80-packet reorder burst absorbed with 0% loss via adaptive holdback.
+	pacer.recordIncomingPacketForPeer(ps, 0, 1300, false, false, false, false, true, 141)
+	pacer.recordIncomingPacketForPeer(ps, 0, 1300, false, false, false, false, true, 222)
+	for sn := uint32(142); sn <= 221; sn++ {
+		pacer.recordIncomingPacketForPeer(ps, 0, 1300, false, false, false, false, true, sn)
+	}
+	for sn := uint32(223); sn <= 260; sn++ {
+		pacer.recordIncomingPacketForPeer(ps, 0, 1300, false, false, false, false, true, sn)
+	}
+	if pct, ok := pacer.HostObservedLossPct(peer); !ok || pct != 0 {
+		t.Fatalf("expected 0%% observed loss after second 80-pkt reorder, got (%d%%, %v)", pct, ok)
+	}
+
+	// 3. Truly stale (>80ms maxAgeNs) late arrival must NOT be credited as reordering.
+	pacer.recordIncomingPacketForPeer(ps, 0, 1300, false, false, false, false, true, 261)
+	pacer.recordIncomingPacketForPeer(ps, 0, 1300, false, false, false, false, true, 265)
+	ps.rxSNMu.Lock()
+	staleTs := time.Now().UnixNano() - 120_000_000
+	for b := uint32(262 >> 3); b <= uint32(265>>3); b++ {
+		ps.rxEpochNs[b&31] = staleTs
+	}
+	ps.rxSNMu.Unlock()
+	// Flush gap so 262..264 are settled as missing.
+	for sn := uint32(266); sn <= 300; sn++ {
+		pacer.recordIncomingPacketForPeer(ps, 0, 1300, false, false, false, false, true, sn)
+	}
+	ps.rxSNMu.Lock()
+	beforeReord := ps.rxPendingReord
+	ps.rxSNMu.Unlock()
+	pacer.recordIncomingPacketForPeer(ps, 0, 1300, false, false, false, false, true, 262)
+	ps.rxSNMu.Lock()
+	afterReord := ps.rxPendingReord
+	ps.rxSNMu.Unlock()
+	if afterReord != beforeReord {
+		t.Fatalf("stale 120ms-late packet must NOT be credited as reorder: before=%d after=%d", beforeReord, afterReord)
+	}
+}
+
+func TestOWDCrossGuardExemptsReverseOnlyRTTAndBlackholeClamp(t *testing.T) {
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 241), Port: 40443}
+	mc := newFakeAckPacketConn(peer)
+	defer mc.Close()
+	autoFEC := true
+	autoTuneOn := true
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		MTU:           1350,
+		DataShards:    10,
+		ParityShards:  3,
+		BandwidthMbps: 100,
+		AutoFEC:       &autoFEC,
+		AutoTune:      &autoTuneOn,
+	}
+	pacer := WrapBrutalPacketConn(mc, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+	sess, err := kcp.NewConn2(peer, nil, 10, 3, mc)
+	if err != nil {
+		t.Fatalf("NewConn2: %v", err)
+	}
+	defer sess.Close()
+	sess.SetMtu(1350)
+	pacer.RegisterKCPSession(peer, sess)
+	pacer.EnableSessionStreamFEC(peer, sess, true)
+
+	hp := pacer.getPeer(peer).host
+	now := time.Now()
+	hp.mu.Lock()
+	hp.minSRTTMs = 50
+	hp.minSRTTMsAtomic.Store(50)
+	hp.lastSRTTMs = 120
+	hp.srttSeeded.Store(true)
+	hp.activeFECPct.Store(10)
+	hp.peerRawLossValid = true
+	hp.peerRawLastAt = now
+	hp.peerRawLoss = 0.08
+	hp.peerSteadyHasSample = true
+	hp.peerSteadyLoss = 0.08
+	hp.peerSteadySeen = 256
+	// Low forward OWD queue + flat slope while bidirectional SRTT is inflated -> reverseOnlyRTT=true!
+	hp.peerOWDValid = true
+	hp.peerFwdQueueMs = 2
+	hp.peerFwdSlope = 0.2
+	hp.peerOWDAt = now
+	hp.lossEWMA = 0.08
+	hp.winNew = 64
+	hp.winRetrans = 5
+	hp.winStart = now.Add(-300 * time.Millisecond)
+	hp.mu.Unlock()
+
+	// Test direct reverseOnlyRTT exemption semantics: with srttInflated=false passed to updateAutoFECLocked,
+	// escalation proceeds from 10% -> >=15% (whereas srttInflated=true without exemption holds at 10%).
+	hp.mu.Lock()
+	if chg := pacer.updateAutoFECLocked(hp, now, 0.08, true, true, true); chg.newPct != 0 {
+		hp.mu.Unlock()
+		t.Fatalf("expected srttInflated=true (forward congestion) to block escalation, got %+v", chg)
+	}
+	revOnly := true && hp.peerOWDValid && now.Sub(hp.peerOWDAt) <= 5*time.Second &&
+		hp.peerFwdQueueMs >= 0 && hp.peerFwdQueueMs < 12 && hp.peerFwdSlope <= 3.0
+	if !revOnly {
+		hp.mu.Unlock()
+		t.Fatal("expected revOnly=true for low forward OWD queue")
+	}
+	chg := pacer.updateAutoFECLocked(hp, now, 0.08, true, !revOnly, true)
+	if chg.reason == "" {
+		chg = pacer.updateAutoFECLocked(hp, now.Add(250*time.Millisecond), 0.08, true, !revOnly, true)
+	}
+	curAfter := hp.activeFECPct.Load()
+	extFlag := hp.extFEC.Load()
+	streamFlag := hp.streamFEC.Load()
+	hp.mu.Unlock()
+	if chg.reason != "ext-loss" || chg.newPct <= 10 {
+		t.Fatalf("expected reverseOnlyRTT exemption to allow ext-loss escalation, got %+v (cur=%d ext=%v stream=%v)", chg, curAfter, extFlag, streamFlag)
+	}
+
+	// Verify MTU blackhole clamp sets session MTU to 1200 after 2 consecutive zero-ACK retransmit windows.
+	hp.mu.Lock()
+	hp.lastRxAt = time.Now()
+	hp.blackholeStreak = 0
+	hp.mtuBlackholeClamped = false
+	hp.winAckedSegs.Store(0)
+	hp.mu.Unlock()
+	for round := 0; round < 2; round++ {
+		hp.mu.Lock()
+		hp.lastRxAt = time.Now()
+		hp.winNew = 2
+		hp.winRetrans = 16
+		hp.winWireBytes = 20000
+		hp.winStart = time.Now().Add(-300 * time.Millisecond)
+		hp.mu.Unlock()
+		_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, uint32(100+round), 1200), peer)
+	}
+	hp.mu.Lock()
+	clamped := hp.mtuBlackholeClamped
+	hp.mu.Unlock()
+	if !clamped {
+		t.Fatal("expected mtuBlackholeClamped == true after 2 zero-ACK retransmit windows")
+	}
+}
+
+func TestStreamFECColdConvergeAndCleanFastRespectXORGuard(t *testing.T) {
+	stub := &stubPacketConn{}
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		MTU:           1350,
+		DataShards:    10,
+		ParityShards:  3,
+		BandwidthMbps: 300,
+	}
+	pacer := WrapBrutalPacketConn(stub, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 99), Port: 40443}
+	hp := pacer.getPeer(peer).host
+	now := time.Now()
+
+	// 1. StreamFEC cold-converge must pause at streamFECCleanXORGuardPct (4%) and clear fecColdFastConverge.
+	hp.mu.Lock()
+	hp.streamFEC.Store(true)
+	hp.activeFECPct.Store(10)
+	hp.fecColdFastConverge = true
+	hp.fecWarmupDone = true
+	hp.fecDownSince = now.Add(-2 * time.Second)
+	hp.lossEWMA = 0.0
+	hp.winNew = 64
+	chg1 := pacer.updateAutoFECLocked(hp, now, 0.0, true, false, true)
+	if chg1.reason != "cold-converge" || chg1.newPct != 5 {
+		hp.mu.Unlock()
+		t.Fatalf("expected 10->5 cold-converge, got %+v", chg1)
+	}
+	chg2 := pacer.updateAutoFECLocked(hp, now.Add(1500*time.Millisecond), 0.0, true, false, true)
+	coldLeft := hp.fecColdFastConverge
+	hp.mu.Unlock()
+	if chg2.reason != "cold-converge" || chg2.newPct != streamFECCleanXORGuardPct || coldLeft {
+		t.Fatalf("expected 5->%d cold-converge stopping guard & clearing flag, got chg=%+v cold=%v", streamFECCleanXORGuardPct, chg2, coldLeft)
+	}
+
+	// 2. StreamFEC clean-fast must also stop at streamFECCleanXORGuardPct (4%), not drop straight to 0%.
+	hp.mu.Lock()
+	hp.activeFECPct.Store(10)
+	hp.fecFloorPct = 0
+	hp.fecFloorUntil = time.Time{}
+	hp.cleanBulkStreak = 1
+	hp.lossEWMA = 0.0
+	hp.winNew = 256
+	chg3 := pacer.updateAutoFECLocked(hp, now.Add(2*time.Second), 0.0, true, false, true)
+	// Next clean-fast window at 4% must hold at 4%.
+	hp.cleanBulkStreak = 1
+	chg4 := pacer.updateAutoFECLocked(hp, now.Add(2300*time.Millisecond), 0.0, true, false, true)
+	hp.mu.Unlock()
+	if chg3.reason != "clean-fast" || chg3.newPct != streamFECCleanXORGuardPct {
+		t.Fatalf("expected clean-fast 10->%d, got %+v", streamFECCleanXORGuardPct, chg3)
+	}
+	if chg4.newPct != 0 || hp.activeFECPct.Load() != streamFECCleanXORGuardPct {
+		t.Fatalf("expected clean-fast to hold at %d%%, got chg=%+v active=%d%%", streamFECCleanXORGuardPct, chg4, hp.activeFECPct.Load())
+	}
+}
+
 var _ = kcp.DefaultSnmp

@@ -482,3 +482,70 @@ func TestTLSFlightProfileEndToEnd(t *testing.T) {
 		t.Errorf("observed AppData record lengths = %v, want %v", appLens, want)
 	}
 }
+
+type mssClampLink struct {
+	rawlink.RawLink
+	clampMSS uint16
+}
+
+func (l *mssClampLink) WritePacketData(data []byte) error {
+	cp := append([]byte(nil), data...)
+	var pf packet.ParsedFrame
+	if packet.ParseFrame(cp, false, &pf) == nil && pf.SrcIP.Is4() && (pf.Flags&packet.FlagSYN) != 0 && len(pf.Options) >= 4 {
+		// Ethernet(14) + IPv4(20) -> TCP header at 34, options at 54.
+		if len(cp) >= 58 && cp[54] == 2 && cp[55] == 4 {
+			binary.BigEndian.PutUint16(cp[56:58], l.clampMSS)
+			cp[50] = 0
+			cp[51] = 0
+			pseudo := packet.PseudoHeaderSumAddr(pf.SrcIP, pf.DstIP, 6)
+			csum := packet.TCPChecksum(pseudo, cp[34:])
+			binary.BigEndian.PutUint16(cp[50:52], csum)
+		}
+	}
+	return l.RawLink.WritePacketData(cp)
+}
+
+func TestPassiveSYNACKMSSClamping(t *testing.T) {
+	cliLinkRaw, srvLinkRaw := rawlink.NewMockPair()
+	defer cliLinkRaw.Close()
+	defer srvLinkRaw.Close()
+	cliLink := &mssClampLink{RawLink: cliLinkRaw, clampMSS: 1360}
+	srvLink := &mssClampLink{RawLink: srvLinkRaw, clampMSS: 1360}
+	cliEnv, srvEnv := testEnvs()
+
+	srv, err := ListenServer(srvLink, ServerConfig{
+		Env: srvEnv, ListenPort: 443, PSK: []byte("mss-clamp-psk"), Cipher: "aes-128-gcm",
+		TLS:            crypto.TLSOptions{Enabled: true, ServerNames: []string{"www.microsoft.com"}},
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("ListenServer: %v", err)
+	}
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cli, err := DialClient(ctx, cliLink, ClientConfig{
+		Env: cliEnv, ServerIP: srvEnv.LocalIP, ServerPort: 443, PSK: []byte("mss-clamp-psk"), Cipher: "aes-128-gcm",
+		TLS:            crypto.TLSOptions{Enabled: true, SNI: "www.microsoft.com", Fingerprint: "chrome"},
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("DialClient: %v", err)
+	}
+	defer cli.Close()
+
+	if got := cli.PeerMSS(); got != 1360 {
+		t.Fatalf("client PeerMSS = %d, want 1360", got)
+	}
+	wantMTU := 1360 - (packet.TLSDataHeaderLen + packet.AEADTagLen) - 10 // 1321
+	if got := cli.SafeKCPMTU(true); got != wantMTU {
+		t.Fatalf("client SafeKCPMTU(true) = %d, want %d", got, wantMTU)
+	}
+	if got := srv.PeerMSS(cli.LocalAddr()); got != 1360 {
+		t.Fatalf("server PeerMSS = %d, want 1360", got)
+	}
+	if got := srv.SafeKCPMTU(cli.LocalAddr(), true); got != wantMTU {
+		t.Fatalf("server SafeKCPMTU(true) = %d, want %d", got, wantMTU)
+	}
+}

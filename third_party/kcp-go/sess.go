@@ -201,8 +201,9 @@ type (
 		// Sliding-window StreamFEC (optional, negotiated via capStreamFEC)
 		streamFECEnabled atomic.Bool
 		streamFECEnc     atomic.Pointer[streamFECEncoder]
-		streamFECDecoder *streamFECDecoder
-		streamFECProfile atomic.Uint32
+		streamFECDecoder    *streamFECDecoder
+		streamFECProfile    atomic.Uint32
+		streamFECHARQWaitMs atomic.Uint32
 		kcpSndUna        atomic.Uint32
 		hasKcpSndUna     atomic.Bool
 		streamHarqBuf    [2]streamHarqNackReq
@@ -909,6 +910,17 @@ func (s *UDPSession) SetStreamFECProfile(profile StreamFECProfile) {
 	s.mutex.Lock()
 	if s.streamFECDecoder != nil {
 		s.streamFECDecoder.SetProfile(profile)
+	}
+	s.mutex.Unlock()
+}
+
+// SetStreamFECHARQWaitMs tunes the adaptive reordering wait before StreamFEC
+// HARQ NACKs are emitted (0 uses default harqTailWaitMs; otherwise clamped to 12..80ms).
+func (s *UDPSession) SetStreamFECHARQWaitMs(ms uint32) {
+	s.streamFECHARQWaitMs.Store(ms)
+	s.mutex.Lock()
+	if s.streamFECDecoder != nil {
+		s.streamFECDecoder.SetHARQWaitMs(ms)
 	}
 	s.mutex.Unlock()
 }
@@ -1931,6 +1943,7 @@ func (s *UDPSession) kcpInput(data []byte) {
 		if s.streamFECDecoder == nil {
 			s.streamFECDecoder = newStreamFECDecoder()
 			s.streamFECDecoder.SetProfile(StreamFECProfile(s.streamFECProfile.Load()))
+			s.streamFECDecoder.SetHARQWaitMs(s.streamFECHARQWaitMs.Load())
 		}
 		var kcpInErrors uint64
 		if baseType == typeStreamData {

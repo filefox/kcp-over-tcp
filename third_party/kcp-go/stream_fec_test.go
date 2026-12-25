@@ -993,3 +993,262 @@ func BenchmarkFECCompare(b *testing.B) {
 	b.Run("Decode_30pctLoss_Stream_SSSE3", streamBenchDecodeLoss(70, 3, StreamFECProfileLowCPU, false, true))
 	b.Run("Decode_30pctLoss_Stream_Scalar", streamBenchDecodeLoss(70, 3, StreamFECProfileScalar, true, false))
 }
+
+func TestStreamFECDecodeZeroLossFastPathAndBypassReset(t *testing.T) {
+	enc := newStreamFECEncoder(0)
+	enc.SetProfile(StreamFECProfileFast)
+	enc.SetBypassMarker(true)
+	enc.SetFECPct(30)
+
+	dec := newStreamFECDecoder()
+	dec.SetProfile(StreamFECProfileFast)
+	defer dec.clear()
+
+	var reps [][]byte
+	for i := 0; i < 10; i++ {
+		p := makeStreamTestDataPkt(i, 1200, byte(i+1))
+		r := copySlices(enc.encode(p, maxPacketSize))
+		reps = append(reps, r...)
+		if got := dec.decode(fecPacket(p)); len(got) != 0 {
+			t.Fatalf("unexpected recovery on clean data pkt %d", i)
+		}
+	}
+	if len(reps) == 0 {
+		t.Fatal("expected at least one repair packet at 30% FEC")
+	}
+
+	// 1. 0-loss repair packet hits fast pre-scan without allocating equations.
+	beforeFull := DefaultSnmp.Copy().FECFullShardSet
+	for _, rep := range reps {
+		if got := dec.decode(fecPacket(rep)); len(got) != 0 {
+			t.Fatalf("expected nil recovery for 0-loss repair, got %d", len(got))
+		}
+	}
+	afterFull := DefaultSnmp.Copy().FECFullShardSet
+	if dec.activeEqs != 0 {
+		t.Fatalf("expected activeEqs == 0 on 0-loss fast path, got %d", dec.activeEqs)
+	}
+	if afterFull < beforeFull+uint64(len(reps)) {
+		t.Fatalf("expected FECFullShardSet +%d, got before=%d after=%d", len(reps), beforeFull, afterFull)
+	}
+
+	// 2. Over-cap missing repair is rejected during pre-scan with activeEqs == 0.
+	decCap := newStreamFECDecoder()
+	decCap.SetProfile(StreamFECProfileScalar) // maxSolveUnknowns = 10
+	defer decCap.clear()
+	encCap := newStreamFECEncoder(0)
+	encCap.SetProfile(StreamFECProfileFast)
+	encCap.SetFECPct(25)
+	var capRep []byte
+	for i := 0; i < 16; i++ {
+		p := makeStreamTestDataPkt(i, 400, byte(0x50+i))
+		for _, r := range copySlices(encCap.encode(p, maxPacketSize)) {
+			if int(r[6]) >= 12 {
+				capRep = r
+			}
+		}
+	}
+	if capRep == nil {
+		t.Fatal("expected repair covering >=12 packets")
+	}
+	if got := decCap.decode(fecPacket(capRep)); len(got) != 0 {
+		t.Fatal("expected over-cap repair dropped")
+	}
+	if decCap.activeEqs != 0 || decCap.skippedOverCap.Load() != 1 {
+		t.Fatalf("expected activeEqs=0 skippedOverCap=1, got eqs=%d skip=%d",
+			decCap.activeEqs, decCap.skippedOverCap.Load())
+	}
+
+	// 3. Switching fecPct -> 0 with bypass resets both forward and HARQ windows cleanly.
+	enc.SetFECPct(0)
+	pBypass := makeStreamTestDataPkt(10, 400, 0xaa)
+	if r := enc.encode(pBypass, maxPacketSize); len(r) != 0 {
+		t.Fatal("expected no repair in 0% bypass mode")
+	}
+	enc.mu.Lock()
+	wl, hl := enc.winLen, enc.harqLen
+	enc.mu.Unlock()
+	if wl != 0 || hl != 0 {
+		t.Fatalf("expected reset windows on 0%% bypass, got winLen=%d harqLen=%d", wl, hl)
+	}
+	// Re-enabling starts cleanly from nextSeq with no stale slots.
+	enc.SetFECPct(50)
+	pNew := makeStreamTestDataPkt(11, 400, 0xbb)
+	_ = enc.encode(pNew, maxPacketSize)
+	enc.mu.Lock()
+	ws, wl2, hl2 := enc.winStart, enc.winLen, enc.harqLen
+	enc.mu.Unlock()
+	if wl2 != 1 || hl2 != 1 || ws != enc.nextSeq-1 {
+		t.Fatalf("expected fresh single-packet window after re-enable, got winStart=%d winLen=%d harqLen=%d nextSeq=%d",
+			ws, wl2, hl2, enc.nextSeq)
+	}
+}
+
+func TestStreamFECHARQ64SlotRetentionAndAdaptiveWait(t *testing.T) {
+	enc := newStreamFECEncoder(0)
+	enc.SetProfile(StreamFECProfileLowCPU) // maxWindow = 20
+	enc.SetFECPct(20)
+
+	dec := newStreamFECDecoder()
+	dec.SetProfile(StreamFECProfileLowCPU)
+	defer dec.clear()
+
+	var lostData []byte
+	for i := 0; i < 50; i++ {
+		p := makeStreamTestDataPkt(i, 500, byte(0x20+i))
+		_ = enc.encode(p, maxPacketSize)
+		if i == 10 {
+			lostData = append([]byte(nil), p[fecHeaderSize:]...)
+			continue
+		}
+		_ = dec.decode(fecPacket(p))
+	}
+
+	enc.mu.Lock()
+	ws, hl := enc.winStart, enc.harqLen
+	enc.mu.Unlock()
+	if ws <= 10 || hl != 50 {
+		t.Fatalf("expected seq=10 evicted from forward window (winStart>10) yet retained in 64-slot HARQ (harqLen=50), got winStart=%d harqLen=%d", ws, hl)
+	}
+
+	harq := enc.takeHARQRepairs(10, 2, maxPacketSize)
+	if len(harq) != 2 {
+		t.Fatalf("expected 2 HARQ repairs from retained 64-slot ring, got %d", len(harq))
+	}
+	var recovered []byte
+	for _, h := range harq {
+		recs := dec.decode(fecPacket(h))
+		if len(recs) > 0 {
+			recovered = append([]byte(nil), recs[0]...)
+			defaultBufferPool.Puts(recs)
+		}
+		defaultBufferPool.Put(h)
+	}
+	if !bytes.Equal(recovered, lostData) {
+		t.Fatalf("HARQ recovery mismatch for seq=10: got len=%d want len=%d", len(recovered), len(lostData))
+	}
+
+	// Verify adaptive HARQ tail wait.
+	enc2 := newStreamFECEncoder(0)
+	enc2.SetProfile(StreamFECProfileLowCPU)
+	enc2.SetFECPct(20)
+	p0 := makeStreamTestDataPkt(0, 120, 1)
+	p1 := makeStreamTestDataPkt(1, 120, 2)
+	p2 := makeStreamTestDataPkt(2, 120, 3)
+	_ = enc2.encode(p0, maxPacketSize)
+	_ = enc2.encode(p1, maxPacketSize)
+	_ = enc2.encode(p2, maxPacketSize)
+	dec2 := newStreamFECDecoder()
+	defer dec2.clear()
+	dec2.SetHARQWaitMs(40)
+	_ = dec2.decode(fecPacket(p0))
+	_ = dec2.decode(fecPacket(p2))
+	if reqs := dec2.collectHARQNacks(1000, 100, nil); len(reqs) != 0 {
+		t.Fatalf("expected gap arm only at t=1000, got %+v", reqs)
+	}
+	if reqs := dec2.collectHARQNacks(1020, 100, nil); len(reqs) != 0 {
+		t.Fatalf("expected HARQ NACK held at +20ms (<40ms), got %+v", reqs)
+	}
+	reqs := dec2.collectHARQNacks(1045, 100, nil)
+	if len(reqs) != 1 || reqs[0].targetSeq != 1 {
+		t.Fatalf("expected HARQ NACK for targetSeq=1 at +45ms, got %+v", reqs)
+	}
+}
+
+func BenchmarkStreamFECDecodeZeroLossRepair(b *testing.B) {
+	enc := newStreamFECEncoder(0)
+	enc.SetProfile(StreamFECProfileFast)
+	enc.SetFECPct(25)
+
+	dec := newStreamFECDecoder()
+	dec.SetProfile(StreamFECProfileFast)
+	defer dec.clear()
+
+	var rep []byte
+	for i := 0; i < 20; i++ {
+		p := makeStreamTestDataPkt(i, 1350, byte(i+7))
+		rs := copySlices(enc.encode(p, maxPacketSize))
+		if len(rs) > 0 {
+			rep = rs[len(rs)-1]
+		}
+		_ = dec.decode(fecPacket(p))
+	}
+	if rep == nil {
+		b.Fatal("expected repair packet")
+	}
+
+	b.SetBytes(1350)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if r := dec.decode(fecPacket(rep)); len(r) > 0 {
+			b.Fatal("unexpected recovery")
+		}
+	}
+}
+
+func TestStreamFECDecoderZeroPoolAllocs(t *testing.T) {
+	enc := newStreamFECEncoder(0)
+	enc.SetProfile(StreamFECProfileFast)
+	enc.SetFECPct(25)
+
+	dec := newStreamFECDecoder()
+	dec.SetProfile(StreamFECProfileFast)
+	defer dec.clear()
+
+	const n = 128
+	pkts := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		p := makeStreamTestDataPkt(i, 1200, byte(i))
+		_ = enc.encode(p, maxPacketSize)
+		pkts[i] = p
+	}
+	idx := 0
+	allocs := testing.AllocsPerRun(500, func() {
+		if r := dec.decode(fecPacket(pkts[idx%n])); len(r) > 0 {
+			t.Fatal("unexpected recovery on clean data stream")
+		}
+		idx++
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs/op on flat 64-slot streamFECDecoder data path, got %.2f", allocs)
+	}
+}
+
+func TestStreamFECDualCauchyEmitMatchesSingle(t *testing.T) {
+	enc := newStreamFECEncoder(0)
+	enc.SetProfile(StreamFECProfileFast)
+	enc.SetFECPct(20)
+	enc.SetTailFlush(true)
+	enc.SetTailLossPermille(250)
+
+	dec := newStreamFECDecoder()
+	dec.SetProfile(StreamFECProfileFast)
+	defer dec.clear()
+
+	var pkts [][]byte
+	for i := 0; i < 12; i++ {
+		p := makeStreamTestDataPkt(i, 500, byte(0x30+i))
+		_ = enc.encode(p, maxPacketSize)
+		pkts = append(pkts, p)
+	}
+	harq := enc.takeHARQRepairs(4, 2, maxPacketSize)
+	if len(harq) != 2 {
+		t.Fatalf("expected 2 HARQ repairs from emit2CauchyRangeLocked, got %d", len(harq))
+	}
+	lost := make(map[string]bool)
+	for i, p := range pkts {
+		if i == 4 || i == 7 {
+			lost[string(p[fecHeaderSize:])] = true
+			continue
+		}
+		verifyRecoveredPayload(t, dec.decode(fecPacket(p)), lost)
+	}
+	for _, h := range harq {
+		verifyRecoveredPayload(t, dec.decode(fecPacket(h)), lost)
+		defaultBufferPool.Put(h)
+	}
+	if len(lost) != 0 {
+		t.Fatalf("dual Cauchy emit failed to recover 2-pkt burst: %d left", len(lost))
+	}
+}

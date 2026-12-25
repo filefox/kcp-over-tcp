@@ -17,3 +17,7 @@ func gfMulSlice(dst, src []byte, c byte) {
 func gfMulAdd2Slice(dst, srcA, srcB []byte, cA, cB byte) {
 	gfMulAdd2SliceGeneric(dst, srcA, srcB, cA, cB)
 }
+
+func gfMulAdd1to2Slice(dst0, dst1, src []byte, c0, c1 byte) {
+	gfMulAdd1to2SliceGeneric(dst0, dst1, src, c0, c1)
+}

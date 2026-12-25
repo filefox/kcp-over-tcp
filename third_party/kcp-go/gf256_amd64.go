@@ -22,7 +22,26 @@ func gfMulAdd2AVX2(dst, srcA, srcB *byte, n int, loA, hiA, loB, hiB *byte)
 //go:noescape
 func gfMulAdd2SSSE3(dst, srcA, srcB *byte, n int, loA, hiA, loB, hiB *byte)
 
+//go:noescape
+func gfMulAdd1to2AVX2(dst0, dst1, src *byte, n int, lo0, hi0, lo1, hi1 *byte)
+
+//go:noescape
+func gfMulAdd1to2SSSE3(dst0, dst1, src *byte, n int, lo0, hi0, lo1, hi1 *byte)
+
+//go:noescape
+func gfMulAddGFNI(dst, src *byte, n int, mat uint64)
+
+//go:noescape
+func gfMulGFNI(dst, src *byte, n int, mat uint64)
+
+//go:noescape
+func gfMulAdd2GFNI(dst, srcA, srcB *byte, n int, matA, matB uint64)
+
+//go:noescape
+func gfMulAdd1to2GFNI(dst0, dst1, src *byte, n int, mat0, mat1 uint64)
+
 var (
+	amd64HasGFNI  = hasGFNI()
 	amd64HasAVX2  = hasAVX2()
 	amd64HasSSSE3 = hasSSSE3()
 )
@@ -31,7 +50,7 @@ func gf256SIMDLevel() int {
 	if gf256ForceScalar.Load() {
 		return 0
 	}
-	if !gf256ForceSSSE3.Load() && amd64HasAVX2 {
+	if !gf256ForceSSSE3.Load() && (amd64HasGFNI || amd64HasAVX2) {
 		return 2
 	}
 	if amd64HasSSSE3 {
@@ -50,6 +69,14 @@ func gfMulAddSlice(dst, src []byte, c byte) {
 		return
 	}
 	if !gf256ForceScalar.Load() {
+		if !gf256ForceSSSE3.Load() && !gf256ForceAVX2.Load() && amd64HasGFNI && n >= 32 {
+			vn := n &^ 31
+			gfMulAddGFNI(&dst[0], &src[0], vn, gfAffine[c])
+			if vn < n {
+				gfMulAddSliceGeneric(dst[vn:n], src[vn:n], c)
+			}
+			return
+		}
 		lo := &gfSplitLow[c][0]
 		hi := &gfSplitHigh[c][0]
 		if !gf256ForceSSSE3.Load() && amd64HasAVX2 && n >= 32 {
@@ -86,6 +113,14 @@ func gfMulSlice(dst, src []byte, c byte) {
 		return
 	}
 	if !gf256ForceScalar.Load() {
+		if !gf256ForceSSSE3.Load() && !gf256ForceAVX2.Load() && amd64HasGFNI && n >= 32 {
+			vn := n &^ 31
+			gfMulGFNI(&dst[0], &src[0], vn, gfAffine[c])
+			if vn < n {
+				gfMulSliceGeneric(dst[vn:n], src[vn:n], c)
+			}
+			return
+		}
 		lo := &gfSplitLow[c][0]
 		hi := &gfSplitHigh[c][0]
 		if !gf256ForceSSSE3.Load() && amd64HasAVX2 && n >= 32 {
@@ -122,6 +157,14 @@ func gfMulAdd2Slice(dst, srcA, srcB []byte, cA, cB byte) {
 		return
 	}
 	if !gf256ForceScalar.Load() {
+		if !gf256ForceSSSE3.Load() && !gf256ForceAVX2.Load() && amd64HasGFNI && n >= 32 {
+			vn := n &^ 31
+			gfMulAdd2GFNI(&dst[0], &srcA[0], &srcB[0], vn, gfAffine[cA], gfAffine[cB])
+			if vn < n {
+				gfMulAdd2SliceGeneric(dst[vn:n], srcA[vn:n], srcB[vn:n], cA, cB)
+			}
+			return
+		}
 		loA := &gfSplitLow[cA][0]
 		hiA := &gfSplitHigh[cA][0]
 		loB := &gfSplitLow[cB][0]
@@ -144,4 +187,60 @@ func gfMulAdd2Slice(dst, srcA, srcB []byte, cA, cB byte) {
 		}
 	}
 	gfMulAdd2SliceGeneric(dst[:n], srcA, srcB, cA, cB)
+}
+
+func gfMulAdd1to2Slice(dst0, dst1, src []byte, c0, c1 byte) {
+	if c0 == 0 {
+		gfMulAddSlice(dst1, src, c1)
+		return
+	}
+	if c1 == 0 {
+		gfMulAddSlice(dst0, src, c0)
+		return
+	}
+	n := len(src)
+	if n == 0 {
+		return
+	}
+	if c0 == 1 {
+		subtle.XORBytes(dst0[:n], dst0[:n], src)
+		gfMulAddSlice(dst1, src, c1)
+		return
+	}
+	if c1 == 1 {
+		subtle.XORBytes(dst1[:n], dst1[:n], src)
+		gfMulAddSlice(dst0, src, c0)
+		return
+	}
+	if !gf256ForceScalar.Load() {
+		if !gf256ForceSSSE3.Load() && !gf256ForceAVX2.Load() && amd64HasGFNI && n >= 32 {
+			vn := n &^ 31
+			gfMulAdd1to2GFNI(&dst0[0], &dst1[0], &src[0], vn, gfAffine[c0], gfAffine[c1])
+			if vn < n {
+				gfMulAdd1to2SliceGeneric(dst0[vn:n], dst1[vn:n], src[vn:n], c0, c1)
+			}
+			return
+		}
+		lo0 := &gfSplitLow[c0][0]
+		hi0 := &gfSplitHigh[c0][0]
+		lo1 := &gfSplitLow[c1][0]
+		hi1 := &gfSplitHigh[c1][0]
+		if !gf256ForceSSSE3.Load() && amd64HasAVX2 && n >= 32 {
+			vn := n &^ 31
+			gfMulAdd1to2AVX2(&dst0[0], &dst1[0], &src[0], vn, lo0, hi0, lo1, hi1)
+			if vn < n {
+				gfMulAdd1to2SliceGeneric(dst0[vn:n], dst1[vn:n], src[vn:n], c0, c1)
+			}
+			return
+		}
+		if amd64HasSSSE3 && n >= 16 {
+			vn := n &^ 15
+			gfMulAdd1to2SSSE3(&dst0[0], &dst1[0], &src[0], vn, lo0, hi0, lo1, hi1)
+			if vn < n {
+				gfMulAdd1to2SliceGeneric(dst0[vn:n], dst1[vn:n], src[vn:n], c0, c1)
+			}
+			return
+		}
+	}
+	gfMulAdd1to2SliceGeneric(dst0[:n], dst1[:n], src, c0, c1)
 }
