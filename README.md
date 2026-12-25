@@ -19,7 +19,7 @@
 
 ## Key Features
 
-- **IPv4 / IPv6 Fake-TCP Transport & `StreamFEC` (`v1.6.4`)**: Stateful Fake-TCP encapsulation with KCP + sliding-window **Extended Cauchy + rolling XOR `StreamFEC`** (multi-ISA `GFNI` / `AVX2` / `SSSE3` / `NEON+EOR3` / `Scalar` kernels, zero-pool 64-slot decoder, automatic fallback to legacy RS + Type-II HARQ), adaptive 256-bit RACK reordering, and OWD directional RTT separation.
+- **IPv4 / IPv6 Fake-TCP Transport & `StreamFEC` (`v1.7.0`)**: Stateful Fake-TCP encapsulation with KCP + sliding-window **Extended Cauchy + rolling XOR `StreamFEC`** (multi-ISA `GFNI` / `AVX2` / `SSSE3` / `NEON+EOR3` / `Scalar` kernels, zero-pool 64-slot decoder, automatic fallback to legacy RS + Type-II HARQ), adaptive 256-bit RACK reordering, and OWD directional RTT separation.
 - **Optional TLS 1.3 Camouflage & Fallback**: Supports `chrome`/`firefox`/`safari` browser fingerprints and active-probe fallback; set `tls.enabled: false` to disable camouflage and send native encrypted frames directly.
 - **`:443` Port Sharing & Multi-Port Server**: Linux servers enable `share_port: true` by default to coexist with Caddy / Nginx / Xray on `:443`; add `listen_ports` to listen on multiple ports in a single process.
 - **Domain Endpoints & Cross-Platform Clients**: Supports domain `server_addr` (defaulting to `:443` when port is omitted) with periodic DNS refresh across Linux, Windows, and macOS (Demo).

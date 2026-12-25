@@ -87,7 +87,7 @@
   - **WebRTC GCC Trendline 与低残余丢包 RTT 免疫**：`rttTrendEstimator`（8 样本 OLS 斜率）配合 `4s` 快速 `PROBE_RTT` 与 `3s` `drain-rtt-rebase` 区分基线 RTT 跃升与驻留队列；严格无丢包（`retrans < 1%`、`lossEWMA < 1.5%`、非 RTO、新鲜 OOB `< 2%`）用于 `auto_fec` 降冗，降速免疫 `losslessRate` 放宽至 KCP 残余丢包 `< 3%`、非 RTO、新鲜 OOB `< 15%`，跳过 `queue-bloat` / `rtt-bloat` / `standing-queue` 误降速，KCP BDP 发送窗口仅在 `lossEWMA >= 4%` 时才按 `2×minSRTT` 钳制（否则 `refSRTT` 最高放开至 `500ms`）。
   - **空闲防反弹、昼夜 Careful Resume 与静态回退**：`<30s` 短空闲保留已学上限，`≥30s` 长空闲以 `0.85×` 重启 `bbrStartup`；客户端 `fec-memory.json` 维护 **6 个 4 小时时段**跨天 EWMA 先验并结合 Safe Retreat 校验 RTT 偏差。`auto_tune: false` 时回退至静态 Brutal 公式并保留过载自保护。
 - **加密控制帧（`CtrlMagic 0x03`）与预热流（`WarmStreamMagic 0x04`）**：建连后在加密 smux 通道内协商 `bandwidth_mbps`、`max_bandwidth_mbps`（取 `min(服务端, 客户端)`）、能力位（`capStripeReinject`、`capWarmStream`、`capDynamicFEC`、`capExtFEC`、`capTailFEC`、`capHARQ`、`capStreamFEC`）、Careful Resume 先验与初始 FEC 记忆。
-- **滑动窗口 `StreamFEC`（`capStreamFEC = 0x40`，`v1.6.4`）与 RS-HARQ 回退**：
+- **滑动窗口 `StreamFEC`（`capStreamFEC = 0x40`，`v1.7.0`）与 RS-HARQ 回退**：
   - **Extended Cauchy + 滚动 XOR 编码**：非重叠区间采用 `O(1)` 滚动 XOR 累加（零伽罗瓦域乘法），重叠区间使用 Extended Cauchy（`GF(2⁸)`）配合 **缓存行分块单调用 SIMD 内核**（`gfCauchy{1,2}{GFNI,AVX2,SSSE3}` 与 64B 零填充）及**双路融合输出**（`emit2CauchyRangeLocked` / `gfMulAdd1to2Slice`，`pct >= 35%` 时 L2 窗口读取减半）。
   - **零池化 64 槽平面解码器与元数据快筛**：`streamDecRingSlots = 64` 内联槽消除 `sync.Pool` 开销（接收热路径 `0 allocs/op`）；无缺包时快筛直接跳过矩阵/GF 运算（`23–61 ns/op`）。保留全部 64 槽解耦 `harqStart`/`harqLen`，零额外内存扩大 HARQ 覆盖 `2.3×–3×`。
   - **多指令集 GF(2⁸) 内核（纯 Go 零 CGO）**：运行期自动调度 `AVX2+GFNI`（`VGF2P8AFFINEQB`）、`AVX2`、`SSSE3`、`ARM64 NEON+EOR3`（`VEOR3`）、`NEON` 与纯 `Scalar`，按 CPU 能力选择窗口档位（`Scalar=24 / LowCPU=36 / Fast=44 / RS=40`）。
@@ -132,7 +132,7 @@
 
 ## 从源码编译
 
-> 仓库内置 `third_party/kcp-go`（已在 `go.mod` 中通过 `replace` 指向），无需额外拉取补丁依赖。可用 `-X main.version=v1.6.4 -X main.commit=<sha> -X main.buildDate=<rfc3339>` 注入版本信息。
+> 仓库内置 `third_party/kcp-go`（已在 `go.mod` 中通过 `replace` 指向），无需额外拉取补丁依赖。可用 `-X main.version=v1.7.0 -X main.commit=<sha> -X main.buildDate=<rfc3339>` 注入版本信息。
 
 ```bash
 git clone https://github.com/filefox/kcp-over-tcp.git && cd kcp-over-tcp

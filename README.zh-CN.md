@@ -19,7 +19,7 @@
 
 ## 核心特性
 
-- **IPv4 / IPv6 Fake-TCP 传输与 `StreamFEC`（`v1.6.4`）**：基于 KCP + 滑动窗口 **Extended Cauchy + 滚动 XOR `StreamFEC`**（多指令集 `GFNI` / `AVX2` / `SSSE3` / `NEON+EOR3` / `Scalar` 内核、64 槽零池化解码器、兼容旧版 RS + Type-II HARQ 自动回退），内置 256-bit RACK 自适应乱序窗口与 OWD 单向时延分离。
+- **IPv4 / IPv6 Fake-TCP 传输与 `StreamFEC`（`v1.7.0`）**：基于 KCP + 滑动窗口 **Extended Cauchy + 滚动 XOR `StreamFEC`**（多指令集 `GFNI` / `AVX2` / `SSSE3` / `NEON+EOR3` / `Scalar` 内核、64 槽零池化解码器、兼容旧版 RS + Type-II HARQ 自动回退），内置 256-bit RACK 自适应乱序窗口与 OWD 单向时延分离。
 - **可选 TLS 1.3 伪装与探测回落**：支持 `chrome`/`firefox`/`safari` 浏览器指纹与主动探测回落真站；也可设置 `tls.enabled: false` 关闭伪装，直走原生加密帧。
 - **`:443` 端口复用与单进程多端口**：Linux 服务端默认开启 `share_port: true`，可与同端口 Caddy / Nginx / Xray 共存；支持通过 `listen_ports` 单进程监听多个端口。
 - **域名节点与跨平台客户端**：客户端支持域名（省略端口默认 `:443`）与定时 DNS 更新，支持 Linux、Windows 与 macOS（Demo）。
