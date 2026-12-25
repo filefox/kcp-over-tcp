@@ -19,7 +19,7 @@
 
 ## 核心特性
 
-- **IPv4 / IPv6 Fake-TCP 传输**：基于 KCP + Reed-Solomon FEC 的有状态 Fake-TCP 封装，在高丢包或 UDP 限速网络下保持稳定吞吐。
+- **IPv4 / IPv6 Fake-TCP 传输与 `StreamFEC`（`v1.6.4`）**：基于 KCP + 滑动窗口 **Extended Cauchy + 滚动 XOR `StreamFEC`**（多指令集 `GFNI` / `AVX2` / `SSSE3` / `NEON+EOR3` / `Scalar` 内核、64 槽零池化解码器、兼容旧版 RS + Type-II HARQ 自动回退），内置 256-bit RACK 自适应乱序窗口与 OWD 单向时延分离。
 - **可选 TLS 1.3 伪装与探测回落**：支持 `chrome`/`firefox`/`safari` 浏览器指纹与主动探测回落真站；也可设置 `tls.enabled: false` 关闭伪装，直走原生加密帧。
 - **`:443` 端口复用与单进程多端口**：Linux 服务端默认开启 `share_port: true`，可与同端口 Caddy / Nginx / Xray 共存；支持通过 `listen_ports` 单进程监听多个端口。
 - **域名节点与跨平台客户端**：客户端支持域名（省略端口默认 `:443`）与定时 DNS 更新，支持 Linux、Windows 与 macOS（Demo）。
@@ -166,11 +166,22 @@ tls:
 
 ---
 
+## 参考的开源协议与算法
+
+`kcp-over-tcp` 在传输、纠错、拥塞控制与伪装各层吸收并改进了以下开源协议、项目与 RFC（完整模块映射见 [docs/architecture.zh-CN.md](docs/architecture.zh-CN.md#参考的开源协议与研究)）：
+
+- **传输与封装**：[KCP](https://github.com/xtaci/kcp-go)（`third_party/kcp-go`）、[smux](https://github.com/xtaci/smux)、[Hysteria Brutal](https://v2.hysteria.network/)、RFC 1982（序列号回绕）、RFC 1071（增量校验和）、RFC 6479（滑动窗口防重放）。
+- **前向纠错（FEC）**：**Tetrys（RFC 9407）**（在线滑窗编码）、**[Tsubasa](https://github.com/AFK-in-RL/tsubasa)**（滚动 XOR/Cauchy 与低 CPU 自适应思想）、**WebRTC FlexFEC/ULPFEC** 与 **Tambur（NSDI '23）**（残余丢包求解与突发感知）、[`klauspost/reedsolomon`](https://github.com/klauspost/reedsolomon)（旧版块 RS 与 GF(2⁸) SIMD）、Type-II HARQ。
+- **丢包检测、拥塞控制与 MTU**：**TCP RACK-TLP（RFC 8985）**（自适应乱序等待窗口）、**QUIC 丢包恢复（RFC 9002）** 与 **DPLPMTUD（RFC 8899）**（黑洞 MTU 降钳）、**BBRv2/v3** 与 **Careful Resume**、**PCC Vivace（NSDI '18）**、**WebRTC GCC**（Trendline 斜率与 OWD 排队滤波）、**LEDBAT++（RFC 6817）**（单向时延基线）。
+- **伪装与入站协议**：**uTLS / Xray-core**（后量子 TLS 1.3 `X25519MLKEM768` 浏览器指纹）、**VLESS**、SOCKS5（RFC 1928）、HTTP `CONNECT`。
+
+---
+
 ## 文档导航
 
 | 文档 | 内容 |
 | :--- | :--- |
-| **[性能基准测试与历史演进](docs/benchmarks.zh-CN.md)** | 丢包扫频、极限带宽、CPU/内存与带宽缩放基线 |
+| **[性能基准测试](docs/benchmarks.zh-CN.md)** | 丢包扫频、极限带宽、冷/热/等待 30s 生命周期、CPU/内存与公网实测 |
 | **[系统架构与源码编译](docs/architecture.zh-CN.md)** | 协议架构、核心实现细节与各平台编译指南 |
 | **[带宽调优与自适应指南](docs/bandwidth-tuning.zh-CN.md)** | `bandwidth_mbps` / `max_bandwidth_mbps` 调优、`auto_tune` 与 `bench-bandwidth.sh` |
 | **[Clash 集成与防火墙](docs/clash-and-firewall.zh-CN.md)** | OpenClash / Mihomo 接入与防内核 `RST` 规则 |
