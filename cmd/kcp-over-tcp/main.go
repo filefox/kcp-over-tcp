@@ -22,6 +22,7 @@ import (
 	"kcp-over-tcp/internal/faketcp"
 	"kcp-over-tcp/internal/firewall"
 	"kcp-over-tcp/internal/httpproxy"
+	"kcp-over-tcp/internal/netbind"
 	"kcp-over-tcp/internal/nfqueue"
 	"kcp-over-tcp/internal/rawlink"
 	"kcp-over-tcp/internal/socks5"
@@ -968,6 +969,13 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 		defer cleanupDedFW()
 	}
 
+	if cfg.OutboundInterface != "" {
+		if err := netbind.ValidateInterface(cfg.OutboundInterface); err != nil {
+			logger.Printf("invalid outbound_interface: %v", err)
+			return 1
+		}
+	}
+
 	targetHint := netip.IPv4Unspecified()
 	if listenIP.Is6() {
 		targetHint = netip.IPv6Unspecified()
@@ -1007,8 +1015,12 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 	if len(listenPorts) > 1 {
 		listenDesc = fmt.Sprintf("%s ports=%v", env.LocalIP, listenPorts)
 	}
-	logger.Printf("server iface=%s listen=%s%s mac=%s bpf=%q",
-		env.InterfaceName, listenDesc, stackLabel, net.HardwareAddr(env.LocalMAC[:]), spec.BPFString())
+	outDesc := ""
+	if cfg.OutboundInterface != "" {
+		outDesc = fmt.Sprintf(" outbound_iface=%s", cfg.OutboundInterface)
+	}
+	logger.Printf("server iface=%s%s listen=%s%s mac=%s bpf=%q",
+		env.InterfaceName, outDesc, listenDesc, stackLabel, net.HardwareAddr(env.LocalMAC[:]), spec.BPFString())
 
 	link, err := rawlink.OpenLive(env.InterfaceName, spec)
 	if err != nil {
@@ -1062,8 +1074,9 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 			ServerNames: cfg.TLS.ServerNames,
 			Cipher:      cfg.Cipher,
 		},
-		FallbackAddr:   fallbackAddr,
-		VerifyChecksum: cfg.VerifyChecksumEnabled(),
+		FallbackAddr:      fallbackAddr,
+		OutboundInterface: cfg.OutboundInterface,
+		VerifyChecksum:    cfg.VerifyChecksumEnabled(),
 		PendingLimit:   cfg.PendingLimit,
 		PendingTimeout: cfg.PendingTimeout,
 		SessionTimeout: cfg.SessionTimeout,
@@ -1117,7 +1130,8 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 		go func() {
 			probeCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 			defer cancel()
-			profiles, err := crypto.ProbeSiteTLS(probeCtx, probeAddr, probeSNI, alpn, 3)
+			dialer := netbind.NewDialer(2500*time.Millisecond, cfg.OutboundInterface)
+			profiles, err := crypto.ProbeSiteTLSWithDialer(probeCtx, dialer.DialContext, probeAddr, probeSNI, alpn, 3)
 			if err != nil {
 				logger.Printf("TLS ServerHello profile probe skipped (%s): %v", probeAddr, err)
 				return
@@ -1131,7 +1145,10 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 	tunSrv, err := tunnel.NewServer(srvConn, cfg, func(stream net.Conn) {
 		counters.IncStream()
 		defer counters.DecStream()
-		socks5.HandleServerStream(ctx, stream, 10*time.Second)
+		socks5.HandleServerStreamWithOptions(ctx, stream, socks5.ServerOptions{
+			DialTimeout:       10 * time.Second,
+			OutboundInterface: cfg.OutboundInterface,
+		})
 	})
 	if err != nil {
 		logger.Printf("init tunnel server failed: %v", err)

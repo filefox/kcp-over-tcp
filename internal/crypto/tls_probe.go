@@ -170,7 +170,18 @@ func normalizeFlightProfile(p TLSFlightProfile) (TLSFlightProfile, bool) {
 // ChangeCipherSpec presence, and encrypted ApplicationData record lengths.
 func ProbeSiteTLS(ctx context.Context, addr, sni string, alpn []string, count int) ([]TLSFlightProfile, error) {
 	dialer := &net.Dialer{Timeout: 2500 * time.Millisecond}
-	return probeSiteTLSWithDialer(ctx, dialer.DialContext, addr, sni, alpn, count)
+	return ProbeSiteTLSWithDialer(ctx, dialer.DialContext, addr, sni, alpn, count)
+}
+
+// ProbeSiteTLSWithDialer is identical to ProbeSiteTLS but uses a caller-provided dial function.
+func ProbeSiteTLSWithDialer(
+	ctx context.Context,
+	dial func(ctx context.Context, network, addr string) (net.Conn, error),
+	addr, sni string,
+	alpn []string,
+	count int,
+) ([]TLSFlightProfile, error) {
+	return probeSiteTLSWithDialer(ctx, dial, addr, sni, alpn, count)
 }
 
 func probeSiteTLSWithDialer(

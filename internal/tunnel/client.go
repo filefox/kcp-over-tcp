@@ -61,7 +61,19 @@ type warmStreamEntry struct {
 	loadFns   []func() int
 	sessions  []*smux.Session
 	conns     []*faketcp.ClientConn
+	slots     []*poolSlot
 	createdAt time.Time
+}
+
+func (e warmStreamEntry) hasBusySlot() bool {
+	for _, sl := range e.slots {
+		if sl != nil {
+			if _, busy, _ := sl.inspect(); busy {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (e warmStreamEntry) isValid(maxAge time.Duration) bool {
@@ -89,6 +101,21 @@ func (e warmStreamEntry) closeAll() {
 	}
 }
 
+func (s *poolSlot) inspect() (healthy bool, busy bool, score int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.isHealthyLocked() {
+		return false, false, 0
+	}
+	if s.paced != nil && s.fakeConn != nil && s.fakeConn.RemoteAddr() != nil {
+		addr := s.fakeConn.RemoteAddr().String()
+		busy = s.paced.IsPeerBulk(addr)
+		score = s.paced.PeerBusyScore(addr)
+	}
+	score += s.smuxSess.NumStreams() * 4
+	return true, busy, score
+}
+
 func (s *poolSlot) tryOpenExistingStream() (net.Conn, func() int, *smux.Session, *faketcp.ClientConn, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -103,7 +130,7 @@ func (s *poolSlot) tryOpenExistingStream() (net.Conn, func() int, *smux.Session,
 	if s.paced != nil && s.fakeConn != nil && s.fakeConn.RemoteAddr() != nil {
 		paced := s.paced
 		peerAddr := s.fakeConn.RemoteAddr().String()
-		loadFn = func() int { return paced.InFlight(peerAddr) }
+		loadFn = func() int { return paced.PeerBusyScore(peerAddr) }
 	}
 	return st, loadFn, s.smuxSess, s.fakeConn, true
 }
@@ -134,6 +161,8 @@ type ClientPool struct {
 	warmStreamCap    atomic.Bool
 	warmCh           chan warmStreamEntry
 	warmKick         chan struct{}
+	slotDialTarget   atomic.Int32
+	slotDialKick     chan struct{}
 	warmerWG         sync.WaitGroup
 	slots            []*poolSlot
 	rr               atomic.Uint64
@@ -176,6 +205,7 @@ func NewClientPool(dialFn DialFakeTCPFunc, cfg *config.Config, onReconnect func(
 		hostPacers:  NewHostPacerTable(),
 		warmCh:      make(chan warmStreamEntry, 2),
 		warmKick:    make(chan struct{}, 1),
+		slotDialKick: make(chan struct{}, 1),
 		slots:       slots,
 		doneCh:      make(chan struct{}),
 	}
@@ -184,8 +214,9 @@ func NewClientPool(dialFn DialFakeTCPFunc, cfg *config.Config, onReconnect func(
 		dialFn:     dialFn,
 	})
 	p.curAutoStripe.Store(1)
-	p.warmerWG.Add(1)
+	p.warmerWG.Add(2)
 	go p.warmerLoop()
+	go p.slotDialerLoop()
 	if cfg.KCP.AutoFECEnabled() {
 		p.warmerWG.Add(1)
 		go p.fecMemoryLoop()
@@ -223,6 +254,7 @@ func (p *ClientPool) UpdateTarget(serverAddr string, newDialFn DialFakeTCPFunc) 
 	p.curAutoStripe.Store(1)
 	p.lastStripeChange = time.Time{}
 	p.autoStripeMu.Unlock()
+	p.slotDialTarget.Store(0)
 
 	for {
 		select {
@@ -269,6 +301,10 @@ func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isRecon
 		if p.target.Load() != target {
 			_ = fakeConn.Close()
 			continue
+		}
+		if p.isClosed() {
+			_ = fakeConn.Close()
+			return ErrPoolClosed
 		}
 
 		// Built-in kcp-go BlockCrypt is explicitly disabled (nil); AEAD runs inside faketcp.
@@ -422,7 +458,7 @@ func (p *ClientPool) openSlotStream(ctx context.Context, slot *poolSlot) (net.Co
 		if slot.paced != nil && slot.fakeConn != nil && slot.fakeConn.RemoteAddr() != nil {
 			paced := slot.paced
 			peerAddr := slot.fakeConn.RemoteAddr().String()
-			return func() int { return paced.InFlight(peerAddr) }
+			return func() int { return paced.PeerBusyScore(peerAddr) }
 		}
 		return nil
 	}
@@ -445,6 +481,93 @@ func (p *ClientPool) openSlotStream(ctx context.Context, slot *poolSlot) (net.Co
 	}
 	st, err := slot.smuxSess.OpenStream()
 	return st, makeLoadFn(), err
+}
+
+func (p *ClientPool) ensureSlotDialed(ctx context.Context, slot *poolSlot) error {
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
+	if p.isClosed() {
+		return ErrPoolClosed
+	}
+	if slot.isHealthyLocked() {
+		return nil
+	}
+	wasPreviouslyDialed := slot.fakeConn != nil || slot.smuxSess != nil
+	return p.dialSlotLocked(ctx, slot, wasPreviouslyDialed)
+}
+
+func (p *ClientPool) kickDialSlots(want int) {
+	if p.isClosed() || want <= 0 {
+		return
+	}
+	if want > len(p.slots) {
+		want = len(p.slots)
+	}
+	for {
+		cur := int(p.slotDialTarget.Load())
+		if want <= cur {
+			break
+		}
+		if p.slotDialTarget.CompareAndSwap(int32(cur), int32(want)) {
+			break
+		}
+	}
+	select {
+	case p.slotDialKick <- struct{}{}:
+	default:
+	}
+}
+
+func (p *ClientPool) slotDialerLoop() {
+	defer p.warmerWG.Done()
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	defer bgCancel()
+	go func() {
+		select {
+		case <-p.doneCh:
+			bgCancel()
+		case <-bgCtx.Done():
+		}
+	}()
+	for {
+		select {
+		case <-p.doneCh:
+			return
+		case <-p.slotDialKick:
+		}
+		if p.isClosed() {
+			return
+		}
+		want := int(p.slotDialTarget.Load())
+		if want > len(p.slots) {
+			want = len(p.slots)
+		}
+		var dialed atomic.Bool
+		var wg sync.WaitGroup
+		for i := 0; i < want; i++ {
+			slot := p.slots[i]
+			healthy, _, _ := slot.inspect()
+			if healthy {
+				continue
+			}
+			wg.Add(1)
+			go func(sl *poolSlot) {
+				defer wg.Done()
+				if p.isClosed() {
+					return
+				}
+				dctx, cancel := context.WithTimeout(bgCtx, 12*time.Second)
+				defer cancel()
+				if p.ensureSlotDialed(dctx, sl) == nil {
+					dialed.Store(true)
+				}
+			}(slot)
+		}
+		wg.Wait()
+		if dialed.Load() && !p.isClosed() {
+			p.kickWarm()
+		}
+	}
 }
 
 const warmStreamMaxAge = 25 * time.Second
@@ -729,6 +852,7 @@ func (p *ClientPool) buildWarmEntry() (warmStreamEntry, bool) {
 				loadFns:   []func() int{loadFn},
 				sessions:  []*smux.Session{ss},
 				conns:     []*faketcp.ClientConn{fc},
+				slots:     []*poolSlot{slot},
 				createdAt: time.Now(),
 			}, true
 		}
@@ -742,6 +866,29 @@ func (p *ClientPool) buildWarmEntry() (warmStreamEntry, bool) {
 		stripeN = stripeMaxPipes
 	}
 
+	if p.cfg.AutoStripeEnabled() {
+		cleanCount := 0
+		busyCount := 0
+		unhealthyCount := 0
+		for i := 0; i < stripeN; i++ {
+			healthy, busy, _ := p.slots[i].inspect()
+			if !healthy {
+				unhealthyCount++
+			} else if busy {
+				busyCount++
+			} else {
+				cleanCount++
+			}
+		}
+		if unhealthyCount > 0 {
+			p.kickDialSlots(stripeN)
+			return warmStreamEntry{}, false
+		}
+		if busyCount > 0 || cleanCount != stripeN {
+			return warmStreamEntry{}, false
+		}
+	}
+
 	baseIdx := 0
 	if !p.cfg.AutoStripeEnabled() {
 		baseIdx = int(p.rr.Add(1)-1) % len(p.slots)
@@ -751,6 +898,7 @@ func (p *ClientPool) buildWarmEntry() (warmStreamEntry, bool) {
 		loadFns:   make([]func() int, stripeN),
 		sessions:  make([]*smux.Session, stripeN),
 		conns:     make([]*faketcp.ClientConn, stripeN),
+		slots:     make([]*poolSlot, stripeN),
 		createdAt: time.Now(),
 	}
 	for i := 0; i < stripeN; i++ {
@@ -764,6 +912,7 @@ func (p *ClientPool) buildWarmEntry() (warmStreamEntry, bool) {
 		entry.loadFns[i] = loadFn
 		entry.sessions[i] = ss
 		entry.conns[i] = fc
+		entry.slots[i] = slot
 	}
 
 	var warmErr atomic.Bool
@@ -796,7 +945,7 @@ func (p *ClientPool) popWarmStream(wantCount int) (net.Conn, bool) {
 		default:
 			return nil, false
 		}
-		if len(entry.pipes) != wantCount || !entry.isValid(warmStreamMaxAge) {
+		if len(entry.pipes) != wantCount || !entry.isValid(warmStreamMaxAge) || (p.cfg.AutoStripeEnabled() && entry.hasBusySlot()) {
 			entry.closeAll()
 			continue
 		}
@@ -830,6 +979,90 @@ func (p *ClientPool) popWarmStream(wantCount int) (net.Conn, bool) {
 	}
 }
 
+func (p *ClientPool) openStreamsOnSlots(idxs []int) (net.Conn, bool) {
+	if len(idxs) == 0 {
+		return nil, false
+	}
+	if len(idxs) == 1 {
+		st, _, _, _, ok := p.slots[idxs[0]].tryOpenExistingStream()
+		return st, ok
+	}
+	type openRes struct {
+		pipe   net.Conn
+		loadFn func() int
+		slot   *poolSlot
+		ok     bool
+	}
+	results := make([]openRes, len(idxs))
+	var wg sync.WaitGroup
+	for i, idx := range idxs {
+		wg.Add(1)
+		go func(pos, slotIdx int) {
+			defer wg.Done()
+			sl := p.slots[slotIdx]
+			st, loadFn, _, _, ok := sl.tryOpenExistingStream()
+			if ok {
+				results[pos] = openRes{pipe: st, loadFn: loadFn, slot: sl, ok: true}
+			}
+		}(i, idx)
+	}
+	wg.Wait()
+
+	pipes := make([]net.Conn, 0, len(idxs))
+	loadFns := make([]func() int, 0, len(idxs))
+	succSlots := make([]*poolSlot, 0, len(idxs))
+	for _, r := range results {
+		if r.ok {
+			pipes = append(pipes, r.pipe)
+			loadFns = append(loadFns, r.loadFn)
+			succSlots = append(succSlots, r.slot)
+		}
+	}
+	if len(pipes) == 0 {
+		return nil, false
+	}
+	if len(pipes) == 1 {
+		return pipes[0], true
+	}
+	flowID := randomFlowID()
+	var hdrErr atomic.Bool
+	for i := range pipes {
+		wg.Add(1)
+		go func(pipeIdx int) {
+			defer wg.Done()
+			if err := writeStripePipeHeader(pipes[pipeIdx], flowID, uint8(len(pipes)), uint8(pipeIdx)); err != nil {
+				hdrErr.Store(true)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if hdrErr.Load() {
+		for _, st := range pipes {
+			_ = st.Close()
+		}
+		return nil, false
+	}
+	sc := NewStripedConnWithLoad(pipes, loadFns)
+	if p.stripeReinject.Load() {
+		sc.SetReinjectPolicy(p.makeReinjectPolicy(succSlots[0]))
+		sc.SetReinject(true)
+	}
+	return sc, true
+}
+
+func sortSlotIdxsByScore(idxs []int, scores []int) {
+	for i := 1; i < len(idxs); i++ {
+		cur := idxs[i]
+		curScore := scores[cur]
+		j := i - 1
+		for j >= 0 && scores[idxs[j]] > curScore {
+			idxs[j+1] = idxs[j]
+			j--
+		}
+		idxs[j+1] = cur
+	}
+}
+
 // OpenStream opens a multiplexed smux stream, dialing or reconnecting Fake-TCP+KCP slot(s) as needed.
 // When stripe_conns is "auto" (0) or >= 2, it dynamically or explicitly bonds N parallel pipes across
 // distinct KCP sessions into a transparently ordered *StripedConn.
@@ -839,6 +1072,21 @@ func (p *ClientPool) OpenStream(ctx context.Context) (net.Conn, error) {
 	}
 	stripeN := p.activeStripeConns()
 	if stripeN < 2 || len(p.slots) < 2 {
+		if p.cfg.AutoStripeEnabled() && len(p.slots) >= 2 {
+			slot0Healthy, slot0Busy, slot0Score := p.slots[0].inspect()
+			if slot0Healthy && slot0Busy {
+				express := p.slots[1]
+				eh, eb, es := express.inspect()
+				if eh && (!eb || es < slot0Score) {
+					if st, _, _, _, ok := express.tryOpenExistingStream(); ok {
+						p.kickWarm()
+						return st, nil
+					}
+				} else if !eh {
+					p.kickDialSlots(2)
+				}
+			}
+		}
 		if st, ok := p.popWarmStream(1); ok {
 			return st, nil
 		}
@@ -856,6 +1104,75 @@ func (p *ClientPool) OpenStream(ctx context.Context) (net.Conn, error) {
 	if stripeN > stripeMaxPipes {
 		stripeN = stripeMaxPipes
 	}
+
+	if p.cfg.AutoStripeEnabled() {
+		scores := make([]int, stripeN)
+		cleanIdxs := make([]int, 0, stripeN)
+		busyIdxs := make([]int, 0, stripeN)
+		unhealthyCount := 0
+		for i := 0; i < stripeN; i++ {
+			healthy, busy, score := p.slots[i].inspect()
+			if !healthy {
+				unhealthyCount++
+				continue
+			}
+			scores[i] = score
+			if busy {
+				busyIdxs = append(busyIdxs, i)
+			} else {
+				cleanIdxs = append(cleanIdxs, i)
+			}
+		}
+		if unhealthyCount > 0 {
+			p.kickDialSlots(stripeN)
+		}
+		if len(busyIdxs) > 0 && len(cleanIdxs) > 0 {
+			sortSlotIdxsByScore(cleanIdxs, scores)
+			if st, ok := p.openStreamsOnSlots(cleanIdxs); ok {
+				p.kickWarm()
+				return st, nil
+			}
+		} else if len(busyIdxs) > 0 && len(cleanIdxs) == 0 {
+			if stripeN < len(p.slots) {
+				express := p.slots[stripeN]
+				eh, eb, _ := express.inspect()
+				if eh && !eb {
+					if st, _, _, _, ok := express.tryOpenExistingStream(); ok {
+						p.kickWarm()
+						return st, nil
+					}
+				} else if !eh {
+					p.kickDialSlots(stripeN + 1)
+				}
+			}
+			sortSlotIdxsByScore(busyIdxs, scores)
+			if st, ok := p.openStreamsOnSlots(busyIdxs); ok {
+				p.kickWarm()
+				return st, nil
+			}
+		} else {
+			if len(cleanIdxs) == stripeN {
+				if st, ok := p.popWarmStream(stripeN); ok {
+					return st, nil
+				}
+			}
+			if len(cleanIdxs) >= 1 {
+				sortSlotIdxsByScore(cleanIdxs, scores)
+				if st, ok := p.openStreamsOnSlots(cleanIdxs); ok {
+					p.kickWarm()
+					return st, nil
+				}
+			}
+			// Cold boot: zero healthy slots — dial slot[0] synchronously and let background dialer fill the rest.
+			st, _, err := p.openSlotStream(ctx, p.slots[0])
+			if err == nil {
+				p.kickDialSlots(stripeN)
+				p.kickWarm()
+			}
+			return st, err
+		}
+	}
+
 	if st, ok := p.popWarmStream(stripeN); ok {
 		return st, nil
 	}

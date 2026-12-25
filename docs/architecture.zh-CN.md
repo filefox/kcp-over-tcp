@@ -47,6 +47,7 @@
 | `internal/rawlink` | 多平台二层收发后端（`fastcgo` libpcap、`AF_PACKET`、`wpcap.dll`、`/dev/bpf`）、cBPF 过滤、`SYS_SENDMMSG` 与路由/MAC 发现 |
 | `internal/nfqueue` | Linux 纯 Go 零 CGO `NFQUEUE`（`fail-open bypass`）与 `conntrack mark` 端口复用收发 |
 | `internal/firewall` | `nftables` / `iptables` / `netsh` / `pf` 防 `RST` 与 `share_port` 多端口规则生成与管理 |
+| `internal/netbind` | 跨平台服务端 `outbound_interface` 出口绑定（覆盖 TCP/UDP、探测回落、TLS 指纹采样与 DNS 查询；Linux `SO_BINDTODEVICE` + 源 IP 绑定，macOS `IP_BOUND_IF`，Windows `IP_UNICAST_IF`） |
 | `internal/packet` | 以太网/IPv4/IPv6/TCP 帧编解码与 RFC 1071 增量校验和 |
 | `internal/faketcp` | 双栈有状态 Fake-TCP 连接、`ClientMux`、多端口服务端分流、共享端口 `SYN-ACK` 劫持、主动探测回落与 `KFIN` |
 | `internal/crypto` | AEAD 会话加解密、`cipher: auto` 协商、AES-HP 头部保护、8128 包防重放与 TLS 1.3 伪装/探测解析 |
@@ -69,6 +70,7 @@
 ### 2. 内核原生端口复用（`share_port`）与单进程多端口（`listen_ports`）
 - **端口复用（Linux `:443` 默认开启）**：通过 `internal/nfqueue` 纯 Go 零 CGO `NFQUEUE`（`fail-open bypass`）与 `conntrack mark`，使 `kcp-over-tcp` 可与同端口 Caddy / Nginx / Xray 原生共存。未认证流量直接走内核协议栈到达宿主机服务；已认证握手由 `readLoop()` 捕获内核出站 `SYN-ACK`（兼容 `CHECKSUM_PARTIAL` 校验和卸载）学习 `isnS` 与 L2/L3 元组后透明接管。
 - **单进程多端口自动分流（`listen_ports`）**：Linux 服务端启动时调用 `detectKernelTCPListeners` 扫描 `/proc/net/tcp` 与 `/proc/net/tcp6`，自动将已存在 TCP 监听器的端口划入 `SharePorts`（`NFQUEUE` 复用），空闲端口自动走独占 raw-table 防 `RST` 模式，并统一生成多端口 cBPF 过滤器、防火墙规则与会话索引。
+- **多网卡出口绑定（`outbound_interface`）**：`internal/netbind` 将服务端出口 TCP/UDP、主动探测回落、TLS 指纹采样与公网 DNS 查询绑定至指定网卡（兼容以太网与三层 `wg0`/`tun0`，跳过回环与私网 DNS；Linux 使用 `SO_BINDTODEVICE` + 源 IP 绑定以同时兼容多默认路由 metric 与 `ip rule` 策略路由，macOS 使用 `IP_BOUND_IF`/`IPV6_BOUND_IF`，Windows 使用 `IP_UNICAST_IF`/`IPV6_UNICAST_IF`）。
 
 ### 3. 加密算法协商与可选 TLS 1.3 伪装（`tls.enabled`）
 - **AEAD 套件与防重放**：`cipher: auto` 在握手阶段自动协商双方支持的套件（`aes-128-gcm` / `aes-256-gcm` / `chacha20-poly1305`），搭配 `AES-256(hpKey, AEADTag)` 头部保护与 RFC 6479 **8128 包** O(1) 防重放环形窗口。
@@ -91,10 +93,13 @@
   - **Extended Cauchy + 滚动 XOR 编码**：非重叠区间采用 `O(1)` 滚动 XOR 累加（零伽罗瓦域乘法），重叠区间使用 Extended Cauchy（`GF(2⁸)`）配合 **缓存行分块单调用 SIMD 内核**（`gfCauchy{1,2}{GFNI,AVX2,SSSE3}` 与 64B 零填充）及**双路融合输出**（`emit2CauchyRangeLocked` / `gfMulAdd1to2Slice`，`pct >= 35%` 时 L2 窗口读取减半）。
   - **零池化 64 槽平面解码器与元数据快筛**：`streamDecRingSlots = 64` 内联槽消除 `sync.Pool` 开销（接收热路径 `0 allocs/op`）；无缺包时快筛直接跳过矩阵/GF 运算（`23–61 ns/op`）。保留全部 64 槽解耦 `harqStart`/`harqLen`，零额外内存扩大 HARQ 覆盖 `2.3×–3×`。
   - **多指令集 GF(2⁸) 内核（纯 Go 零 CGO）**：运行期自动调度 `AVX2+GFNI`（`VGF2P8AFFINEQB`）、`AVX2`、`SSSE3`、`ARM64 NEON+EOR3`（`VEOR3`）、`NEON` 与纯 `Scalar`，按 CPU 能力选择窗口档位（`Scalar=24 / LowCPU=36 / Fast=44 / RS=40`）。
-  - **统计定容与防震荡**：结合精确单侧二项/Fisher 检验（`lossTracker` + `phaseFate`）、Wilson 上界（`z=0.35`）+ `MinFECParityForResidual(targetResidual=0.020)`、突发感知有效 `K`，并在 `ext-clean`、`clean-fast` 与 `cold-converge` 三条降冗路径统一强制 **`4%` 纯 XOR 保护下限**及指数退避（连续 `600<<backoff` 干净包后才放行 `4% → 0%`）。
+  - **统计定容与防震荡**：结合精确单侧二项/Fisher 检验（`lossTracker` + `phaseFate`）、Wilson 上界（`z=0.35`）+ `MinFECParityForResidual(targetResidual=0.020)`、突发感知有效 `K`，并在 `ext-clean`、`clean-fast`、`cold-converge` 与 `stable` 全部 4 条降冗路径统一强制 **`4%` 纯 XOR 保护下限**（其中 `ext-clean` 仅在 `trueZeroLoss < 0.2%` 时才放行）及指数退避（连续 `600<<backoff` 干净包后才放行 `4% → 0%`）。
   - **256-bit RACK 自适应乱序窗口、OWD v2 双向校验与被动 MSS/黑洞降钳**：`rxSeenWindow`（`rxMaxReorderDist = 240`）按 `clamp(0.75×minSRTT, 15ms, 80ms)` 等待乱序包并联动 `SetStreamFECHARQWaitMs`；向后兼容的 18 字节 `lossReportOOBV2` 采用单调累积丢包计数（发送端同步防护乱序扣减导致的无符号下溢）并携带前向 KCP `ts` OWD 排队时延与 GCC 斜率，对仅反向 RTT 膨胀场景免除误拦截；Fake-TCP 被动记录对端 SYN/SYN-ACK `MSS`（`SafeKCPMTU`）并在连续 2 个零 ACK 重传窗口后触发 RFC 8899 黑洞钳制（`1200`）。
   - **旧版回退与 Type-II RS-HARQ**：对旧版本节点自动回退块 RS 分档（`0% → 10/3 → 20/8 → 20/12 → 40/x`，最高 `95%`）与 14B OOB v1，保留 10 字节 OOB NACK `typeHARQParity` / `typeHARQTailParity` 补发机制。
-- **带宽利用率与高 RTT 感知 `auto-stripe`**：透明将单条 TCP 流拆分至 `N` 条独立 Fake-TCP + KCP 管道并避让高在途包数（`txMaxSN - rxUNA`）的卡顿管道。交互低流量保持 `1` 管道；`SRTT ≥ 100ms` 且 `cap ≥ 300 Mbps` 的大流量线路即使 `0%` 丢包也保持 `≥3` 管道；`liveRate ≥ 16 Mbps` 且低于 `max_bandwidth_mbps` 利用率 `55%` 时按 `{1,2,3,4,6,8}` 渐进扩管，并经 **`+15%` 边际收益验证**（无增益立即回退并锁 `60s` 上限）。`perPipeBDP` 与 `senderQueueCap` 仅按活跃传输会话数（`2s` 进度窗口）计算，避免空闲备用槽位稀释活跃窗口。
+- **带宽利用率与高 RTT 感知 `auto-stripe` 及并发低延迟隔离（`v1.7.1`）**：透明将单条 TCP 流拆分至 `N` 条独立 Fake-TCP + KCP 管道并避让高在途包数（`txMaxSN - rxUNA`）的卡顿管道。交互低流量保持 `1` 管道；`SRTT ≥ 100ms` 且 `cap ≥ 300 Mbps` 的大流量线路即使 `0%` 丢包也保持 `≥3` 管道；`liveRate ≥ 16 Mbps` 且低于 `max_bandwidth_mbps` 利用率 `55%` 时按 `{1,2,3,4,6,8}` 渐进扩管，并经 **`+15%` 边际收益验证**（无增益立即回退并锁 `60s` 上限）。`perPipeBDP` 与 `senderQueueCap` 仅按活跃传输会话数（`2s` 进度窗口）计算，避免空闲备用槽位稀释活跃窗口。并发大流量下进一步启用三层低延迟隔离：
+  - **非阻塞后台扩管**：`slotDialerLoop` / `kickDialSlots` 异步建立备用 `auto-stripe` 槽位，避免扩管阻塞前台请求。
+  - **双向 `PeerBusyScore` 与 Express 交互快车道**：服务端使用双向 `PeerBusyScore`（`txInFlight` + 无锁 `PeerRxBps`）评估管道繁忙度；启用 `auto-stripe` 时 `OpenStream` / `buildWarmEntry` 排除饱和大流量槽位，将新建或交互流导向空闲兄弟槽位。
+  - **每会话 KCP 节奏隔离**：大流量会话 `interval` 钳制在 `clamp(avgSRTT/4, 25ms, 35ms)`，轻量或新建兄弟会话保持 `interval=10ms` 与 `ACKNoDelay(true)`，且 `activeSessCount` 优先统计大流量活跃会话。
 
 ### 5. 域名节点、定时 DNS 热切换与多节点 Clash 网关
 - 客户端 `server_addr` 支持纯域名/裸 IP（默认 `:443`）、`域名:端口`、`IPv4:端口` 与 `[IPv6]:端口`。
@@ -132,7 +137,7 @@
 
 ## 从源码编译
 
-> 仓库内置 `third_party/kcp-go`（已在 `go.mod` 中通过 `replace` 指向），无需额外拉取补丁依赖。可用 `-X main.version=v1.7.0 -X main.commit=<sha> -X main.buildDate=<rfc3339>` 注入版本信息。
+> 仓库内置 `third_party/kcp-go`（已在 `go.mod` 中通过 `replace` 指向），无需额外拉取补丁依赖。可用 `-X main.version=v1.7.1 -X main.commit=<sha> -X main.buildDate=<rfc3339>` 注入版本信息。
 
 ```bash
 git clone https://github.com/filefox/kcp-over-tcp.git && cd kcp-over-tcp

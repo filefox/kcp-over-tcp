@@ -6,11 +6,26 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"kcp-over-tcp/internal/netbind"
 )
+
+// ServerOptions configures server-side outbound dialing for relayed streams.
+type ServerOptions struct {
+	DialTimeout       time.Duration
+	OutboundInterface string
+}
 
 // HandleServerStream processes an incoming multiplexed tunnel stream (CmdTCP or CmdUDP).
 func HandleServerStream(ctx context.Context, stream net.Conn, dialTimeout time.Duration) {
+	HandleServerStreamWithOptions(ctx, stream, ServerOptions{DialTimeout: dialTimeout})
+}
+
+// HandleServerStreamWithOptions processes an incoming multiplexed tunnel stream
+// with optional outbound egress interface binding.
+func HandleServerStreamWithOptions(ctx context.Context, stream net.Conn, opts ServerOptions) {
 	defer stream.Close()
+	dialTimeout := opts.DialTimeout
 	if dialTimeout <= 0 {
 		dialTimeout = 10 * time.Second
 	}
@@ -22,14 +37,14 @@ func HandleServerStream(ctx context.Context, stream net.Conn, dialTimeout time.D
 
 	switch cmd {
 	case CmdTCP:
-		handleServerTCP(ctx, stream, target, dialTimeout)
+		handleServerTCP(ctx, stream, target, dialTimeout, opts.OutboundInterface)
 	case CmdUDP:
-		handleServerUDP(ctx, stream)
+		handleServerUDP(ctx, stream, opts.OutboundInterface)
 	}
 }
 
-func handleServerTCP(ctx context.Context, stream net.Conn, target string, dialTimeout time.Duration) {
-	dialer := net.Dialer{Timeout: dialTimeout}
+func handleServerTCP(ctx context.Context, stream net.Conn, target string, dialTimeout time.Duration, outboundIface string) {
+	dialer := netbind.NewDialer(dialTimeout, outboundIface)
 	targetConn, err := dialer.DialContext(ctx, "tcp", target)
 	if err != nil {
 		return
@@ -50,8 +65,8 @@ func normalizeUDPAddrString(addr net.Addr) string {
 	return net.JoinHostPort(ip.String(), strconv.Itoa(ua.Port))
 }
 
-func handleServerUDP(ctx context.Context, stream net.Conn) {
-	udpConn, err := net.ListenPacket("udp", ":0")
+func handleServerUDP(ctx context.Context, stream net.Conn, outboundIface string) {
+	udpConn, family, err := netbind.ListenPacket(ctx, outboundIface)
 	if err != nil {
 		return
 	}
@@ -95,7 +110,9 @@ func handleServerUDP(ctx context.Context, stream net.Conn) {
 		if err != nil {
 			break
 		}
-		raddr, err := net.ResolveUDPAddr("udp", target)
+		rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
+		raddr, err := netbind.ResolveUDPAddr(rctx, target, outboundIface, family)
+		rcancel()
 		if err != nil {
 			continue
 		}

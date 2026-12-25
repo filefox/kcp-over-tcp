@@ -19,9 +19,9 @@
 
 ## 核心特性
 
-- **IPv4 / IPv6 Fake-TCP 传输与 `StreamFEC`（`v1.7.0`）**：基于 KCP + 滑动窗口 **Extended Cauchy + 滚动 XOR `StreamFEC`**（多指令集 `GFNI` / `AVX2` / `SSSE3` / `NEON+EOR3` / `Scalar` 内核、64 槽零池化解码器、兼容旧版 RS + Type-II HARQ 自动回退），内置 256-bit RACK 自适应乱序窗口与 OWD 单向时延分离。
+- **IPv4 / IPv6 Fake-TCP 传输与 `StreamFEC`（`v1.7.1`）**：基于 KCP + 滑动窗口 **Extended Cauchy + 滚动 XOR `StreamFEC`**（多指令集 `GFNI` / `AVX2` / `SSSE3` / `NEON+EOR3` / `Scalar` 内核、64 槽零池化解码器、兼容旧版 RS + Type-II HARQ 自动回退），内置 256-bit RACK 自适应乱序窗口、OWD 单向时延分离、覆盖全部干净降冗路径（含 `stable`）的统一 `4%` 纯 XOR 保护下限，以及并发大流量低延迟隔离（非阻塞后台 `auto-stripe` 扩管、避开饱和大流量管道的 Express 交互快车道与每会话 KCP `interval`/`ACKNoDelay` 隔离）。
 - **可选 TLS 1.3 伪装与探测回落**：支持 `chrome`/`firefox`/`safari` 浏览器指纹与主动探测回落真站；也可设置 `tls.enabled: false` 关闭伪装，直走原生加密帧。
-- **`:443` 端口复用与单进程多端口**：Linux 服务端默认开启 `share_port: true`，可与同端口 Caddy / Nginx / Xray 共存；支持通过 `listen_ports` 单进程监听多个端口。
+- **`:443` 端口复用、单进程多端口与多网卡出口绑定**：Linux 服务端默认开启 `share_port: true`，可与同端口 Caddy / Nginx / Xray 共存；支持通过 `listen_ports` 单进程监听多个端口，并通过 `outbound_interface` 在多网卡服务器上将出口 TCP/UDP、探测回落、TLS 指纹采样与 DNS 查询绑定到指定出网网卡。
 - **域名节点与跨平台客户端**：客户端支持域名（省略端口默认 `:443`）与定时 DNS 更新，支持 Linux、Windows 与 macOS（Demo）。
 - **多协议入站与 Clash 集成**：内置 VLESS、HTTP、SOCKS5、TCP 转发及 Clash 订阅（`/clash.yaml`、`/merge.yaml`、`/proxies.yaml`）。
 
@@ -108,6 +108,7 @@ sudo ./install-macos.sh uninstall
 | `server_addr` | 客户端 | — | 服务端地址：支持纯域名/裸 IP（默认 `:443`）、`域名:端口`、`IPv4:端口`、`[IPv6]:端口` |
 | `dns_refresh_interval` | 客户端 | `60s` | 域名节点的定时 DNS 探测间隔（字面量 IP 不启动探测） |
 | `interface` / `local_ip` / `gateway_mac` | 双端 | 空 | 留空自动发现网卡、本机 IP 与网关 MAC |
+| `outbound_interface` | 服务端 | 空 | 可选：在多网卡服务器上将出口 TCP/UDP、探测回落与 TLS 指纹采样绑定至指定出网网卡（如 `eth1`、`wg0`） |
 | `verify_checksum` | 双端 | `true` | 是否校验入站 IP/TCP 校验和（仅排查网卡卸载异常时设为 `false`） |
 | `keepalive_interval` / `session_timeout` | 双端 | `20s` / `90s` | NAT 保活间隔与空闲会话超时 |
 | `conn_num` / `stripe_conns` | 客户端 | `1` / `auto` | 连接池数量与条带并发管道数；`stripe_conns` 可设 `auto`、`1`（固定单管道）或 `2–8`（固定并发） |
