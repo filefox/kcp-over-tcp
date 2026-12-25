@@ -2,7 +2,10 @@
 
 package kcp
 
-import "crypto/subtle"
+import (
+	"crypto/subtle"
+	"unsafe"
+)
 
 //go:noescape
 func gfMulAddNEON(dst, src *byte, n int, lo, hi *byte)
@@ -154,4 +157,37 @@ func gfMulAdd1to2Slice(dst0, dst1, src []byte, c0, c1 byte) {
 		return
 	}
 	gfMulAdd1to2SliceGeneric(dst0[:n], dst1[:n], src, c0, c1)
+}
+
+func gfCauchy1Slice(dst []byte, srcs []*byte, c0 []byte, nBytes int) {
+	if nBytes == 0 || len(srcs) == 0 {
+		if nBytes > 0 {
+			clear(dst[:nBytes])
+		}
+		return
+	}
+	gfMulSlice(dst[:nBytes], unsafe.Slice(srcs[0], nBytes), c0[0])
+	i := 1
+	for ; i+1 < len(srcs); i += 2 {
+		gfMulAdd2Slice(dst[:nBytes], unsafe.Slice(srcs[i], nBytes), unsafe.Slice(srcs[i+1], nBytes), c0[i], c0[i+1])
+	}
+	if i < len(srcs) {
+		gfMulAddSlice(dst[:nBytes], unsafe.Slice(srcs[i], nBytes), c0[i])
+	}
+}
+
+func gfCauchy2Slice(dst0, dst1 []byte, srcs []*byte, c0, c1 []byte, nBytes int) {
+	if nBytes == 0 || len(srcs) == 0 {
+		if nBytes > 0 {
+			clear(dst0[:nBytes])
+			clear(dst1[:nBytes])
+		}
+		return
+	}
+	s0 := unsafe.Slice(srcs[0], nBytes)
+	gfMulSlice(dst0[:nBytes], s0, c0[0])
+	gfMulSlice(dst1[:nBytes], s0, c1[0])
+	for i := 1; i < len(srcs); i++ {
+		gfMulAdd1to2Slice(dst0[:nBytes], dst1[:nBytes], unsafe.Slice(srcs[i], nBytes), c0[i], c1[i])
+	}
 }

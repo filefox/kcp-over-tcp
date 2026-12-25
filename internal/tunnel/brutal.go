@@ -206,6 +206,8 @@ type hostPacer struct {
 	lastProbeAt          time.Time
 	lastLoggedTargetMbps float64
 	wireBps              float64
+	wireBpsAtomic        atomic.Int64
+	congestedAtomic      atomic.Bool
 	kcpBucket            *ratelimit.Bucket
 	kcpBucketBps         float64
 	sessions             map[*kcp.UDPSession]struct{}
@@ -271,6 +273,9 @@ type hostPacer struct {
 	peerWinInit             bool
 	lastOOBSentNs           atomic.Int64
 	lastOOBReportedPermille atomic.Int32
+	lastOOBSentValid        bool
+	lastOOBSentExp          uint32
+	lastOOBSentLost         uint32
 	bbrStarted              bool
 	bbrState                uint8
 	startupCapBps           float64
@@ -972,6 +977,8 @@ func (p *PacedPacketConn) updateWireBpsLocked(hp *hostPacer) {
 			wire = hp.probeMaxBps
 		}
 		hp.wireBps = wire
+		hp.wireBpsAtomic.Store(int64(wire))
+		hp.congestedAtomic.Store(hp.congested)
 		p.syncKCPBucketLocked(hp, false)
 		return
 	}
@@ -1000,6 +1007,8 @@ func (p *PacedPacketConn) updateWireBpsLocked(hp *hostPacer) {
 		wire = hp.probeMaxBps
 	}
 	hp.wireBps = wire
+	hp.wireBpsAtomic.Store(int64(wire))
+	hp.congestedAtomic.Store(hp.congested)
 	p.syncKCPBucketLocked(hp, false)
 }
 
@@ -1355,7 +1364,7 @@ func (p *PacedPacketConn) updateAutoFECLocked(hp *hostPacer, now time.Time, samp
 				return chg
 			}
 			step := 10
-			if cur > 40 {
+			if cur > 40 || (hp.fecExtUpAt.IsZero() && backoff == 0) {
 				step = 15
 			}
 			next := cur - step
@@ -2103,6 +2112,13 @@ func (p *PacedPacketConn) maybeSendOOBLossReport(hp *hostPacer, nowNs int64) {
 	hp.mu.Lock()
 	loss := hp.rxRawLossEWMA
 	exp, lost := hp.rxLossTracker.Totals()
+	if hp.lastOOBSentValid && int32(exp-hp.lastOOBSentExp) >= 0 && int32(lost-hp.lastOOBSentLost) < 0 {
+		lost = hp.lastOOBSentLost
+	} else {
+		hp.lastOOBSentLost = lost
+	}
+	hp.lastOOBSentExp = exp
+	hp.lastOOBSentValid = true
 	burstFlags := hp.rxLossTracker.BurstLevel() & lossReportFlagBurstMask
 	permille := int32(loss*1000.0 + 0.5)
 	if permille < 0 {
@@ -2720,8 +2736,8 @@ func (p *PacedPacketConn) hostBurstForLocked(hp *hostPacer, wireBps float64) flo
 	if cleanCap < 24*1024 {
 		cleanCap = 24 * 1024
 	}
-	if cleanCap > 256*1024 {
-		cleanCap = 256 * 1024
+	if cleanCap > 512*1024 {
+		cleanCap = 512 * 1024
 	}
 	if base > cleanCap {
 		return cleanCap
@@ -3338,7 +3354,7 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 		rtoDominated := hasSessTelemetry && kcpRetransTotal >= 8 && float64(deltaLost)/float64(kcpRetransTotal) >= 0.70
 		peerLossFresh := hp.peerRawLossValid && !hp.peerRawLastAt.IsZero() && now.Sub(hp.peerRawLastAt) <= 5*time.Second
 		rawLossless := retransLoss < 0.01 && hp.lossEWMA < 0.015 && !rtoDominated && (!peerLossFresh || hp.peerRawLoss < 0.02)
-		reverseOnlyRTT := srttInflated &&
+		reverseOnlyRTT := srttInflated && hp.bbrState != bbrStartup &&
 			hp.peerOWDValid && !hp.peerOWDAt.IsZero() && now.Sub(hp.peerOWDAt) <= 5*time.Second &&
 			hp.peerFwdQueueMs >= 0 && hp.peerFwdQueueMs < 12 && hp.peerFwdSlope <= 3.0
 		isQueueCongested := (srttInflated && !reverseOnlyRTT) || (rtoDominated && hp.deliveryEWMA > 0 && curSentWireBps > ewmaDelivWireBps*1.25)
@@ -3460,7 +3476,9 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 					hp.peerSteadyLoss = 0
 					hp.peerSteadySeen = 0
 				} else if dExp >= 64 {
-					if dLost > dExp {
+					if int32(dLost) < 0 {
+						dLost = 0
+					} else if dLost > dExp {
 						dLost = dExp
 					}
 					winObsLoss := float64(dLost) / float64(dExp)
@@ -3527,7 +3545,9 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 						dExp := hp.peerRawExp - hp.peerWinExp
 						dLost := hp.peerRawLost - hp.peerWinLost
 						if dExp >= 16 && dExp < 1_000_000 {
-							if dLost > dExp {
+							if int32(dLost) < 0 {
+								dLost = 0
+							} else if dLost > dExp {
 								dLost = dExp
 							}
 							obsSamples = uint64(dExp)
@@ -3799,7 +3819,9 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 						}
 						hasDelivForExit := estBottleWireBps >= floorBps || hp.startupBestDeliv >= floorBps || hp.peakDelivWireBps >= floorBps || (curSentWireBps >= hp.wireBps*0.25 && hp.rttBloatStreak >= 2)
 						startupSaturated := curSentWireBps >= hp.wireBps*0.45 && (estBottleWireBps >= floorBps || hp.startupBestDeliv >= floorBps)
-						hystartExit := (!losslessRate || (srttSevere && estBottleWireBps < floorBps && hp.peakDelivWireBps >= floorBps)) &&
+						bufferedStartupExit := srttSevere && hp.minSRTTMs > 0 &&
+							estBottleWireBps >= floorBps && curSentWireBps > estBottleSendBps*1.20
+						hystartExit := (!losslessRate || bufferedStartupExit || (srttSevere && estBottleWireBps < floorBps && hp.peakDelivWireBps >= floorBps)) &&
 							hasDelivForExit && hp.minSRTTMs > 0 && isBulkWindow && continuousFlow &&
 							((startupSaturated && (srttSevere || resumeBloat || srttTrigger)) ||
 								(hp.rttBloatStreak >= 2 && (srttSevere || resumeBloat || srttTrigger)))
@@ -5009,14 +5031,18 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 	var waitDur time.Duration
 	if hp.tokens < 0 {
 		// Adaptive micro-batch quantum: ~1.5ms of wire rate (min 8 segments, capped at
-		// min(maxBurst/2, 24 KiB)) so 50-300 Mbps links amortize SYS_SENDMMSG syscalls
-		// across 8-18 frames without introducing perceptible RTT jitter.
+		// min(maxBurst/2, qCap)) so high-rate uncongested links amortize SYS_SENDMMSG
+		// syscalls up to 96 KiB (~64 frames) without adding jitter when congested.
 		quantum := hp.wireBps * 0.0015
 		if minQ := p.segPayloadB * 8; quantum < minQ {
 			quantum = minQ
 		}
-		if quantum > 24*1024 {
-			quantum = 24 * 1024
+		qCap := 24.0 * 1024.0
+		if !hp.congested {
+			qCap = 96.0 * 1024.0
+		}
+		if quantum > qCap {
+			quantum = qCap
 		}
 		if halfBurst := maxBurst * 0.5; halfBurst > 0 && quantum > halfBurst {
 			quantum = halfBurst
@@ -5034,6 +5060,7 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 			}
 		}
 	}
+	hp.congestedAtomic.Store(hp.congested)
 	hk := hp.hostKey
 	hp.mu.Unlock()
 	p.logFECTransition(hk, fecChg.oldPct, fecChg.newPct, fecChg.reason, fecChg.loss)
@@ -5456,6 +5483,25 @@ var pacedBatchPool = sync.Pool{
 	New: func() any { return new(pacedBatchState) },
 }
 
+func maxRunBytesFor(hp *hostPacer) int {
+	const base = 24 * 1024
+	if hp == nil || hp.congestedAtomic.Load() {
+		return base
+	}
+	wb := hp.wireBpsAtomic.Load()
+	if wb <= 0 {
+		return base
+	}
+	scaled := int(float64(wb) * 0.00075)
+	if scaled < base {
+		return base
+	}
+	if scaled > 96*1024 {
+		return 96 * 1024
+	}
+	return scaled
+}
+
 func (p *PacedPacketConn) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 	if len(ms) == 0 {
 		return 0, nil
@@ -5478,7 +5524,6 @@ func (p *PacedPacketConn) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 
 	now := time.Now()
 	nowNs := now.UnixNano()
-	const maxRunBytes = 24 * 1024
 
 	var cachedAddr net.Addr
 	var cachedPS *peerSession
@@ -5621,7 +5666,11 @@ func (p *PacedPacketConn) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 			}
 		}
 
-		if outN == len(st.outBuf) || runBytes >= maxRunBytes {
+		runCap := 24 * 1024
+		if cachedPS != nil {
+			runCap = maxRunBytesFor(cachedPS.host)
+		}
+		if outN == len(st.outBuf) || runBytes >= runCap {
 			if err := flushRun(); err != nil {
 				return i, err
 			}
