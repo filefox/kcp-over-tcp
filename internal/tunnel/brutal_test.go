@@ -547,11 +547,31 @@ func TestAutoFECEndToEndKCPCompat(t *testing.T) {
 
 	// Force server's activeFECPct to 0 (zero-compute parity skip or pacer pruning while
 	// keeping FEC 10/3 framing) and transfer 256 KiB round-trip to verify lossless decoding!
-	srv.paced.peersMu.RLock()
-	if len(srv.paced.hosts) == 0 {
+	// Wait briefly for the client's async ctrlOpFEC handshake to complete so it cannot
+	// overwrite ActiveFECPct back to 30% mid-transfer.
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for {
+		srv.paced.peersMu.RLock()
+		if len(srv.paced.hosts) == 0 {
+			srv.paced.peersMu.RUnlock()
+			t.Fatal("expected server hostPacer to be registered after ping")
+		}
+		allReady := true
+		for _, hp := range srv.paced.hosts {
+			hp.mu.Lock()
+			ready := hp.fecColdFastConverge || hp.fecWarmupDone
+			hp.mu.Unlock()
+			if !ready {
+				allReady = false
+			}
+		}
 		srv.paced.peersMu.RUnlock()
-		t.Fatal("expected server hostPacer to be registered after ping")
+		if allReady || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
+	srv.paced.peersMu.RLock()
 	for _, hp := range srv.paced.hosts {
 		hp.mu.Lock()
 		srv.paced.setActiveFECLocked(hp, 0)

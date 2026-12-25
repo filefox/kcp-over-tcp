@@ -28,6 +28,9 @@ const (
 	fecTypeTailParity     = 0x00f4 // shortened-RS tail-closing parity packet (never pruned)
 	fecTypeHARQParity     = 0x00f5 // Type-II RS-HARQ repair parity packet (never pruned)
 	fecTypeHARQTailParity = 0x00f6 // Type-II RS-HARQ tail repair parity packet (never pruned)
+	fecTypeStreamData     = 0x00f7 // sliding-window StreamFEC data packet
+	fecTypeStreamRepair   = 0x00f8 // sliding-window StreamFEC repair packet (never pruned)
+	fecTypeStreamHARQ     = 0x01f8 // sliding-window StreamFEC on-demand HARQ repair packet (never pruned)
 	fecTypeBypass         = 0x03f1 // explicit 0% FEC bypass data packet (dynamic-FEC peers)
 	kcpCmdPush        = 81
 	kcpCmdAck         = 82
@@ -64,6 +67,7 @@ const (
 	sessCapDynamic uint8 = 1 << 0
 	sessCapExt     uint8 = 1 << 1
 	sessCapTail    uint8 = 1 << 2
+	sessCapStream  uint8 = 1 << 3
 )
 
 type BrutalStats struct {
@@ -678,7 +682,7 @@ func (p *PacedPacketConn) maxFECPctForCaps(caps uint8) int {
 		return 0
 	}
 	if p.autoFEC {
-		if caps&sessCapExt != 0 {
+		if caps&(sessCapExt|sessCapStream) != 0 {
 			if extMaxFECPct > p.maxFECPct {
 				return extMaxFECPct
 			}
@@ -1484,8 +1488,16 @@ func (p *PacedPacketConn) applySessionFECLocked(hp *hostPacer, sess *kcp.UDPSess
 	if sessPct > sessMax {
 		sessPct = sessMax
 	}
-	hasDyn := caps&(sessCapDynamic|sessCapExt) != 0
+	hasDyn := caps&(sessCapDynamic|sessCapExt|sessCapStream) != 0
 	hasTail := caps&sessCapTail != 0
+	if caps&sessCapStream != 0 {
+		sess.SetStreamFECEnabled(true)
+		sess.SetStreamFECPct(sessPct)
+		sess.SetFECBypassMarker(true)
+		sess.SetFECTailFlush(hasTail)
+		sess.SetFECTailLossPermille(tailP)
+		return
+	}
 	tier, ds, _ := p.tierForSessionFECPct(caps, sessPct)
 	sess.SetFECBypassMarker(hasDyn)
 	sess.SetFECParitySkip(p.autoFEC && sessPct == 0)
@@ -1504,8 +1516,8 @@ func (p *PacedPacketConn) syncHostCapFlagsLocked(hp *hostPacer) {
 	for s := range hp.sessions {
 		union |= hp.sessCaps[s]
 	}
-	hp.dynamicFEC.Store(union&(sessCapDynamic|sessCapExt) != 0)
-	hp.extFEC.Store(union&sessCapExt != 0)
+	hp.dynamicFEC.Store(union&(sessCapDynamic|sessCapExt|sessCapStream) != 0)
+	hp.extFEC.Store(union&(sessCapExt|sessCapStream) != 0)
 	hp.tailFEC.Store(union&sessCapTail != 0)
 	maxPct := p.maxFECPctForHost(hp)
 	curPct := int(hp.activeFECPct.Load())
@@ -1647,12 +1659,14 @@ func (p *PacedPacketConn) EnableSessionFECCaps(addr net.Addr, sess *kcp.UDPSessi
 	p.peersMu.Unlock()
 
 	var (
-		apply   bool
-		hasDyn  bool
-		hasTail bool
-		skip    bool
-		tier    uint8
-		tailP   uint32
+		apply     bool
+		hasDyn    bool
+		hasTail   bool
+		hasStream bool
+		streamPct int
+		skip      bool
+		tier      uint8
+		tailP     uint32
 	)
 	hp.mu.Lock()
 	if _, ok := hp.sessions[sess]; ok {
@@ -1664,8 +1678,10 @@ func (p *PacedPacketConn) EnableSessionFECCaps(addr net.Addr, sess *kcp.UDPSessi
 		if pct > sessMax {
 			pct = sessMax
 		}
-		hasDyn = caps&(sessCapDynamic|sessCapExt) != 0
+		hasDyn = caps&(sessCapDynamic|sessCapExt|sessCapStream) != 0
 		hasTail = caps&sessCapTail != 0
+		hasStream = caps&sessCapStream != 0
+		streamPct = pct
 		skip = p.autoFEC && pct == 0
 		tier, _, _ = p.tierForSessionFECPct(caps, pct)
 		tailP = p.tailLossPermilleLocked(hp)
@@ -1674,11 +1690,40 @@ func (p *PacedPacketConn) EnableSessionFECCaps(addr net.Addr, sess *kcp.UDPSessi
 	hp.mu.Unlock()
 	if apply {
 		sess.SetFECBypassMarker(hasDyn)
+		if hasStream {
+			sess.SetStreamFECPct(streamPct)
+		}
 		sess.SetFECParitySkip(skip)
 		sess.SetDynamicFECTier(tier)
 		sess.SetFECTailFlush(hasTail)
 		sess.SetFECTailLossPermille(tailP)
 	}
+}
+
+// EnableSessionStreamFEC enables or disables sliding-window StreamFEC strictly on sess
+// after capStreamFEC negotiation (leaving non-negotiated peers on legacy RS tiers).
+func (p *PacedPacketConn) EnableSessionStreamFEC(addr net.Addr, sess *kcp.UDPSession, enable bool) {
+	if !p.fecEnabled || !p.autoFEC || addr == nil || sess == nil {
+		return
+	}
+	now := time.Now()
+	p.peersMu.Lock()
+	hp := p.getHostLocked(addr, now)
+	p.peersMu.Unlock()
+
+	hp.mu.Lock()
+	if _, ok := hp.sessions[sess]; ok {
+		if enable {
+			hp.sessCaps[sess] |= sessCapStream | sessCapDynamic | sessCapExt
+		} else {
+			hp.sessCaps[sess] &^= sessCapStream
+		}
+		p.syncHostCapFlagsLocked(hp)
+		pct := int(hp.activeFECPct.Load())
+		tailP := p.tailLossPermilleLocked(hp)
+		p.applySessionFECLocked(hp, sess, pct, tailP)
+	}
+	hp.mu.Unlock()
 }
 
 // SessionMaxFECPct returns the upper FEC ceiling (%) negotiated specifically for sess.
@@ -2471,7 +2516,7 @@ func (p *PacedPacketConn) inspectOutgoing(pkt []byte) (isACKOnly bool, isPush bo
 		fecRaw := binary.LittleEndian.Uint16(pkt[4:6])
 		fecType := fecRaw & 0x00ff
 		tier := uint8(fecRaw >> 8)
-		if fecType == fecTypeTailParity || fecType == fecTypeHARQParity || fecType == fecTypeHARQTailParity {
+		if fecType == fecTypeTailParity || fecType == fecTypeHARQParity || fecType == fecTypeHARQTailParity || fecType == fecTypeStreamRepair {
 			return false, false, 0, false, 0, -1, 0, 0
 		}
 		if fecType == fecTypeParity {
@@ -2486,7 +2531,7 @@ func (p *PacedPacketConn) inspectOutgoing(pkt []byte) (isACKOnly bool, isPush bo
 			}
 			return false, false, 0, true, gIdx, pIdx, d, pr
 		}
-		if fecType == fecTypeData {
+		if fecType == fecTypeData || fecType == fecTypeStreamData {
 			off = fecHeaderLen + 2 // kcp-go FEC data packets prefix 2-byte length before KCP payload
 		}
 	}
@@ -5393,6 +5438,12 @@ func (p *PacedPacketConn) inspectIncoming(pkt []byte) (una uint32, hasUNA bool, 
 			isBypass = true
 			off = fecHeaderLen + 2
 		} else {
+			if fecRaw == fecTypeStreamHARQ {
+				return 0, false, false, false, false, false, 0
+			}
+			if fecRaw == fecTypeStreamRepair {
+				return 0, false, false, true, false, false, 0
+			}
 			fecType := fecRaw & 0x00ff
 			if fecType == fecTypeParity || fecType == fecTypeTailParity {
 				return 0, false, false, true, false, false, 0
@@ -5400,7 +5451,7 @@ func (p *PacedPacketConn) inspectIncoming(pkt []byte) (una uint32, hasUNA bool, 
 			if fecType == fecTypeHARQParity || fecType == fecTypeHARQTailParity {
 				return 0, false, false, false, false, false, 0
 			}
-			if fecType == fecTypeData {
+			if fecType == fecTypeData || fecType == fecTypeStreamData {
 				isFECData = true
 				off = fecHeaderLen + 2
 			}

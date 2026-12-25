@@ -1,0 +1,1340 @@
+package kcp
+
+import (
+	"crypto/subtle"
+	"encoding/binary"
+	"math/bits"
+	"sync"
+	"sync/atomic"
+)
+
+const (
+	streamEncRingSlots = 64
+	streamEncRingMask  = streamEncRingSlots - 1
+	streamDecRingSlots = 128
+	streamDecRingMask  = streamDecRingSlots - 1
+	streamMaxOutBufs   = 4
+	streamMaxCauchyID  = 126
+
+	streamHarqMagic0     = 'S'
+	streamHarqMagic1     = 'Q'
+	streamHarqVersion    = 1
+	StreamHARQNackOOBLen = 10 // [magic0][magic1][ver][flags][targetSeq:4B BE][missing:2B BE]
+)
+
+// StreamFECStats reports runtime counters for sliding-window StreamFEC.
+type StreamFECStats struct {
+	XORRepairs     uint64
+	CauchyRepairs  uint64
+	HARQRepairs    uint64
+	TailRepairs    uint64
+	RecoveredPkts  uint64
+	SkippedOverCap uint64
+	ActiveWindow   int
+	ActiveEqs      int
+	Profile        StreamFECProfile
+}
+
+// streamCoeff returns the Extended Cauchy coding coefficient for (repairID, seq):
+//   - repairID == 0: 1 (pure XOR)
+//   - repairID in [1..126]: gfInv[byte(seq&127) ^ byte(128+repairID)]
+func streamCoeff(repairID uint8, seq uint32) byte {
+	if repairID == 0 {
+		return 1
+	}
+	return gfInv[byte(seq&127)^byte(128+repairID)]
+}
+
+// kcpFrameMaxPushSN returns the highest KCP PUSH segment sequence number inside frame.
+func kcpFrameMaxPushSN(frame []byte) (maxSN uint32, hasPush bool) {
+	for len(frame) >= IKCP_OVERHEAD {
+		cmd := frame[4]
+		sn := binary.LittleEndian.Uint32(frame[12:16])
+		length := int(binary.LittleEndian.Uint32(frame[20:24]))
+		if length < 0 || IKCP_OVERHEAD+length > len(frame) {
+			return maxSN, hasPush
+		}
+		if cmd == IKCP_CMD_PUSH {
+			if !hasPush || _itimediff(sn, maxSN) > 0 {
+				maxSN = sn
+				hasPush = true
+			}
+		}
+		frame = frame[IKCP_OVERHEAD+length:]
+	}
+	return maxSN, hasPush
+}
+
+// EncodeStreamHARQNackOOB encodes a 10-byte OOB NACK requesting `missing`
+// additional StreamFEC Cauchy repairs covering `targetSeq`.
+func EncodeStreamHARQNackOOB(targetSeq uint32, missing uint16) [StreamHARQNackOOBLen]byte {
+	var buf [StreamHARQNackOOBLen]byte
+	buf[0] = streamHarqMagic0
+	buf[1] = streamHarqMagic1
+	buf[2] = streamHarqVersion
+	buf[3] = 0
+	binary.BigEndian.PutUint32(buf[4:8], targetSeq)
+	binary.BigEndian.PutUint16(buf[8:10], missing)
+	return buf
+}
+
+// DecodeStreamHARQNackOOB parses a 10-byte StreamFEC HARQ OOB NACK payload.
+func DecodeStreamHARQNackOOB(data []byte) (targetSeq uint32, missing uint16, ok bool) {
+	if len(data) != StreamHARQNackOOBLen || data[0] != streamHarqMagic0 || data[1] != streamHarqMagic1 || data[2] != streamHarqVersion {
+		return 0, 0, false
+	}
+	missing = binary.BigEndian.Uint16(data[8:10])
+	if missing == 0 {
+		return 0, 0, false
+	}
+	return binary.BigEndian.Uint32(data[4:8]), missing, true
+}
+
+type streamEncSlot struct {
+	valid    bool
+	seq      uint32
+	length   int
+	kcpMaxSN uint32
+	hasKCPSN bool
+	buf      [maxPacketSize]byte
+}
+
+// streamFECEncoder implements a zero-allocation sliding-window FEC encoder using
+// one rolling XOR accumulator (repairID=0) plus on-demand Extended Cauchy
+// repairs (repairID=1..126), with KCP snd_una elastic window pruning.
+type streamFECEncoder struct {
+	mu sync.Mutex
+
+	headerOffset  int
+	payloadOffset int
+
+	// Lock-free configuration and KCP UNA feedback knobs.
+	fecPct           atomic.Int32
+	bypassMarker     atomic.Bool
+	tailFlushEnabled atomic.Bool
+	tailLossPermille atomic.Uint32
+	ackedKCPSN       atomic.Uint32
+	hasAckedKCPSN    atomic.Bool
+	profileOverride  atomic.Uint32
+
+	// Sliding window state guarded by mu.
+	slots        [streamEncRingSlots]streamEncSlot
+	xorAcc       [maxPacketSize]byte
+	xorHighWater int
+	winStart     uint32
+	winLen       int
+	nextSeq      uint32
+	lastXOREnd   uint32
+	hasLastXOR   bool
+	nextCauchyID uint8
+	repairCredit int
+	unprotected  int
+	tailSealed   bool
+
+	// Reusable scratch buffers returned by encode/flushTail (copied immediately by postProcess).
+	outBufs [streamMaxOutBufs][maxPacketSize]byte
+	lastOut [streamMaxOutBufs][]byte
+
+	// Counters (atomic for lock-free snapshot reads).
+	xorRepairs    atomic.Uint64
+	cauchyRepairs atomic.Uint64
+	harqRepairs   atomic.Uint64
+	tailRepairs   atomic.Uint64
+}
+
+func newStreamFECEncoder(headerOffset int) *streamFECEncoder {
+	enc := &streamFECEncoder{
+		headerOffset:  headerOffset,
+		payloadOffset: headerOffset + fecHeaderSize,
+		nextCauchyID:  1,
+	}
+	return enc
+}
+
+func (enc *streamFECEncoder) SetFECPct(pct int) {
+	if pct < 0 {
+		pct = 0
+	} else if pct > 95 {
+		pct = 95
+	}
+	enc.fecPct.Store(int32(pct))
+}
+
+func (enc *streamFECEncoder) SetBypassMarker(enable bool) {
+	enc.bypassMarker.Store(enable)
+}
+
+func (enc *streamFECEncoder) SetTailFlush(enable bool) {
+	enc.tailFlushEnabled.Store(enable)
+}
+
+func (enc *streamFECEncoder) TailFlushEnabled() bool {
+	return enc.tailFlushEnabled.Load()
+}
+
+func (enc *streamFECEncoder) SetTailLossPermille(permille uint32) {
+	if permille > 750 {
+		permille = 750
+	}
+	enc.tailLossPermille.Store(permille)
+}
+
+func (enc *streamFECEncoder) SetAckedKCPSN(una uint32) {
+	enc.ackedKCPSN.Store(una)
+	enc.hasAckedKCPSN.Store(true)
+}
+
+func (enc *streamFECEncoder) SetProfile(p StreamFECProfile) {
+	enc.profileOverride.Store(uint32(p))
+}
+
+func (enc *streamFECEncoder) effectiveProfile() StreamFECProfile {
+	p := StreamFECProfile(enc.profileOverride.Load())
+	if p == StreamFECProfileAuto {
+		return detectStreamFECProfile()
+	}
+	return p
+}
+
+func (enc *streamFECEncoder) maxWindowForPct(pct int) int {
+	pp := paramsForStreamFECProfile(enc.effectiveProfile())
+	if pct >= 50 && pp.maxWindowHighFEC > pp.maxWindow {
+		return pp.maxWindowHighFEC
+	}
+	return pp.maxWindow
+}
+
+func (enc *streamFECEncoder) evictOldestLocked() {
+	if enc.winLen <= 0 {
+		return
+	}
+	slot := &enc.slots[enc.winStart&streamEncRingMask]
+	if slot.valid && slot.length > 0 {
+		subtle.XORBytes(enc.xorAcc[:slot.length], enc.xorAcc[:slot.length], slot.buf[:slot.length])
+	}
+	slot.valid = false
+	slot.length = 0
+	slot.hasKCPSN = false
+	enc.winStart++
+	enc.winLen--
+	if enc.winLen == 0 {
+		if enc.xorHighWater > 0 {
+			clear(enc.xorAcc[:enc.xorHighWater])
+			enc.xorHighWater = 0
+		}
+		enc.hasLastXOR = false
+	}
+}
+
+func (enc *streamFECEncoder) pruneWindowLocked(maxWin int, reserveOne bool) {
+	if enc.hasAckedKCPSN.Load() {
+		acked := enc.ackedKCPSN.Load()
+		for enc.winLen > 0 {
+			slot := &enc.slots[enc.winStart&streamEncRingMask]
+			if !slot.valid || !slot.hasKCPSN || _itimediff(acked, slot.kcpMaxSN) <= 0 {
+				break
+			}
+			enc.evictOldestLocked()
+		}
+	}
+	limit := maxWin
+	if reserveOne && limit > 0 {
+		limit--
+	}
+	for enc.winLen > limit {
+		enc.evictOldestLocked()
+	}
+}
+
+func (enc *streamFECEncoder) nextCauchyIDLocked() uint8 {
+	id := enc.nextCauchyID
+	enc.nextCauchyID++
+	if enc.nextCauchyID > streamMaxCauchyID {
+		enc.nextCauchyID = 1
+	}
+	return id
+}
+
+func (enc *streamFECEncoder) windowMaxLenLocked() int {
+	maxLen := 0
+	for i := 0; i < enc.winLen; i++ {
+		slot := &enc.slots[(enc.winStart+uint32(i))&streamEncRingMask]
+		if slot.valid && slot.length > maxLen {
+			maxLen = slot.length
+		}
+	}
+	return maxLen
+}
+
+func (enc *streamFECEncoder) emitRepairLocked(dst []byte, flags uint8, maxOutSize int) []byte {
+	if enc.winLen <= 0 || enc.winLen > 128 {
+		return nil
+	}
+	maxLen := enc.windowMaxLenLocked()
+	hdrEnd := enc.headerOffset + streamRepairHeaderSize
+	if maxLen < 2 || hdrEnd+maxLen > maxOutSize || hdrEnd+maxLen > len(dst) {
+		return nil
+	}
+
+	var repairID uint8
+	payload := dst[hdrEnd : hdrEnd+maxLen]
+	endSeq := enc.winStart + uint32(enc.winLen-1)
+
+	// Use the O(1) rolling XOR accumulator whenever a proactive repair starts
+	// strictly after the previous XOR repair's coverage (disjoint XOR intervals,
+	// zero GF multiplies on both TX and single-loss RX).
+	if flags == 0 && (!enc.hasLastXOR || _itimediff(enc.lastXOREnd, enc.winStart) < 0) {
+		repairID = 0
+		copy(payload, enc.xorAcc[:maxLen])
+		enc.lastXOREnd = endSeq
+		enc.hasLastXOR = true
+		enc.xorRepairs.Add(1)
+	} else {
+		repairID = enc.nextCauchyIDLocked()
+		hasFirst := false
+		havePending := false
+		var pendingSrc []byte
+		var pendingC byte
+		for i := 0; i < enc.winLen; i++ {
+			seq := enc.winStart + uint32(i)
+			slot := &enc.slots[seq&streamEncRingMask]
+			if !slot.valid || slot.length == 0 {
+				continue
+			}
+			c := streamCoeff(repairID, seq)
+			src := slot.buf[:slot.length]
+			if !hasFirst {
+				gfMulSlice(payload[:len(src)], src, c)
+				if len(src) < maxLen {
+					clear(payload[len(src):maxLen])
+				}
+				hasFirst = true
+			} else if !havePending {
+				pendingSrc = src
+				pendingC = c
+				havePending = true
+			} else {
+				nCommon := len(pendingSrc)
+				if len(src) < nCommon {
+					nCommon = len(src)
+				}
+				gfMulAdd2Slice(payload[:nCommon], pendingSrc[:nCommon], src[:nCommon], pendingC, c)
+				if len(pendingSrc) > nCommon {
+					gfMulAddSlice(payload[nCommon:len(pendingSrc)], pendingSrc[nCommon:], pendingC)
+				} else if len(src) > nCommon {
+					gfMulAddSlice(payload[nCommon:len(src)], src[nCommon:], c)
+				}
+				havePending = false
+			}
+		}
+		if !hasFirst {
+			clear(payload)
+		} else if havePending {
+			gfMulAddSlice(payload[:len(pendingSrc)], pendingSrc, pendingC)
+		}
+		enc.cauchyRepairs.Add(1)
+	}
+
+	hdr := dst[enc.headerOffset:hdrEnd]
+	binary.LittleEndian.PutUint32(hdr[0:4], enc.winStart)
+	binary.LittleEndian.PutUint16(hdr[4:6], uint16(flags)<<8|typeStreamRepair)
+	hdr[6] = byte(enc.winLen)
+	hdr[7] = repairID
+	binary.LittleEndian.PutUint16(hdr[8:10], uint16(maxLen))
+	return dst[:hdrEnd+maxLen]
+}
+
+// encode tags data packet b with typeStreamData (0x00f7), updates the sliding
+// window and rolling XOR accumulator, and returns 0..streamMaxOutBufs repair
+// packets backed by enc.outBufs (valid until the next encoder call).
+func (enc *streamFECEncoder) encode(b []byte, maxOutSize int) [][]byte {
+	if len(b) < enc.payloadOffset+2 {
+		return nil
+	}
+	bypass := enc.bypassMarker.Load()
+	// Pure ACK/WASK/WINS frames bypass FEC encoding so control traffic never
+	// consumes window slots or triggers tail flushes.
+	if bypass && len(b) >= enc.payloadOffset+2+IKCP_OVERHEAD && !kcpFrameHasPush(b[enc.payloadOffset+2:]) {
+		binary.LittleEndian.PutUint32(b[enc.headerOffset:], 0)
+		binary.LittleEndian.PutUint16(b[enc.headerOffset+4:], uint16(fecTierBypass)<<8|typeData)
+		binary.LittleEndian.PutUint16(b[enc.payloadOffset:], uint16(len(b[enc.payloadOffset:])))
+		return nil
+	}
+
+	pct := int(enc.fecPct.Load())
+	if pct <= 0 && bypass {
+		binary.LittleEndian.PutUint32(b[enc.headerOffset:], 0)
+		binary.LittleEndian.PutUint16(b[enc.headerOffset+4:], uint16(fecTierBypass)<<8|typeData)
+		binary.LittleEndian.PutUint16(b[enc.payloadOffset:], uint16(len(b[enc.payloadOffset:])))
+		enc.mu.Lock()
+		enc.repairCredit = 0
+		enc.unprotected = 0
+		enc.tailSealed = true
+		enc.mu.Unlock()
+		return nil
+	}
+
+	payload := b[enc.payloadOffset:]
+	plen := len(payload)
+	if plen > maxPacketSize {
+		plen = maxPacketSize
+	}
+	binary.LittleEndian.PutUint16(payload, uint16(plen))
+	kcpMaxSN, hasKCPSN := kcpFrameMaxPushSN(payload[2:plen])
+
+	enc.mu.Lock()
+	defer enc.mu.Unlock()
+
+	if pct <= 0 {
+		seq := enc.nextSeq
+		enc.nextSeq++
+		binary.LittleEndian.PutUint32(b[enc.headerOffset:], seq)
+		binary.LittleEndian.PutUint16(b[enc.headerOffset+4:], typeStreamData)
+		enc.repairCredit = 0
+		enc.unprotected = 0
+		enc.tailSealed = true
+		return nil
+	}
+
+	maxWin := enc.maxWindowForPct(pct)
+	enc.pruneWindowLocked(maxWin, true)
+
+	seq := enc.nextSeq
+	enc.nextSeq++
+	if enc.winLen == 0 {
+		enc.winStart = seq
+	}
+
+	binary.LittleEndian.PutUint32(b[enc.headerOffset:], seq)
+	binary.LittleEndian.PutUint16(b[enc.headerOffset+4:], typeStreamData)
+
+	slot := &enc.slots[seq&streamEncRingMask]
+	slot.valid = true
+	slot.seq = seq
+	slot.length = plen
+	slot.kcpMaxSN = kcpMaxSN
+	slot.hasKCPSN = hasKCPSN
+	copy(slot.buf[:plen], payload[:plen])
+
+	if plen > enc.xorHighWater {
+		clear(enc.xorAcc[enc.xorHighWater:plen])
+		enc.xorHighWater = plen
+	}
+	subtle.XORBytes(enc.xorAcc[:plen], enc.xorAcc[:plen], slot.buf[:plen])
+	enc.winLen++
+	enc.unprotected++
+	enc.tailSealed = false
+
+	enc.repairCredit += pct
+	nOut := 0
+	for enc.repairCredit >= 100 && nOut < streamMaxOutBufs {
+		rep := enc.emitRepairLocked(enc.outBufs[nOut][:], 0, maxOutSize)
+		enc.repairCredit -= 100
+		if rep != nil {
+			nOut++
+		}
+	}
+	if nOut > 0 {
+		enc.unprotected = 0
+		return enc.lastOutSlice(nOut)
+	}
+	return nil
+}
+
+func (enc *streamFECEncoder) lastOutSlice(n int) [][]byte {
+	// Lengths are encoded in each repair packet's own header (hdrEnd + maxLen).
+	hdrEnd := enc.headerOffset + streamRepairHeaderSize
+	for i := 0; i < n; i++ {
+		ml := int(binary.LittleEndian.Uint16(enc.outBufs[i][enc.headerOffset+8 : hdrEnd]))
+		enc.lastOut[i] = enc.outBufs[i][:hdrEnd+ml]
+	}
+	return enc.lastOut[:n]
+}
+
+func (enc *streamFECEncoder) HasPendingTail() bool {
+	if enc.fecPct.Load() <= 0 {
+		return false
+	}
+	enc.mu.Lock()
+	pending := enc.winLen > 0 && !enc.tailSealed
+	enc.mu.Unlock()
+	return pending
+}
+
+func (enc *streamFECEncoder) flushTail(maxOutSize int) [][]byte {
+	pct := int(enc.fecPct.Load())
+	if pct <= 0 {
+		return nil
+	}
+	enc.mu.Lock()
+	defer enc.mu.Unlock()
+	if enc.tailSealed || enc.winLen <= 0 {
+		return nil
+	}
+	m := enc.unprotected
+	already := 0
+	if m <= 0 {
+		// Last packet just emitted one proactive repair, leaving the burst tail
+		// without subsequent sliding coverage. Top up to target confidence.
+		already = 1
+		m = enc.winLen
+		if m > 4 {
+			m = 4
+		}
+	}
+	loss := float64(enc.tailLossPermille.Load()) / 1000.0
+	conf := 0.995
+	if m <= 3 {
+		conf = 0.999
+	}
+	want := MinFECParityForConfidence(m, loss, conf, streamMaxOutBufs)
+	nTail := want - already
+	enc.tailSealed = true
+	enc.unprotected = 0
+	enc.repairCredit = 0
+	if nTail <= 0 {
+		return nil
+	}
+	maxWin := enc.maxWindowForPct(pct)
+	enc.pruneWindowLocked(maxWin, false)
+	if enc.winLen <= 0 {
+		return nil
+	}
+	nOut := 0
+	for i := 0; i < nTail && nOut < streamMaxOutBufs; i++ {
+		if rep := enc.emitRepairLocked(enc.outBufs[nOut][:], 0, maxOutSize); rep != nil {
+			nOut++
+			enc.tailRepairs.Add(1)
+		}
+	}
+	if nOut == 0 {
+		return nil
+	}
+	return enc.lastOutSlice(nOut)
+}
+
+// takeHARQRepairs emits up to `missing` (capped at harqMaxPerNack) fresh
+// Cauchy repair packets (0x01f8) directly from the live encoder window,
+// returning newly pooled buffers owned by the caller.
+func (enc *streamFECEncoder) takeHARQRepairs(targetSeq uint32, missing int, maxOutSize int) [][]byte {
+	if missing <= 0 {
+		return nil
+	}
+	if missing > harqMaxPerNack {
+		missing = harqMaxPerNack
+	}
+	enc.mu.Lock()
+	defer enc.mu.Unlock()
+	if enc.winLen <= 0 {
+		return nil
+	}
+	endSeq := enc.winStart + uint32(enc.winLen-1)
+	if _itimediff(targetSeq, enc.winStart) < 0 || _itimediff(targetSeq, endSeq) > 0 {
+		return nil
+	}
+	out := make([][]byte, 0, missing)
+	for i := 0; i < missing; i++ {
+		buf := defaultBufferPool.Get()
+		rep := enc.emitRepairLocked(buf, streamRepairFlagHARQ, maxOutSize)
+		if rep == nil {
+			defaultBufferPool.Put(buf)
+			break
+		}
+		enc.harqRepairs.Add(1)
+		out = append(out, rep)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (enc *streamFECEncoder) activeWindow() int {
+	enc.mu.Lock()
+	w := enc.winLen
+	enc.mu.Unlock()
+	return w
+}
+
+// -----------------------------------------------------------------------
+// Sliding-window Extended Cauchy incremental RREF decoder
+// -----------------------------------------------------------------------
+
+type streamDecSlot struct {
+	present bool
+	seq     uint32
+	data    []byte // pooled from defaultBufferPool; includes 2-byte SIZE prefix
+}
+
+type streamEq struct {
+	coeffs [streamDecRingSlots]byte
+	seqs   [streamDecRingSlots]uint32
+	mask   [2]uint64
+	nnz    int
+	maxLen int
+	data   [maxPacketSize]byte
+}
+
+func (eq *streamEq) reset() {
+	for m := 0; m < 2; m++ {
+		w := eq.mask[m]
+		for w != 0 {
+			bit := bits.TrailingZeros64(w)
+			idx := (m << 6) | bit
+			eq.coeffs[idx] = 0
+			w &= w - 1
+		}
+		eq.mask[m] = 0
+	}
+	eq.nnz = 0
+	eq.maxLen = 0
+}
+
+func (eq *streamEq) hasSlot(slot int) bool {
+	return eq.mask[slot>>6]&(uint64(1)<<(slot&63)) != 0
+}
+
+func (eq *streamEq) setTerm(slot int, seq uint32, c byte) {
+	if c == 0 {
+		eq.clearTerm(slot)
+		return
+	}
+	bit := uint64(1) << (slot & 63)
+	if eq.mask[slot>>6]&bit == 0 {
+		eq.mask[slot>>6] |= bit
+		eq.nnz++
+	}
+	eq.coeffs[slot] = c
+	eq.seqs[slot] = seq
+}
+
+func (eq *streamEq) clearTerm(slot int) {
+	bit := uint64(1) << (slot & 63)
+	if eq.mask[slot>>6]&bit != 0 {
+		eq.mask[slot>>6] &^= bit
+		eq.coeffs[slot] = 0
+		eq.nnz--
+	}
+}
+
+func (eq *streamEq) firstSlot() int {
+	if eq.mask[0] != 0 {
+		return bits.TrailingZeros64(eq.mask[0])
+	}
+	if eq.mask[1] != 0 {
+		return 64 + bits.TrailingZeros64(eq.mask[1])
+	}
+	return -1
+}
+
+func (eq *streamEq) minSeq() (uint32, bool) {
+	found := false
+	var minS uint32
+	for m := 0; m < 2; m++ {
+		w := eq.mask[m]
+		for w != 0 {
+			bit := bits.TrailingZeros64(w)
+			s := eq.seqs[(m<<6)|bit]
+			if !found || _itimediff(s, minS) < 0 {
+				minS = s
+				found = true
+			}
+			w &= w - 1
+		}
+	}
+	return minS, found
+}
+
+// eliminateKnown subtracts c * knownData for the term at `slot`.
+func (eq *streamEq) eliminateKnown(slot int, known []byte) {
+	c := eq.coeffs[slot]
+	if c == 0 {
+		return
+	}
+	klen := len(known)
+	if klen > eq.maxLen {
+		clear(eq.data[eq.maxLen:klen])
+		eq.maxLen = klen
+	}
+	if klen > 0 {
+		gfMulAddSlice(eq.data[:klen], known, c)
+	}
+	eq.clearTerm(slot)
+}
+
+// addScaled computes eq ^= f * src (both coefficients and payload bytes).
+// Caller guarantees src has consistent seqs on any overlapping slot.
+func (eq *streamEq) addScaled(src *streamEq, f byte) {
+	if f == 0 || src.nnz == 0 {
+		return
+	}
+	if src.maxLen > eq.maxLen {
+		clear(eq.data[eq.maxLen:src.maxLen])
+		eq.maxLen = src.maxLen
+	}
+	if src.maxLen > 0 {
+		gfMulAddSlice(eq.data[:src.maxLen], src.data[:src.maxLen], f)
+	}
+	for m := 0; m < 2; m++ {
+		w := src.mask[m]
+		for w != 0 {
+			bit := bits.TrailingZeros64(w)
+			idx := (m << 6) | bit
+			var delta byte
+			if f == 1 {
+				delta = src.coeffs[idx]
+			} else {
+				delta = gfMul(f, src.coeffs[idx])
+			}
+			if delta != 0 {
+				nc := eq.coeffs[idx] ^ delta
+				if nc == 0 {
+					eq.clearTerm(idx)
+				} else {
+					eq.setTerm(idx, src.seqs[idx], nc)
+				}
+			}
+			w &= w - 1
+		}
+	}
+}
+
+type streamHarqNackReq struct {
+	targetSeq uint32
+	missing   uint16
+}
+
+type streamFECDecoder struct {
+	ring      [streamDecRingSlots]streamDecSlot
+	pivots    [streamDecRingSlots]*streamEq
+	pivotMask [2]uint64
+	activeEqs int
+	freeEqs   []*streamEq
+
+	hasNewest       bool
+	firstSeq        uint32
+	newestSeq       uint32
+	profileOverride atomic.Uint32
+
+	// HARQ gap tracking
+	gapValid      bool
+	gapTargetSeq  uint32
+	gapFirstMs    uint32
+	harqRequested uint8
+	harqLastMs    uint32
+
+	// Counters
+	recoveredPkts  atomic.Uint64
+	skippedOverCap atomic.Uint64
+}
+
+func newStreamFECDecoder() *streamFECDecoder {
+	return &streamFECDecoder{
+		freeEqs: make([]*streamEq, 0, 8),
+	}
+}
+
+func (dec *streamFECDecoder) SetProfile(p StreamFECProfile) {
+	dec.profileOverride.Store(uint32(p))
+}
+
+func (dec *streamFECDecoder) effectiveParams() streamFECProfileParams {
+	p := StreamFECProfile(dec.profileOverride.Load())
+	return paramsForStreamFECProfile(p)
+}
+
+func (dec *streamFECDecoder) allocEq() *streamEq {
+	if n := len(dec.freeEqs); n > 0 {
+		eq := dec.freeEqs[n-1]
+		dec.freeEqs[n-1] = nil
+		dec.freeEqs = dec.freeEqs[:n-1]
+		eq.reset()
+		return eq
+	}
+	return new(streamEq)
+}
+
+func (dec *streamFECDecoder) freeEq(eq *streamEq) {
+	eq.reset()
+	if len(dec.freeEqs) < 36 {
+		dec.freeEqs = append(dec.freeEqs, eq)
+	}
+}
+
+func (dec *streamFECDecoder) removePivot(p int) *streamEq {
+	eq := dec.pivots[p]
+	if eq == nil {
+		return nil
+	}
+	dec.pivots[p] = nil
+	dec.pivotMask[p>>6] &^= uint64(1) << (p & 63)
+	dec.activeEqs--
+	return eq
+}
+
+func (dec *streamFECDecoder) storePivot(p int, eq *streamEq) {
+	dec.pivots[p] = eq
+	dec.pivotMask[p>>6] |= uint64(1) << (p & 63)
+	dec.activeEqs++
+}
+
+func (dec *streamFECDecoder) clear() {
+	for i := range dec.ring {
+		if dec.ring[i].present {
+			if dec.ring[i].data != nil {
+				defaultBufferPool.Put(dec.ring[i].data)
+			}
+			dec.ring[i] = streamDecSlot{}
+		}
+	}
+	for m := 0; m < 2; m++ {
+		w := dec.pivotMask[m]
+		for w != 0 {
+			bit := bits.TrailingZeros64(w)
+			idx := (m << 6) | bit
+			if eq := dec.pivots[idx]; eq != nil {
+				dec.freeEq(eq)
+				dec.pivots[idx] = nil
+			}
+			w &= w - 1
+		}
+		dec.pivotMask[m] = 0
+	}
+	dec.activeEqs = 0
+	dec.hasNewest = false
+	dec.gapValid = false
+	dec.harqRequested = 0
+}
+
+func (dec *streamFECDecoder) retireSeqFromPivots(slot int, oldSeq uint32) {
+	if dec.activeEqs == 0 {
+		return
+	}
+	var toDrop [streamDecRingSlots]int
+	nDrop := 0
+	for m := 0; m < 2; m++ {
+		w := dec.pivotMask[m]
+		for w != 0 {
+			bit := bits.TrailingZeros64(w)
+			p := (m << 6) | bit
+			eq := dec.pivots[p]
+			if eq != nil && eq.hasSlot(slot) && eq.seqs[slot] == oldSeq {
+				toDrop[nDrop] = p
+				nDrop++
+			}
+			w &= w - 1
+		}
+	}
+	for i := 0; i < nDrop; i++ {
+		if eq := dec.removePivot(toDrop[i]); eq != nil {
+			dec.freeEq(eq)
+		}
+	}
+}
+
+func (dec *streamFECDecoder) advanceNewest(seq uint32) {
+	if !dec.hasNewest {
+		dec.hasNewest = true
+		dec.firstSeq = seq
+		dec.newestSeq = seq
+		return
+	}
+	diff := _itimediff(seq, dec.newestSeq)
+	if diff <= 0 {
+		return
+	}
+	if diff > 256 {
+		dec.clear()
+		dec.hasNewest = true
+		dec.firstSeq = seq
+		dec.newestSeq = seq
+		return
+	}
+	// Evict every sequence strictly older than seq - (streamDecRingSlots - 1).
+	for i := int32(0); i < diff; i++ {
+		evSeq := (dec.newestSeq + uint32(i+1)) - uint32(streamDecRingSlots)
+		slot := int(evSeq & streamDecRingMask)
+		if dec.ring[slot].present && dec.ring[slot].seq == evSeq {
+			defaultBufferPool.Put(dec.ring[slot].data)
+			dec.ring[slot] = streamDecSlot{}
+		}
+		dec.retireSeqFromPivots(slot, evSeq)
+	}
+	dec.newestSeq = seq
+	if _itimediff(dec.newestSeq, dec.firstSeq) >= streamDecRingSlots {
+		dec.firstSeq = dec.newestSeq - uint32(streamDecRingSlots-1)
+	}
+}
+
+func (dec *streamFECDecoder) evictOldestPivot() {
+	if dec.activeEqs == 0 {
+		return
+	}
+	bestP := -1
+	var bestSeq uint32
+	for m := 0; m < 2; m++ {
+		w := dec.pivotMask[m]
+		for w != 0 {
+			bit := bits.TrailingZeros64(w)
+			p := (m << 6) | bit
+			if eq := dec.pivots[p]; eq != nil {
+				if ms, ok := eq.minSeq(); ok {
+					if bestP < 0 || _itimediff(ms, bestSeq) < 0 {
+						bestP = p
+						bestSeq = ms
+					}
+				}
+			}
+			w &= w - 1
+		}
+	}
+	if bestP >= 0 {
+		if eq := dec.removePivot(bestP); eq != nil {
+			dec.freeEq(eq)
+		}
+	}
+}
+
+func (dec *streamFECDecoder) hasKnown(seq uint32) ([]byte, bool) {
+	slot := &dec.ring[seq&streamDecRingMask]
+	if slot.present && slot.seq == seq {
+		return slot.data, true
+	}
+	return nil, false
+}
+
+func (dec *streamFECDecoder) storeKnown(seq uint32, payload []byte) {
+	slotIdx := int(seq & streamDecRingMask)
+	slot := &dec.ring[slotIdx]
+	if slot.present && slot.seq == seq {
+		return
+	}
+	if slot.present && slot.data != nil {
+		defaultBufferPool.Put(slot.data)
+	}
+	n := len(payload)
+	if n > maxPacketSize {
+		n = maxPacketSize
+	}
+	buf := defaultBufferPool.Get()[:n]
+	copy(buf, payload[:n])
+	slot.present = true
+	slot.seq = seq
+	slot.data = buf
+}
+
+// substituteKnown eliminates a newly known packet `seq` from all active pivots
+// and queues any pivot that drops to nnz==1 for cascading recovery.
+func (dec *streamFECDecoder) substituteKnown(seq uint32, known []byte, solvedQueue *[]*streamEq) {
+	if dec.activeEqs == 0 {
+		return
+	}
+	slot := int(seq & streamDecRingMask)
+	var hit [streamDecRingSlots]int
+	nHit := 0
+	for m := 0; m < 2; m++ {
+		w := dec.pivotMask[m]
+		for w != 0 {
+			bit := bits.TrailingZeros64(w)
+			p := (m << 6) | bit
+			eq := dec.pivots[p]
+			if eq != nil && eq.hasSlot(slot) && eq.seqs[slot] == seq {
+				hit[nHit] = p
+				nHit++
+			}
+			w &= w - 1
+		}
+	}
+	for i := 0; i < nHit; i++ {
+		p := hit[i]
+		eq := dec.pivots[p]
+		if eq == nil {
+			continue
+		}
+		eq.eliminateKnown(slot, known)
+		if eq.nnz == 0 {
+			dec.removePivot(p)
+			dec.freeEq(eq)
+		} else if eq.nnz == 1 {
+			dec.removePivot(p)
+			*solvedQueue = append(*solvedQueue, eq)
+		}
+	}
+}
+
+func (dec *streamFECDecoder) finishSolved(solvedQueue []*streamEq, recovered [][]byte) [][]byte {
+	for len(solvedQueue) > 0 {
+		eq := solvedQueue[len(solvedQueue)-1]
+		solvedQueue = solvedQueue[:len(solvedQueue)-1]
+		if eq.nnz != 1 {
+			dec.freeEq(eq)
+			continue
+		}
+		slot := eq.firstSlot()
+		if slot < 0 {
+			dec.freeEq(eq)
+			continue
+		}
+		seq := eq.seqs[slot]
+		if dec.hasNewest && _itimediff(dec.newestSeq, seq) >= streamDecRingSlots {
+			dec.freeEq(eq)
+			continue
+		}
+		if _, exists := dec.hasKnown(seq); exists {
+			dec.freeEq(eq)
+			continue
+		}
+		c := eq.coeffs[slot]
+		if c != 1 {
+			gfMulSlice(eq.data[:eq.maxLen], eq.data[:eq.maxLen], gfInv[c])
+		}
+		if eq.maxLen < 2 {
+			dec.freeEq(eq)
+			continue
+		}
+		sz := int(binary.LittleEndian.Uint16(eq.data[0:2]))
+		if sz < 2 || sz > eq.maxLen || sz > maxPacketSize {
+			dec.freeEq(eq)
+			continue
+		}
+		payload := eq.data[:sz]
+		dec.storeKnown(seq, payload)
+
+		// Return a distinct pooled buffer because caller recycles it to defaultBufferPool.
+		out := defaultBufferPool.Get()[:sz]
+		copy(out, payload)
+		recovered = append(recovered, out)
+
+		// Cascade using the stored ring copy before recycling eq.
+		stored := dec.ring[seq&streamDecRingMask].data
+		dec.freeEq(eq)
+		dec.substituteKnown(seq, stored, &solvedQueue)
+	}
+	return recovered
+}
+
+func (dec *streamFECDecoder) integrateEquation(eq *streamEq, pp streamFECProfileParams) [][]byte {
+	var solvedQueue []*streamEq
+	var recovered [][]byte
+
+	if eq.nnz == 0 {
+		dec.freeEq(eq)
+		DefaultSnmp.increaseFECFullShardSet()
+		return nil
+	}
+	if eq.nnz == 1 {
+		solvedQueue = append(solvedQueue, eq)
+		recovered = dec.finishSolved(solvedQueue, recovered)
+		if len(recovered) > 0 {
+			dec.recoveredPkts.Add(uint64(len(recovered)))
+			DefaultSnmp.addFECRecovered(len(recovered))
+		}
+		return recovered
+	}
+
+	// Reduce incoming equation against existing RREF pivots.
+	for m := 0; m < 2; m++ {
+		w := dec.pivotMask[m]
+		for w != 0 {
+			bit := bits.TrailingZeros64(w)
+			p := (m << 6) | bit
+			if eq.hasSlot(p) {
+				piv := dec.pivots[p]
+				if piv != nil && piv.seqs[p] == eq.seqs[p] {
+					f := eq.coeffs[p]
+					eq.addScaled(piv, f)
+				}
+			}
+			w &= w - 1
+		}
+	}
+
+	if eq.nnz == 0 {
+		dec.freeEq(eq)
+		return nil
+	}
+	if eq.nnz == 1 {
+		solvedQueue = append(solvedQueue, eq)
+		recovered = dec.finishSolved(solvedQueue, recovered)
+		if len(recovered) > 0 {
+			dec.recoveredPkts.Add(uint64(len(recovered)))
+			DefaultSnmp.addFECRecovered(len(recovered))
+		}
+		return recovered
+	}
+
+	if eq.nnz > pp.maxSolveUnknowns*2 || eq.nnz > pp.maxEqs {
+		dec.freeEq(eq)
+		dec.skippedOverCap.Add(1)
+		return nil
+	}
+
+	// Ensure bounded pivot count on low-CPU profiles.
+	for dec.activeEqs >= pp.maxEqs {
+		dec.evictOldestPivot()
+	}
+
+	pNew := eq.firstSlot()
+	if pNew < 0 {
+		dec.freeEq(eq)
+		return nil
+	}
+	// Normalize pivot coefficient to 1.
+	if c := eq.coeffs[pNew]; c != 1 {
+		inv := gfInv[c]
+		if eq.maxLen > 0 {
+			gfMulSlice(eq.data[:eq.maxLen], eq.data[:eq.maxLen], inv)
+		}
+		for m := 0; m < 2; m++ {
+			w := eq.mask[m]
+			for w != 0 {
+				bit := bits.TrailingZeros64(w)
+				idx := (m << 6) | bit
+				eq.coeffs[idx] = gfMul(eq.coeffs[idx], inv)
+				w &= w - 1
+			}
+		}
+	}
+	// Sanity: slot pNew must not already be occupied after reduction.
+	if dec.pivots[pNew] != nil {
+		dec.freeEq(eq)
+		return nil
+	}
+	dec.storePivot(pNew, eq)
+
+	// Back-substitute eq into all existing pivots containing pNew.
+	var affected [streamDecRingSlots]int
+	nAff := 0
+	for m := 0; m < 2; m++ {
+		w := dec.pivotMask[m]
+		for w != 0 {
+			bit := bits.TrailingZeros64(w)
+			q := (m << 6) | bit
+			if q == pNew {
+				w &= w - 1
+				continue
+			}
+			peq := dec.pivots[q]
+			if peq != nil && peq.hasSlot(pNew) && peq.seqs[pNew] == eq.seqs[pNew] {
+				affected[nAff] = q
+				nAff++
+			}
+			w &= w - 1
+		}
+	}
+	for i := 0; i < nAff; i++ {
+		q := affected[i]
+		peq := dec.pivots[q]
+		if peq == nil {
+			continue
+		}
+		peq.addScaled(eq, peq.coeffs[pNew])
+		if peq.nnz == 0 {
+			dec.removePivot(q)
+			dec.freeEq(peq)
+		} else if peq.nnz == 1 {
+			dec.removePivot(q)
+			solvedQueue = append(solvedQueue, peq)
+		}
+	}
+
+	if len(solvedQueue) > 0 {
+		recovered = dec.finishSolved(solvedQueue, recovered)
+		if len(recovered) > 0 {
+			dec.recoveredPkts.Add(uint64(len(recovered)))
+			DefaultSnmp.addFECRecovered(len(recovered))
+		}
+	}
+	return recovered
+}
+
+func (dec *streamFECDecoder) decode(in fecPacket) [][]byte {
+	if len(in) > maxPacketSize || len(in) < fecHeaderSize {
+		return nil
+	}
+	f := in.flag()
+	if f == typeStreamData {
+		if len(in) < fecHeaderSize+2 {
+			return nil
+		}
+		seq := in.seqid()
+		if dec.hasNewest && _itimediff(dec.newestSeq, seq) >= streamDecRingSlots {
+			return nil
+		}
+		dec.advanceNewest(seq)
+		if _itimediff(seq, dec.firstSeq) < 0 {
+			dec.firstSeq = seq
+		}
+		if _, dup := dec.hasKnown(seq); dup {
+			return nil
+		}
+		payload := in[fecHeaderSize:]
+		dec.storeKnown(seq, payload)
+		if dec.activeEqs == 0 {
+			return nil
+		}
+		var solvedQueue []*streamEq
+		dec.substituteKnown(seq, dec.ring[seq&streamDecRingMask].data, &solvedQueue)
+		if len(solvedQueue) == 0 {
+			return nil
+		}
+		rec := dec.finishSolved(solvedQueue, nil)
+		if len(rec) > 0 {
+			dec.recoveredPkts.Add(uint64(len(rec)))
+			DefaultSnmp.addFECRecovered(len(rec))
+		}
+		return rec
+	}
+	if f != typeStreamRepair {
+		return nil
+	}
+	if len(in) < streamRepairHeaderSize+2 {
+		return nil
+	}
+	baseSeq := binary.LittleEndian.Uint32(in[0:4])
+	winLen := int(in[6])
+	repairID := in[7]
+	maxLen := int(binary.LittleEndian.Uint16(in[8:10]))
+	if winLen <= 0 || winLen > 128 || repairID > streamMaxCauchyID || maxLen < 2 || maxLen > maxPacketSize || streamRepairHeaderSize+maxLen > len(in) {
+		return nil
+	}
+	DefaultSnmp.increaseFECParityShards()
+
+	endSeq := baseSeq + uint32(winLen-1)
+	if dec.hasNewest && _itimediff(dec.newestSeq, baseSeq) >= streamDecRingSlots {
+		return nil
+	}
+	dec.advanceNewest(endSeq)
+	if _itimediff(baseSeq, dec.firstSeq) < 0 && _itimediff(dec.newestSeq, baseSeq) < streamDecRingSlots {
+		dec.firstSeq = baseSeq
+	}
+	if dec.hasNewest && _itimediff(dec.newestSeq, baseSeq) >= streamDecRingSlots {
+		return nil
+	}
+
+	pp := dec.effectiveParams()
+	eq := dec.allocEq()
+	eq.maxLen = maxLen
+	copy(eq.data[:maxLen], in[streamRepairHeaderSize:streamRepairHeaderSize+maxLen])
+
+	unknowns := 0
+	havePending := false
+	var pendingKnown []byte
+	var pendingC byte
+	for i := 0; i < winLen; i++ {
+		seq := baseSeq + uint32(i)
+		c := streamCoeff(repairID, seq)
+		if known, ok := dec.hasKnown(seq); ok {
+			klen := len(known)
+			if klen > maxLen {
+				klen = maxLen
+			}
+			if klen > 0 {
+				if repairID == 0 {
+					subtle.XORBytes(eq.data[:klen], eq.data[:klen], known[:klen])
+				} else if !havePending {
+					pendingKnown = known[:klen]
+					pendingC = c
+					havePending = true
+				} else {
+					cur := known[:klen]
+					nCommon := len(pendingKnown)
+					if len(cur) < nCommon {
+						nCommon = len(cur)
+					}
+					gfMulAdd2Slice(eq.data[:nCommon], pendingKnown[:nCommon], cur[:nCommon], pendingC, c)
+					if len(pendingKnown) > nCommon {
+						gfMulAddSlice(eq.data[nCommon:len(pendingKnown)], pendingKnown[nCommon:], pendingC)
+					} else if len(cur) > nCommon {
+						gfMulAddSlice(eq.data[nCommon:len(cur)], cur[nCommon:], c)
+					}
+					havePending = false
+				}
+			}
+		} else {
+			unknowns++
+			if unknowns > pp.maxSolveUnknowns {
+				dec.freeEq(eq)
+				dec.skippedOverCap.Add(1)
+				return nil
+			}
+			eq.setTerm(int(seq&streamDecRingMask), seq, c)
+		}
+	}
+	if havePending {
+		gfMulAddSlice(eq.data[:len(pendingKnown)], pendingKnown, pendingC)
+	}
+
+	return dec.integrateEquation(eq, pp)
+}
+
+// collectHARQNacks detects the earliest missing sequence number strictly behind
+// newestSeq that has persisted >= harqTailWaitMs and emits a StreamFEC HARQ NACK.
+func (dec *streamFECDecoder) collectHARQNacks(nowMs uint32, srttMs uint32, out []streamHarqNackReq) []streamHarqNackReq {
+	if dec == nil || !dec.hasNewest {
+		return out
+	}
+	// Find the earliest missing seq within the recent window (up to 48 packets back,
+	// never earlier than dec.firstSeq to avoid spurious wraparound gaps at startup).
+	span := int(_itimediff(dec.newestSeq, dec.firstSeq))
+	if span <= 0 {
+		dec.gapValid = false
+		dec.harqRequested = 0
+		return out
+	}
+	lookback := 48
+	if span < lookback {
+		lookback = span
+	}
+	foundGap := false
+	var firstMissing uint32
+	missingCount := 0
+	for i := lookback; i >= 1; i-- {
+		s := dec.newestSeq - uint32(i)
+		if _, ok := dec.hasKnown(s); !ok {
+			if !foundGap {
+				firstMissing = s
+				foundGap = true
+			}
+			missingCount++
+		}
+	}
+	if !foundGap {
+		dec.gapValid = false
+		dec.harqRequested = 0
+		return out
+	}
+	if !dec.gapValid || dec.gapTargetSeq != firstMissing {
+		dec.gapValid = true
+		dec.gapTargetSeq = firstMissing
+		dec.gapFirstMs = nowMs
+		dec.harqRequested = 0
+		return out
+	}
+	if _itimediff(nowMs, dec.gapFirstMs) < harqTailWaitMs {
+		return out
+	}
+	if dec.harqRequested >= harqMaxRounds {
+		return out
+	}
+	cooldown := int32(srttMs)
+	if cooldown < harqMinCooldown {
+		cooldown = harqMinCooldown
+	}
+	if dec.harqRequested > 0 && _itimediff(nowMs, dec.harqLastMs) < cooldown {
+		return out
+	}
+	if missingCount > harqMaxPerNack {
+		missingCount = harqMaxPerNack
+	}
+	dec.harqRequested++
+	dec.harqLastMs = nowMs
+	return append(out, streamHarqNackReq{
+		targetSeq: firstMissing,
+		missing:   uint16(missingCount),
+	})
+}
+
+func (dec *streamFECDecoder) hasPendingGap() bool {
+	return dec != nil && dec.gapValid && dec.harqRequested < harqMaxRounds
+}
