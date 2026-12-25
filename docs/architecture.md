@@ -87,7 +87,7 @@
   - **WebRTC GCC Trendline & Low-Residual-Loss RTT Immunity**: `rttTrendEstimator` (8-sample OLS slope) with `4s` fast `PROBE_RTT` and `3s` `drain-rtt-rebase` separates base-RTT shifts from standing queues; strict lossless (`retrans < 1%`, `lossEWMA < 1.5%`, non-RTO, fresh OOB `< 2%`) governs `auto_fec` scale-down, while `losslessRate` relaxes to post-FEC KCP loss `< 3%`, non-RTO, and fresh OOB `< 15%` to prevent `queue-bloat` / `rtt-bloat` / `standing-queue` rate cuts, and KCP's BDP window clamps to `2×minSRTT` only when `lossEWMA >= 4%` (otherwise `refSRTT` up to `500ms`).
   - **Idle Anti-Snap, Diurnal Careful Resume & Static Fallback**: Short idles (`<30s`) retain learned caps while longer idles (`≥30s`) restart `bbrStartup` at `0.85×`; client `fec-memory.json` keeps 6 (4-hour) cross-day EWMA slots validated with Safe Retreat. Setting `auto_tune: false` reverts to classic Brutal with overload backoff.
 - **Encrypted Control Channel (`CtrlMagic 0x03`) & Warm Streams (`WarmStreamMagic 0x04`)**: Negotiates `bandwidth_mbps`, `max_bandwidth_mbps` (`min(server, client)`), capability flags (`capStripeReinject`, `capWarmStream`, `capDynamicFEC`, `capExtFEC`, `capTailFEC`, `capHARQ`, `capStreamFEC`), Careful Resume priors, and initial FEC memory inside smux.
-- **Sliding-Window `StreamFEC` (`capStreamFEC = 0x40`, `v1.6.4`) & RS-HARQ Fallback**:
+- **Sliding-Window `StreamFEC` (`capStreamFEC = 0x40`, `v1.7.0`) & RS-HARQ Fallback**:
   - **Extended Cauchy + Rolling XOR Encoding**: Uses disjoint rolling XOR accumulators (`O(1)`, zero GF multiplies) whenever intervals do not overlap, falling back to Extended Cauchy (`GF(2⁸)`) with **cache-line-tiled 1-call SIMD kernels** (`gfCauchy{1,2}{GFNI,AVX2,SSSE3}` with 64B padding) and **pair-fused dual-output emission** (`emit2CauchyRangeLocked` / `gfMulAdd1to2Slice`, `pct >= 35%`, cutting L2 window reads in half).
   - **Zero-Pool Flat 64-Slot Decoder & Fast-Path Pre-Scan**: `streamDecRingSlots = 64` inline buffers eliminate `sync.Pool` churn (`0 allocs/op` on RX hot path); metadata pre-scan skips matrix/GF work when `missingCnt == 0` (`23–61 ns/op`). Retains all 64 encoder slots for decoupled `harqStart`/`harqLen` coverage (`2.3×–3×` wider HARQ window at zero extra RAM).
   - **Multi-ISA GF(2⁸) Kernels (Pure Go, Zero CGO)**: Runtime dispatch across `AVX2+GFNI` (`VGF2P8AFFINEQB`), `AVX2`, `SSSE3`, `ARM64 NEON+EOR3` (`VEOR3`), `NEON`, and pure `Scalar` with CPU-aware window profiles (`Scalar=24 / LowCPU=36 / Fast=44 / RS=40`).
@@ -132,7 +132,7 @@
 
 ## Build From Source
 
-> Patched `kcp-go` is vendored under `third_party/kcp-go` (wired via `replace` in `go.mod`). Pass `-X main.version=v1.6.4 -X main.commit=<sha> -X main.buildDate=<rfc3339>` to embed release metadata.
+> Patched `kcp-go` is vendored under `third_party/kcp-go` (wired via `replace` in `go.mod`). Pass `-X main.version=v1.7.0 -X main.commit=<sha> -X main.buildDate=<rfc3339>` to embed release metadata.
 
 ```bash
 git clone https://github.com/filefox/kcp-over-tcp.git && cd kcp-over-tcp
