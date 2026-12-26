@@ -29,7 +29,7 @@ const (
 	bpfAND  = 0x50
 	bpfK    = 0x00
 
-	bpfSnapLen = 8192
+	bpfSnapLen = 65535
 )
 
 // buildFlowBPF compiles a minimal cBPF program (operating on full Ethernet

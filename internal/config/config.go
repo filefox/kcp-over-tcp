@@ -140,10 +140,35 @@ type KCPConfig struct {
 	NoDelay          *int    `yaml:"nodelay,omitempty"`
 	NC               *int    `yaml:"nc,omitempty"`
 	ACKNoDelay       *bool   `yaml:"ack_nodelay,omitempty"`
-	BandwidthMbps    int     `yaml:"bandwidth_mbps,omitempty"`
-	MaxBandwidthMbps int     `yaml:"max_bandwidth_mbps,omitempty"`
-	BrutalMaxLoss    float64 `yaml:"brutal_max_loss,omitempty"`
-	BrutalBurstKB    int     `yaml:"brutal_burst_kb,omitempty"`
+	BandwidthMbps        int     `yaml:"bandwidth_mbps,omitempty"`
+	MaxBandwidthMbps     int     `yaml:"max_bandwidth_mbps,omitempty"`
+	MaxDownBandwidthMbps int     `yaml:"max_down_bandwidth_mbps,omitempty"`
+	MaxUpBandwidthMbps   int     `yaml:"max_up_bandwidth_mbps,omitempty"`
+	BrutalMaxLoss        float64 `yaml:"brutal_max_loss,omitempty"`
+	BrutalBurstKB        int     `yaml:"brutal_burst_kb,omitempty"`
+}
+
+func minPositiveInt(a, b int) int {
+	if a <= 0 {
+		return b
+	}
+	if b <= 0 {
+		return a
+	}
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// EffectiveMaxDownBandwidthMbps returns the effective inbound (RX) bandwidth ceiling in Mbps.
+func (k KCPConfig) EffectiveMaxDownBandwidthMbps() int {
+	return minPositiveInt(k.MaxBandwidthMbps, k.MaxDownBandwidthMbps)
+}
+
+// EffectiveMaxUpBandwidthMbps returns the effective outbound (TX) bandwidth ceiling in Mbps.
+func (k KCPConfig) EffectiveMaxUpBandwidthMbps() int {
+	return minPositiveInt(k.MaxBandwidthMbps, k.MaxUpBandwidthMbps)
 }
 
 // AutoFECEnabled returns true when FEC is configured and adaptive parity pruning
@@ -386,9 +411,10 @@ func (c *Config) ResolvedEndpoints() []*Config {
 			if k.AutoTune == nil {
 				k.AutoTune = c.KCP.AutoTune
 			}
-			if k.MaxBandwidthMbps == 0 {
-				k.MaxBandwidthMbps = c.KCP.MaxBandwidthMbps
-			}
+			// Top-level max_*_bandwidth_mbps acts as a local environment ceiling clamping per-endpoint caps via min(global, endpoint).
+			k.MaxBandwidthMbps = minPositiveInt(c.KCP.MaxBandwidthMbps, k.MaxBandwidthMbps)
+			k.MaxDownBandwidthMbps = minPositiveInt(c.KCP.MaxDownBandwidthMbps, k.MaxDownBandwidthMbps)
+			k.MaxUpBandwidthMbps = minPositiveInt(c.KCP.MaxUpBandwidthMbps, k.MaxUpBandwidthMbps)
 			if k.BandwidthMbps == 0 {
 				k.BandwidthMbps = c.KCP.BandwidthMbps
 			}
@@ -556,6 +582,12 @@ func (c *Config) validateSingle(mode string) error {
 	}
 	if c.KCP.MaxBandwidthMbps < 0 || c.KCP.MaxBandwidthMbps > 10000 {
 		return fmt.Errorf("kcp.max_bandwidth_mbps %d out of range [0, 10000]", c.KCP.MaxBandwidthMbps)
+	}
+	if c.KCP.MaxDownBandwidthMbps < 0 || c.KCP.MaxDownBandwidthMbps > 10000 {
+		return fmt.Errorf("kcp.max_down_bandwidth_mbps %d out of range [0, 10000]", c.KCP.MaxDownBandwidthMbps)
+	}
+	if c.KCP.MaxUpBandwidthMbps < 0 || c.KCP.MaxUpBandwidthMbps > 10000 {
+		return fmt.Errorf("kcp.max_up_bandwidth_mbps %d out of range [0, 10000]", c.KCP.MaxUpBandwidthMbps)
 	}
 	if c.KCP.BrutalMaxLoss < 0 || c.KCP.BrutalMaxLoss > 0.80 {
 		return fmt.Errorf("kcp.brutal_max_loss %.2f out of range [0, 0.80]", c.KCP.BrutalMaxLoss)

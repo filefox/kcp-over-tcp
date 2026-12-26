@@ -2,6 +2,8 @@ package tunnel
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -22,12 +24,74 @@ var ErrPoolClosed = errors.New("tunnel client pool closed")
 type DialFakeTCPFunc func(ctx context.Context) (*faketcp.ClientConn, error)
 
 type poolSlot struct {
-	mu       sync.Mutex
-	fakeConn *faketcp.ClientConn
-	paced    *PacedPacketConn
-	kcpSess  *kcp.UDPSession
-	smuxSess *smux.Session
+	mu            sync.Mutex
+	fakeConn      *faketcp.ClientConn
+	paced         *PacedPacketConn
+	kcpSess       *kcp.UDPSession
+	smuxSess      *smux.Session
+	dialedAt      time.Time
+	rotateAfter   time.Duration
+	lastStreamAt  atomic.Int64
+	attainedBytes atomic.Uint64
+	lastServiceNs atomic.Int64
+	ctrlStreams   atomic.Int32
 }
+
+func (s *poolSlot) decayedAttained(nowNs int64) uint64 {
+	b := s.attainedBytes.Load()
+	if b == 0 {
+		return 0
+	}
+	prev := s.lastServiceNs.Load()
+	if prev <= 0 || nowNs <= prev {
+		return b
+	}
+	shifts := uint((nowNs - prev) / 100_000_000)
+	if shifts >= 16 {
+		return 0
+	}
+	return b >> shifts
+}
+
+func (s *poolSlot) noteStreamOpen(nowNs int64) {
+	s.lastStreamAt.Store(nowNs)
+	prev := s.lastServiceNs.Swap(nowNs)
+	if prev > 0 && nowNs > prev {
+		shifts := uint((nowNs - prev) / 100_000_000)
+		for {
+			cur := s.attainedBytes.Load()
+			next := uint64(0)
+			if shifts < 16 {
+				next = cur >> shifts
+			}
+			next += 64 * 1024
+			if s.attainedBytes.CompareAndSwap(cur, next) {
+				break
+			}
+		}
+		return
+	}
+	s.attainedBytes.Add(64 * 1024)
+}
+
+func nextSlotRotateAfter(minAge time.Duration) time.Duration {
+	if minAge <= 0 {
+		minAge = 15 * time.Minute
+	}
+	if minAge < time.Minute {
+		return minAge
+	}
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	jitterSec := binary.BigEndian.Uint32(b[:]) % 300 // 0..5 minutes
+	return minAge + time.Duration(jitterSec)*time.Second
+}
+
+var (
+	slotStallNoRx      = 3 * time.Second
+	slotDeadNoRx       = 8 * time.Second
+	slotSilentDeadNoRx = 25 * time.Second
+)
 
 func (s *poolSlot) isHealthyLocked() bool {
 	if s.fakeConn == nil || s.smuxSess == nil {
@@ -39,6 +103,37 @@ func (s *poolSlot) isHealthyLocked() bool {
 	default:
 	}
 	return !s.smuxSess.IsClosed()
+}
+
+func (s *poolSlot) isStalledLocked(nowNs int64) bool {
+	if s.fakeConn == nil || s.kcpSess == nil {
+		return false
+	}
+	lastRx := s.fakeConn.LastRxNano()
+	if lastRx <= 0 || nowNs-lastRx < int64(slotStallNoRx) {
+		return false
+	}
+	tm := s.kcpSess.GetTelemetry()
+	return tm.DeadLink || (tm.InFlight > 0 && tm.MaxXmit >= 5)
+}
+
+func (s *poolSlot) isDeadLocked(nowNs int64) (dead bool, noRx time.Duration, tm kcp.SessionTelemetry) {
+	if !s.isHealthyLocked() || s.fakeConn == nil || s.kcpSess == nil {
+		return false, 0, tm
+	}
+	lastRx := s.fakeConn.LastRxNano()
+	if lastRx <= 0 {
+		return false, 0, tm
+	}
+	noRx = time.Duration(nowNs - lastRx)
+	if noRx < slotDeadNoRx {
+		return false, noRx, tm
+	}
+	tm = s.kcpSess.GetTelemetry()
+	if tm.DeadLink || (tm.InFlight > 0 && tm.MaxXmit >= 10) || noRx >= slotSilentDeadNoRx {
+		return true, noRx, tm
+	}
+	return false, noRx, tm
 }
 
 func (s *poolSlot) closeLocked() {
@@ -68,7 +163,7 @@ type warmStreamEntry struct {
 func (e warmStreamEntry) hasBusySlot() bool {
 	for _, sl := range e.slots {
 		if sl != nil {
-			if _, busy, _ := sl.inspect(); busy {
+			if _, busy, _ := sl.inspectForBulk(true); busy {
 				return true
 			}
 		}
@@ -102,18 +197,38 @@ func (e warmStreamEntry) closeAll() {
 }
 
 func (s *poolSlot) inspect() (healthy bool, busy bool, score int) {
+	h, b, sc, _ := s.inspectWithStreams(false)
+	return h, b, sc
+}
+
+func (s *poolSlot) inspectForBulk(splitBulk bool) (healthy bool, busy bool, score int) {
+	h, b, sc, _ := s.inspectWithStreams(splitBulk)
+	return h, b, sc
+}
+
+func (s *poolSlot) inspectWithStreams(splitBulk bool) (healthy bool, busy bool, score int, numStreams int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.isHealthyLocked() {
-		return false, false, 0
+	if !s.isHealthyLocked() || s.isStalledLocked(time.Now().UnixNano()) {
+		return false, false, 0, 0
+	}
+	numStreams = s.smuxSess.NumStreams() - int(s.ctrlStreams.Load())
+	if numStreams < 0 {
+		numStreams = 0
 	}
 	if s.paced != nil && s.fakeConn != nil && s.fakeConn.RemoteAddr() != nil {
 		addr := s.fakeConn.RemoteAddr().String()
-		busy = s.paced.IsPeerBulk(addr)
+		if splitBulk {
+			busy = s.paced.IsPeerStripeBulk(addr, numStreams > 0)
+		} else {
+			busy = s.paced.IsPeerBulk(addr)
+		}
 		score = s.paced.PeerBusyScore(addr)
 	}
-	score += s.smuxSess.NumStreams() * 4
-	return true, busy, score
+	score += numStreams * 4
+	// RTT-half-life LAS tie-breaker (1 point per 256 KiB of recent decayed service).
+	score += int(s.decayedAttained(time.Now().UnixNano()) >> 18)
+	return true, busy, score, numStreams
 }
 
 func (s *poolSlot) tryOpenExistingStream() (net.Conn, func() int, *smux.Session, *faketcp.ClientConn, bool) {
@@ -126,6 +241,7 @@ func (s *poolSlot) tryOpenExistingStream() (net.Conn, func() int, *smux.Session,
 	if err != nil {
 		return nil, nil, nil, nil, false
 	}
+	s.noteStreamOpen(time.Now().UnixNano())
 	var loadFn func() int
 	if s.paced != nil && s.fakeConn != nil && s.fakeConn.RemoteAddr() != nil {
 		paced := s.paced
@@ -148,11 +264,13 @@ type ClientPool struct {
 	fecMemoryMu      sync.RWMutex
 	fecMemory        *FECMemoryStore
 	fecNegotiated    atomic.Bool // ensure initial FEC negotiation runs once per pool epoch
+	maxBWNegotiated  atomic.Bool
 	hostPacers       *HostPacerTable
 	stripeReinject   atomic.Bool
 	curAutoStripe        atomic.Int32
 	autoStripeMu         sync.Mutex
 	lastStripeChange     time.Time
+	lastStripeBulkAt     time.Time
 	bwStripePrevPipes    int
 	bwStripePrevRateMbps float64
 	bwStripeSteppedAt    time.Time
@@ -163,6 +281,11 @@ type ClientPool struct {
 	warmKick         chan struct{}
 	slotDialTarget   atomic.Int32
 	slotDialKick     chan struct{}
+	stripeCheckKick  chan struct{}
+	expressSlot      *poolSlot
+	expressDialWant  atomic.Bool
+	slotRotateMinAge atomic.Int64
+	slotIdleRotate   atomic.Int64
 	warmerWG         sync.WaitGroup
 	slots            []*poolSlot
 	rr               atomic.Uint64
@@ -198,21 +321,32 @@ func NewClientPool(dialFn DialFakeTCPFunc, cfg *config.Config, onReconnect func(
 	if cfg.KCP.AutoFECEnabled() && (cfg.ServerAddr != "" || cfg.KCP.FECMemoryPath != "") {
 		fecMem = SharedFECMemoryStore(cfg.KCP.FECMemoryPath)
 	}
+	var expressSlot *poolSlot
+	if cfg.AutoStripeEnabled() {
+		expressSlot = &poolSlot{}
+	}
 	p := &ClientPool{
 		cfg:         cfg,
 		onReconnect: onReconnect,
 		fecMemory:   fecMem,
 		hostPacers:  NewHostPacerTable(),
-		warmCh:      make(chan warmStreamEntry, 2),
-		warmKick:    make(chan struct{}, 1),
-		slotDialKick: make(chan struct{}, 1),
-		slots:       slots,
-		doneCh:      make(chan struct{}),
+		warmCh:          make(chan warmStreamEntry, 2),
+		warmKick:        make(chan struct{}, 1),
+		slotDialKick:    make(chan struct{}, 1),
+		stripeCheckKick: make(chan struct{}, 1),
+		expressSlot:     expressSlot,
+		slots:           slots,
+		doneCh:          make(chan struct{}),
+	}
+	if cfg.AutoStripeEnabled() {
+		p.hostPacers.SetOnStripeHint(p.kickStripeCheck)
 	}
 	p.target.Store(&poolTarget{
 		serverAddr: cfg.ServerAddr,
 		dialFn:     dialFn,
 	})
+	p.slotRotateMinAge.Store(int64(15 * time.Minute))
+	p.slotIdleRotate.Store(int64(30 * time.Second))
 	p.curAutoStripe.Store(1)
 	p.warmerWG.Add(2)
 	go p.warmerLoop()
@@ -249,12 +383,15 @@ func (p *ClientPool) UpdateTarget(serverAddr string, newDialFn DialFakeTCPFunc) 
 		dialFn:     newDialFn,
 	})
 	p.fecNegotiated.Store(false)
+	p.maxBWNegotiated.Store(false)
 
 	p.autoStripeMu.Lock()
 	p.curAutoStripe.Store(1)
 	p.lastStripeChange = time.Time{}
+	p.lastStripeBulkAt = time.Time{}
 	p.autoStripeMu.Unlock()
 	p.slotDialTarget.Store(0)
+	p.expressDialWant.Store(false)
 
 	for {
 		select {
@@ -269,6 +406,11 @@ drained:
 		slot.mu.Lock()
 		slot.closeLocked()
 		slot.mu.Unlock()
+	}
+	if p.expressSlot != nil {
+		p.expressSlot.mu.Lock()
+		p.expressSlot.closeLocked()
+		p.expressSlot.mu.Unlock()
 	}
 	return nil
 }
@@ -345,21 +487,46 @@ func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isRecon
 		slot.paced = paced
 		slot.kcpSess = kcpSess
 		slot.smuxSess = smuxSess
+		nowDial := time.Now()
+		slot.dialedAt = nowDial
+		slot.rotateAfter = nextSlotRotateAfter(time.Duration(p.slotRotateMinAge.Load()))
+		slot.lastStreamAt.Store(nowDial.UnixNano())
 
 		// Negotiate min(server, client) Brutal bandwidth, max_bandwidth_mbps, and capabilities asynchronously (backwards-compatible).
 		if p.cfg.KCP.BandwidthMbps > 0 || p.cfg.KCP.AutoTuneEnabled() {
-			go negotiateClientBandwidth(smuxSess, p.cfg.KCP.BandwidthMbps, func(_ int, effUpMbps int) {
-				if paced != nil && effUpMbps > 0 {
-					paced.SetHostTargetMbps(fakeConn.RemoteAddr(), effUpMbps)
-				}
-			})
+			slot.ctrlStreams.Add(1)
+			go func() {
+				defer slot.ctrlStreams.Add(-1)
+				negotiateClientBandwidth(smuxSess, p.cfg.KCP.BandwidthMbps, func(_ int, effUpMbps int) {
+					if paced != nil && effUpMbps > 0 {
+						paced.SetHostTargetMbps(fakeConn.RemoteAddr(), effUpMbps)
+					}
+				})
+			}()
 		}
-		if p.cfg.KCP.MaxBandwidthMbps > 0 || p.cfg.KCP.AutoTuneEnabled() {
-			go negotiateClientMaxBandwidth(smuxSess, p.cfg.KCP.MaxBandwidthMbps, func(effMaxMbps int) {
-				if paced != nil && effMaxMbps > 0 {
-					paced.SetHostMaxTargetMbps(fakeConn.RemoteAddr(), effMaxMbps)
-				}
-			})
+		cliMaxDown := p.cfg.KCP.EffectiveMaxDownBandwidthMbps()
+		cliMaxUp := p.cfg.KCP.EffectiveMaxUpBandwidthMbps()
+		if cliMaxDown > 0 || cliMaxUp > 0 || p.cfg.KCP.AutoTuneEnabled() {
+			slot.ctrlStreams.Add(1)
+			go func() {
+				defer slot.ctrlStreams.Add(-1)
+				negotiateClientMaxBandwidth(smuxSess, cliMaxDown, cliMaxUp, func(effDownMbps, effUpMbps int) {
+					if paced != nil {
+						if effUpMbps > 0 {
+							paced.SetHostMaxTargetMbps(fakeConn.RemoteAddr(), effUpMbps)
+						}
+						if effDownMbps > 0 {
+							paced.SetHostDownMaxTargetMbps(fakeConn.RemoteAddr(), effDownMbps)
+						}
+					}
+					if p.maxBWNegotiated.CompareAndSwap(false, true) {
+						if fnPtr := p.fecLogf.Load(); fnPtr != nil && *fnPtr != nil {
+							(*fnPtr)("[auto-tune] node=%s negotiated max_bandwidth_mbps (down=%d up=%d)",
+								p.currentServerAddr(), effDownMbps, effUpMbps)
+						}
+					}
+				})
+			}()
 		}
 		caps := capWarmStream
 		if p.cfg.StripeConns > 1 || p.cfg.AutoStripeEnabled() {
@@ -370,7 +537,9 @@ func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isRecon
 		}
 		remoteAddr := fakeConn.RemoteAddr()
 		var streamFECNegotiated atomic.Bool
+		slot.ctrlStreams.Add(1)
 		go func() {
+			defer slot.ctrlStreams.Add(-1)
 			negotiateClientCapabilities(smuxSess, caps, func(agreed byte) {
 				if agreed&capStripeReinject != 0 {
 					p.stripeReinject.Store(true)
@@ -402,7 +571,11 @@ func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isRecon
 					paced.SeedHostRXLoss(remoteAddr, lossRatio)
 				}
 				if bwMbps, minRTTMs, hasResume := memStore.ResolveResume(memKey, now); hasResume {
-					go negotiateClientResume(smuxSess, bwMbps, minRTTMs)
+					slot.ctrlStreams.Add(1)
+					go func() {
+						defer slot.ctrlStreams.Add(-1)
+						negotiateClientResume(smuxSess, bwMbps, minRTTMs)
+					}()
 				}
 				downPct, upPct, hasMem := memStore.ResolveInitial(memKey, now, extMaxFECPct)
 				negotiateClientFEC(smuxSess, true, hasMem, downPct, upPct, func(dynamic bool, effDown, effUp, maxPct int) {
@@ -419,6 +592,9 @@ func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isRecon
 							memKey, mode, dynamic, streamFECNegotiated.Load(), maxPct, effDown, appliedUp)
 					}
 				})
+			}
+			if p.cfg.AutoStripeEnabled() {
+				p.kickStripeCheck()
 			}
 		}()
 
@@ -463,8 +639,9 @@ func (p *ClientPool) openSlotStream(ctx context.Context, slot *poolSlot) (net.Co
 		return nil
 	}
 
-	if slot.isHealthyLocked() {
+	if slot.isHealthyLocked() && !slot.isStalledLocked(time.Now().UnixNano()) {
 		if st, err := slot.smuxSess.OpenStream(); err == nil {
+			slot.noteStreamOpen(time.Now().UnixNano())
 			return st, makeLoadFn(), nil
 		}
 		// Session just died; fall through to reconnect.
@@ -472,6 +649,9 @@ func (p *ClientPool) openSlotStream(ctx context.Context, slot *poolSlot) (net.Co
 			return nil, nil, err
 		}
 		st, err := slot.smuxSess.OpenStream()
+		if err == nil {
+			slot.noteStreamOpen(time.Now().UnixNano())
+		}
 		return st, makeLoadFn(), err
 	}
 
@@ -480,6 +660,9 @@ func (p *ClientPool) openSlotStream(ctx context.Context, slot *poolSlot) (net.Co
 		return nil, nil, err
 	}
 	st, err := slot.smuxSess.OpenStream()
+	if err == nil {
+		slot.noteStreamOpen(time.Now().UnixNano())
+	}
 	return st, makeLoadFn(), err
 }
 
@@ -494,6 +677,16 @@ func (p *ClientPool) ensureSlotDialed(ctx context.Context, slot *poolSlot) error
 	}
 	wasPreviouslyDialed := slot.fakeConn != nil || slot.smuxSess != nil
 	return p.dialSlotLocked(ctx, slot, wasPreviouslyDialed)
+}
+
+func (p *ClientPool) kickStripeCheck() {
+	if p.isClosed() || !p.cfg.AutoStripeEnabled() {
+		return
+	}
+	select {
+	case p.stripeCheckKick <- struct{}{}:
+	default:
+	}
 }
 
 func (p *ClientPool) kickDialSlots(want int) {
@@ -518,6 +711,167 @@ func (p *ClientPool) kickDialSlots(want int) {
 	}
 }
 
+func (p *ClientPool) kickDialExpress() {
+	if p.isClosed() || p.expressSlot == nil {
+		return
+	}
+	p.expressDialWant.Store(true)
+	select {
+	case p.slotDialKick <- struct{}{}:
+	default:
+	}
+}
+
+func (p *ClientPool) drainWarmEntriesForSlot(slot *poolSlot) {
+	n := len(p.warmCh)
+	for i := 0; i < n; i++ {
+		var entry warmStreamEntry
+		select {
+		case entry = <-p.warmCh:
+		default:
+			return
+		}
+		refs := false
+		for _, sl := range entry.slots {
+			if sl == slot {
+				refs = true
+				break
+			}
+		}
+		if refs {
+			entry.closeAll()
+			continue
+		}
+		select {
+		case p.warmCh <- entry:
+		default:
+			entry.closeAll()
+		}
+	}
+}
+
+// maybeRotateIdleSlots gracefully rotates any healthy slot whose age exceeds
+// rotateAfter and which has been stream-idle for >= slotIdleRotate, renewing the
+// ephemeral 5-tuple without disturbing active user traffic.
+func (p *ClientPool) maybeRotateIdleSlots(ctx context.Context, now time.Time) {
+	if p.isClosed() {
+		return
+	}
+	idleMinNs := p.slotIdleRotate.Load()
+	nowNs := now.UnixNano()
+	checkSlot := func(slot *poolSlot) {
+		if slot == nil || p.isClosed() {
+			return
+		}
+		slot.mu.Lock()
+		eligible := slot.isHealthyLocked() &&
+			!slot.dialedAt.IsZero() &&
+			slot.rotateAfter > 0 &&
+			now.Sub(slot.dialedAt) >= slot.rotateAfter &&
+			(idleMinNs <= 0 || nowNs-slot.lastStreamAt.Load() >= idleMinNs)
+		slot.mu.Unlock()
+		if !eligible {
+			return
+		}
+		// Release any pre-warmed idle streams pointing at this slot before checking NumStreams.
+		p.drainWarmEntriesForSlot(slot)
+		slot.mu.Lock()
+		stillIdle := slot.isHealthyLocked() &&
+			slot.smuxSess.NumStreams() == 0 &&
+			!slot.dialedAt.IsZero() &&
+			now.Sub(slot.dialedAt) >= slot.rotateAfter &&
+			(idleMinNs <= 0 || nowNs-slot.lastStreamAt.Load() >= idleMinNs)
+		if !stillIdle {
+			slot.mu.Unlock()
+			return
+		}
+		dctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		err := p.dialSlotLocked(dctx, slot, true)
+		cancel()
+		slot.mu.Unlock()
+		if err == nil && !p.isClosed() {
+			p.kickWarm()
+		}
+	}
+	for _, slot := range p.slots {
+		if p.isClosed() {
+			return
+		}
+		checkSlot(slot)
+	}
+	if p.expressSlot != nil && !p.isClosed() {
+		checkSlot(p.expressSlot)
+	}
+}
+
+func (p *ClientPool) reapDeadSlots(now time.Time) {
+	if p.isClosed() {
+		return
+	}
+	nowNs := now.UnixNano()
+	needRedial := false
+	redialExpress := false
+	checkSlot := func(slot *poolSlot) (closed bool, noRx time.Duration, tm kcp.SessionTelemetry) {
+		if slot == nil || p.isClosed() {
+			return false, 0, tm
+		}
+		slot.mu.Lock()
+		dead, nr, t := slot.isDeadLocked(nowNs)
+		slot.mu.Unlock()
+		if !dead {
+			return false, nr, t
+		}
+		p.drainWarmEntriesForSlot(slot)
+		slot.mu.Lock()
+		dead, nr, t = slot.isDeadLocked(nowNs)
+		if dead {
+			slot.closeLocked()
+			closed = true
+			noRx = nr
+			tm = t
+		}
+		slot.mu.Unlock()
+		return closed, noRx, tm
+	}
+	wantStripe := int(p.curAutoStripe.Load())
+	if wantStripe < 1 {
+		wantStripe = 1
+	}
+	for i, slot := range p.slots {
+		if p.isClosed() {
+			return
+		}
+		if closed, noRx, tm := checkSlot(slot); closed {
+			if fnPtr := p.fecLogf.Load(); fnPtr != nil && *fnPtr != nil {
+				(*fnPtr)("[pool] node=%s closing dead slot (no_rx=%.1fs, inflight=%d, max_xmit=%d)",
+					p.currentServerAddr(), noRx.Seconds(), tm.InFlight, tm.MaxXmit)
+			}
+			if i == 0 || i < wantStripe {
+				needRedial = true
+			}
+		}
+	}
+	if p.expressSlot != nil && !p.isClosed() {
+		if closed, noRx, tm := checkSlot(p.expressSlot); closed {
+			if fnPtr := p.fecLogf.Load(); fnPtr != nil && *fnPtr != nil {
+				(*fnPtr)("[pool] node=%s closing dead slot (no_rx=%.1fs, inflight=%d, max_xmit=%d)",
+					p.currentServerAddr(), noRx.Seconds(), tm.InFlight, tm.MaxXmit)
+			}
+			redialExpress = true
+		}
+	}
+	if needRedial && !p.isClosed() {
+		want := p.activeStripeConns()
+		if want < 1 {
+			want = 1
+		}
+		p.kickDialSlots(want)
+	}
+	if redialExpress && !p.isClosed() {
+		p.kickDialExpress()
+	}
+}
+
 func (p *ClientPool) slotDialerLoop() {
 	defer p.warmerWG.Done()
 	bgCtx, bgCancel := context.WithCancel(context.Background())
@@ -529,10 +883,40 @@ func (p *ClientPool) slotDialerLoop() {
 		case <-bgCtx.Done():
 		}
 	}()
+	rotTicker := time.NewTicker(30 * time.Second)
+	defer rotTicker.Stop()
+	healthTicker := time.NewTicker(2 * time.Second)
+	defer healthTicker.Stop()
 	for {
 		select {
 		case <-p.doneCh:
 			return
+		case now := <-healthTicker.C:
+			p.reapDeadSlots(now)
+			continue
+		case now := <-rotTicker.C:
+			p.maybeRotateIdleSlots(bgCtx, now)
+			continue
+		case <-p.stripeCheckKick:
+			if p.isClosed() {
+				return
+			}
+			want := p.activeStripeConns()
+			if want <= 1 {
+				continue
+			}
+			if want > len(p.slots) {
+				want = len(p.slots)
+			}
+			for {
+				cur := int(p.slotDialTarget.Load())
+				if want <= cur {
+					break
+				}
+				if p.slotDialTarget.CompareAndSwap(int32(cur), int32(want)) {
+					break
+				}
+			}
 		case <-p.slotDialKick:
 		}
 		if p.isClosed() {
@@ -562,6 +946,22 @@ func (p *ClientPool) slotDialerLoop() {
 					dialed.Store(true)
 				}
 			}(slot)
+		}
+		if p.expressSlot != nil && p.expressDialWant.Swap(false) {
+			if healthy, _, _ := p.expressSlot.inspect(); !healthy {
+				wg.Add(1)
+				go func(sl *poolSlot) {
+					defer wg.Done()
+					if p.isClosed() {
+						return
+					}
+					dctx, cancel := context.WithTimeout(bgCtx, 12*time.Second)
+					defer cancel()
+					if p.ensureSlotDialed(dctx, sl) == nil {
+						dialed.Store(true)
+					}
+				}(p.expressSlot)
+			}
 		}
 		wg.Wait()
 		if dialed.Load() && !p.isClosed() {
@@ -751,6 +1151,9 @@ func (p *ClientPool) activeStripeConns() int {
 				}
 				util := m.LiveRateMbps / refCap
 				allowBWExpand := srttMs >= 80 || loss < 0.02
+				if m.SharedBottleneck && loss < 0.02 && srttMs < 90 {
+					allowBWExpand = false
+				}
 				if allowBWExpand && util < 0.55 &&
 					(p.bwStripeCeiling == 0 || cur < p.bwStripeCeiling) &&
 					(p.bwStripeSteppedAt.IsZero() || now.Sub(p.bwStripeSteppedAt) >= 4*time.Second) {
@@ -769,6 +1172,7 @@ func (p *ClientPool) activeStripeConns() int {
 							p.bwStripePrevRateMbps = m.LiveRateMbps
 							p.bwStripeSteppedAt = now
 							bwWant = stepped
+							p.hostPacers.NoteStripeProbe(serverAddr)
 						}
 					}
 				}
@@ -787,12 +1191,23 @@ func (p *ClientPool) activeStripeConns() int {
 	if want > autoStripeMax {
 		want = autoStripeMax
 	}
+	if !m.Interactive && !m.Congested && want > 1 {
+		p.lastStripeBulkAt = now
+	}
 	if want != cur {
-		if want < cur && !m.Congested && !bwReverted && !p.lastStripeChange.IsZero() && now.Sub(p.lastStripeChange) < 15*time.Second {
+		shrinkHold := !p.lastStripeChange.IsZero() && now.Sub(p.lastStripeChange) < 15*time.Second
+		if !shrinkHold && want == 1 && cur > 1 && m.Interactive && (loss >= 0.08 || srttMs >= 100) && (refCap >= 300 || capMbps >= 300) &&
+			!p.lastStripeBulkAt.IsZero() && now.Sub(p.lastStripeBulkAt) < 45*time.Second {
+			shrinkHold = true
+		}
+		if want < cur && !m.Congested && !bwReverted && shrinkHold {
 			want = cur
 		} else {
 			p.curAutoStripe.Store(int32(want))
 			p.lastStripeChange = now
+			if want > cur && want > 1 {
+				p.kickDialSlots(want)
+			}
 			if fnPtr := p.fecLogf.Load(); fnPtr != nil && *fnPtr != nil {
 				(*fnPtr)("[auto-stripe] node=%s pipes=%d->%d (loss=%.1f%%, rate=%.0f/%.0f Mbps, srtt=%dms, congested=%v)",
 					serverAddr, cur, want, loss*100, m.LiveRateMbps, refCap, srttMs, m.Congested)
@@ -871,7 +1286,7 @@ func (p *ClientPool) buildWarmEntry() (warmStreamEntry, bool) {
 		busyCount := 0
 		unhealthyCount := 0
 		for i := 0; i < stripeN; i++ {
-			healthy, busy, _ := p.slots[i].inspect()
+			healthy, busy, _ := p.slots[i].inspectForBulk(true)
 			if !healthy {
 				unhealthyCount++
 			} else if busy {
@@ -1073,7 +1488,7 @@ func (p *ClientPool) OpenStream(ctx context.Context) (net.Conn, error) {
 	stripeN := p.activeStripeConns()
 	if stripeN < 2 || len(p.slots) < 2 {
 		if p.cfg.AutoStripeEnabled() && len(p.slots) >= 2 {
-			slot0Healthy, slot0Busy, slot0Score := p.slots[0].inspect()
+			slot0Healthy, slot0Busy, slot0Score := p.slots[0].inspectForBulk(true)
 			if slot0Healthy && slot0Busy {
 				express := p.slots[1]
 				eh, eb, es := express.inspect()
@@ -1107,16 +1522,18 @@ func (p *ClientPool) OpenStream(ctx context.Context) (net.Conn, error) {
 
 	if p.cfg.AutoStripeEnabled() {
 		scores := make([]int, stripeN)
+		streamCounts := make([]int, stripeN)
 		cleanIdxs := make([]int, 0, stripeN)
 		busyIdxs := make([]int, 0, stripeN)
 		unhealthyCount := 0
 		for i := 0; i < stripeN; i++ {
-			healthy, busy, score := p.slots[i].inspect()
+			healthy, busy, score, nStreams := p.slots[i].inspectWithStreams(true)
 			if !healthy {
 				unhealthyCount++
 				continue
 			}
 			scores[i] = score
+			streamCounts[i] = nStreams
 			if busy {
 				busyIdxs = append(busyIdxs, i)
 			} else {
@@ -1127,22 +1544,39 @@ func (p *ClientPool) OpenStream(ctx context.Context) (net.Conn, error) {
 			p.kickDialSlots(stripeN)
 		}
 		if len(busyIdxs) > 0 && len(cleanIdxs) > 0 {
-			sortSlotIdxsByScore(cleanIdxs, scores)
-			if st, ok := p.openStreamsOnSlots(cleanIdxs); ok {
+			if !(stripeN >= 4 && len(cleanIdxs) == 1 && streamCounts[cleanIdxs[0]] >= 2) {
+				sortSlotIdxsByScore(cleanIdxs, scores)
+				if st, ok := p.openStreamsOnSlots(cleanIdxs); ok {
+					p.kickWarm()
+					return st, nil
+				}
+			}
+			allIdxs := append(cleanIdxs, busyIdxs...)
+			sortSlotIdxsByScore(allIdxs, scores)
+			if st, ok := p.openStreamsOnSlots(allIdxs); ok {
 				p.kickWarm()
 				return st, nil
 			}
 		} else if len(busyIdxs) > 0 && len(cleanIdxs) == 0 {
+			var express *poolSlot
 			if stripeN < len(p.slots) {
-				express := p.slots[stripeN]
-				eh, eb, _ := express.inspect()
-				if eh && !eb {
+				express = p.slots[stripeN]
+			} else {
+				express = p.expressSlot
+			}
+			if express != nil {
+				eh, eb, _, eStreams := express.inspectWithStreams(false)
+				if eh && !eb && eStreams < 2 {
 					if st, _, _, _, ok := express.tryOpenExistingStream(); ok {
 						p.kickWarm()
 						return st, nil
 					}
 				} else if !eh {
-					p.kickDialSlots(stripeN + 1)
+					if stripeN < len(p.slots) {
+						p.kickDialSlots(stripeN + 1)
+					} else {
+						p.kickDialExpress()
+					}
 				}
 			}
 			sortSlotIdxsByScore(busyIdxs, scores)
@@ -1248,6 +1682,13 @@ func (p *ClientPool) SetFECLogger(fn func(string, ...any)) {
 		}
 		slot.mu.Unlock()
 	}
+	if p.expressSlot != nil {
+		p.expressSlot.mu.Lock()
+		if p.expressSlot.paced != nil {
+			p.expressSlot.paced.SetLogf(fn)
+		}
+		p.expressSlot.mu.Unlock()
+	}
 }
 
 // SetFECMemoryStore overrides the per-node FEC memory store used by this ClientPool.
@@ -1282,7 +1723,10 @@ func (p *ClientPool) FlushFECMemory() error {
 		return nil
 	}
 	now := time.Now()
-	for _, slot := range p.slots {
+	flushFrom := func(slot *poolSlot) bool {
+		if slot == nil {
+			return false
+		}
 		slot.mu.Lock()
 		paced := slot.paced
 		var remoteAddr net.Addr
@@ -1291,7 +1735,7 @@ func (p *ClientPool) FlushFECMemory() error {
 		}
 		slot.mu.Unlock()
 		if paced == nil || remoteAddr == nil {
-			continue
+			return false
 		}
 		upPct, downPct, hasUp, hasDown := paced.HostFECMemorySample(remoteAddr)
 		key := p.fecMemoryKey(remoteAddr)
@@ -1304,9 +1748,17 @@ func (p *ClientPool) FlushFECMemory() error {
 		if bwMbps, minRTTMs, hasResume := paced.HostObservedPathResume(remoteAddr); hasResume {
 			store.UpdatePathResume(key, bwMbps, minRTTMs, now)
 		}
-		if hasUp || hasDown {
+		return hasUp || hasDown
+	}
+	flushed := false
+	for _, slot := range p.slots {
+		if flushFrom(slot) {
+			flushed = true
 			break
 		}
+	}
+	if !flushed && p.expressSlot != nil {
+		flushFrom(p.expressSlot)
 	}
 	return store.Save()
 }
@@ -1340,6 +1792,11 @@ func (p *ClientPool) Close() error {
 		slot.mu.Lock()
 		slot.closeLocked()
 		slot.mu.Unlock()
+	}
+	if p.expressSlot != nil {
+		p.expressSlot.mu.Lock()
+		p.expressSlot.closeLocked()
+		p.expressSlot.mu.Unlock()
 	}
 	p.warmerWG.Wait()
 	for {

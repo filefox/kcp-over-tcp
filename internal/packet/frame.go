@@ -378,6 +378,62 @@ func (t *HeaderTemplate) BuildDataFrameWithOpts(buf []byte, payloadLen int, seq,
 	return t.finishHeader(buf, TCPHeaderLen+payloadLen, 5, seq, ack, flags, window, ipID), nil
 }
 
+const (
+	virtioNetHdrFNeedsCsum = 1
+	virtioNetHdrGSOTCPv4   = 1
+	virtioNetHdrGSOTCPv6   = 4
+)
+
+// BuildGSOSuperHeader writes a 10-byte Linux virtio_net_hdr into vnetDst and an
+// Ethernet+IP+TCP header into hdrDst covering totalPayloadLen bytes split into
+// segments of segPayloadLen bytes (zero-copy scatter-gather GSO TX).
+// When totalPayloadLen <= segPayloadLen, vnetDst is zeroed and a regular header is built
+// (with TCP checksum left to caller or callers should use BuildDataFrameWithOpts for singletons).
+func (t *HeaderTemplate) BuildGSOSuperHeader(hdrDst []byte, vnetDst *[10]byte, segPayloadLen, totalPayloadLen int, seq, ack uint32, flags uint8, window uint16, ipID uint16) (int, error) {
+	if totalPayloadLen <= segPayloadLen || segPayloadLen <= 0 {
+		return 0, ErrPayloadTooLarge
+	}
+	if totalPayloadLen > 64000 {
+		return 0, fmt.Errorf("%w: GSO total %d > 64000", ErrPayloadTooLarge, totalPayloadLen)
+	}
+	h := t.HeaderLen()
+	if len(hdrDst) < h {
+		return 0, ErrBufferTooSmall
+	}
+	copy(hdrDst[:h], t.hdr[:h])
+	tcpLen := TCPHeaderLen + totalPayloadLen
+	var gsoType uint8
+	var tcpOff int
+	if t.isV6 {
+		gsoType = virtioNetHdrGSOTCPv6
+		tcpOff = EthHeaderLen + IPv6HeaderLen // 54
+		binary.BigEndian.PutUint16(hdrDst[18:20], uint16(tcpLen))
+	} else {
+		gsoType = virtioNetHdrGSOTCPv4
+		tcpOff = EthHeaderLen + IPv4HeaderLen // 34
+		ipTotalLen := IPv4HeaderLen + tcpLen
+		binary.BigEndian.PutUint16(hdrDst[16:18], uint16(ipTotalLen))
+		binary.BigEndian.PutUint16(hdrDst[18:20], ipID)
+		hdrDst[24] = 0
+		hdrDst[25] = 0
+		binary.BigEndian.PutUint16(hdrDst[24:26], IPv4Checksum(hdrDst[14:34]))
+	}
+	binary.BigEndian.PutUint32(hdrDst[tcpOff+4:tcpOff+8], seq)
+	binary.BigEndian.PutUint32(hdrDst[tcpOff+8:tcpOff+12], ack)
+	hdrDst[tcpOff+12] = 5 << 4
+	hdrDst[tcpOff+13] = flags
+	binary.BigEndian.PutUint16(hdrDst[tcpOff+14:tcpOff+16], window)
+	binary.BigEndian.PutUint16(hdrDst[tcpOff+16:tcpOff+18], TCPPseudoHeaderChecksum(t.pseudoSum, tcpLen))
+
+	vnetDst[0] = virtioNetHdrFNeedsCsum
+	vnetDst[1] = gsoType
+	binary.LittleEndian.PutUint16(vnetDst[2:4], uint16(h))
+	binary.LittleEndian.PutUint16(vnetDst[4:6], uint16(segPayloadLen))
+	binary.LittleEndian.PutUint16(vnetDst[6:8], uint16(tcpOff))
+	binary.LittleEndian.PutUint16(vnetDst[8:10], 16)
+	return h, nil
+}
+
 // TCPOffer holds parsed TCP SYN/SYN-ACK options offered by a peer.
 type TCPOffer struct {
 	MSS   uint16

@@ -1,12 +1,17 @@
 package rawlink
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"sort"
 	"strings"
 )
+
+// ErrGSOUnsupported is returned by GSOBatchWriter when the kernel/NIC rejects
+// PACKET_VNET_HDR TCP GSO super-frames; callers must fall back to WritePacketBatch.
+var ErrGSOUnsupported = errors.New("rawlink GSO unsupported")
 
 // RawLink abstracts L2 Ethernet frame capture and injection (AF_PACKET/BPF/libpcap/Npcap or MockLink).
 type RawLink interface {
@@ -19,6 +24,23 @@ type RawLink interface {
 // multiple L2 Ethernet frames in a single kernel syscall (e.g. Linux sendmmsg).
 type BatchWriter interface {
 	WritePacketBatch(frames [][]byte) (int, error)
+}
+
+// GSOBatchItem describes either a single Ethernet frame (IsGSO=false, Frame holds
+// the complete L2/L3/L4+payload frame) or a zero-copy scatter-gather TCP GSO
+// super-frame (IsGSO=true, VNetHdr + Hdr + Segs concatenated inside the kernel).
+type GSOBatchItem struct {
+	IsGSO   bool
+	VNetHdr [10]byte
+	Hdr     []byte
+	Segs    [][]byte
+}
+
+// GSOBatchWriter is optionally implemented by Linux AF_PACKET/pcap links to
+// coalesce equal-sized Fake-TCP segments into <=64 KiB TCP GSO super-frames.
+type GSOBatchWriter interface {
+	GSOEnabled() bool
+	WriteGSOBatch(items []GSOBatchItem) (int, error)
 }
 
 // NetEnv holds resolved local interface, IP (IPv4 or IPv6), MAC, and next-hop gateway addresses.

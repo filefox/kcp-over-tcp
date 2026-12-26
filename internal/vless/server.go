@@ -11,6 +11,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"syscall"
 
 	"kcp-over-tcp/internal/config"
 	"kcp-over-tcp/internal/socks5"
@@ -73,6 +74,12 @@ func relayConn(a, b net.Conn, onErr func(string, error)) {
 		copyBufPool.Put(bp)
 		if err != nil && !errors.Is(err, io.EOF) && onErr != nil {
 			onErr(dir, err)
+		}
+		if err != nil && errors.Is(err, syscall.ECONNRESET) {
+			if rc, ok := dst.(interface{ CloseWithReset() error }); ok {
+				_ = rc.CloseWithReset()
+				return
+			}
 		}
 		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,23 +19,46 @@ const (
 	StripeMagic byte = 0x02
 
 	stripeHeaderLen    = 11 // 1B magic + 8B flowID + 1B count + 1B pipeIdx
-	stripeChunkHdrLen  = 8  // 4B seq + 4B payload len (0 = FIN)
+	stripeChunkHdrLen  = 8  // 4B seq + 4B payload len (0 = FIN, 0xFFFFFFFF = RST)
+	stripeChunkRST     = uint32(0xFFFFFFFF)
 	stripeChunkSize    = 64 * 1024 // 1:1 aligned with socks5/vless 64 KiB relay buffer
 	stripeFrameBufSize = stripeChunkHdrLen + stripeChunkSize
 	stripeMaxChunkSize = 256 * 1024
 	stripePipeQueueLen = 16               // 16 * 64 KiB = 1 MiB queued per pipe
 	stripeMaxReorderB  = 32 * 1024 * 1024 // 32 MiB out-of-order reassembly cap
+	stripeMinReorderB  = 1 * 1024 * 1024  // 1 MiB contracted cap when reader stalls / memory pressure
+	stripeInitReorderB = 8 * 1024 * 1024  // 8 MiB default starting cap
+	stripeLASInfancyB      = 64 * 1024 // <64 KiB RTT-decayed attained bytes -> interactive LAS chunking
+	stripeLASChunkSize     = 16 * 1024
+	stripeDupFirstMaxSize  = 4 * 1024 // <=4 KiB initial request/ClientHello/DNS dual-pipe dup on lossy links
 	stripeMaxPipes     = 8
-	stripeOrphanTTL    = 10 * time.Second
 
 	stripeReinjectMinInFlight = 256
 	stripeReinjectStallAge    = 120 * time.Millisecond
 )
 
 var (
-	errStripeClosed = errors.New("striped connection closed")
-	errStripeProto  = errors.New("invalid striped chunk header")
+	stripeOrphanTTL          = 5 * time.Second
+	errStripeClosed          = errors.New("striped connection closed")
+	errStripeProto           = errors.New("invalid striped chunk header")
+	ErrStreamReset           = errors.New("stream reset by peer")
+	globalStripeReorderBytes atomic.Int64
 )
+
+func globalStripeBudgetBytes() int64 {
+	lim := debug.SetMemoryLimit(-1)
+	if lim <= 0 || lim >= 1<<50 {
+		return 128 << 20
+	}
+	b := lim / 3
+	if b < 64<<20 {
+		return 64 << 20
+	}
+	if b > 256<<20 {
+		return 256 << 20
+	}
+	return b
+}
 
 type stripeChunk struct {
 	frame      []byte // [4B seq][4B len][payload...]; len==0 means FIN
@@ -158,28 +182,36 @@ type StripedConn struct {
 	lastChkNs  atomic.Int64
 	reinjCount atomic.Uint64
 
-	writeMu   sync.Mutex
-	txSeq     uint32
-	txClosed  bool
-	rrCursor  int
+	writeMu       sync.Mutex
+	txSeq         uint32
+	txClosed      bool
+	rrCursor      int
+	attainedBytes atomic.Uint64
+	lastWriteNs   atomic.Int64
 
 	txFlushMu   sync.Mutex
 	txFlushCond *sync.Cond
 	txPending   int
 	txAborted   bool
 
-	rxMu          sync.Mutex
-	rxCond        *sync.Cond
-	rxMap         map[uint32][]byte
-	rxBuffered    int
-	rxNext        uint32
-	rxCur         []byte
-	rxCurPool     []byte
-	rxHasEOF      bool
-	rxEOFSeq      uint32
-	rxErr         error
-	rxClosed      bool
-	activeReaders int
+	rxMu           sync.Mutex
+	rxCond         *sync.Cond
+	rxMap          map[uint32][]byte
+	rxBuffered     int
+	rxNext         uint32
+	rxCur          []byte
+	rxCurPool      []byte
+	rxHasEOF       bool
+	rxEOFSeq       uint32
+	rxHasRST       bool
+	rxRSTSeq       uint32
+	rxReadWinBytes uint64
+	rxReadWinNs    int64
+	rxReadRateBps  float64
+	lastReadNs     int64
+	rxErr          error
+	rxClosed       bool
+	activeReaders  int
 
 	closeMu sync.Mutex
 	closed  bool
@@ -283,6 +315,47 @@ func (sc *StripedConn) writePipeLoop(pipeIdx int, pipe net.Conn, ch chan stripeC
 	}
 }
 
+func (sc *StripedConn) addRxBufferedLocked(delta int) {
+	if delta == 0 {
+		return
+	}
+	sc.rxBuffered += delta
+	globalStripeReorderBytes.Add(int64(delta))
+}
+
+func (sc *StripedConn) maxReorderBytesLocked(nowNs int64) int {
+	if globalStripeReorderBytes.Load() > (globalStripeBudgetBytes()*3)/4 {
+		return stripeMinReorderB
+	}
+	if sc.lastReadNs > 0 && nowNs-sc.lastReadNs > int64(1500*time.Millisecond) {
+		return stripeMinReorderB
+	}
+	capB := stripeInitReorderB
+	if sc.rxReadRateBps > 0 {
+		if paced := int(sc.rxReadRateBps); paced > capB {
+			capB = paced
+		}
+	}
+	if capB > stripeMaxReorderB {
+		capB = stripeMaxReorderB
+	}
+	return capB
+}
+
+func (sc *StripedConn) decayedAttainedLocked(nowNs int64) uint64 {
+	cur := sc.attainedBytes.Load()
+	prev := sc.lastWriteNs.Load()
+	if cur > 0 && prev > 0 && nowNs > prev {
+		shifts := uint((nowNs - prev) / 100_000_000)
+		if shifts >= 16 {
+			cur = 0
+		} else {
+			cur >>= shifts
+		}
+	}
+	return cur
+}
+
 func (sc *StripedConn) readPipeLoop(pipe net.Conn) {
 	var hdr [stripeChunkHdrLen]byte
 	for {
@@ -292,13 +365,23 @@ func (sc *StripedConn) readPipeLoop(pipe net.Conn) {
 		}
 		seq := binary.BigEndian.Uint32(hdr[0:4])
 		plen := binary.BigEndian.Uint32(hdr[4:8])
+		if plen == stripeChunkRST {
+			sc.rxMu.Lock()
+			if !sc.rxHasRST || int32(seq-sc.rxRSTSeq) < 0 {
+				sc.rxHasRST = true
+				sc.rxRSTSeq = seq
+			}
+			sc.rxCond.Broadcast()
+			sc.rxMu.Unlock()
+			continue
+		}
 		if plen > stripeMaxChunkSize {
 			sc.onPipeReadExit(errStripeProto)
 			return
 		}
 		if plen == 0 {
 			sc.rxMu.Lock()
-			if !sc.rxHasEOF || seq < sc.rxEOFSeq {
+			if !sc.rxHasEOF || int32(seq-sc.rxEOFSeq) < 0 {
 				sc.rxHasEOF = true
 				sc.rxEOFSeq = seq
 			}
@@ -316,7 +399,7 @@ func (sc *StripedConn) readPipeLoop(pipe net.Conn) {
 
 		sc.rxMu.Lock()
 		// Backpressure out-of-order future chunks while NEVER blocking rxNext (deadlock-free).
-		for sc.rxBuffered >= stripeMaxReorderB && seq != sc.rxNext && !sc.rxClosed && sc.rxErr == nil {
+		for sc.rxBuffered >= sc.maxReorderBytesLocked(time.Now().UnixNano()) && seq != sc.rxNext && !sc.rxClosed && sc.rxErr == nil {
 			sc.rxCond.Wait()
 		}
 		if sc.rxClosed || sc.rxErr != nil {
@@ -329,7 +412,7 @@ func (sc *StripedConn) readPipeLoop(pipe net.Conn) {
 			putStripeRxBuf(buf)
 		} else if _, dup := sc.rxMap[seq]; !dup {
 			sc.rxMap[seq] = buf
-			sc.rxBuffered += len(buf)
+			sc.addRxBufferedLocked(len(buf))
 		} else {
 			putStripeRxBuf(buf)
 		}
@@ -352,10 +435,13 @@ func (sc *StripedConn) maybeReinjectStalledPipe(bestIdx int, bestInFlight int) {
 			stallAge = minAge
 		}
 	}
+	nowNs := time.Now().UnixNano()
+	if sc.decayedAttainedLocked(nowNs) < stripeLASInfancyB {
+		stallAge = (stallAge * 7) / 10
+	}
 	if len(sc.txChs[bestIdx]) >= stripePipeQueueLen/2 {
 		return
 	}
-	nowNs := time.Now().UnixNano()
 	prevChk := sc.lastChkNs.Load()
 	if nowNs-prevChk < int64(40*time.Millisecond) {
 		return
@@ -445,7 +531,26 @@ func (sc *StripedConn) releaseChunk(chunk stripeChunk) {
 	}
 }
 
-func (sc *StripedConn) enqueueChunk(chunk stripeChunk) error {
+func (sc *StripedConn) pickAltIdlePipe(exclude int) int {
+	bestIdx := -1
+	bestScore := int(^uint(0) >> 1)
+	for i := range sc.txChs {
+		if i == exclude || len(sc.txChs[i]) > 0 {
+			continue
+		}
+		score := 0
+		if sc.loadFns != nil && i < len(sc.loadFns) && sc.loadFns[i] != nil {
+			score = sc.loadFns[i]()
+		}
+		if score < bestScore {
+			bestScore = score
+			bestIdx = i
+		}
+	}
+	return bestIdx
+}
+
+func (sc *StripedConn) enqueueChunk(chunk stripeChunk, dupIfLossy bool) error {
 	sc.txFlushMu.Lock()
 	if sc.txAborted {
 		sc.txFlushMu.Unlock()
@@ -465,6 +570,34 @@ func (sc *StripedConn) enqueueChunk(chunk stripeChunk) error {
 		}
 		idx := sc.pickLeastLoadedPipe()
 		if idx >= 0 {
+			if dupIfLossy && chunk.ref != nil && len(sc.pipes) >= 2 && sc.reinject.Load() {
+				allow := true
+				if fnPtr := sc.reinjectPolicy.Load(); fnPtr != nil && *fnPtr != nil {
+					allow, _ = (*fnPtr)()
+				}
+				if allow {
+					if altIdx := sc.pickAltIdlePipe(idx); altIdx >= 0 {
+						chunk.ref.retain()
+						sc.txFlushMu.Lock()
+						canDup := !sc.txAborted
+						if canDup {
+							sc.txPending++
+						}
+						sc.txFlushMu.Unlock()
+						if canDup {
+							select {
+							case sc.txChs[altIdx] <- stripeChunk{frame: chunk.ref.frame, reinjected: true, ref: chunk.ref}:
+								sc.reinjCount.Add(1)
+							default:
+								chunk.ref.release()
+								sc.decTxPending()
+							}
+						} else {
+							chunk.ref.release()
+						}
+					}
+				}
+			}
 			select {
 			case sc.txChs[idx] <- chunk:
 				return nil
@@ -491,11 +624,18 @@ func (sc *StripedConn) Write(p []byte) (int, error) {
 	if sc.txClosed {
 		return 0, errStripeClosed
 	}
+	nowNs := time.Now().UnixNano()
+	attained := sc.decayedAttainedLocked(nowNs)
+	sc.lastWriteNs.Store(nowNs)
 	written := 0
 	for len(p) > 0 {
+		maxChunk := stripeChunkSize
+		if attained < stripeLASInfancyB {
+			maxChunk = stripeLASChunkSize
+		}
 		n := len(p)
-		if n > stripeChunkSize {
-			n = stripeChunkSize
+		if n > maxChunk {
+			n = maxChunk
 		}
 		frame := getStripeFrame(n)
 		seq := sc.txSeq
@@ -504,12 +644,15 @@ func (sc *StripedConn) Write(p []byte) (int, error) {
 		binary.BigEndian.PutUint32(frame[4:8], uint32(n))
 		copy(frame[stripeChunkHdrLen:], p[:n])
 		var ref *stripeFrameRef
-		if sc.reinject.Load() && sc.loadFns != nil && len(sc.pipes) >= 2 {
+		dupFirst := seq == 0 && n <= stripeDupFirstMaxSize && len(sc.pipes) >= 2 && sc.reinject.Load()
+		if (sc.reinject.Load() && sc.loadFns != nil && len(sc.pipes) >= 2) || dupFirst {
 			ref = newStripeFrameRef(frame)
 		}
-		if err := sc.enqueueChunk(stripeChunk{frame: frame, ref: ref}); err != nil {
+		if err := sc.enqueueChunk(stripeChunk{frame: frame, ref: ref}, dupFirst); err != nil {
 			return written, err
 		}
+		attained += uint64(n)
+		sc.attainedBytes.Store(attained)
 		written += n
 		p = p[n:]
 	}
@@ -530,7 +673,7 @@ func (sc *StripedConn) CloseWrite() error {
 	frame := getStripeFrame(0)
 	binary.BigEndian.PutUint32(frame[0:4], seq)
 	binary.BigEndian.PutUint32(frame[4:8], 0)
-	if err := sc.enqueueChunk(stripeChunk{frame: frame, fin: true}); err != nil {
+	if err := sc.enqueueChunk(stripeChunk{frame: frame, fin: true}, false); err != nil {
 		return err
 	}
 	// Wait until all queued chunks + FIN are flushed to the underlying pipes (or Close() aborts).
@@ -540,6 +683,56 @@ func (sc *StripedConn) CloseWrite() error {
 	}
 	sc.txFlushMu.Unlock()
 	return nil
+}
+
+// CloseWithReset emits an ordered RST marker (0xFFFFFFFF) after previously queued
+// chunks (so buffered upstream error bodies remain readable before ErrStreamReset),
+// waits briefly (<=50ms) for flush, and closes the striped connection.
+func (sc *StripedConn) CloseWithReset() error {
+	sc.writeMu.Lock()
+	if !sc.txClosed {
+		sc.txClosed = true
+		seq := sc.txSeq
+		sc.txSeq++
+		frame := getStripeFrame(0)
+		binary.BigEndian.PutUint32(frame[0:4], seq)
+		binary.BigEndian.PutUint32(frame[4:8], stripeChunkRST)
+		if sc.enqueueChunk(stripeChunk{frame: frame, fin: true}, false) == nil {
+			timer := time.AfterFunc(50*time.Millisecond, func() {
+				sc.txFlushMu.Lock()
+				sc.txAborted = true
+				sc.txFlushCond.Broadcast()
+				sc.txFlushMu.Unlock()
+			})
+			sc.txFlushMu.Lock()
+			for sc.txPending > 0 && !sc.txAborted {
+				sc.txFlushCond.Wait()
+			}
+			sc.txFlushMu.Unlock()
+			timer.Stop()
+		}
+	}
+	sc.writeMu.Unlock()
+	return sc.Close()
+}
+
+func (sc *StripedConn) recordReadLocked(n int) {
+	nowNs := time.Now().UnixNano()
+	sc.lastReadNs = nowNs
+	if sc.rxReadWinNs == 0 {
+		sc.rxReadWinNs = nowNs
+	}
+	sc.rxReadWinBytes += uint64(n)
+	if dt := nowNs - sc.rxReadWinNs; dt >= 250_000_000 {
+		rate := float64(sc.rxReadWinBytes) / (float64(dt) / 1e9)
+		if sc.rxReadRateBps == 0 {
+			sc.rxReadRateBps = rate
+		} else {
+			sc.rxReadRateBps = 0.70*sc.rxReadRateBps + 0.30*rate
+		}
+		sc.rxReadWinBytes = 0
+		sc.rxReadWinNs = nowNs
+	}
 }
 
 func (sc *StripedConn) Read(p []byte) (int, error) {
@@ -557,11 +750,12 @@ func (sc *StripedConn) Read(p []byte) (int, error) {
 				putStripeRxBuf(sc.rxCurPool)
 				sc.rxCurPool = nil
 			}
+			sc.recordReadLocked(n)
 			return n, nil
 		}
 		if chunk, ok := sc.rxMap[sc.rxNext]; ok {
 			delete(sc.rxMap, sc.rxNext)
-			sc.rxBuffered -= len(chunk)
+			sc.addRxBufferedLocked(-len(chunk))
 			sc.rxNext++
 			sc.rxCond.Broadcast()
 			n := copy(p, chunk)
@@ -571,7 +765,11 @@ func (sc *StripedConn) Read(p []byte) (int, error) {
 			} else {
 				putStripeRxBuf(chunk)
 			}
+			sc.recordReadLocked(n)
 			return n, nil
+		}
+		if sc.rxHasRST && sc.rxNext == sc.rxRSTSeq {
+			return 0, ErrStreamReset
 		}
 		if sc.rxHasEOF && sc.rxNext == sc.rxEOFSeq {
 			return 0, io.EOF
@@ -592,9 +790,20 @@ func (sc *StripedConn) onPipeReadExit(err error) {
 	if sc.rxErr == nil {
 		if errors.Is(err, io.EOF) {
 			// A single pipe hitting EOF must NOT abort chunks still in flight on sibling pipes.
-			// Only signal EOF when every pipe has exited and no explicit FIN was received.
-			if sc.activeReaders <= 0 && !sc.rxHasEOF {
-				sc.rxErr = io.EOF
+			// When every pipe has exited without an explicit FIN or RST, signal ErrUnexpectedEOF
+			// if buffered future chunks indicate a truncated gap.
+			if sc.activeReaders <= 0 {
+				if sc.rxHasRST {
+					if _, hasNext := sc.rxMap[sc.rxNext]; !hasNext {
+						sc.rxErr = ErrStreamReset
+					}
+				} else if !sc.rxHasEOF {
+					if len(sc.rxMap) > 0 {
+						sc.rxErr = io.ErrUnexpectedEOF
+					} else {
+						sc.rxErr = io.EOF
+					}
+				}
 			}
 		} else if !sc.rxClosed {
 			sc.rxErr = err
@@ -650,7 +859,9 @@ func (sc *StripedConn) Close() error {
 			putStripeRxBuf(b)
 			delete(sc.rxMap, k)
 		}
-		sc.rxBuffered = 0
+		if sc.rxBuffered != 0 {
+			sc.addRxBufferedLocked(-sc.rxBuffered)
+		}
 		if sc.rxCurPool != nil {
 			putStripeRxBuf(sc.rxCurPool)
 			sc.rxCurPool = nil
@@ -718,8 +929,12 @@ func (h *stripeHub) gcLoop() {
 			h.mu.Lock()
 			for id, ps := range h.pending {
 				if now.Sub(ps.createdAt) >= stripeOrphanTTL {
+					var rstHdr [stripeChunkHdrLen]byte
+					binary.BigEndian.PutUint32(rstHdr[4:8], stripeChunkRST)
 					for _, p := range ps.pipes {
 						if p != nil {
+							_ = p.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+							_, _ = p.Write(rstHdr[:])
 							_ = p.Close()
 						}
 					}

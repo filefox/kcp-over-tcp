@@ -4295,28 +4295,44 @@ func TestOWDCrossGuardExemptsReverseOnlyRTTAndBlackholeClamp(t *testing.T) {
 		t.Fatalf("expected reverseOnlyRTT exemption to allow ext-loss escalation, got %+v (cur=%d ext=%v stream=%v)", chg, curAfter, extFlag, streamFlag)
 	}
 
-	// Verify MTU blackhole clamp sets session MTU to 1200 after 2 consecutive zero-ACK retransmit windows.
-	hp.mu.Lock()
-	hp.lastRxAt = time.Now()
-	hp.blackholeStreak = 0
-	hp.mtuBlackholeClamped = false
-	hp.winAckedSegs.Store(0)
-	hp.mu.Unlock()
-	for round := 0; round < 2; round++ {
+	// Verify MTU blackhole clamp ignores 2 zero-ACK retransmit windows, resets on stale RX
+	// (bidirectional blackout), and clamps session MTU to 1200 after 6 consecutive windows
+	// with fresh reverse traffic.
+	runBlackholeWin := func(sn uint32, rxAge time.Duration) (bool, int) {
 		hp.mu.Lock()
-		hp.lastRxAt = time.Now()
+		hp.lastRxAt = time.Now().Add(-rxAge)
 		hp.winNew = 2
 		hp.winRetrans = 16
 		hp.winWireBytes = 20000
 		hp.winStart = time.Now().Add(-300 * time.Millisecond)
 		hp.mu.Unlock()
-		_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, uint32(100+round), 1200), peer)
+		_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn, 1200), peer)
+		hp.mu.Lock()
+		defer hp.mu.Unlock()
+		return hp.mtuBlackholeClamped, hp.blackholeStreak
 	}
 	hp.mu.Lock()
-	clamped := hp.mtuBlackholeClamped
+	hp.blackholeStreak = 0
+	hp.mtuBlackholeClamped = false
+	hp.winAckedSegs.Store(0)
 	hp.mu.Unlock()
-	if !clamped {
-		t.Fatal("expected mtuBlackholeClamped == true after 2 zero-ACK retransmit windows")
+	for round := 0; round < 2; round++ {
+		clamped, streak := runBlackholeWin(uint32(100+round), 0)
+		if clamped || streak != round+1 {
+			t.Fatalf("round %d: expected unclamped streak=%d, got clamped=%v streak=%d", round+1, round+1, clamped, streak)
+		}
+	}
+	if clamped, streak := runBlackholeWin(102, time.Second); clamped || streak != 0 {
+		t.Fatalf("stale lastRxAt blackout must reset blackholeStreak: clamped=%v streak=%d", clamped, streak)
+	}
+	for round := 0; round < 6; round++ {
+		clamped, streak := runBlackholeWin(uint32(110+round), 0)
+		if round < 5 && (clamped || streak != round+1) {
+			t.Fatalf("fresh round %d: expected unclamped streak=%d, got clamped=%v streak=%d", round+1, round+1, clamped, streak)
+		}
+		if round == 5 && !clamped {
+			t.Fatal("expected mtuBlackholeClamped == true after 6 zero-ACK retransmit windows with fresh RX")
+		}
 	}
 }
 
@@ -4871,6 +4887,1240 @@ func TestStablePathRespectsStreamFECXORGuard(t *testing.T) {
 			t.Fatalf("expected stable drop to %d%% under 0.0%% loss, got %+v active=%d", want, c, hp.activeFECPct.Load())
 		}
 		at = at.Add(20 * time.Millisecond)
+	}
+}
+
+func TestExtFECProbeActiveAndPeerLossBlockCleanFast(t *testing.T) {
+	stub := &stubPacketConn{}
+	autoFEC := true
+	autoTune := true
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		MTU:           1350,
+		DataShards:    10,
+		ParityShards:  3,
+		BandwidthMbps: 600,
+		AutoFEC:       &autoFEC,
+		AutoTune:      &autoTune,
+	}
+	pacer := WrapBrutalPacketConn(stub, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 188), Port: 443}
+	hp := pacer.getPeer(peer).host
+	now := time.Now()
+
+	hp.mu.Lock()
+	defer hp.mu.Unlock()
+	hp.extFEC.Store(true)
+	hp.streamFEC.Store(true)
+	hp.activeFECPct.Store(95)
+	hp.fecProbeActive = true
+	hp.peerRawLossValid = true
+	hp.peerRawLastAt = now
+	hp.peerRawLoss = 0.30
+	hp.lossEWMA = 0.0
+	hp.winNew = 256
+	hp.cleanBulkStreak = 1
+
+	// 1. fecProbeActive must return immediately without falling through to clean-fast.
+	if chg := pacer.updateAutoFECLocked(hp, now, 0.0, true, false, true); chg.oldPct != 0 || chg.newPct != 0 || hp.activeFECPct.Load() != 95 || hp.cleanBulkStreak != 0 {
+		t.Fatalf("fecProbeActive must block fall-through: chg=%+v active=%d streak=%d", chg, hp.activeFECPct.Load(), hp.cleanBulkStreak)
+	}
+
+	// 2. Outside 5s extFEC window (7s old) but inside 15s peerPhysHigh guard, clean-fast must NOT fire.
+	hp.fecProbeActive = false
+	hp.peerRawLastAt = now.Add(-7 * time.Second)
+	hp.peerRawLoss = 0.25
+	hp.cleanBulkStreak = 1
+	hp.winNew = 256
+	if chg := pacer.updateAutoFECLocked(hp, now, 0.0, true, false, true); chg.oldPct != 0 || chg.newPct != 0 || hp.activeFECPct.Load() != 95 {
+		t.Fatalf("peerPhysHigh must block clean-fast: chg=%+v active=%d", chg, hp.activeFECPct.Load())
+	}
+
+	// 3. Same 7s-old high peer loss must also block legacy stable scale-down.
+	hp.fecWarmupDone = true
+	hp.fecColdFastConverge = false
+	hp.fecDownSince = now.Add(-5 * time.Second)
+	hp.winNew = 64
+	if chg := pacer.updateAutoFECLocked(hp, now, 0.0, true, false, true); chg.oldPct != 0 || chg.newPct != 0 || hp.activeFECPct.Load() != 95 {
+		t.Fatalf("peerPhysHigh must block stable scale-down: chg=%+v active=%d", chg, hp.activeFECPct.Load())
+	}
+}
+
+func TestBBRStartupAndProbeUpRejectHighLoss(t *testing.T) {
+	const mbps = 1_000_000.0 / 8.0
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 189), Port: 443}
+	mc := newFakeAckPacketConn(peer)
+	defer mc.Close()
+	autoTune := true
+	cfg := config.KCPConfig{
+		Mode:             "brutal",
+		MTU:              1350,
+		DataShards:       10,
+		ParityShards:     3,
+		BandwidthMbps:    600,
+		MaxBandwidthMbps: 2500,
+		AutoTune:         &autoTune,
+	}
+	pacer := WrapBrutalPacketConn(mc, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+	sess, err := kcp.NewConn2(peer, nil, 10, 3, mc)
+	if err != nil {
+		t.Fatalf("NewConn2: %v", err)
+	}
+	defer sess.Close()
+	pacer.RegisterKCPSession(peer, sess)
+
+	hp := pacer.getPeer(peer).host
+	now := time.Now()
+
+	// 1. bbrStartup must NOT grow startupCapBps when sampleLoss >= 0.12 (here 25% loss).
+	hp.mu.Lock()
+	hp.bbrStarted = true
+	hp.bbrState = bbrStartup
+	hp.startupCapBps = 200 * mbps
+	hp.effectiveTargetBps = 200 * mbps
+	hp.startupBestDeliv = 50 * mbps
+	hp.ceilingTargetBps = 2500 * mbps
+	hp.probeMaxBps = 2500 * mbps
+	hp.minSRTTMs = 120
+	hp.lastSRTTMs = 120
+	hp.srttSeeded.Store(true)
+	hp.winNew = 1200
+	hp.winRetrans = 400
+	hp.winWireBytes = uint64(200 * mbps * 0.2)
+	hp.winAckedSegs.Store(500)
+	hp.winStart = now.Add(-200 * time.Millisecond)
+	pacer.updateWireBpsLocked(hp)
+	hp.mu.Unlock()
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, 1, 1200), peer)
+	hp.mu.Lock()
+	gotStartupCap := hp.startupCapBps / mbps
+	hp.mu.Unlock()
+	if gotStartupCap > 200.1 {
+		t.Fatalf("bbrStartup grew under 25%% loss: startupCap=%.1f Mbps, want <=200", gotStartupCap)
+	}
+
+	// 2. bbrStartup exits to bbrDrain after 2 consecutive high-loss overrun bulk windows.
+	for round := 0; round < 2; round++ {
+		hp.mu.Lock()
+		hp.startupBestDeliv = 50 * mbps
+		hp.startupCapBps = 200 * mbps
+		hp.winNew = 1200
+		hp.winRetrans = 1200
+		hp.winWireBytes = uint64(200 * mbps * 0.2)
+		hp.winAckedSegs.Store(100)
+		hp.winStart = time.Now().Add(-200 * time.Millisecond)
+		hp.mu.Unlock()
+		_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, uint32(10+round), 1200), peer)
+	}
+	hp.mu.Lock()
+	afterStartupState := hp.bbrState
+	hp.mu.Unlock()
+	if afterStartupState != bbrDrain {
+		t.Fatalf("expected bbrStartup overrun exit to bbrDrain, got state=%d", afterStartupState)
+	}
+
+	// 3. bbrProbeBW probeUp with sampleLoss >= 0.12 and empty OOB pf.up must reject probe (never raise target).
+	hp.mu.Lock()
+	hp.bbrState = bbrProbeBW
+	hp.probeSubState = probeUp
+	hp.probingUp = true
+	hp.probeGain = 1.20
+	hp.drainUntil = time.Time{}
+	hp.drainGain = 1.0
+	hp.congested = false
+	hp.policerCapActive = false
+	hp.fate = phaseFate{}
+	hp.effectiveTargetBps = 300 * mbps
+	hp.knownWireCapBps = 0
+	hp.probeMaxBps = 1000 * mbps
+	hp.probeStartAt = time.Now().Add(-1100 * time.Millisecond)
+	hp.probeUpDelivSum = 280 * mbps
+	hp.probeUpDelivCnt = 1
+	hp.probeUpMaxSentBps = 300 * mbps
+	hp.probeCruiseDelivEWMA = 150 * mbps
+	hp.minSRTTMs = 120
+	hp.lastSRTTMs = 120
+	hp.winNew = 2500
+	hp.winRetrans = 625
+	hp.winWireBytes = uint64(300 * mbps * 0.3)
+	hp.winAckedSegs.Store(2000)
+	hp.winStart = time.Now().Add(-300 * time.Millisecond)
+	pacer.updateWireBpsLocked(hp)
+	hp.mu.Unlock()
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, 20, 1200), peer)
+	hp.mu.Lock()
+	gotProbeTarget := hp.effectiveTargetBps / mbps
+	gotPolCap := hp.policerCapActive
+	hp.mu.Unlock()
+	if gotProbeTarget > 300.1 || !gotPolCap {
+		t.Fatalf("expected high-loss probeUp rejected as policer: target=%.1f Mbps polCap=%v", gotProbeTarget, gotPolCap)
+	}
+}
+
+func TestMTUBlackholeIgnoresSmallPacketUplinkLoss(t *testing.T) {
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 190), Port: 443}
+	mc := newFakeAckPacketConn(peer)
+	defer mc.Close()
+	autoTune := true
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		MTU:           1350,
+		DataShards:    10,
+		ParityShards:  3,
+		BandwidthMbps: 100,
+		AutoTune:      &autoTune,
+	}
+	pacer := WrapBrutalPacketConn(mc, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+	sess, err := kcp.NewConn2(peer, nil, 10, 3, mc)
+	if err != nil {
+		t.Fatalf("NewConn2: %v", err)
+	}
+	defer sess.Close()
+	sess.SetMtu(1350)
+	pacer.RegisterKCPSession(peer, sess)
+
+	hp := pacer.getPeer(peer).host
+	for round := 0; round < 2; round++ {
+		hp.mu.Lock()
+		hp.lastRxAt = time.Now()
+		hp.winNew = 2
+		hp.winRetrans = 16
+		hp.winWireBytes = 2500
+		hp.winAckedSegs.Store(0)
+		hp.winStart = time.Now().Add(-300 * time.Millisecond)
+		hp.mu.Unlock()
+		_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, uint32(50+round), 64), peer)
+	}
+	hp.mu.Lock()
+	clamped := hp.mtuBlackholeClamped
+	streak := hp.blackholeStreak
+	hp.mu.Unlock()
+	if clamped || streak != 0 {
+		t.Fatalf("small-packet uplink loss must not clamp MTU: clamped=%v streak=%d", clamped, streak)
+	}
+}
+
+func TestBBRColdBurstQueueBloatAndAppLimitedProbeLossGuard(t *testing.T) {
+	const mbps = 1_000_000.0 / 8.0
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 191), Port: 443}
+	mc := newFakeAckPacketConn(peer)
+	defer mc.Close()
+	autoTune := true
+	cfg := config.KCPConfig{
+		Mode:             "brutal",
+		MTU:              1350,
+		DataShards:       10,
+		ParityShards:     3,
+		BandwidthMbps:    600,
+		MaxBandwidthMbps: 2500,
+		AutoTune:         &autoTune,
+	}
+	pacer := WrapBrutalPacketConn(mc, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+	sess, err := kcp.NewConn2(peer, nil, 10, 3, mc)
+	if err != nil {
+		t.Fatalf("NewConn2: %v", err)
+	}
+	defer sess.Close()
+	pacer.RegisterKCPSession(peer, sess)
+
+	// Seed a steady ~205ms SRTT with low RTT variance so srttSevere fires against minSRTT=98ms.
+	for i := 0; i < 10; i++ {
+		if _, err := sess.Write([]byte("seed")); err != nil {
+			t.Fatalf("sess.Write %d: %v", i, err)
+		}
+		var outPkt []byte
+		select {
+		case outPkt = <-mc.txCh:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for KCP packet")
+		}
+		ts := binary.LittleEndian.Uint32(outPkt[16:20])
+		snAck := binary.LittleEndian.Uint32(outPkt[12:16])
+		mc.rxCh <- makeFECACKPkt(sess.GetConv(), ts-201, snAck, snAck+1)
+		time.Sleep(15 * time.Millisecond)
+		if tm := sess.GetTelemetry(); tm.SRTTMs >= 195 && tm.RTTVarMs <= 15 {
+			break
+		}
+	}
+
+	hp := pacer.getPeer(peer).host
+	now := time.Now()
+	hp.mu.Lock()
+	hp.bbrStarted = true
+	hp.bbrState = bbrProbeBW
+	hp.probeSubState = probeCruise
+	hp.ceilingTargetBps = 2500 * mbps
+	hp.probeMaxBps = 2500 * mbps
+	hp.effectiveTargetBps = 1034 * mbps
+	hp.knownWireCapBps = 0
+	hp.peakDelivWireBps = 273 * mbps
+	hp.peakDelivAt = now
+	hp.minSRTTMs = 98
+	hp.minSRTTMsAtomic.Store(98)
+	hp.minSRTTAt = now
+	hp.lastSRTTMs = 201
+	hp.srttSeeded.Store(true)
+	hp.peerRawLossValid = true
+	hp.peerRawLoss = 0.22
+	hp.peerRawLastAt = now
+	hp.cruiseUntil = now.Add(30 * time.Second)
+	hp.nextDownCheckAt = now.Add(30 * time.Second)
+	hp.lastProbeRTTAt = now
+	hp.rttBloatStreak = 0
+	hp.sessTelemetry[sess] = sess.GetTelemetry()
+	pacer.updateWireBpsLocked(hp)
+	hp.mu.Unlock()
+
+	runColdBurstWin := func(sn uint32) (uint8, float64, float64) {
+		hp.mu.Lock()
+		hp.sessTelemetry[sess] = sess.GetTelemetry()
+		hp.peerRawLastAt = time.Now()
+		hp.winNew = 8000
+		hp.winRetrans = 0
+		hp.winWireBytes = uint64(1034 * mbps * 0.25)
+		hp.winAckedSegs.Store(40) // ~1.7 Mbps ACKed (< 4 Mbps floorBps)
+		hp.winStart = time.Now().Add(-250 * time.Millisecond)
+		hp.mu.Unlock()
+		_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn, 1200), peer)
+		hp.mu.Lock()
+		defer hp.mu.Unlock()
+		return hp.bbrState, hp.effectiveTargetBps / mbps, hp.knownWireCapBps / mbps
+	}
+
+	// (a) Windows #1 and #2 with deliv=2 Mbps, loss=0% must NOT slash target or enter bbrDrain.
+	for i := 1; i <= 2; i++ {
+		st, tgt, capM := runColdBurstWin(uint32(i))
+		if st != bbrProbeBW || tgt < 1033.0 || capM != 0 {
+			t.Fatalf("cold-burst win #%d prematurely drained: state=%d target=%.1f cap=%.1f", i, st, tgt, capM)
+		}
+	}
+	// Window #3 (rttBloatStreak=3) drains gently (~0.85*1034*0.98) without collapsing to 273M or pinning cap.
+	st3, tgt3, cap3 := runColdBurstWin(3)
+	if st3 != bbrDrain || tgt3 < 840.0 || tgt3 > 890.0 || cap3 != 0 {
+		t.Fatalf("cold-burst win #3 expected gentle drain ~861M with cap=0, got state=%d target=%.1f cap=%.1f", st3, tgt3, cap3)
+	}
+
+	// (b) Light non-bulk continuous windows must NOT refresh lastBulkFlowAt, allowing 30s reset to bbrStartup.
+	staleBulk := time.Now().Add(-29 * time.Second)
+	hp.mu.Lock()
+	hp.bbrState = bbrProbeBW
+	hp.drainUntil = time.Time{}
+	hp.drainGain = 1.0
+	hp.congested = false
+	hp.effectiveTargetBps = 268 * mbps
+	hp.knownWireCapBps = 268 * mbps
+	hp.lastFlowAt = time.Now().Add(-5 * time.Second)
+	hp.lastBulkFlowAt = staleBulk
+	hp.sessTelemetry[sess] = sess.GetTelemetry()
+	hp.winNew = 20
+	hp.winRetrans = 0
+	hp.winWireBytes = 26000
+	hp.winAckedSegs.Store(20)
+	hp.winStart = time.Now().Add(-250 * time.Millisecond)
+	pacer.updateWireBpsLocked(hp)
+	hp.mu.Unlock()
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, 10, 1200), peer)
+	hp.mu.Lock()
+	gotBulkAt := hp.lastBulkFlowAt
+	hp.mu.Unlock()
+	if !gotBulkAt.Equal(staleBulk) {
+		t.Fatalf("non-bulk light window refreshed lastBulkFlowAt: got=%v want=%v", gotBulkAt, staleBulk)
+	}
+	hp.mu.Lock()
+	hp.lastBulkFlowAt = time.Now().Add(-31 * time.Second)
+	hp.lastFlowAt = time.Now().Add(-1 * time.Second)
+	hp.mu.Unlock()
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, 11, 1200), peer)
+	hp.mu.Lock()
+	resetState := hp.bbrState
+	resetCap := hp.knownWireCapBps
+	hp.mu.Unlock()
+	if resetState != bbrStartup || resetCap != 0 {
+		t.Fatalf("expected 31s stale lastBulkFlowAt to reset to bbrStartup cap=0, got state=%d cap=%.1f", resetState, resetCap/mbps)
+	}
+
+	// (c) appLimited probeUp with 60% loss rejects growth without marking policerCapActive or slashing target.
+	hp.mu.Lock()
+	hp.bbrState = bbrProbeBW
+	hp.probeSubState = probeUp
+	hp.probingUp = true
+	hp.probeGain = 1.20
+	hp.drainUntil = time.Time{}
+	hp.drainGain = 1.0
+	hp.congested = false
+	hp.policerCapActive = false
+	hp.fecPolicerCapPct = 0
+	hp.fecPolicerCapUntil = time.Time{}
+	hp.knownWireCapBps = 0
+	hp.fate = phaseFate{}
+	hp.effectiveTargetBps = 477 * mbps
+	hp.probeMaxBps = 2500 * mbps
+	hp.probeStartAt = time.Now().Add(-1100 * time.Millisecond)
+	hp.probeUpDelivSum = 60 * mbps
+	hp.probeUpDelivCnt = 1
+	hp.probeUpMaxSentBps = 60 * mbps
+	hp.probeCruiseDelivEWMA = 50 * mbps
+	hp.minSRTTMs = 210
+	hp.minSRTTMsAtomic.Store(210)
+	hp.lastSRTTMs = 210
+	hp.peerRawLossValid = false
+	hp.sessTelemetry[sess] = sess.GetTelemetry()
+	hp.winNew = 400
+	hp.winRetrans = 600
+	hp.winWireBytes = uint64(60 * mbps * 0.3)
+	hp.winAckedSegs.Store(300)
+	hp.winStart = time.Now().Add(-300 * time.Millisecond)
+	pacer.updateWireBpsLocked(hp)
+	hp.mu.Unlock()
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, 20, 1200), peer)
+	hp.mu.Lock()
+	gotTgt := hp.effectiveTargetBps / mbps
+	gotPol := hp.policerCapActive
+	gotCap := hp.knownWireCapBps
+	gotFECCap := hp.fecPolicerCapPct
+	hp.mu.Unlock()
+	if gotTgt > 477.1 || gotTgt < 476.0 || gotPol || gotCap != 0 || gotFECCap != 0 {
+		t.Fatalf("appLimited probeUp 60%% loss misclassified as policer: target=%.1f pol=%v cap=%.1f fecCap=%d",
+			gotTgt, gotPol, gotCap/mbps, gotFECCap)
+	}
+
+	// (d) policerFECCapPctLocked preserves random-loss FEC floor when randomLossProven.
+	hp.mu.Lock()
+	hp.activeFECPct.Store(45)
+	hp.randomLossProven = false
+	capUnproven := policerFECCapPctLocked(hp)
+	hp.randomLossProven = true
+	hp.randomLossEst = 0.18
+	capProven := policerFECCapPctLocked(hp)
+	hp.mu.Unlock()
+	if capUnproven != 25 || capProven < 30 {
+		t.Fatalf("policerFECCapPctLocked unexpected: unproven=%d (want 25), proven=%d (want >=30)", capUnproven, capProven)
+	}
+}
+
+func seedSessionSRTT(t *testing.T, sess *kcp.UDPSession, mc *fakeAckPacketConn, targetMs uint32) {
+	t.Helper()
+	for i := 0; i < 12; i++ {
+		if _, err := sess.Write([]byte("seed")); err != nil {
+			t.Fatalf("sess.Write %d: %v", i, err)
+		}
+		var outPkt []byte
+		select {
+		case outPkt = <-mc.txCh:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for KCP packet")
+		}
+		ts := binary.LittleEndian.Uint32(outPkt[16:20])
+		snAck := binary.LittleEndian.Uint32(outPkt[12:16])
+		mc.rxCh <- makeFECACKPkt(sess.GetConv(), ts-targetMs, snAck, snAck+1)
+		time.Sleep(15 * time.Millisecond)
+		if tm := sess.GetTelemetry(); tm.SRTTMs >= int32(targetMs)-6 && tm.SRTTMs <= int32(targetMs)+6 && tm.RTTVarMs <= 12 {
+			return
+		}
+	}
+}
+
+func TestBBRIdleResetStartupLossyMildRTTNoCollapse(t *testing.T) {
+	const mbps = 1_000_000.0 / 8.0
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 192), Port: 443}
+	mc := newFakeAckPacketConn(peer)
+	defer mc.Close()
+	autoTune := true
+	cfg := config.KCPConfig{
+		Mode:             "brutal",
+		MTU:              1350,
+		DataShards:       10,
+		ParityShards:     3,
+		BandwidthMbps:    600,
+		MaxBandwidthMbps: 2500,
+		AutoTune:         &autoTune,
+	}
+	pacer := WrapBrutalPacketConn(mc, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+	sess, err := kcp.NewConn2(peer, nil, 10, 3, mc)
+	if err != nil {
+		t.Fatalf("NewConn2: %v", err)
+	}
+	defer sess.Close()
+	pacer.RegisterKCPSession(peer, sess)
+	seedSessionSRTT(t, sess, mc, 147)
+
+	hp := pacer.getPeer(peer).host
+	now := time.Now()
+	// (a) 30s stale lastBulkFlowAt resets into bbrStartup at ~420 Mbps; a single mild RTT
+	//     jump (147ms vs minSRTT=114ms, not srttInflated) at 25% loss and 44 Mbps delivery
+	//     must NOT prematurely exit Startup or collapse effectiveTargetBps to ~85 Mbps.
+	hp.mu.Lock()
+	hp.bbrStarted = true
+	hp.bbrState = bbrProbeBW
+	hp.probeSubState = probeCruise
+	hp.ceilingTargetBps = 2500 * mbps
+	hp.probeMaxBps = 2500 * mbps
+	hp.effectiveTargetBps = (420.0 / 0.85) * mbps
+	hp.burstLearnedBps = 0
+	hp.burstLearnedAt = time.Time{}
+	hp.knownWireCapBps = 420 * mbps
+	hp.peakDelivWireBps = 420 * mbps
+	hp.peakDelivAt = now
+	hp.minSRTTMs = 114
+	hp.minSRTTMsAtomic.Store(114)
+	hp.minSRTTAt = now.Add(-10 * time.Second)
+	hp.lastSRTTMs = 147
+	hp.srttSeeded.Store(true)
+	hp.peerRawLossValid = true
+	hp.peerRawLoss = 0.25
+	hp.peerRawLastAt = now
+	hp.lastFlowAt = now.Add(-1 * time.Second)
+	hp.lastBulkFlowAt = now.Add(-31 * time.Second)
+	hp.rttBloatStreak = 0
+	hp.sessTelemetry[sess] = sess.GetTelemetry()
+	hp.winNew = 3200
+	hp.winRetrans = 1000
+	hp.winWireBytes = uint64(420 * mbps * 0.25)
+	hp.winAckedSegs.Store(1100)
+	hp.winStart = now.Add(-250 * time.Millisecond)
+	pacer.updateWireBpsLocked(hp)
+	hp.mu.Unlock()
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, 1, 1200), peer)
+	hp.mu.Lock()
+	gotState := hp.bbrState
+	gotTarget := hp.effectiveTargetBps / mbps
+	gotIdleFlag := hp.idleResetStartup
+	hp.mu.Unlock()
+	if gotState != bbrStartup || !gotIdleFlag || gotTarget < 400.0 {
+		t.Fatalf("(a) expected bbrStartup preserved ~420M with idleResetStartup=true, got state=%d idle=%v target=%.1f",
+			gotState, gotIdleFlag, gotTarget)
+	}
+
+	// (b) Stale minSRTTAt (>=30s) on idle reset must age minSRTTAt to >=60s so unloaded
+	//     base-RTT drift rebases cleanly on the next non-inflated window.
+	hp.mu.Lock()
+	hp.bbrState = bbrProbeBW
+	hp.lastFlowAt = now.Add(-1 * time.Second)
+	hp.lastBulkFlowAt = now.Add(-31 * time.Second)
+	hp.minSRTTMs = 114
+	hp.minSRTTMsAtomic.Store(114)
+	hp.minSRTTAt = now.Add(-40 * time.Second)
+	hp.peerRawLastAt = time.Now()
+	hp.sessTelemetry[sess] = sess.GetTelemetry()
+	hp.winNew = 3200
+	hp.winRetrans = 1000
+	hp.winWireBytes = uint64(420 * mbps * 0.25)
+	hp.winAckedSegs.Store(1100)
+	hp.winStart = time.Now().Add(-250 * time.Millisecond)
+	hp.mu.Unlock()
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, 2, 1200), peer)
+	hp.mu.Lock()
+	rebasedMin := hp.minSRTTMs
+	hp.mu.Unlock()
+	if rebasedMin < 140 {
+		t.Fatalf("(b) expected stale minSRTTMs to rebase toward ~147ms on idle reset, got %dms", rebasedMin)
+	}
+
+	// (c) Forced enterDrain from idleResetStartup with sampleLoss ~20% (!srttSevere, !rtoDominated)
+	//     and low early delivery must floor bottle at >= 0.45 * effectiveTargetBps (so target >= 0.45*420*0.98).
+	hp.mu.Lock()
+	hp.bbrState = bbrStartup
+	hp.idleResetStartup = true
+	hp.startupCapBps = 420 * mbps
+	hp.effectiveTargetBps = 420 * mbps
+	hp.startupBestDeliv = 0
+	hp.peakDelivWireBps = 0
+	hp.bwFilter.Reset(time.Time{}, 0)
+	hp.minSRTTMs = 95
+	hp.minSRTTMsAtomic.Store(95)
+	hp.minSRTTAt = time.Now()
+	hp.rttBloatStreak = 1
+	hp.peerRawLossValid = true
+	hp.peerRawLoss = 0.20
+	hp.peerRawLastAt = time.Now()
+	hp.lastFlowAt = time.Now().Add(-250 * time.Millisecond)
+	hp.lastBulkFlowAt = time.Now().Add(-250 * time.Millisecond)
+	hp.sessTelemetry[sess] = sess.GetTelemetry()
+	hp.winNew = 3200
+	hp.winRetrans = 800
+	hp.winWireBytes = uint64(420 * mbps * 0.25)
+	hp.winAckedSegs.Store(400)
+	hp.winStart = time.Now().Add(-250 * time.Millisecond)
+	pacer.updateWireBpsLocked(hp)
+	hp.mu.Unlock()
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, 3, 1200), peer)
+	hp.mu.Lock()
+	drState := hp.bbrState
+	drTarget := hp.effectiveTargetBps / mbps
+	drIdleFlag := hp.idleResetStartup
+	hp.mu.Unlock()
+	wantMin := 420.0 * 0.45 * 0.98
+	if drState != bbrDrain || drIdleFlag || drTarget < wantMin-0.5 {
+		t.Fatalf("(c) expected bbrDrain floor >= %.1f Mbps with idleResetStartup cleared, got state=%d idle=%v target=%.1f",
+			wantMin, drState, drIdleFlag, drTarget)
+	}
+}
+
+func TestBBRProbeLossBadSuppressedOnHighPhysLossOrRecentFECDown(t *testing.T) {
+	const mbps = 1_000_000.0 / 8.0
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 193), Port: 443}
+	mc := newFakeAckPacketConn(peer)
+	defer mc.Close()
+	autoTune := true
+	cfg := config.KCPConfig{
+		Mode:             "brutal",
+		MTU:              1350,
+		DataShards:       10,
+		ParityShards:     3,
+		BandwidthMbps:    600,
+		MaxBandwidthMbps: 2500,
+		AutoTune:         &autoTune,
+	}
+	pacer := WrapBrutalPacketConn(mc, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+	sess, err := kcp.NewConn2(peer, nil, 10, 3, mc)
+	if err != nil {
+		t.Fatalf("NewConn2: %v", err)
+	}
+	defer sess.Close()
+	pacer.RegisterKCPSession(peer, sess)
+	seedSessionSRTT(t, sess, mc, 100)
+
+	hp := pacer.getPeer(peer).host
+	runCase := func(label string, sn uint32, peerLoss float64, fecDownAge time.Duration) {
+		t.Helper()
+		now := time.Now()
+		hp.mu.Lock()
+		hp.bbrStarted = true
+		hp.bbrState = bbrProbeBW
+		hp.probeSubState = probeUp
+		hp.probingUp = true
+		hp.probeGain = 1.20
+		hp.probeStartAt = now.Add(-500 * time.Millisecond)
+		hp.probeUpMaxSentBps = 450 * mbps
+		hp.probeCruiseDelivEWMA = 200 * mbps
+		hp.probeUpDelivSum = 260 * mbps
+		hp.probeUpDelivCnt = 1
+		hp.ceilingTargetBps = 2500 * mbps
+		hp.probeMaxBps = 2500 * mbps
+		hp.effectiveTargetBps = 477 * mbps
+		hp.knownWireCapBps = 0
+		hp.peakDelivWireBps = 0
+		hp.drainUntil = time.Time{}
+		hp.drainGain = 1.0
+		hp.congested = false
+		hp.policerCapActive = false
+		hp.fecPolicerCapPct = 0
+		hp.fecPolicerCapUntil = time.Time{}
+		hp.fate = phaseFate{}
+		hp.minSRTTMs = 100
+		hp.minSRTTMsAtomic.Store(100)
+		hp.minSRTTAt = now
+		hp.lastSRTTMs = 100
+		hp.srttSeeded.Store(true)
+		hp.peerRawLossValid = true
+		hp.peerRawLoss = peerLoss
+		hp.peerRawLastAt = now
+		if fecDownAge > 0 {
+			hp.extFEC.Store(true)
+			hp.fecDownSince = now.Add(-fecDownAge)
+			hp.lastFECDownAt = now.Add(-fecDownAge)
+		} else {
+			hp.extFEC.Store(false)
+			hp.fecDownSince = time.Time{}
+			hp.lastFECDownAt = time.Time{}
+		}
+		hp.sessTelemetry[sess] = sess.GetTelemetry()
+		hp.winNew = 2000
+		hp.winRetrans = 2000
+		hp.winWireBytes = uint64(450 * mbps * 0.25)
+		hp.winAckedSegs.Store(2000)
+		hp.winStart = now.Add(-250 * time.Millisecond)
+		pacer.updateWireBpsLocked(hp)
+		hp.mu.Unlock()
+		_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, sn, 1200), peer)
+		hp.mu.Lock()
+		gotTgt := hp.effectiveTargetBps / mbps
+		gotPol := hp.policerCapActive
+		gotUntil := hp.fecPolicerCapUntil
+		hp.mu.Unlock()
+		if gotTgt > 477.0 || gotPol || !gotUntil.IsZero() {
+			t.Fatalf("%s: expected growth rejected without policerCapActive, got target=%.1f pol=%v until=%v",
+				label, gotTgt, gotPol, gotUntil)
+		}
+	}
+
+	runCase("recent-fec-down", 10, 0.05, time.Second)
+	runCase("high-phys-loss", 11, 0.26, 0)
+}
+
+func TestBBRFixedWireSkipsFECProbeAndHoldCruiseOnHighPhysLoss(t *testing.T) {
+	const mbps = 1_000_000.0 / 8.0
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 194), Port: 443}
+	mc := newFakeAckPacketConn(peer)
+	defer mc.Close()
+	autoTune := true
+	autoFEC := true
+	cfg := config.KCPConfig{
+		Mode:             "brutal",
+		MTU:              1350,
+		DataShards:       10,
+		ParityShards:     3,
+		BandwidthMbps:    600,
+		MaxBandwidthMbps: 2500,
+		AutoTune:         &autoTune,
+		AutoFEC:          &autoFEC,
+	}
+	pacer := WrapBrutalPacketConn(mc, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+	sess, err := kcp.NewConn2(peer, nil, 10, 3, mc)
+	if err != nil {
+		t.Fatalf("NewConn2: %v", err)
+	}
+	defer sess.Close()
+	pacer.RegisterKCPSession(peer, sess)
+	seedSessionSRTT(t, sess, mc, 110)
+
+	hp := pacer.getPeer(peer).host
+	now := time.Now()
+
+	// (a) armFECProbeLocked must NOT arm fecProbeActive when clean delivery >= 90% of preWireBps
+	//     was proven within 5m, OR when prevPct >= 40% under extreme peerRawLoss >= 30%.
+	hp.mu.Lock()
+	hp.bbrStarted = true
+	hp.ceilingTargetBps = 2500 * mbps
+	hp.fecProbeActive = false
+	hp.burstLearnedBps = 733 * mbps
+	hp.burstLearnedAt = now
+	hp.peerRawLossValid = false
+	pacer.armFECProbeLocked(hp, now, 30, 524*mbps, 0.25, 200*mbps)
+	armedProven := hp.fecProbeActive
+	hp.burstLearnedBps = 0
+	hp.burstLearnedAt = time.Time{}
+	hp.peerRawLossValid = true
+	hp.peerRawLastAt = now
+	hp.peerRawLoss = 0.395
+	pacer.armFECProbeLocked(hp, now, 57, 500*mbps, 0.39, 120*mbps)
+	armedExtreme := hp.fecProbeActive
+	hp.mu.Unlock()
+	if armedProven || armedExtreme {
+		t.Fatalf("(a) expected armFECProbeLocked skipped: proven=%v extreme=%v", armedProven, armedExtreme)
+	}
+
+	// (b) verifyFECProbeLocked (even if manually armed) must NOT roll back FEC when
+	//     burstLearnedBps >= 0.90*wireBps OR when fecProbePrevPct >= 40% and peerRawLoss >= 0.30.
+	hp.mu.Lock()
+	hp.activeFECPct.Store(95)
+	hp.fecProbeActive = true
+	hp.fecProbePrevPct = 30
+	hp.fecProbeBaseDeliv = 120 * mbps
+	hp.fecProbeBaseWire = 500 * mbps
+	hp.fecProbeBaseLoss = 0.35
+	hp.fecProbeAt = now.Add(-time.Second)
+	hp.fecProbeBadWindows = 1
+	hp.wireBps = 540 * mbps
+	hp.burstLearnedBps = 500 * mbps
+	hp.burstLearnedAt = now
+	hp.peerRawLossValid = false
+	hp.randomLossProven = false
+	rb1, _ := pacer.verifyFECProbeLocked(hp, now, 0.40, 100*mbps, 300*mbps, true, 4*mbps, true)
+	active1 := hp.activeFECPct.Load()
+	hp.burstLearnedBps = 0
+	hp.burstLearnedAt = time.Time{}
+	hp.fecProbePrevPct = 57
+	hp.peerRawLossValid = true
+	hp.peerRawLastAt = now
+	hp.peerRawLoss = 0.395
+	rb2, _ := pacer.verifyFECProbeLocked(hp, now, 0.40, 100*mbps, 300*mbps, true, 4*mbps, true)
+	active2 := hp.activeFECPct.Load()
+	hp.mu.Unlock()
+	if rb1.oldPct != rb1.newPct || active1 != 95 || rb2.oldPct != rb2.newPct || active2 != 95 {
+		t.Fatalf("(b) expected no policer-rollback: provenCap=(%+v,%d) extremeExtLoss=(%+v,%d)", rb1, active1, rb2, active2)
+	}
+
+	// (c) App-limited probeUp (!pushedTarget) with JudgeProbe excess loss must NOT set policerCapActive or slash target.
+	hp.mu.Lock()
+	hp.fecProbeActive = false
+	hp.bbrStarted = true
+	hp.bbrState = bbrProbeBW
+	hp.probeSubState = probeUp
+	hp.probingUp = true
+	hp.probeGain = 1.20
+	hp.probeStartAt = now.Add(-600 * time.Millisecond)
+	hp.probeUpMaxSentBps = 200 * mbps // < 0.85 * 470
+	hp.probeCruiseDelivEWMA = 80 * mbps
+	hp.probeUpDelivSum = 80 * mbps
+	hp.probeUpDelivCnt = 1
+	hp.effectiveTargetBps = 470 * mbps
+	hp.knownWireCapBps = 0
+	hp.peakDelivWireBps = 0
+	hp.policerCapActive = false
+	hp.fecPolicerCapUntil = time.Time{}
+	hp.fate = phaseFate{}
+	hp.fate.Record(phaseCruise, 100, 5, now)
+	hp.fate.Record(phaseUp, 100, 45, now)
+	hp.minSRTTMs = 110
+	hp.minSRTTMsAtomic.Store(110)
+	hp.minSRTTAt = now
+	hp.lastSRTTMs = 110
+	hp.srttSeeded.Store(true)
+	hp.peerRawLossValid = true
+	hp.peerRawLoss = 0.05
+	hp.peerRawLastAt = now
+	hp.lastFECDownAt = time.Time{}
+	hp.sessTelemetry[sess] = sess.GetTelemetry()
+	hp.winNew = 2000
+	hp.winRetrans = 100
+	hp.winWireBytes = uint64(200 * mbps * 0.25)
+	hp.winAckedSegs.Store(1000)
+	hp.winStart = now.Add(-250 * time.Millisecond)
+	pacer.updateWireBpsLocked(hp)
+	hp.mu.Unlock()
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, 30, 1200), peer)
+	hp.mu.Lock()
+	cTgt, cPol, cCap := hp.effectiveTargetBps/mbps, hp.policerCapActive, hp.knownWireCapBps
+	hp.mu.Unlock()
+	if cTgt < 469.9 || cPol || cCap != 0 {
+		t.Fatalf("(c) app-limited JudgeProbe policer misclassified: target=%.1f pol=%v cap=%.1f", cTgt, cPol, cCap/mbps)
+	}
+
+	// (d) probeUp with pushedTarget=true, peerRawLoss=0.25, sampleLoss=0.75, !rttCongested
+	//     must hold effectiveTargetBps (no 1118->524 plateau slash) with cap=0 and pol=false.
+	hp.mu.Lock()
+	hp.bbrState = bbrProbeBW
+	hp.probeSubState = probeUp
+	hp.probingUp = true
+	hp.probeGain = 1.20
+	hp.probeStartAt = time.Now().Add(-600 * time.Millisecond)
+	hp.probeUpMaxSentBps = 1050 * mbps
+	hp.probeCruiseDelivEWMA = 524 * mbps
+	hp.probeUpDelivSum = 107 * mbps
+	hp.probeUpDelivCnt = 1
+	hp.effectiveTargetBps = 1118 * mbps
+	hp.knownWireCapBps = 0
+	hp.peakDelivWireBps = 0
+	hp.policerCapActive = false
+	hp.fecPolicerCapUntil = time.Time{}
+	hp.fate = phaseFate{}
+	hp.peerRawLossValid = true
+	hp.peerRawLoss = 0.25
+	hp.peerRawLastAt = time.Now()
+	hp.sessTelemetry[sess] = sess.GetTelemetry()
+	hp.winNew = 1000
+	hp.winRetrans = 3000
+	hp.winWireBytes = uint64(1050 * mbps * 0.25)
+	hp.winAckedSegs.Store(1000)
+	hp.winStart = time.Now().Add(-250 * time.Millisecond)
+	pacer.updateWireBpsLocked(hp)
+	hp.mu.Unlock()
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, 31, 1200), peer)
+	hp.mu.Lock()
+	dTgt, dPol, dCap := hp.effectiveTargetBps/mbps, hp.policerCapActive, hp.knownWireCapBps
+	hp.mu.Unlock()
+	if dTgt < 1117.9 || dPol || dCap != 0 {
+		t.Fatalf("(d) high physical loss probeUp plateau slashed target: target=%.1f pol=%v cap=%.1f", dTgt, dPol, dCap/mbps)
+	}
+}
+
+func TestAsymmetricMaxBandwidthNegotiationE2E(t *testing.T) {
+	const mbps = 1_000_000.0 / 8.0
+	cliLink, srvLink := rawlink.NewMockPair()
+	cliEnv := rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       netip.MustParseAddr("192.168.100.21"),
+		LocalMAC:      [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x77},
+		GatewayMAC:    [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}
+	srvEnv := rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       netip.MustParseAddr("203.0.113.21"),
+		LocalMAC:      [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}
+	srvCfg, _ := config.Parse([]byte("psk: asym-psk\nserver_addr: 203.0.113.21:443\nlisten_addr: 203.0.113.21:443\nkcp:\n  mode: brutal\n  bandwidth_mbps: 600\n  max_bandwidth_mbps: 2500\n"))
+	srvConn, err := faketcp.ListenServer(srvLink, faketcp.ServerConfig{
+		Env: srvEnv, ListenPort: 443, PSK: []byte(srvCfg.PSK), Cipher: srvCfg.Cipher, VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("ListenServer: %v", err)
+	}
+	srv, err := NewServer(srvConn, srvCfg, func(stream net.Conn) {
+		defer stream.Close()
+		_, _ = io.Copy(stream, stream)
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Serve(ctx) }()
+	defer srv.Close()
+
+	mux := faketcp.NewClientMux(cliLink, true)
+	defer mux.Close()
+	defer srvLink.Close()
+
+	cliCfg, _ := config.Parse([]byte("psk: asym-psk\nserver_addr: 203.0.113.21:443\nkcp:\n  mode: brutal\n  bandwidth_mbps: 600\n  max_bandwidth_mbps: 2500\n  max_down_bandwidth_mbps: 1000\n  max_up_bandwidth_mbps: 50\n"))
+	pool, err := NewClientPool(func(dctx context.Context) (*faketcp.ClientConn, error) {
+		return faketcp.DialClientOnMux(dctx, mux, faketcp.ClientConfig{
+			Env: cliEnv, ServerIP: srvEnv.LocalIP, ServerPort: 443,
+			PSK: []byte(cliCfg.PSK), Cipher: cliCfg.Cipher, VerifyChecksum: true, HandshakeTimeout: 4 * time.Second,
+		})
+	}, cliCfg, nil)
+	if err != nil {
+		t.Fatalf("NewClientPool: %v", err)
+	}
+	defer pool.Close()
+
+	stConn, err := pool.OpenStream(ctx)
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	defer stConn.Close()
+
+	dl := time.Now().Add(2 * time.Second)
+	var srvMaxBps, cliMaxBps, cliDownMaxBps float64
+	var srvExplicit bool
+	for time.Now().Before(dl) {
+		srv.paced.peersMu.RLock()
+		for _, shp := range srv.paced.hosts {
+			shp.mu.Lock()
+			srvMaxBps = shp.probeMaxBps
+			srvExplicit = shp.explicitMax
+			shp.mu.Unlock()
+		}
+		srv.paced.peersMu.RUnlock()
+		pool.hostPacers.mu.RLock()
+		for _, chp := range pool.hostPacers.hosts {
+			chp.mu.Lock()
+			cliMaxBps = chp.probeMaxBps
+			cliDownMaxBps = chp.downMaxBps
+			chp.mu.Unlock()
+		}
+		pool.hostPacers.mu.RUnlock()
+		if srvMaxBps == 1000*mbps && srvExplicit && cliMaxBps == 50*mbps && cliDownMaxBps == 1000*mbps {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if srvMaxBps != 1000*mbps || !srvExplicit || cliMaxBps != 50*mbps || cliDownMaxBps != 1000*mbps {
+		t.Fatalf("negotiated ceilings mismatch: srv=(%.0fM,exp=%v) cliUp=%.0fM cliDown=%.0fM (want 1000M,true,50M,1000M)",
+			srvMaxBps/mbps, srvExplicit, cliMaxBps/mbps, cliDownMaxBps/mbps)
+	}
+
+	// Simulate active download: AutoStripeMetrics must report >= 1000 Mbps rather than 50 Mbps uplink cap.
+	now := time.Now()
+	pool.hostPacers.mu.RLock()
+	chp := pool.hostPacers.hosts["203.0.113.21"]
+	pool.hostPacers.mu.RUnlock()
+	chp.mu.Lock()
+	chp.lastRxBps = 200 * mbps
+	chp.rxRateEWMA = 200 * mbps
+	chp.lastRxAt = now
+	chp.lastTxBps = 1 * mbps
+	chp.lastTxAt = now
+	chp.mu.Unlock()
+	m := pool.hostPacers.AutoStripeMetrics("203.0.113.21:443")
+	if m.WireCapMbps < 1000 || m.MaxCapMbps < 1000 {
+		t.Fatalf("expected download AutoStripeMetrics >= 1000 Mbps, got wire=%.1f max=%.1f", m.WireCapMbps, m.MaxCapMbps)
+	}
+}
+
+func TestExtFECCoveredZeroResidualAndStartupGuards(t *testing.T) {
+	const mbps = 1_000_000.0 / 8.0
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 195), Port: 443}
+	mc := newFakeAckPacketConn(peer)
+	defer mc.Close()
+	autoTune := true
+	autoFEC := true
+	cfg := config.KCPConfig{
+		Mode:             "brutal",
+		MTU:              1350,
+		DataShards:       10,
+		ParityShards:     3,
+		BandwidthMbps:    600,
+		MaxBandwidthMbps: 1000,
+		AutoTune:         &autoTune,
+		AutoFEC:          &autoFEC,
+	}
+	pacer := WrapBrutalPacketConn(mc, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+	sess, err := kcp.NewConn2(peer, nil, 10, 3, mc)
+	if err != nil {
+		t.Fatalf("NewConn2: %v", err)
+	}
+	defer sess.Close()
+	pacer.RegisterKCPSession(peer, sess)
+	seedSessionSRTT(t, sess, mc, 175)
+
+	hp := pacer.getPeer(peer).host
+	now := time.Now()
+
+	// (a) extFEC=true, activeFECPct=65, peerRawLoss=0.20, srtt=175ms (minSRTT=107ms, !srttSevere),
+	//     sampleLoss=0%: bbrProbeBW must NOT trigger queue-bloat/rtt-bloat slash.
+	hp.mu.Lock()
+	hp.bbrStarted = true
+	hp.bbrState = bbrProbeBW
+	hp.probeSubState = probeCruise
+	hp.extFEC.Store(true)
+	hp.activeFECPct.Store(65)
+	hp.ceilingTargetBps = 600 * mbps
+	hp.probeMaxBps = 1000 * mbps
+	hp.effectiveTargetBps = 456 * mbps
+	hp.knownWireCapBps = 0
+	hp.minSRTTMs = 107
+	hp.minSRTTMsAtomic.Store(107)
+	hp.minSRTTAt = now
+	hp.lastSRTTMs = 175
+	hp.srttSeeded.Store(true)
+	hp.peerRawLossValid = true
+	hp.peerRawLoss = 0.20
+	hp.peerRawLastAt = now
+	hp.rttBloatStreak = 2
+	hp.cruiseUntil = now.Add(30 * time.Second)
+	hp.lastProbeRTTAt = now
+	hp.sessTelemetry[sess] = sess.GetTelemetry()
+	hp.winNew = 2000
+	hp.winRetrans = 0
+	hp.winWireBytes = uint64(456 * mbps * 0.25)
+	hp.winAckedSegs.Store(1000)
+	hp.winStart = now.Add(-250 * time.Millisecond)
+	pacer.updateWireBpsLocked(hp)
+	hp.mu.Unlock()
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, 1, 1200), peer)
+	hp.mu.Lock()
+	stA, tgtA := hp.bbrState, hp.effectiveTargetBps/mbps
+	hp.mu.Unlock()
+	if stA != bbrProbeBW || tgtA < 455.9 {
+		t.Fatalf("(a) extFEC-covered 0%% residual loss must not queue-bloat slash: state=%d target=%.1f", stA, tgtA)
+	}
+
+	// (b) bbrStartup with obsLossFrac=0.57 (peerRawLoss=0.57) but FEC-covered sampleLoss=0.009 (<0.05)
+	//     across 2 windows must NOT fire policer-overrun.
+	hp.mu.Lock()
+	hp.bbrState = bbrStartup
+	hp.startupCapBps = 600 * mbps
+	hp.effectiveTargetBps = 600 * mbps
+	hp.startupBestDeliv = 200 * mbps
+	hp.startupOverrunRounds = 1
+	hp.startupFullRounds = 0
+	hp.minSRTTMs = 175
+	hp.minSRTTMsAtomic.Store(175)
+	hp.minSRTTAt = now
+	hp.rttBloatStreak = 0
+	hp.peerRawLossValid = true
+	hp.peerRawLoss = 0.57
+	hp.peerRawLastAt = time.Now()
+	hp.peerWinInit = true
+	hp.peerWinExp = 100
+	hp.peerWinLost = 0
+	hp.peerRawExp = 200
+	hp.peerRawLost = 57
+	hp.sessTelemetry[sess] = sess.GetTelemetry()
+	hp.winNew = 2000
+	hp.winRetrans = 18 // 0.9%
+	hp.winWireBytes = uint64(600 * mbps * 0.25)
+	hp.winAckedSegs.Store(800)
+	hp.winStart = time.Now().Add(-250 * time.Millisecond)
+	pacer.updateWireBpsLocked(hp)
+	hp.mu.Unlock()
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, 2, 1200), peer)
+	hp.mu.Lock()
+	stB, overB := hp.bbrState, hp.startupOverrunRounds
+	hp.mu.Unlock()
+	if stB != bbrStartup || overB != 0 {
+		t.Fatalf("(b) FEC-covered 0.9%% residual loss must not fire policer-overrun: state=%d overrunRounds=%d", stB, overB)
+	}
+
+	// (c) Clean bbrStartup plateauExit (startupFullRounds 2->3, !srttInflated, sampleLoss=0%, 1000M, deliv=50M)
+	//     transitions to bbrProbeBW keeping effectiveTargetBps=1000M and knownWireCapBps=0.
+	hp.mu.Lock()
+	hp.bbrState = bbrStartup
+	hp.startupCapBps = 1000 * mbps
+	hp.effectiveTargetBps = 1000 * mbps
+	hp.knownWireCapBps = 0
+	hp.startupBestDeliv = 500 * mbps
+	hp.startupFullRounds = 2
+	hp.startupOverrunRounds = 0
+	hp.peerWinInit = false
+	hp.peerRawLossValid = false
+	hp.sessTelemetry[sess] = sess.GetTelemetry()
+	hp.winNew = 4000
+	hp.winRetrans = 0
+	hp.winWireBytes = uint64(1000 * mbps * 0.25)
+	hp.winAckedSegs.Store(400)
+	hp.winStart = time.Now().Add(-250 * time.Millisecond)
+	pacer.updateWireBpsLocked(hp)
+	hp.mu.Unlock()
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, 3, 1200), peer)
+	hp.mu.Lock()
+	stC, tgtC, capC := hp.bbrState, hp.effectiveTargetBps/mbps, hp.knownWireCapBps
+	hp.mu.Unlock()
+	if stC != bbrProbeBW || tgtC < 999.9 || capC != 0 {
+		t.Fatalf("(c) clean plateauExit must transition to bbrProbeBW at 1000M cap=0, got state=%d target=%.1f cap=%.1f",
+			stC, tgtC, capC/mbps)
+	}
+}
+
+func TestBBRHighPhysLossProbeAndTransientStormNoPin(t *testing.T) {
+	const mbps = 1_000_000.0 / 8.0
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 249), Port: 443}
+	mc := newFakeAckPacketConn(peer)
+	defer mc.Close()
+	autoFEC := true
+	autoTune := true
+	cfg := config.KCPConfig{
+		Mode:             "brutal",
+		MTU:              1350,
+		DataShards:       10,
+		ParityShards:     3,
+		AutoFEC:          &autoFEC,
+		AutoTune:         &autoTune,
+		BandwidthMbps:    600,
+		MaxBandwidthMbps: 1000,
+	}
+	pacer := WrapBrutalPacketConn(mc, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+	sess, err := kcp.NewConn2(peer, nil, 10, 3, mc)
+	if err != nil {
+		t.Fatalf("NewConn2: %v", err)
+	}
+	defer sess.Close()
+	pacer.RegisterKCPSession(peer, sess)
+	hp := pacer.getPeer(peer).host
+
+	now := time.Now()
+	// (a) Noisy extFEC link (randomLossEst=0.28 >= 0.12) with +6% probeUp jitter (0.28->0.34,
+	//     fate up=0.41 vs down=0.28 triggering JudgeProbe isPolicer=true) must suppress policer-knee.
+	hp.mu.Lock()
+	hp.extFEC.Store(true)
+	hp.activeFECPct.Store(66)
+	hp.bbrStarted = true
+	hp.bbrState = bbrProbeBW
+	hp.probeSubState = probeUp
+	hp.probingUp = true
+	hp.probeGain = 1.12
+	hp.probeStartAt = now.Add(-1500 * time.Millisecond)
+	hp.probeUpMaxSentBps = 800 * mbps
+	hp.probeCruiseDelivEWMA = 340 * mbps
+	hp.probeUpDelivSum = 335 * mbps
+	hp.probeUpDelivCnt = 1
+	hp.effectiveTargetBps = 800 * mbps
+	hp.probeMaxBps = 1000 * mbps
+	hp.knownWireCapBps = 0
+	hp.minSRTTMs = 115
+	hp.minSRTTMsAtomic.Store(115)
+	hp.minSRTTAt = now
+	hp.lastSRTTMs = 120
+	hp.srttSeeded.Store(true)
+	hp.peerRawLossValid = true
+	hp.peerRawLoss = 0.34
+	hp.peerRawLastAt = now
+	hp.peerWinInit = false
+	hp.fate.down = phaseBucket{samples: 200, lost: 56, lastAt: now}
+	hp.fate.up = phaseBucket{samples: 200, lost: 82, lastAt: now}
+	hp.fate.cruise = phaseBucket{}
+	hp.sessTelemetry[sess] = sess.GetTelemetry()
+	hp.winNew = 6000
+	hp.winRetrans = 300
+	hp.winWireBytes = uint64(800 * mbps * 0.25)
+	hp.winAckedSegs.Store(800)
+	hp.winStart = now.Add(-250 * time.Millisecond)
+	pacer.updateWireBpsLocked(hp)
+	hp.mu.Unlock()
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, 1, 1200), peer)
+	hp.mu.Lock()
+	tgtA, polA, capA := hp.effectiveTargetBps/mbps, hp.policerCapActive, hp.knownWireCapBps
+	hp.mu.Unlock()
+	if tgtA < 799.9 || polA || capA != 0 {
+		t.Fatalf("(a) noisy high-loss probeUp must suppress policer-knee: target=%.1f policer=%v cap=%.1f", tgtA, polA, capA/mbps)
+	}
+
+	// (b) fecCovered + sampleLoss=0% (<0.02) must hold cruise even while lossEWMA >= 0.02.
+	now = time.Now()
+	hp.mu.Lock()
+	hp.extFEC.Store(true)
+	hp.activeFECPct.Store(60)
+	hp.lastFECDownAt = time.Time{}
+	hp.bbrState = bbrProbeBW
+	hp.probeSubState = probeUp
+	hp.probingUp = true
+	hp.probeGain = 1.12
+	hp.probeStartAt = now.Add(-1500 * time.Millisecond)
+	hp.probeUpMaxSentBps = 600 * mbps
+	hp.probeCruiseDelivEWMA = 150 * mbps
+	hp.probeUpDelivSum = 140 * mbps
+	hp.probeUpDelivCnt = 1
+	hp.effectiveTargetBps = 600 * mbps
+	hp.knownWireCapBps = 0
+	hp.lossEWMA = 0.05
+	hp.peerRawLossValid = true
+	hp.peerRawLoss = 0.12 // < 0.15 so highPhysLoss=false, isolating fecCovered branch
+	hp.peerRawLastAt = now
+	hp.fate.ResetDown()
+	hp.fate.ResetProbe()
+	hp.fate.cruise = phaseBucket{}
+	hp.sessTelemetry[sess] = sess.GetTelemetry()
+	hp.winNew = 5000
+	hp.winRetrans = 0
+	hp.winWireBytes = uint64(600 * mbps * 0.25)
+	hp.winAckedSegs.Store(500)
+	hp.winStart = now.Add(-250 * time.Millisecond)
+	pacer.updateWireBpsLocked(hp)
+	hp.mu.Unlock()
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, 2, 1200), peer)
+	hp.mu.Lock()
+	tgtB, capB := hp.effectiveTargetBps/mbps, hp.knownWireCapBps
+	hp.mu.Unlock()
+	if tgtB < 599.9 || capB != 0 {
+		t.Fatalf("(b) fecCovered sampleLoss<2%% must holdCruise despite stale lossEWMA: target=%.1f cap=%.1f", tgtB, capB/mbps)
+	}
+
+	// (c) Transient >=35% physical loss storm on a host with fresh burstLearnedBps=800M
+	//     drains on policer-overrun without pinning knownWireCapBps.
+	now = time.Now()
+	hp.mu.Lock()
+	hp.extFEC.Store(true)
+	hp.activeFECPct.Store(95)
+	hp.bbrState = bbrStartup
+	hp.startupCapBps = 845 * mbps
+	hp.effectiveTargetBps = 845 * mbps
+	hp.startupBestDeliv = 200 * mbps
+	hp.startupOverrunRounds = 1
+	hp.startupFullRounds = 0
+	hp.burstLearnedBps = 800 * mbps
+	hp.burstLearnedAt = now.Add(-30 * time.Second)
+	hp.peakDelivWireBps = 0
+	hp.bwFilter.Reset(time.Time{}, 0)
+	hp.knownWireCapBps = 0
+	hp.capConfirmCount = 0
+	hp.minSRTTMs = 120
+	hp.minSRTTMsAtomic.Store(120)
+	hp.minSRTTAt = now
+	hp.lastSRTTMs = 120
+	hp.peerRawLossValid = true
+	hp.peerRawLoss = 0.66
+	hp.peerRawLastAt = now
+	hp.peerWinInit = true
+	hp.peerWinExp = 100
+	hp.peerWinLost = 0
+	hp.peerRawExp = 200
+	hp.peerRawLost = 66
+	hp.fate.down = phaseBucket{samples: 100, lost: 20, lastAt: now}
+	hp.sessTelemetry[sess] = sess.GetTelemetry()
+	hp.winNew = 6000
+	hp.winRetrans = 9000
+	hp.winWireBytes = uint64(845 * mbps * 0.25)
+	hp.winAckedSegs.Store(100)
+	hp.winStart = now.Add(-250 * time.Millisecond)
+	pacer.updateWireBpsLocked(hp)
+	hp.mu.Unlock()
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, 3, 1200), peer)
+	hp.mu.Lock()
+	stC, capC, cntC := hp.bbrState, hp.knownWireCapBps, hp.capConfirmCount
+	hp.mu.Unlock()
+	if stC != bbrDrain || capC != 0 || cntC != 0 {
+		t.Fatalf("(c) transient >=35%% storm must drain without pinning cap: state=%d cap=%.1f confirm=%d", stC, capC/mbps, cntC)
 	}
 }
 

@@ -13,7 +13,7 @@ const (
 	streamEncRingMask  = streamEncRingSlots - 1
 	streamDecRingSlots = 64
 	streamDecRingMask  = streamDecRingSlots - 1
-	streamMaxOutBufs   = 4
+	streamMaxOutBufs   = 6
 	streamMaxCauchyID  = 126
 
 	streamHarqMagic0     = 'S'
@@ -133,6 +133,7 @@ type streamFECEncoder struct {
 	repairCredit int
 	unprotected  int
 	tailSealed   bool
+	seqAtSeal    uint32
 
 	// Reusable scratch buffers returned by encode/flushTail (copied immediately by postProcess).
 	outBufs [streamMaxOutBufs][maxPacketSize]byte
@@ -490,6 +491,17 @@ func (enc *streamFECEncoder) encode(b []byte, maxOutSize int) [][]byte {
 	for nOut < streamMaxOutBufs {
 		canXOR := !enc.hasLastXOR || _itimediff(enc.lastXOREnd, enc.winStart) < 0
 		if pct >= 35 && !canXOR {
+			if enc.repairCredit >= 400 && nOut+3 < streamMaxOutBufs {
+				r0, r1, r2, r3 := enc.emit4CauchyRangeLocked(
+					enc.outBufs[nOut][:], enc.outBufs[nOut+1][:], enc.outBufs[nOut+2][:], enc.outBufs[nOut+3][:],
+					0, enc.winStart, enc.winLen, maxOutSize,
+				)
+				if r0 != nil && r1 != nil && r2 != nil && r3 != nil {
+					enc.repairCredit -= 400
+					nOut += 4
+					continue
+				}
+			}
 			if enc.repairCredit < 200 || nOut+1 >= streamMaxOutBufs {
 				break
 			}
@@ -602,6 +614,78 @@ func (enc *streamFECEncoder) emit2CauchyRangeLocked(dst0, dst1 []byte, flags uin
 	return dst0[:hdrEnd+maxLen], dst1[:hdrEnd+maxLen]
 }
 
+func (enc *streamFECEncoder) emit4CauchyRangeLocked(dst0, dst1, dst2, dst3 []byte, flags uint8, startSeq uint32, winLen int, maxOutSize int) ([]byte, []byte, []byte, []byte) {
+	if winLen <= 0 || winLen > streamEncRingSlots {
+		return nil, nil, nil, nil
+	}
+	var srcSlots [streamEncRingSlots]*streamEncSlot
+	var srcPtrs [streamEncRingSlots]*byte
+	var c0, c1, c2, c3 [streamEncRingSlots]byte
+	nSrc := 0
+	maxLen := 0
+	id0 := enc.nextCauchyIDLocked()
+	id1 := enc.nextCauchyIDLocked()
+	id2 := enc.nextCauchyIDLocked()
+	id3 := enc.nextCauchyIDLocked()
+	for i := 0; i < winLen; i++ {
+		seq := startSeq + uint32(i)
+		slot := &enc.slots[seq&streamEncRingMask]
+		if !slot.valid || slot.seq != seq || slot.length == 0 {
+			continue
+		}
+		if slot.length > maxLen {
+			maxLen = slot.length
+		}
+		srcSlots[nSrc] = slot
+		srcPtrs[nSrc] = &slot.buf[0]
+		c0[nSrc] = streamCoeff(id0, seq)
+		c1[nSrc] = streamCoeff(id1, seq)
+		c2[nSrc] = streamCoeff(id2, seq)
+		c3[nSrc] = streamCoeff(id3, seq)
+		nSrc++
+	}
+	hdrEnd := enc.headerOffset + streamRepairHeaderSize
+	if maxLen < 2 || hdrEnd+maxLen > maxOutSize ||
+		hdrEnd+maxLen > len(dst0) || hdrEnd+maxLen > len(dst1) ||
+		hdrEnd+maxLen > len(dst2) || hdrEnd+maxLen > len(dst3) {
+		return nil, nil, nil, nil
+	}
+	maxLenPad := (maxLen + 31) &^ 31
+	usePad := maxLenPad <= maxPacketSize &&
+		hdrEnd+maxLenPad <= len(dst0) && hdrEnd+maxLenPad <= len(dst1) &&
+		hdrEnd+maxLenPad <= len(dst2) && hdrEnd+maxLenPad <= len(dst3)
+	effLen := maxLen
+	if usePad {
+		effLen = maxLenPad
+	}
+	for i := 0; i < nSrc; i++ {
+		slot := srcSlots[i]
+		if slot.zeroedTo < effLen {
+			clear(slot.buf[slot.zeroedTo:effLen])
+			slot.zeroedTo = effLen
+		}
+	}
+	gfCauchy4Slice(
+		dst0[hdrEnd:hdrEnd+effLen], dst1[hdrEnd:hdrEnd+effLen],
+		dst2[hdrEnd:hdrEnd+effLen], dst3[hdrEnd:hdrEnd+effLen],
+		srcPtrs[:nSrc], c0[:nSrc], c1[:nSrc], c2[:nSrc], c3[:nSrc], effLen,
+	)
+	if flags == 0 {
+		enc.cauchyRepairs.Add(4)
+	}
+	flagWord := uint16(flags)<<8 | typeStreamRepair
+	writeHdr := func(dst []byte, id uint8) []byte {
+		hdr := dst[enc.headerOffset:hdrEnd]
+		binary.LittleEndian.PutUint32(hdr[0:4], startSeq)
+		binary.LittleEndian.PutUint16(hdr[4:6], flagWord)
+		hdr[6] = byte(winLen)
+		hdr[7] = id
+		binary.LittleEndian.PutUint16(hdr[8:10], uint16(maxLen))
+		return dst[:hdrEnd+maxLen]
+	}
+	return writeHdr(dst0, id0), writeHdr(dst1, id1), writeHdr(dst2, id2), writeHdr(dst3, id3)
+}
+
 func (enc *streamFECEncoder) flushTail(maxOutSize int) [][]byte {
 	pct := int(enc.fecPct.Load())
 	if pct <= 0 {
@@ -631,6 +715,7 @@ func (enc *streamFECEncoder) flushTail(maxOutSize int) [][]byte {
 	want := MinFECParityForConfidence(m, loss, conf, streamMaxOutBufs)
 	nTail := want - already
 	enc.tailSealed = true
+	enc.seqAtSeal = enc.nextSeq
 	enc.unprotected = 0
 	enc.repairCredit = 0
 	if nTail <= 0 {
@@ -644,6 +729,17 @@ func (enc *streamFECEncoder) flushTail(maxOutSize int) [][]byte {
 	nOut := 0
 	for nOut < nTail && nOut < streamMaxOutBufs {
 		canXOR := !enc.hasLastXOR || _itimediff(enc.lastXOREnd, enc.winStart) < 0
+		if nTail-nOut >= 4 && nOut+3 < streamMaxOutBufs && !canXOR {
+			r0, r1, r2, r3 := enc.emit4CauchyRangeLocked(
+				enc.outBufs[nOut][:], enc.outBufs[nOut+1][:], enc.outBufs[nOut+2][:], enc.outBufs[nOut+3][:],
+				0, enc.winStart, enc.winLen, maxOutSize,
+			)
+			if r0 != nil && r1 != nil && r2 != nil && r3 != nil {
+				nOut += 4
+				enc.tailRepairs.Add(4)
+				continue
+			}
+		}
 		if nTail-nOut >= 2 && nOut+1 < streamMaxOutBufs && !canXOR {
 			r0, r1 := enc.emit2CauchyRangeLocked(enc.outBufs[nOut][:], enc.outBufs[nOut+1][:], 0, enc.winStart, enc.winLen, maxOutSize)
 			if r0 != nil && r1 != nil {
@@ -663,6 +759,26 @@ func (enc *streamFECEncoder) flushTail(maxOutSize int) [][]byte {
 		return nil
 	}
 	return enc.lastOutSlice(nOut)
+}
+
+// flushCrossBurstTail emits 1 fresh linearly independent Cauchy repair packet
+// over the sealed tail window if no new source packet was sent since flushTail.
+// This bridges short correlated burst drops (~10-20ms) without waiting for KCP RTO.
+func (enc *streamFECEncoder) flushCrossBurstTail(maxOutSize int) []byte {
+	if enc.fecPct.Load() <= 0 {
+		return nil
+	}
+	enc.mu.Lock()
+	defer enc.mu.Unlock()
+	if !enc.tailSealed || enc.winLen <= 0 || enc.nextSeq != enc.seqAtSeal {
+		return nil
+	}
+	rep := enc.emitCauchyRangeLocked(enc.outBufs[0][:], 0, enc.winStart, enc.winLen, maxOutSize)
+	if rep == nil {
+		return nil
+	}
+	enc.tailRepairs.Add(1)
+	return enc.lastOutSlice(1)[0]
 }
 
 // takeHARQRepairs emits up to `missing` (capped at harqMaxPerNack) fresh
@@ -700,6 +816,24 @@ func (enc *streamFECEncoder) takeHARQRepairs(targetSeq uint32, missing int, maxO
 	}
 	out := make([][]byte, 0, missing)
 	for i := 0; i < missing; {
+		if i+3 < missing {
+			b0 := defaultBufferPool.Get()
+			b1 := defaultBufferPool.Get()
+			b2 := defaultBufferPool.Get()
+			b3 := defaultBufferPool.Get()
+			r0, r1, r2, r3 := enc.emit4CauchyRangeLocked(b0, b1, b2, b3, streamRepairFlagHARQ, hStart, hLen, maxOutSize)
+			if r0 != nil && r1 != nil && r2 != nil && r3 != nil {
+				enc.harqRepairs.Add(4)
+				out = append(out, r0, r1, r2, r3)
+				i += 4
+				continue
+			}
+			defaultBufferPool.Put(b0)
+			defaultBufferPool.Put(b1)
+			defaultBufferPool.Put(b2)
+			defaultBufferPool.Put(b3)
+			break
+		}
 		if i+1 < missing {
 			buf0 := defaultBufferPool.Get()
 			buf1 := defaultBufferPool.Get()

@@ -316,6 +316,28 @@ func gfCauchy2SliceGeneric(dst0, dst1 []byte, srcs []*byte, c0, c1 []byte, nByte
 	}
 }
 
+func gfCauchy4SliceGeneric(dst0, dst1, dst2, dst3 []byte, srcs []*byte, c0, c1, c2, c3 []byte, nBytes int) {
+	if nBytes == 0 || len(srcs) == 0 {
+		if nBytes > 0 {
+			clear(dst0[:nBytes])
+			clear(dst1[:nBytes])
+			clear(dst2[:nBytes])
+			clear(dst3[:nBytes])
+		}
+		return
+	}
+	s0 := unsafe.Slice(srcs[0], nBytes)
+	gfMulSliceGeneric(dst0[:nBytes], s0, c0[0])
+	gfMulSliceGeneric(dst1[:nBytes], s0, c1[0])
+	gfMulSliceGeneric(dst2[:nBytes], s0, c2[0])
+	gfMulSliceGeneric(dst3[:nBytes], s0, c3[0])
+	for i := 1; i < len(srcs); i++ {
+		si := unsafe.Slice(srcs[i], nBytes)
+		gfMulAdd1to2SliceGeneric(dst0[:nBytes], dst1[:nBytes], si, c0[i], c1[i])
+		gfMulAdd1to2SliceGeneric(dst2[:nBytes], dst3[:nBytes], si, c2[i], c3[i])
+	}
+}
+
 func hasAVX2() bool      { return cpuid.CPU.Has(cpuid.AVX2) }
 func hasSSSE3() bool     { return cpuid.CPU.Has(cpuid.SSSE3) }
 func hasGFNI() bool      { return cpuid.CPU.Has(cpuid.AVX2) && cpuid.CPU.Has(cpuid.GFNI) }

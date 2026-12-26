@@ -139,7 +139,7 @@ func (s *UDPSession) finishSender() bool {
 	if s.isClosed() {
 		return false
 	}
-	return (s.sender.queue.len() > 0 || s.tailFlushPending.Load()) && s.claimSender()
+	return (s.sender.queue.len() > 0 || s.tailFlushPending.Load() || s.crossBurstPending.Load()) && s.claimSender()
 }
 
 // discardSender returns queued packet buffers after producers and workers stop.

@@ -89,7 +89,9 @@ endpoints:
 
 由于 `kcp-over-tcp` 在操作系统协议栈之下直接收发原始二层 TCP 帧，宿主机防火墙**必须**拦截入站 Fake-TCP 数据包，避免内核协议栈将其误判为未知连接并回发 `RST` 导致 NAT 状态中断。
 
-自 `v1.5.4` 起，程序**默认内置自动防火墙**（`--auto-firewall=true --firewall-backend=auto`），启动时自动探测并幂等下发防 `RST` 规则（Linux 下优先 `nftables`，失败自动回退 `iptables`/`ip6tables`；`iptables` 采用 `-C || -I` 防重复），并在收到 `SIGINT`/`SIGTERM` 优雅退出时自动清理；传 `--auto-firewall=false` 可手动关闭。也可手动打印各平台规则：
+自 `v1.5.4` 起，程序**默认内置自动防火墙**（`--auto-firewall=true --firewall-backend=auto`），启动时自动探测并幂等下发防 `RST` 规则（Linux 下优先 `nftables`，失败自动回退 `iptables`/`ip6tables`；`iptables` 采用 `-C || -I` 防重复），并在收到 `SIGINT`/`SIGTERM` 优雅退出时自动清理；传 `--auto-firewall=false` 可手动关闭。
+
+自 `v1.7.2` 起，Linux `share_port` 在 `nftables` 模式下使用内核态 `hijack_v4` / `hijack_v6` 动态超时集合（`5m` 自动续期），并在 `SYN ct mark set 0 accept` 之前配置独立的 `SYN` 清理规则，在客户端复用临时端口时自动清除陈旧条目（升级或旧版客户端重连均无需手动清理防火墙，且可消除 `conntrack` 过期引发的 `NFQUEUE` 泛洪）。在不支持动态超时集合的低版本 Linux 内核（`< 5.3`）上，`Manager.Apply()` 会自动按三级链回退：`nftables` 动态集合 → 旧版纯 `ct mark` `nftables`（Linux 3.13+）→ `iptables`/`ip6tables`。也可手动打印各平台规则：
 
 ```bash
 ./kcp-over-tcp firewall-rules -c configs/server.example.yaml --os linux --backend nftables

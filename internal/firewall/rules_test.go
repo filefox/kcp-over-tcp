@@ -460,15 +460,48 @@ func TestSharePortRulesNFTAndIPTables(t *testing.T) {
 	joined := strings.Join(nftRules, "\n")
 	for _, want := range []string{
 		"nft add table inet kcp_over_tcp_share",
+		"hijack_v4",
+		"hijack_v6",
 		`iifname "lo" return`,
+		"update @hijack_v4 { ip saddr . tcp sport . tcp dport timeout 5m } ct mark set 0x4b430200 drop",
+		"update @hijack_v6 { ip6 saddr . tcp sport . tcp dport timeout 5m } ct mark set 0x4b430200 drop",
+		"delete @hijack_v4 { ip saddr . tcp sport . tcp dport }",
+		"delete @hijack_v6 { ip6 saddr . tcp sport . tcp dport }",
+		"ip saddr . tcp sport . tcp dport @hijack_v4 update @hijack_v4 { ip saddr . tcp sport . tcp dport timeout 5m } drop",
+		"ip6 saddr . tcp sport . tcp dport @hijack_v6 update @hijack_v6 { ip6 saddr . tcp sport . tcp dport timeout 5m } drop",
 		"queue num 4430 bypass",
 		"ct mark set 0x4b430100 accept",
 		"ct mark set 0x4b430200 drop",
+		"ip daddr . tcp dport . tcp sport @hijack_v4 drop",
+		"ip6 daddr . tcp dport . tcp sport @hijack_v6 drop",
 		"tcp sport 443 ct mark 0x4b430200 drop",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("nftables share_port rules missing %q:\n%s", want, joined)
 		}
+	}
+	delIdx := strings.Index(joined, "delete @hijack_v4")
+	dropIdx := strings.Index(joined, "ip saddr . tcp sport . tcp dport @hijack_v4")
+	qIdx := strings.Index(joined, "queue num 4430 bypass")
+	if !(delIdx < dropIdx && dropIdx < qIdx) {
+		t.Fatalf("nftables share_port rule order invalid (del=%d drop=%d queue=%d):\n%s", delIdx, dropIdx, qIdx, joined)
+	}
+	// Verify single-family IPv4 and IPv6 scoping.
+	v4Rules, err := RenderSharePortRules("linux", "203.0.113.10", 443, 4430, "nftables")
+	if err != nil {
+		t.Fatalf("RenderSharePortRules(v4): %v", err)
+	}
+	v4Join := strings.Join(v4Rules, "\n")
+	if !strings.Contains(v4Join, "hijack_v4") || strings.Contains(v4Join, "hijack_v6") {
+		t.Fatalf("IPv4-only share_port should emit only hijack_v4:\n%s", v4Join)
+	}
+	v6Rules, err := RenderSharePortRules("linux", "2001:db8::10", 443, 4430, "nftables")
+	if err != nil {
+		t.Fatalf("RenderSharePortRules(v6): %v", err)
+	}
+	v6Join := strings.Join(v6Rules, "\n")
+	if !strings.Contains(v6Join, "hijack_v6") || strings.Contains(v6Join, "hijack_v4") {
+		t.Fatalf("IPv6-only share_port should emit only hijack_v6:\n%s", v6Join)
 	}
 
 	cleanNFT, err := RenderSharePortCleanupRules("linux", "::", 443, 4430, "nftables")
@@ -567,5 +600,114 @@ func TestMultiPortServerFirewallRules(t *testing.T) {
 	}
 	if len(applied) != 4 || len(cleaned) != 4 {
 		t.Fatalf("expected 4 applied & 4 cleaned IPv4 multiport rules, got %d / %d", len(applied), len(cleaned))
+	}
+}
+
+func TestSharePortOldKernelNFTFallbackChain(t *testing.T) {
+	both := func(bin string) (string, error) {
+		return "/usr/sbin/" + bin, nil
+	}
+
+	// 1. Explicit nftables on Linux < 5.3 (delete @hijack_v4 fails): cleans up partial table
+	//    and succeeds with legacy ct-mark-only nftables rules.
+	var cmds []string
+	mgr, err := NewSharePortMultiManager("linux", "::", []uint16{443}, 4430, "nftables", func(cmd string) error {
+		cmds = append(cmds, cmd)
+		if strings.Contains(cmd, "delete @hijack_v4") {
+			return errors.New("operation not supported")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("NewSharePortMultiManager(nftables): %v", err)
+	}
+	if err := mgr.Apply(); err != nil {
+		t.Fatalf("explicit nftables fallback to legacy failed: %v", err)
+	}
+	if mgr.Backend() != "nftables" {
+		t.Fatalf("Backend() = %q, want nftables", mgr.Backend())
+	}
+	lastDel := -1
+	for i, c := range cmds {
+		if c == "nft delete table inet kcp_over_tcp_share" {
+			lastDel = i
+		}
+	}
+	if lastDel == -1 {
+		t.Fatalf("expected partial nft table cleanup before legacy apply, cmds=%v", cmds)
+	}
+	tail := strings.Join(cmds[lastDel+1:], "\n")
+	if strings.Contains(tail, "@hijack_v4") || !strings.Contains(tail, "queue num 4430 bypass") || !strings.Contains(tail, "ct mark set 0x4b430200 drop") {
+		t.Fatalf("unexpected legacy nftables rules applied:\n%s", tail)
+	}
+
+	// 2. Auto mode on Linux < 5.3 (delete @hijack_v4 fails, iptables also available):
+	//    degrades to Tier 2 legacy nftables without switching to iptables.
+	cmds = nil
+	mgrAutoLegacy, err := newAutoSharePortMultiManager("linux", "::", []uint16{443}, 4430, func(cmd string) error {
+		cmds = append(cmds, cmd)
+		if strings.Contains(cmd, "delete @hijack_v4") {
+			return errors.New("kernel < 5.3")
+		}
+		return nil
+	}, both)
+	if err != nil {
+		t.Fatalf("newAutoSharePortMultiManager: %v", err)
+	}
+	if err := mgrAutoLegacy.Apply(); err != nil {
+		t.Fatalf("auto fallback to legacy nftables failed: %v", err)
+	}
+	if mgrAutoLegacy.Backend() != "nftables" {
+		t.Fatalf("Backend() = %q, want nftables (Tier 2 legacy)", mgrAutoLegacy.Backend())
+	}
+	for _, c := range cmds {
+		if strings.HasPrefix(c, "iptables ") || strings.HasPrefix(c, "ip6tables ") {
+			t.Fatalf("should stay on legacy nftables rather than iptables, saw %q", c)
+		}
+	}
+
+	// 3. Auto mode when kernel lacks nf_tables (nft add table fails):
+	//    walks Tier 1 -> Tier 2 -> Tier 3 (iptables) and cleans up iptables rules.
+	cmds = nil
+	mgrAutoIPT, err := newAutoSharePortMultiManager("linux", "::", []uint16{443}, 4430, func(cmd string) error {
+		cmds = append(cmds, cmd)
+		if strings.HasPrefix(cmd, "nft add ") {
+			return errors.New("nf_tables missing")
+		}
+		return nil
+	}, both)
+	if err != nil {
+		t.Fatalf("newAutoSharePortMultiManager: %v", err)
+	}
+	if err := mgrAutoIPT.Apply(); err != nil {
+		t.Fatalf("auto fallback to iptables failed: %v", err)
+	}
+	if mgrAutoIPT.Backend() != "iptables" {
+		t.Fatalf("Backend() = %q, want iptables (Tier 3)", mgrAutoIPT.Backend())
+	}
+	cmds = nil
+	if err := mgrAutoIPT.Cleanup(); err != nil {
+		t.Fatalf("Cleanup after Tier 3 fallback failed: %v", err)
+	}
+	if len(cmds) == 0 || !strings.HasPrefix(cmds[0], "iptables -D ") {
+		t.Fatalf("expected iptables cleanup cmds, got %v", cmds)
+	}
+
+	// 4. Auto mode when all tiers fail: combined error surfaces both nftables and iptables errors.
+	mgrAllFail, err := newAutoSharePortMultiManager("linux", "::", []uint16{443}, 4430, func(cmd string) error {
+		if strings.HasPrefix(cmd, "nft add ") {
+			return errors.New("nft unavailable")
+		}
+		if strings.HasPrefix(cmd, "iptables ") || strings.HasPrefix(cmd, "ip6tables ") {
+			return errors.New("iptables unavailable")
+		}
+		return nil
+	}, both)
+	if err != nil {
+		t.Fatalf("newAutoSharePortMultiManager: %v", err)
+	}
+	err = mgrAllFail.Apply()
+	if err == nil || !strings.Contains(err.Error(), "nft unavailable") || !strings.Contains(err.Error(), "iptables unavailable") {
+		t.Fatalf("expected combined error with nftables and iptables reasons, got %v", err)
 	}
 }

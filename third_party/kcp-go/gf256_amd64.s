@@ -896,3 +896,166 @@ inner_cauchy1_ssse3:
 
 done_cauchy1_ssse3:
 	RET
+
+// func gfCauchy4GFNI(dst0, dst1, dst2, dst3 *byte, srcs **byte, c0, c1, c2, c3 *byte, aff *uint64, nSrc, nBytes int)
+// Tiled (32B) multi-source Cauchy 1-to-4 fused output kernel using AVX2+GFNI.
+// Reads each source 32B vector once and updates all 4 repair accumulators in Y0..Y3.
+// nBytes must be a positive multiple of 32.
+TEXT ·gfCauchy4GFNI(SB), NOSPLIT, $0-96
+	MOVQ dst0+0(FP), DI
+	MOVQ dst1+8(FP), SI
+	MOVQ dst2+16(FP), R14
+	MOVQ dst3+24(FP), R15
+	MOVQ srcs+32(FP), R8
+	MOVQ c0+40(FP), R9
+	MOVQ c1+48(FP), R10
+	MOVQ aff+72(FP), R11
+	MOVQ nSrc+80(FP), R12
+	MOVQ nBytes+88(FP), R13
+
+	TESTQ R12, R12
+	JZ    done_cauchy4_gfni
+	TESTQ R13, R13
+	JZ    done_cauchy4_gfni
+	XORQ  BX, BX
+
+outer_cauchy4_gfni:
+	VPXOR Y0, Y0, Y0
+	VPXOR Y1, Y1, Y1
+	VPXOR Y2, Y2, Y2
+	VPXOR Y3, Y3, Y3
+	XORQ  CX, CX
+
+inner_cauchy4_gfni:
+	MOVQ           (R8)(CX*8), DX
+	VMOVDQU        (DX)(BX*1), Y4
+
+	MOVBLZX        (R9)(CX*1), AX
+	VPBROADCASTQ   (R11)(AX*8), Y5
+	VGF2P8AFFINEQB $0, Y5, Y4, Y6
+	VPXOR          Y6, Y0, Y0
+
+	MOVBLZX        (R10)(CX*1), AX
+	VPBROADCASTQ   (R11)(AX*8), Y5
+	VGF2P8AFFINEQB $0, Y5, Y4, Y6
+	VPXOR          Y6, Y1, Y1
+
+	MOVQ           c2+56(FP), DX
+	MOVBLZX        (DX)(CX*1), AX
+	VPBROADCASTQ   (R11)(AX*8), Y5
+	VGF2P8AFFINEQB $0, Y5, Y4, Y6
+	VPXOR          Y6, Y2, Y2
+
+	MOVQ           c3+64(FP), DX
+	MOVBLZX        (DX)(CX*1), AX
+	VPBROADCASTQ   (R11)(AX*8), Y5
+	VGF2P8AFFINEQB $0, Y5, Y4, Y6
+	VPXOR          Y6, Y3, Y3
+
+	INCQ CX
+	CMPQ CX, R12
+	JB   inner_cauchy4_gfni
+
+	VMOVDQU Y0, (DI)(BX*1)
+	VMOVDQU Y1, (SI)(BX*1)
+	VMOVDQU Y2, (R14)(BX*1)
+	VMOVDQU Y3, (R15)(BX*1)
+	ADDQ    $32, BX
+	CMPQ    BX, R13
+	JB      outer_cauchy4_gfni
+
+done_cauchy4_gfni:
+	VZEROUPPER
+	RET
+
+// func gfCauchy4AVX2(dst0, dst1, dst2, dst3 *byte, srcs **byte, c0, c1, c2, c3 *byte, tbl *byte, nSrc, nBytes int)
+// Tiled (32B) multi-source Cauchy 1-to-4 fused output kernel using AVX2 VPSHUFB.
+// Reads each source 32B vector once, splits nibbles once, and updates Y0..Y3.
+// nBytes must be a positive multiple of 32.
+TEXT ·gfCauchy4AVX2(SB), NOSPLIT, $0-96
+	MOVQ dst0+0(FP), DI
+	MOVQ dst1+8(FP), SI
+	MOVQ dst2+16(FP), R14
+	MOVQ dst3+24(FP), R15
+	MOVQ srcs+32(FP), R8
+	MOVQ c0+40(FP), R9
+	MOVQ c1+48(FP), R10
+	MOVQ tbl+72(FP), R11
+	MOVQ nSrc+80(FP), R12
+	MOVQ nBytes+88(FP), R13
+
+	TESTQ R12, R12
+	JZ    done_cauchy4_avx2
+	TESTQ R13, R13
+	JZ    done_cauchy4_avx2
+	LEAQ           ·gf16MaskInit(SB), AX
+	VBROADCASTI128 (AX), Y15
+	XORQ           BX, BX
+
+outer_cauchy4_avx2:
+	VPXOR Y0, Y0, Y0
+	VPXOR Y1, Y1, Y1
+	VPXOR Y2, Y2, Y2
+	VPXOR Y3, Y3, Y3
+	XORQ  CX, CX
+
+inner_cauchy4_avx2:
+	MOVQ    (R8)(CX*8), DX
+	VMOVDQU (DX)(BX*1), Y4
+	VPSRLQ  $4, Y4, Y5
+	VPAND   Y15, Y4, Y4
+	VPAND   Y15, Y5, Y5
+
+	MOVBLZX        (R9)(CX*1), AX
+	SHLQ           $5, AX
+	VBROADCASTI128 (R11)(AX*1), Y6
+	VBROADCASTI128 16(R11)(AX*1), Y7
+	VPSHUFB        Y4, Y6, Y8
+	VPSHUFB        Y5, Y7, Y9
+	VPXOR          Y9, Y8, Y8
+	VPXOR          Y8, Y0, Y0
+
+	MOVBLZX        (R10)(CX*1), AX
+	SHLQ           $5, AX
+	VBROADCASTI128 (R11)(AX*1), Y6
+	VBROADCASTI128 16(R11)(AX*1), Y7
+	VPSHUFB        Y4, Y6, Y8
+	VPSHUFB        Y5, Y7, Y9
+	VPXOR          Y9, Y8, Y8
+	VPXOR          Y8, Y1, Y1
+
+	MOVQ           c2+56(FP), DX
+	MOVBLZX        (DX)(CX*1), AX
+	SHLQ           $5, AX
+	VBROADCASTI128 (R11)(AX*1), Y6
+	VBROADCASTI128 16(R11)(AX*1), Y7
+	VPSHUFB        Y4, Y6, Y8
+	VPSHUFB        Y5, Y7, Y9
+	VPXOR          Y9, Y8, Y8
+	VPXOR          Y8, Y2, Y2
+
+	MOVQ           c3+64(FP), DX
+	MOVBLZX        (DX)(CX*1), AX
+	SHLQ           $5, AX
+	VBROADCASTI128 (R11)(AX*1), Y6
+	VBROADCASTI128 16(R11)(AX*1), Y7
+	VPSHUFB        Y4, Y6, Y8
+	VPSHUFB        Y5, Y7, Y9
+	VPXOR          Y9, Y8, Y8
+	VPXOR          Y8, Y3, Y3
+
+	INCQ CX
+	CMPQ CX, R12
+	JB   inner_cauchy4_avx2
+
+	VMOVDQU Y0, (DI)(BX*1)
+	VMOVDQU Y1, (SI)(BX*1)
+	VMOVDQU Y2, (R14)(BX*1)
+	VMOVDQU Y3, (R15)(BX*1)
+	ADDQ    $32, BX
+	CMPQ    BX, R13
+	JB      outer_cauchy4_avx2
+
+done_cauchy4_avx2:
+	VZEROUPPER
+	RET

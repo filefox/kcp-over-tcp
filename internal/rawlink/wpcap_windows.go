@@ -272,7 +272,7 @@ func OpenPcap(ifaceName, bpfFilter string) (RawLink, error) {
 		return nil, fmt.Errorf("%s(%q): %s", step, ifaceName, msg)
 	}
 
-	if r, _, _ := procPcapSetSnaplen.Call(handle, 8192); int32(r) != 0 {
+	if r, _, _ := procPcapSetSnaplen.Call(handle, 65535); int32(r) != 0 {
 		return fail("pcap_set_snaplen")
 	}
 	if r, _, _ := procPcapSetPromisc.Call(handle, 0); int32(r) != 0 {

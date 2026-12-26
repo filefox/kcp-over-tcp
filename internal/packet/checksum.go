@@ -6,9 +6,13 @@ import (
 	"net/netip"
 )
 
-// sumBytes accumulates 16-bit big-endian words into a 32-bit one's-complement sum
-// using 64-bit word loads and hardware carry-chain addition.
+// sumBytes accumulates 16-bit big-endian words into a 32-bit one's-complement sum,
+// dispatching to AVX2 for >=64B frames on amd64.
 func sumBytes(b []byte) uint32 {
+	return sumBytesFast(b)
+}
+
+func sumBytesGeneric(b []byte) uint32 {
 	var sum, carry uint64
 	n := len(b)
 	i := 0
@@ -99,4 +103,11 @@ func PseudoHeaderSumAddr(srcIP, dstIP netip.Addr, proto uint8) uint32 {
 func TCPChecksum(pseudoSum uint32, tcpSegment []byte) uint16 {
 	sum := pseudoSum + uint32(len(tcpSegment)) + sumBytes(tcpSegment)
 	return foldChecksum(sum)
+}
+
+// TCPPseudoHeaderChecksum returns the un-complemented 16-bit one's-complement
+// pseudo-header sum expected in TCP checksum [16:18] for Linux CHECKSUM_PARTIAL /
+// virtio_net_hdr GSO offload (VIRTIO_NET_HDR_F_NEEDS_CSUM).
+func TCPPseudoHeaderChecksum(pseudoSum uint32, tcpTotalLen int) uint16 {
+	return ^foldChecksum(pseudoSum + uint32(tcpTotalLen))
 }

@@ -20,6 +20,11 @@ kcp:
   data_shards: 10
   parity_shards: 3
   bandwidth_mbps: 250
+  # Optional local environment ceiling clamping every endpoint via min(global, endpoint)
+  # max_bandwidth_mbps: 1000
+  # Optional asymmetric RX/TX ceilings (each clamped by max_bandwidth_mbps and negotiated per direction)
+  # max_down_bandwidth_mbps: 1000
+  # max_up_bandwidth_mbps: 100
   brutal_max_loss: 0.50
   brutal_burst_kb: 48
 

@@ -29,3 +29,7 @@ func gfCauchy1Slice(dst []byte, srcs []*byte, c0 []byte, nBytes int) {
 func gfCauchy2Slice(dst0, dst1 []byte, srcs []*byte, c0, c1 []byte, nBytes int) {
 	gfCauchy2SliceGeneric(dst0, dst1, srcs, c0, c1, nBytes)
 }
+
+func gfCauchy4Slice(dst0, dst1, dst2, dst3 []byte, srcs []*byte, c0, c1, c2, c3 []byte, nBytes int) {
+	gfCauchy4SliceGeneric(dst0, dst1, dst2, dst3, srcs, c0, c1, c2, c3, nBytes)
+}

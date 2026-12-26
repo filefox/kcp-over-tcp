@@ -7,7 +7,8 @@
 ## Core Parameter Roles
 
 - **`kcp.auto_tune` (default `true`, `brutal` mode only)**: Dynamically adapts the wire rate from live delivery, RTT, and loss across daytime/peak-hour shifts and ISP policers; no manual twice-daily edits to `bandwidth_mbps` are needed.
-- **`kcp.max_bandwidth_mbps` (recommended on both sides)**: Sets the hard physical port or cross-border ceiling (e.g., `200`, `300`, `1000`, `2500`). Both ends negotiate the smaller value automatically; when unset, `auto_tune` may probe up to `min(2500, max(1000, 2 × bandwidth_mbps))`.
+- **`kcp.max_bandwidth_mbps` (recommended on both sides)**: Sets the hard physical port or cross-border ceiling (e.g., `200`, `300`, `1000`, `2500`). Both ends negotiate the smaller value automatically; when unset, `auto_tune` may probe up to `min(2500, max(1000, 2 × bandwidth_mbps))`. In multi-endpoint client configs, the top-level value acts as a **local environment ceiling** clamping every endpoint via `min(global, endpoint)`.
+- **`kcp.max_down_bandwidth_mbps` / `kcp.max_up_bandwidth_mbps` (optional, asymmetric lines)**: Set separate inbound (RX) and outbound (TX) ceilings in Mbps (e.g., `1000` down / `100` up on home fiber). Each direction is clamped by `max_bandwidth_mbps` (and by the client top-level value in multi-endpoint configs), then negotiated independently with the peer (`min(server_tx, client_rx)` and `min(server_rx, client_tx)`) so high-capacity servers never overrun the client's local broadband ceiling and trigger loss-induced backoff.
 - **`kcp.bandwidth_mbps` (default `250`)**: Acts as a soft initial hint when `auto_tune` is enabled, or as the fixed pacing target when `auto_tune: false`. Never copy your datacenter Speedtest NIC speed—align to `min(VPS_Upload_Port, Local_Broadband_Down, Cross_Border_Exit)`.
 - **`kcp.auto_fec` (default `true`) & `stripe_conns` (default `auto`)**: Scales FEC parity down under low loss to save traffic and raises redundancy under loss; striped pipes adjust automatically from RTT, loss, and bandwidth utilization (pin `stripe_conns: 1` only on narrow `≤50M` links).
 
@@ -25,6 +26,9 @@ kcp:
   auto_fec: true          # enabled by default; adjusts parity with loss
   bandwidth_mbps: 250     # initial hint
   max_bandwidth_mbps: 500 # replace with real port/exit ceiling (200 / 300 / 1000 / 2500)
+  # Optional asymmetric RX/TX ceilings (each clamped by max_bandwidth_mbps and negotiated per direction):
+  # max_down_bandwidth_mbps: 1000
+  # max_up_bandwidth_mbps: 100
 ```
 
 > Clients persist FEC and time-of-day priors in `fec-memory.json` (Linux root systemd default: `/var/lib/kcp-over-tcp/fec-memory.json`); set `kcp.fec_memory_path: "none"` to disable persistence.
@@ -35,6 +39,7 @@ kcp:
 | **20M–50M Small / Metered VPS** | `15–35` | `20–50` | `1`; use `sndwnd/rcvwnd: 1024`, `brutal_burst_kb: 16`, `brutal_max_loss: 0.30`; set `data_shards: 0` & `parity_shards: 0` to disable FEC on strict metered plans |
 | **200M–300M Port** | `200` | `200` or `300` | `auto`, `auto_fec: true` |
 | **1G / 2.5G Port** | `250–600` | `1000` or `2500` | `auto`, `auto_fec: true`, `sndwnd/rcvwnd: 8192` |
+| **Asymmetric Home Fiber (Client)** | `250` | `max_down: 1000`, `max_up: 100` | Set top-level on multi-endpoint clients so every VPS clamps to `min(global, endpoint)` per direction |
 
 ---
 

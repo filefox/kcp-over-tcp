@@ -132,8 +132,9 @@ func negotiateClientCapabilities(smuxSess *smux.Session, caps byte, onCaps func(
 }
 
 // negotiateClientMaxBandwidth exchanges optional auto_tune max_bandwidth_mbps ceilings
-// with the server. Older servers safely close unknown op 0x03 without disrupting the session.
-func negotiateClientMaxBandwidth(smuxSess *smux.Session, clientMaxMbps int, onNegotiated func(effMaxMbps int)) {
+// with the server in both directions (req[2:4]=maxDown, req[4:6]=maxUp).
+// Older servers safely close unknown op 0x03 or reply [eff, eff] / [eff, 0].
+func negotiateClientMaxBandwidth(smuxSess *smux.Session, clientMaxDownMbps, clientMaxUpMbps int, onNegotiated func(effDownMbps, effUpMbps int)) {
 	if smuxSess == nil {
 		return
 	}
@@ -147,9 +148,8 @@ func negotiateClientMaxBandwidth(smuxSess *smux.Session, clientMaxMbps int, onNe
 	var req [ctrlBWFrameLen]byte
 	req[0] = CtrlMagic
 	req[1] = ctrlOpMaxBandwidth
-	v := clampUint16Mbps(clientMaxMbps)
-	binary.BigEndian.PutUint16(req[2:4], v)
-	binary.BigEndian.PutUint16(req[4:6], v)
+	binary.BigEndian.PutUint16(req[2:4], clampUint16Mbps(clientMaxDownMbps))
+	binary.BigEndian.PutUint16(req[4:6], clampUint16Mbps(clientMaxUpMbps))
 	if _, err := stream.Write(req[:]); err != nil {
 		return
 	}
@@ -160,9 +160,13 @@ func negotiateClientMaxBandwidth(smuxSess *smux.Session, clientMaxMbps int, onNe
 	if resp[0] != CtrlMagic || resp[1] != ctrlOpMaxBandwidth {
 		return
 	}
-	effMax := int(binary.BigEndian.Uint16(resp[2:4]))
-	if onNegotiated != nil && effMax > 0 {
-		onNegotiated(effMax)
+	effDown := int(binary.BigEndian.Uint16(resp[2:4]))
+	effUp := int(binary.BigEndian.Uint16(resp[4:6]))
+	if effUp == 0 {
+		effUp = effDown
+	}
+	if onNegotiated != nil && (effDown > 0 || effUp > 0) {
+		onNegotiated(effDown, effUp)
 	}
 }
 
@@ -352,16 +356,21 @@ func (s *Server) handleCtrlStream(stream net.Conn, peerAddr net.Addr, kcpSess *k
 		resp[5] = byte(maxPct)
 		_, _ = stream.Write(resp[:])
 	case ctrlOpMaxBandwidth:
-		cliMax := int(binary.BigEndian.Uint16(rest[1:3]))
-		effMax := negotiateBandwidthMbps(s.cfg.KCP.MaxBandwidthMbps, cliMax)
-		if s.paced != nil && effMax > 0 && peerAddr != nil {
-			s.paced.SetHostMaxTargetMbps(peerAddr, effMax)
+		cliMaxDown := int(binary.BigEndian.Uint16(rest[1:3]))
+		cliMaxUp := int(binary.BigEndian.Uint16(rest[3:5]))
+		if cliMaxUp == 0 {
+			cliMaxUp = cliMaxDown
+		}
+		effDown := negotiateBandwidthMbps(s.cfg.KCP.EffectiveMaxUpBandwidthMbps(), cliMaxDown)
+		effUp := negotiateBandwidthMbps(s.cfg.KCP.EffectiveMaxDownBandwidthMbps(), cliMaxUp)
+		if s.paced != nil && effDown > 0 && peerAddr != nil {
+			s.paced.SetHostMaxTargetMbps(peerAddr, effDown)
 		}
 		var resp [ctrlBWFrameLen]byte
 		resp[0] = CtrlMagic
 		resp[1] = ctrlOpMaxBandwidth
-		binary.BigEndian.PutUint16(resp[2:4], clampUint16Mbps(effMax))
-		binary.BigEndian.PutUint16(resp[4:6], clampUint16Mbps(effMax))
+		binary.BigEndian.PutUint16(resp[2:4], clampUint16Mbps(effDown))
+		binary.BigEndian.PutUint16(resp[4:6], clampUint16Mbps(effUp))
 		_, _ = stream.Write(resp[:])
 	case ctrlOpResume:
 		downBWMbps := int(binary.BigEndian.Uint16(rest[1:3]))

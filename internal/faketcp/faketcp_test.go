@@ -1520,3 +1520,145 @@ func TestServerMultiPortSimultaneous(t *testing.T) {
 		t.Fatalf("multi-port PeerAddr.String() collided: %q", a443.String())
 	}
 }
+
+func TestDualModeServerAutoDetectAndGROSplit(t *testing.T) {
+	cliLink, srvLink := rawlink.NewMockPair()
+	defer cliLink.Close()
+	defer srvLink.Close()
+	cliEnv, srvEnv := testEnvs()
+	psk := []byte("dual-mode-gro-psk")
+
+	var authDrops atomic.Int64
+	srv, err := ListenServer(srvLink, ServerConfig{
+		Env:            srvEnv,
+		ListenPort:     443,
+		PSK:            psk,
+		Cipher:         "auto",
+		TLS:            crypto.TLSOptions{Enabled: false, ServerNames: []string{"www.microsoft.com"}},
+		VerifyChecksum: true,
+		Hooks:          Hooks{OnAuthDrop: func() { authDrops.Add(1) }},
+	})
+	if err != nil {
+		t.Fatalf("ListenServer: %v", err)
+	}
+	defer srv.Close()
+
+	mux := NewClientMux(cliLink, true)
+	defer mux.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	// 1. Both TLS 1.3 client AND Native client connect concurrently to the SAME ServerConn.
+	cliTLS, err := DialClientOnMux(ctx, mux, ClientConfig{
+		Env: cliEnv, ServerIP: srvEnv.LocalIP, ServerPort: 443,
+		PSK: psk, Cipher: "auto",
+		TLS:            crypto.TLSOptions{Enabled: true, SNI: "www.microsoft.com", Fingerprint: "chrome"},
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("TLS client failed against dual-mode server: %v", err)
+	}
+	defer cliTLS.Close()
+
+	cliNative, err := DialClientOnMux(ctx, mux, ClientConfig{
+		Env: cliEnv, ServerIP: srvEnv.LocalIP, ServerPort: 443,
+		PSK: psk, Cipher: "aes-256-gcm",
+		TLS:            crypto.TLSOptions{Enabled: false},
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("Native client failed against dual-mode server: %v", err)
+	}
+	defer cliNative.Close()
+
+	// Echo loop
+	go func() {
+		buf := make([]byte, 1600)
+		for {
+			n, addr, err := srv.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_, _ = srv.WriteTo(buf[:n], addr)
+		}
+	}()
+
+	// Verify normal bidirectional traffic on both modes.
+	rxBuf := make([]byte, 1600)
+	for _, tc := range []struct {
+		c   *ClientConn
+		msg string
+	}{
+		{cliTLS, "hello-tls"},
+		{cliNative, "hello-native"},
+	} {
+		if _, err := tc.c.WriteTo([]byte(tc.msg), tc.c.RemoteAddr()); err != nil {
+			t.Fatalf("WriteTo %s: %v", tc.msg, err)
+		}
+		_ = tc.c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, _, err := tc.c.ReadFrom(rxBuf)
+		if err != nil || string(rxBuf[:n]) != tc.msg {
+			t.Fatalf("echo %s got (%q, %v)", tc.msg, rxBuf[:n], err)
+		}
+	}
+
+	// 2. Simulate NIC GRO coalescing 10 encrypted full-MTU segments (>13 KiB single Ethernet frame)
+	//    on the TLS client and inject directly into ServerConn.
+	key := cliTLS.LocalAddr().(*PeerAddr).Key()
+	srv.mu.RLock()
+	peer := srv.active[key]
+	srv.mu.RUnlock()
+	if peer == nil {
+		t.Fatalf("missing active TLS peer")
+	}
+
+	const numSegs = 10
+	const plainSz = 1320
+	plains := make([][]byte, numSegs)
+	wires := make([][]byte, numSegs)
+	outLens := make([]int, numSegs)
+	for i := 0; i < numSegs; i++ {
+		p := make([]byte, plainSz)
+		for j := range p {
+			p[j] = byte((i*37 + j) & 0xFF)
+		}
+		plains[i] = p
+		wires[i] = make([]byte, 1600)
+	}
+	cliCipher := cliTLS.cipherAtomic.Load()
+	if _, err := cliCipher.SealBatchInto(wires, plains, outLens); err != nil {
+		t.Fatalf("SealBatchInto GRO test: %v", err)
+	}
+	var coalesced []byte
+	for i := 0; i < numSegs; i++ {
+		coalesced = append(coalesced, wires[i][:outLens[i]]...)
+	}
+	if len(coalesced) <= packet.MaxTCPPayload {
+		t.Fatalf("expected coalesced GRO frame > %d, got %d", packet.MaxTCPPayload, len(coalesced))
+	}
+	pkt := &packet.ParsedFrame{
+		SrcIP:   cliEnv.LocalIP,
+		DstIP:   srvEnv.LocalIP,
+		SrcPort: cliTLS.LocalAddr().(*PeerAddr).Port,
+		DstPort: 443,
+		Seq:     peer.rcvNxtAtomic.Load(),
+		Flags:   packet.FlagPSH | packet.FlagACK,
+		Payload: coalesced,
+	}
+	srv.handleDataPeer(key, peer, pkt, time.Now().UnixNano())
+
+	for i := 0; i < numSegs; i++ {
+		_ = cliTLS.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, _, err := cliTLS.ReadFrom(rxBuf)
+		if err != nil {
+			t.Fatalf("GRO echo %d failed: %v (authDrops=%d)", i, err, authDrops.Load())
+		}
+		if !bytes.Equal(rxBuf[:n], plains[i]) {
+			t.Fatalf("GRO echo %d payload mismatch (got len=%d want len=%d)", i, n, plainSz)
+		}
+	}
+	if authDrops.Load() != 0 {
+		t.Fatalf("expected 0 authDrops after GRO de-coalescing, got %d", authDrops.Load())
+	}
+}

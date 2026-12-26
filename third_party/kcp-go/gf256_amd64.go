@@ -59,6 +59,12 @@ func gfCauchy1AVX2(dst *byte, srcs **byte, c0 *byte, tbl *byte, nSrc, nBytes int
 func gfCauchy2SSSE3(dst0, dst1 *byte, srcs **byte, c0, c1 *byte, tbl *byte, nSrc, nBytes int)
 
 //go:noescape
+func gfCauchy4GFNI(dst0, dst1, dst2, dst3 *byte, srcs **byte, c0, c1, c2, c3 *byte, aff *uint64, nSrc, nBytes int)
+
+//go:noescape
+func gfCauchy4AVX2(dst0, dst1, dst2, dst3 *byte, srcs **byte, c0, c1, c2, c3 *byte, tbl *byte, nSrc, nBytes int)
+
+//go:noescape
 func gfCauchy1SSSE3(dst *byte, srcs **byte, c0 *byte, tbl *byte, nSrc, nBytes int)
 
 var (
@@ -376,4 +382,60 @@ func gfCauchy2Slice(dst0, dst1 []byte, srcs []*byte, c0, c1 []byte, nBytes int) 
 		}
 	}
 	gfCauchy2SliceGeneric(dst0, dst1, srcs, c0, c1, nBytes)
+}
+
+func gfCauchy4Slice(dst0, dst1, dst2, dst3 []byte, srcs []*byte, c0, c1, c2, c3 []byte, nBytes int) {
+	if nBytes == 0 || len(srcs) == 0 {
+		if nBytes > 0 {
+			clear(dst0[:nBytes])
+			clear(dst1[:nBytes])
+			clear(dst2[:nBytes])
+			clear(dst3[:nBytes])
+		}
+		return
+	}
+	if !gf256ForceScalar.Load() {
+		if !gf256ForceSSSE3.Load() && !gf256ForceAVX2.Load() && amd64HasGFNI && nBytes >= 32 {
+			vn := nBytes &^ 31
+			gfCauchy4GFNI(&dst0[0], &dst1[0], &dst2[0], &dst3[0], &srcs[0], &c0[0], &c1[0], &c2[0], &c3[0], &gfAffine[0], len(srcs), vn)
+			if vn < nBytes {
+				tailLen := nBytes - vn
+				s0 := unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(srcs[0]), vn)), tailLen)
+				gfMulSliceGeneric(dst0[vn:nBytes], s0, c0[0])
+				gfMulSliceGeneric(dst1[vn:nBytes], s0, c1[0])
+				gfMulSliceGeneric(dst2[vn:nBytes], s0, c2[0])
+				gfMulSliceGeneric(dst3[vn:nBytes], s0, c3[0])
+				for i := 1; i < len(srcs); i++ {
+					si := unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(srcs[i]), vn)), tailLen)
+					gfMulAdd1to2SliceGeneric(dst0[vn:nBytes], dst1[vn:nBytes], si, c0[i], c1[i])
+					gfMulAdd1to2SliceGeneric(dst2[vn:nBytes], dst3[vn:nBytes], si, c2[i], c3[i])
+				}
+			}
+			return
+		}
+		if !gf256ForceSSSE3.Load() && amd64HasAVX2 && nBytes >= 32 {
+			vn := nBytes &^ 31
+			gfCauchy4AVX2(&dst0[0], &dst1[0], &dst2[0], &dst3[0], &srcs[0], &c0[0], &c1[0], &c2[0], &c3[0], &gfSplitPair[0][0], len(srcs), vn)
+			if vn < nBytes {
+				tailLen := nBytes - vn
+				s0 := unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(srcs[0]), vn)), tailLen)
+				gfMulSliceGeneric(dst0[vn:nBytes], s0, c0[0])
+				gfMulSliceGeneric(dst1[vn:nBytes], s0, c1[0])
+				gfMulSliceGeneric(dst2[vn:nBytes], s0, c2[0])
+				gfMulSliceGeneric(dst3[vn:nBytes], s0, c3[0])
+				for i := 1; i < len(srcs); i++ {
+					si := unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(srcs[i]), vn)), tailLen)
+					gfMulAdd1to2SliceGeneric(dst0[vn:nBytes], dst1[vn:nBytes], si, c0[i], c1[i])
+					gfMulAdd1to2SliceGeneric(dst2[vn:nBytes], dst3[vn:nBytes], si, c2[i], c3[i])
+				}
+			}
+			return
+		}
+		if amd64HasSSSE3 && nBytes >= 32 {
+			gfCauchy2Slice(dst0, dst1, srcs, c0, c1, nBytes)
+			gfCauchy2Slice(dst2, dst3, srcs, c2, c3, nBytes)
+			return
+		}
+	}
+	gfCauchy4SliceGeneric(dst0, dst1, dst2, dst3, srcs, c0, c1, c2, c3, nBytes)
 }

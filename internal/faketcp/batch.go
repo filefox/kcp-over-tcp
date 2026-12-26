@@ -9,9 +9,15 @@ import (
 
 	"kcp-over-tcp/internal/crypto"
 	"kcp-over-tcp/internal/packet"
+	"kcp-over-tcp/internal/rawlink"
 )
 
-const maxFakeTCPBatch = 64
+const (
+	maxFakeTCPBatch   = 64
+	gsoMinSegLen      = 1000
+	gsoMaxSegsPerItem = 8
+	gsoMaxSuperBytes  = 12000
+)
 
 type fakeTCPBatchState struct {
 	frames     [maxFakeTCPBatch]*[packet.MaxFrameSize]byte
@@ -20,6 +26,16 @@ type fakeTCPBatchState struct {
 	sealedLens [maxFakeTCPBatch]int
 	wireSlices [maxFakeTCPBatch][]byte
 	scratch    [maxFakeTCPBatch][packet.MaxTCPPayload]byte
+
+	// Zero-copy scatter-gather GSO batch buffers (pooled, 0 allocs/batch).
+	gsoItems   [maxFakeTCPBatch]rawlink.GSOBatchItem
+	gsoHdrs    [maxFakeTCPBatch][packet.FixedHeaderLenV6]byte
+	gsoSegs    [maxFakeTCPBatch][]byte
+	gsoSpan    [maxFakeTCPBatch][2]int
+	gsoSeq     [maxFakeTCPBatch]uint32
+	gsoFlags   [maxFakeTCPBatch]uint8
+	gsoWin     [maxFakeTCPBatch]uint16
+	fbSlices   [maxFakeTCPBatch][]byte
 }
 
 var batchStatePool = sync.Pool{
@@ -36,8 +52,168 @@ func putBatchState(st *fakeTCPBatchState, clearFrames int) {
 		st.dstSlices[i] = nil
 		st.plainSlice[i] = nil
 		st.wireSlices[i] = nil
+		st.gsoSegs[i] = nil
+		st.gsoItems[i].Hdr = nil
+		st.gsoItems[i].Segs = nil
+		st.fbSlices[i] = nil
 	}
 	batchStatePool.Put(st)
+}
+
+// flushRunWithGSO attempts zero-copy Linux PACKET_VNET_HDR TCP GSO transmission
+// for contiguous equal-sized segments in [0:k], seamlessly falling back to
+// WritePacketBatch on ErrGSOUnsupported with zero dropped or duplicated packets.
+func flushRunWithGSO(
+	st *fakeTCPBatchState,
+	tpl *packet.HeaderTemplate,
+	gso rawlink.GSOBatchWriter,
+	batchWriter func([][]byte) (int, error),
+	singleWriter func([]byte) error,
+	hdrLen, k int,
+	baseSeq, ack uint32,
+	baseIPID uint32,
+	nowNs, prevTx int64,
+	rxLen, rxCap int,
+	winTrack *tcpWindowTracker,
+) error {
+	maxTCPPay := tpl.MaxTCPPayload()
+	useGSO := gso != nil && gso.GSOEnabled() && k >= 2
+	if useGSO {
+		nItems := 0
+		segCursor := 0
+		seq := baseSeq
+		ipIdx := uint32(0)
+		for gStart := 0; gStart < k; {
+			sl := st.sealedLens[gStart]
+			gEnd := gStart + 1
+			if sl >= gsoMinSegLen && sl <= maxTCPPay {
+				for gEnd < k &&
+					st.sealedLens[gEnd] == sl &&
+					(gEnd-gStart) < gsoMaxSegsPerItem &&
+					(gEnd-gStart+1)*sl <= gsoMaxSuperBytes {
+					gEnd++
+				}
+			}
+			runN := gEnd - gStart
+			flags := packet.FlagACK
+			if gEnd == k || sl < 1200 || nowNs-prevTx > int64(2*time.Millisecond) {
+				flags = packet.FlagPSH | packet.FlagACK
+			}
+			win := winTrack.advertise(rxLen, rxCap, seq)
+			st.gsoSpan[nItems] = [2]int{gStart, gEnd}
+			st.gsoSeq[nItems] = seq
+			st.gsoFlags[nItems] = flags
+			st.gsoWin[nItems] = win
+			if runN >= 2 {
+				totalPay := runN * sl
+				it := &st.gsoItems[nItems]
+				if hLen, err := tpl.BuildGSOSuperHeader(
+					st.gsoHdrs[nItems][:], &it.VNetHdr, sl, totalPay,
+					seq, ack, flags, win, uint16(baseIPID+ipIdx),
+				); err == nil {
+					it.IsGSO = true
+					it.Hdr = st.gsoHdrs[nItems][:hLen]
+					for j := 0; j < runN; j++ {
+						st.gsoSegs[segCursor+j] = st.frames[gStart+j][hdrLen : hdrLen+sl]
+					}
+					it.Segs = st.gsoSegs[segCursor : segCursor+runN]
+					segCursor += runN
+					seq += uint32(totalPay)
+					ipIdx += uint32(runN)
+					nItems++
+					gStart = gEnd
+					continue
+				}
+			}
+			// Singleton segment: build complete standard frame inline to preserve wire ordering.
+			frameLen, err := tpl.BuildDataFrameWithOpts(st.frames[gStart][:], sl, seq, ack, flags, win, uint16(baseIPID+ipIdx))
+			if err != nil {
+				return err
+			}
+			st.wireSlices[gStart] = st.frames[gStart][:frameLen]
+			st.gsoItems[nItems] = rawlink.GSOBatchItem{
+				IsGSO: false,
+				Hdr:   st.wireSlices[gStart],
+			}
+			seq += uint32(sl)
+			ipIdx++
+			nItems++
+			gStart++
+		}
+
+		sentItems, err := gso.WriteGSOBatch(st.gsoItems[:nItems])
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, rawlink.ErrGSOUnsupported) {
+			return err
+		}
+		// Build standard frames only for unsent items [sentItems:nItems].
+		fbN := 0
+		for u := sentItems; u < nItems; u++ {
+			sp := st.gsoSpan[u]
+			if !st.gsoItems[u].IsGSO {
+				st.fbSlices[fbN] = st.wireSlices[sp[0]]
+				fbN++
+				continue
+			}
+			uSeq := st.gsoSeq[u]
+			uWin := st.gsoWin[u]
+			for j := sp[0]; j < sp[1]; j++ {
+				sl := st.sealedLens[j]
+				uFlags := packet.FlagACK
+				if j == sp[1]-1 {
+					uFlags = st.gsoFlags[u]
+				}
+				fLen, ferr := tpl.BuildDataFrameWithOpts(st.frames[j][:], sl, uSeq, ack, uFlags, uWin, uint16(baseIPID+uint32(j)))
+				if ferr != nil {
+					return ferr
+				}
+				st.fbSlices[fbN] = st.frames[j][:fLen]
+				fbN++
+				uSeq += uint32(sl)
+			}
+		}
+		if fbN == 0 {
+			return nil
+		}
+		if batchWriter != nil {
+			_, err = batchWriter(st.fbSlices[:fbN])
+			return err
+		}
+		for i := 0; i < fbN; i++ {
+			if err = singleWriter(st.fbSlices[i]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	seq := baseSeq
+	for i := 0; i < k; i++ {
+		sl := st.sealedLens[i]
+		flags := packet.FlagACK
+		if i == k-1 || sl < 1200 || nowNs-prevTx > int64(2*time.Millisecond) {
+			flags = packet.FlagPSH | packet.FlagACK
+		}
+		win := winTrack.advertise(rxLen, rxCap, seq)
+		frameLen, err := tpl.BuildDataFrameWithOpts(st.frames[i][:], sl, seq, ack, flags, win, uint16(baseIPID+uint32(i)))
+		if err != nil {
+			return err
+		}
+		st.wireSlices[i] = st.frames[i][:frameLen]
+		seq += uint32(sl)
+	}
+	if batchWriter != nil {
+		_, err := batchWriter(st.wireSlices[:k])
+		return err
+	}
+	for i := 0; i < k; i++ {
+		if err := singleWriter(st.wireSlices[i]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func readBatchFromCh(
@@ -210,33 +386,10 @@ func (c *ClientConn) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 		prevTx := c.lastTxNano.Load()
 		rxLen, rxCap := len(c.rxCh), cap(c.rxCh)
 		baseIPID := c.ipID.Add(uint32(k)) - uint32(k) + 1
-		seq := baseSeq
-		for i := 0; i < k; i++ {
-			sl := st.sealedLens[i]
-			flags := packet.FlagACK
-			if i == k-1 || sl < 1200 || nowNs-prevTx > int64(2*time.Millisecond) {
-				flags = packet.FlagPSH | packet.FlagACK
-			}
-			win := c.winTrack.advertise(rxLen, rxCap, seq)
-			frameLen, err := c.tpl.BuildDataFrameWithOpts(st.frames[i][:], sl, seq, ack, flags, win, uint16(baseIPID+uint32(i)))
-			if err != nil {
-				releaseFrames(k)
-				return sentTotal, err
-			}
-			st.wireSlices[i] = st.frames[i][:frameLen]
-			seq += uint32(sl)
-		}
-
-		var writeErr error
-		if c.batchWriter != nil {
-			_, writeErr = c.batchWriter(st.wireSlices[:k])
-		} else {
-			for i := 0; i < k; i++ {
-				if writeErr = c.writer(st.wireSlices[i]); writeErr != nil {
-					break
-				}
-			}
-		}
+		writeErr := flushRunWithGSO(
+			st, &c.tpl, c.gsoWriter, c.batchWriter, c.writer,
+			hdrLen, k, baseSeq, ack, baseIPID, nowNs, prevTx, rxLen, rxCap, &c.winTrack,
+		)
 		releaseFrames(k)
 		if writeErr != nil {
 			return sentTotal, writeErr
@@ -361,41 +514,51 @@ func (s *ServerConn) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 			prevTx := peer.lastTxNano.Load()
 			baseIPID := peer.ipID.Add(uint32(runLen)) - uint32(runLen) + 1
 
-			for i := runStart; i < runEnd; i++ {
-				sl := st.sealedLens[i]
-				flags := packet.FlagACK
-				if i == runEnd-1 || sl < 1200 || nowNs-prevTx > int64(2*time.Millisecond) {
-					flags = packet.FlagPSH | packet.FlagACK
-				}
-				win := peer.winTrack.advertise(rxLen, rxCap, seq)
-				frameLen, err := peer.tpl.BuildDataFrameWithOpts(
-					st.frames[i][:], sl, seq, ack, flags, win, uint16(baseIPID+uint32(i-runStart)),
+			var writeErr error
+			if s.linkGSO != nil && s.linkGSO.GSOEnabled() && runLen >= 2 {
+				// Copy run slices into index 0..runLen-1 view when runStart == 0 (common case)
+				// or reuse flushRunWithGSO directly via a local batch helper.
+				writeErr = flushServerRunWithGSO(
+					st, &peer.tpl, s.linkGSO, s.linkBatch, s.link.WritePacketData,
+					hdrLen, runStart, runEnd, seq, ack, baseIPID, nowNs, prevTx, rxLen, rxCap, &peer.winTrack,
 				)
-				if err != nil {
-					releaseFrames(runEnd)
-					return sentTotal, err
+			} else {
+				curSeq := seq
+				for i := runStart; i < runEnd; i++ {
+					sl := st.sealedLens[i]
+					flags := packet.FlagACK
+					if i == runEnd-1 || sl < 1200 || nowNs-prevTx > int64(2*time.Millisecond) {
+						flags = packet.FlagPSH | packet.FlagACK
+					}
+					win := peer.winTrack.advertise(rxLen, rxCap, curSeq)
+					frameLen, err := peer.tpl.BuildDataFrameWithOpts(
+						st.frames[i][:], sl, curSeq, ack, flags, win, uint16(baseIPID+uint32(i-runStart)),
+					)
+					if err != nil {
+						releaseFrames(runEnd)
+						return sentTotal, err
+					}
+					st.wireSlices[i] = st.frames[i][:frameLen]
+					curSeq += uint32(sl)
 				}
-				st.wireSlices[i] = st.frames[i][:frameLen]
-				seq += uint32(sl)
+				if s.linkBatch != nil {
+					_, writeErr = s.linkBatch.WritePacketBatch(st.wireSlices[runStart:runEnd])
+				} else {
+					for i := runStart; i < runEnd; i++ {
+						if writeErr = s.link.WritePacketData(st.wireSlices[i]); writeErr != nil {
+							break
+						}
+					}
+				}
 			}
 			peer.lastTxNano.Store(nowNs)
+			if writeErr != nil {
+				releaseFrames(runEnd)
+				return sentTotal, writeErr
+			}
 			runStart = runEnd
 		}
-
-		var writeErr error
-		if s.linkBatch != nil {
-			_, writeErr = s.linkBatch.WritePacketBatch(st.wireSlices[:k])
-		} else {
-			for i := 0; i < k; i++ {
-				if writeErr = s.link.WritePacketData(st.wireSlices[i]); writeErr != nil {
-					break
-				}
-			}
-		}
 		releaseFrames(k)
-		if writeErr != nil {
-			return sentTotal, writeErr
-		}
 		if s.cfg.Hooks.OnTx != nil && totalPlain > 0 {
 			s.cfg.Hooks.OnTx(totalPlain)
 		}
@@ -403,4 +566,122 @@ func (s *ServerConn) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 		off = end
 	}
 	return sentTotal, nil
+}
+
+func flushServerRunWithGSO(
+	st *fakeTCPBatchState,
+	tpl *packet.HeaderTemplate,
+	gso rawlink.GSOBatchWriter,
+	batchWriter rawlink.BatchWriter,
+	singleWriter func([]byte) error,
+	hdrLen, runStart, runEnd int,
+	baseSeq, ack uint32,
+	baseIPID uint32,
+	nowNs, prevTx int64,
+	rxLen, rxCap int,
+	winTrack *tcpWindowTracker,
+) error {
+	maxTCPPay := tpl.MaxTCPPayload()
+	nItems := 0
+	segCursor := 0
+	seq := baseSeq
+	ipIdx := uint32(0)
+	for gStart := runStart; gStart < runEnd; {
+		sl := st.sealedLens[gStart]
+		gEnd := gStart + 1
+		if sl >= gsoMinSegLen && sl <= maxTCPPay {
+			for gEnd < runEnd &&
+				st.sealedLens[gEnd] == sl &&
+				(gEnd-gStart) < gsoMaxSegsPerItem &&
+				(gEnd-gStart+1)*sl <= gsoMaxSuperBytes {
+				gEnd++
+			}
+		}
+		runN := gEnd - gStart
+		flags := packet.FlagACK
+		if gEnd == runEnd || sl < 1200 || nowNs-prevTx > int64(2*time.Millisecond) {
+			flags = packet.FlagPSH | packet.FlagACK
+		}
+		win := winTrack.advertise(rxLen, rxCap, seq)
+		st.gsoSpan[nItems] = [2]int{gStart, gEnd}
+		st.gsoSeq[nItems] = seq
+		st.gsoFlags[nItems] = flags
+		st.gsoWin[nItems] = win
+		if runN >= 2 {
+			totalPay := runN * sl
+			it := &st.gsoItems[nItems]
+			if hLen, err := tpl.BuildGSOSuperHeader(
+				st.gsoHdrs[nItems][:], &it.VNetHdr, sl, totalPay,
+				seq, ack, flags, win, uint16(baseIPID+ipIdx),
+			); err == nil {
+				it.IsGSO = true
+				it.Hdr = st.gsoHdrs[nItems][:hLen]
+				for j := 0; j < runN; j++ {
+					st.gsoSegs[segCursor+j] = st.frames[gStart+j][hdrLen : hdrLen+sl]
+				}
+				it.Segs = st.gsoSegs[segCursor : segCursor+runN]
+				segCursor += runN
+				seq += uint32(totalPay)
+				ipIdx += uint32(runN)
+				nItems++
+				gStart = gEnd
+				continue
+			}
+		}
+		frameLen, err := tpl.BuildDataFrameWithOpts(st.frames[gStart][:], sl, seq, ack, flags, win, uint16(baseIPID+ipIdx))
+		if err != nil {
+			return err
+		}
+		st.wireSlices[gStart] = st.frames[gStart][:frameLen]
+		st.gsoItems[nItems] = rawlink.GSOBatchItem{IsGSO: false, Hdr: st.wireSlices[gStart]}
+		seq += uint32(sl)
+		ipIdx++
+		nItems++
+		gStart++
+	}
+	sentItems, err := gso.WriteGSOBatch(st.gsoItems[:nItems])
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, rawlink.ErrGSOUnsupported) {
+		return err
+	}
+	fbN := 0
+	for u := sentItems; u < nItems; u++ {
+		sp := st.gsoSpan[u]
+		if !st.gsoItems[u].IsGSO {
+			st.fbSlices[fbN] = st.wireSlices[sp[0]]
+			fbN++
+			continue
+		}
+		uSeq := st.gsoSeq[u]
+		uWin := st.gsoWin[u]
+		for j := sp[0]; j < sp[1]; j++ {
+			sl := st.sealedLens[j]
+			uFlags := packet.FlagACK
+			if j == sp[1]-1 {
+				uFlags = st.gsoFlags[u]
+			}
+			fLen, ferr := tpl.BuildDataFrameWithOpts(st.frames[j][:], sl, uSeq, ack, uFlags, uWin, uint16(baseIPID+uint32(j-runStart)))
+			if ferr != nil {
+				return ferr
+			}
+			st.fbSlices[fbN] = st.frames[j][:fLen]
+			fbN++
+			uSeq += uint32(sl)
+		}
+	}
+	if fbN == 0 {
+		return nil
+	}
+	if batchWriter != nil {
+		_, err = batchWriter.WritePacketBatch(st.fbSlices[:fbN])
+		return err
+	}
+	for i := 0; i < fbN; i++ {
+		if err = singleWriter(st.fbSlices[i]); err != nil {
+			return err
+		}
+	}
+	return nil
 }

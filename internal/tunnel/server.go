@@ -15,6 +15,11 @@ import (
 	"kcp-over-tcp/internal/faketcp"
 )
 
+var (
+	serverDeadNoRx       = 12 * time.Second
+	serverSilentDeadNoRx = 35 * time.Second
+)
+
 type Server struct {
 	conn     *faketcp.ServerConn
 	cfg      *config.Config
@@ -158,10 +163,35 @@ func (s *Server) serveSession(ctx context.Context, kcpSess *kcp.UDPSession) {
 	defer smuxSess.Close()
 
 	go func() {
-		select {
-		case <-ctx.Done():
-			_ = smuxSess.Close()
-		case <-smuxSess.CloseChan():
+		ticker := time.NewTicker(3 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				_ = smuxSess.Close()
+				return
+			case <-smuxSess.CloseChan():
+				return
+			case now := <-ticker.C:
+				if peerAddr == nil {
+					continue
+				}
+				lastRx := s.conn.PeerLastAuthRxNano(peerAddr)
+				if lastRx <= 0 {
+					continue
+				}
+				noRx := time.Duration(now.UnixNano() - lastRx)
+				if noRx < serverDeadNoRx {
+					continue
+				}
+				tm := kcpSess.GetTelemetry()
+				if tm.DeadLink || (tm.InFlight > 0 && tm.MaxXmit >= 12) || noRx >= serverSilentDeadNoRx {
+					_ = smuxSess.Close()
+					_ = kcpSess.Close()
+					s.conn.ClosePeer(peerAddr)
+					return
+				}
+			}
 		}
 	}()
 
