@@ -17,7 +17,6 @@ const (
 	maxFallbackOOO      = 8
 	fallbackDialTimeout = 3 * time.Second
 	fallbackMaxLifetime = 15 * time.Second
-	fallbackMaxSegLen   = 1360
 )
 
 // fallbackPeer transparently relays an unauthenticated active probe (e.g. openssl, curl,
@@ -34,6 +33,7 @@ type fallbackPeer struct {
 	finSeen bool
 	finSeq  uint32
 	ipID     atomic.Uint32
+	peerMSS  uint16
 	winTrack tcpWindowTracker
 	inCh     chan []byte
 	finCh   chan struct{}
@@ -110,16 +110,17 @@ func (s *ServerConn) startFallback(key PeerKey, pe *pendingEntry, pkt *packet.Pa
 	}
 	delete(s.pending, key)
 	fp := &fallbackPeer{
-		key:    key,
-		tpl:    pe.tpl,
-		sndNxt: pe.isnS + 1,
-		rcvNxt: pe.isnC + 1,
-		ooo:    make(map[uint32][]byte, 4),
-		inCh:   make(chan []byte, 32),
-		finCh:  make(chan struct{}),
-		doneCh: make(chan struct{}),
+		key:     key,
+		tpl:     pe.tpl,
+		sndNxt:  pe.isnS + 1,
+		rcvNxt:  pe.isnC + 1,
+		ooo:     make(map[uint32][]byte, 4),
+		peerMSS: pe.peerOffer.MSS,
+		inCh:    make(chan []byte, 32),
+		finCh:   make(chan struct{}),
+		doneCh:  make(chan struct{}),
 	}
-	fp.ipID.Store(cryptoRandUint32() & 0xFFFF)
+	fp.ipID.Store(pe.ipID.Load())
 	fp.winTrack.init(serverProfileLinux.initWindow(pe.tpl.IsIPv6()), serverProfileLinux.maxWin, serverProfileLinux.wscale)
 	fp.winTrack.setNegotiatedScale(serverProfileLinux.wscale, pe.peerOffer.Scale)
 	fp.winTrack.onRecv(uint32(len(pkt.Payload)))
@@ -197,10 +198,11 @@ func (s *ServerConn) sendFallbackFIN(fp *fallbackPeer) {
 }
 
 func (s *ServerConn) sendFallbackData(fp *fallbackPeer, data []byte) {
+	segMax := effectiveSegMSS(&fp.tpl, fp.peerMSS)
 	for len(data) > 0 {
 		n := len(data)
-		if n > fallbackMaxSegLen {
-			n = fallbackMaxSegLen
+		if n > segMax {
+			n = segMax
 		}
 		seg := data[:n]
 		data = data[n:]

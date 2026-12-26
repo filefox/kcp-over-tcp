@@ -56,6 +56,7 @@ type ClientConn struct {
 	establishedAt    time.Time
 	handshake        *crypto.ClientHandshake
 	tlsHandshake     *crypto.TLSClientHandshake
+	wireCipherSuite  uint16
 	cipher           *crypto.SessionCipher
 	cipherAtomic     atomic.Pointer[crypto.SessionCipher]
 
@@ -310,23 +311,33 @@ synDone:
 	}
 
 	// Phase 2: Immediately send 1-RTT ClientAuth with fixed authSeq on retry.
+	// Start at the negotiated peer MSS (1460/1440 on standard links) and step down
+	// on timeout to tolerate un-clamped low-MTU tunnel blackholes.
 	backoff = 200 * time.Millisecond
+	attempt := 0
 	for {
-		if err := c.sendRawPayload(clientAuth, authSeq, ackNum); err != nil {
+		maxSeg := effectiveSegMSS(&c.tpl, uint16(c.peerMSS.Load()))
+		if attempt == 1 && maxSeg > 1360 {
+			maxSeg = 1360
+		} else if attempt >= 2 && maxSeg > 1200 {
+			maxSeg = 1200
+		}
+		if err := c.sendRawPayload(clientAuth, authSeq, ackNum, maxSeg); err != nil {
 			return fmt.Errorf("%w: send ClientAuth: %v", ErrHandshakeFail, err)
 		}
 		timer := time.NewTimer(backoff)
 		select {
 		case <-c.authDoneCh:
 			timer.Stop()
-			// ACK ServerAuth and (in TLS mode) send realistic TLS 1.3 CCS + Finished flight.
+			// ACK ServerAuth and (in TLS mode) send RFC 8446-compliant CCS + Finished flight.
 			if c.cfg.TLS.Enabled {
-				finFlight := crypto.BuildTLSClientFinishedFlight()
 				c.stateMu.Lock()
+				suite := c.wireCipherSuite
 				s := c.sndNxt
+				finFlight := crypto.BuildTLSClientFinishedFlightForCipher(suite)
 				c.sndNxt += uint32(len(finFlight))
 				c.stateMu.Unlock()
-				_ = c.sendRawPayload(finFlight, s, c.rcvNxtAtomic.Load())
+				_ = c.sendRawPayload(finFlight, s, c.rcvNxtAtomic.Load(), 0)
 			} else {
 				c.stateMu.Lock()
 				s := c.sndNxt
@@ -341,6 +352,7 @@ synDone:
 			timer.Stop()
 			return fmt.Errorf("%w: ServerAuth timeout: %v", ErrHandshakeFail, ctx.Err())
 		case <-timer.C:
+			attempt++
 			backoff += 100 * time.Millisecond
 			if backoff > 400*time.Millisecond {
 				backoff = 400 * time.Millisecond
@@ -350,6 +362,9 @@ synDone:
 }
 
 func (c *ClientConn) nextIPID() uint16 {
+	if c.stackProfile.zeroIPID {
+		return 0
+	}
 	return uint16(c.ipID.Add(1))
 }
 
@@ -464,8 +479,10 @@ func (c *ClientConn) sendFIN() {
 	c.pool.Put(buf)
 }
 
-func (c *ClientConn) sendRawPayload(payload []byte, seq, ack uint32) error {
-	const maxSeg = 1360
+func (c *ClientConn) sendRawPayload(payload []byte, seq, ack uint32, maxSeg int) error {
+	if maxSeg <= 0 {
+		maxSeg = effectiveSegMSS(&c.tpl, uint16(c.peerMSS.Load()))
+	}
 	hdrLen := c.tpl.HeaderLen()
 	for off := 0; off < len(payload) || (len(payload) == 0 && off == 0); {
 		end := off + maxSeg
@@ -706,6 +723,9 @@ func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[pac
 			}
 			c.stateMu.Lock()
 			if c.phase == clientPhaseAuthSent {
+				if tlsHS != nil {
+					c.wireCipherSuite = tlsHS.WireCipherSuite()
+				}
 				c.cipher = sessCipher
 				c.cipherAtomic.Store(sessCipher)
 				c.handshake = nil

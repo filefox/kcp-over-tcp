@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtaci/smux"
+
 	"kcp-over-tcp/internal/config"
 	"kcp-over-tcp/internal/faketcp"
 	"kcp-over-tcp/internal/rawlink"
@@ -386,5 +388,25 @@ func TestClientPoolUpdateTargetSwitchesServer(t *testing.T) {
 
 	if got := roundTrip("yo"); got != "srvB:yo" {
 		t.Fatalf("after switch got %q, want srvB:yo", got)
+	}
+}
+
+func TestNewSmuxConfigRandomizedKeepAlive(t *testing.T) {
+	seen := make(map[time.Duration]bool)
+	for i := 0; i < 16; i++ {
+		cfg := NewSmuxConfig()
+		if err := smux.VerifyConfig(cfg); err != nil {
+			t.Fatalf("smux.VerifyConfig failed: %v", err)
+		}
+		if cfg.KeepAliveInterval < 9*time.Second || cfg.KeepAliveInterval >= 15*time.Second {
+			t.Fatalf("KeepAliveInterval = %s out of [9s, 15s)", cfg.KeepAliveInterval)
+		}
+		if cfg.KeepAliveTimeout != 45*time.Second {
+			t.Fatalf("KeepAliveTimeout = %s, want 45s", cfg.KeepAliveTimeout)
+		}
+		seen[cfg.KeepAliveInterval] = true
+	}
+	if len(seen) < 2 {
+		t.Fatalf("expected randomized KeepAliveInterval across calls, got only %d distinct value(s)", len(seen))
 	}
 }

@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/net/ipv4"
+
 	"kcp-over-tcp/internal/crypto"
 	"kcp-over-tcp/internal/packet"
 	"kcp-over-tcp/internal/rawlink"
@@ -547,5 +549,174 @@ func TestPassiveSYNACKMSSClamping(t *testing.T) {
 	}
 	if got := srv.SafeKCPMTU(cli.LocalAddr(), true); got != wantMTU {
 		t.Fatalf("server SafeKCPMTU(true) = %d, want %d", got, wantMTU)
+	}
+}
+
+func TestEphemeralPortSafariZeroIPIDMSSAndServerIPIDContinuity(t *testing.T) {
+	cliLink, srvLink := rawlink.NewMockPair()
+	defer cliLink.Close()
+	defer srvLink.Close()
+	cliEnv, srvEnv := testEnvs()
+
+	var mu sync.Mutex
+	var cliFrames [][]byte
+	var srvFrames [][]byte
+	cliLink.SetOnWrite(func(raw []byte) {
+		mu.Lock()
+		cliFrames = append(cliFrames, append([]byte(nil), raw...))
+		mu.Unlock()
+	})
+	srvLink.SetOnWrite(func(raw []byte) {
+		mu.Lock()
+		srvFrames = append(srvFrames, append([]byte(nil), raw...))
+		mu.Unlock()
+	})
+
+	srv, err := ListenServer(srvLink, ServerConfig{
+		Env: srvEnv, ListenPort: 443, PSK: []byte("fp-audit-psk"), Cipher: "aes-128-gcm",
+		TLS:            crypto.TLSOptions{Enabled: true, ServerNames: []string{"www.microsoft.com"}},
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("ListenServer: %v", err)
+	}
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cli, err := DialClient(ctx, cliLink, ClientConfig{
+		Env: cliEnv, ServerIP: srvEnv.LocalIP, ServerPort: 443, PSK: []byte("fp-audit-psk"), Cipher: "aes-128-gcm",
+		TLS:            crypto.TLSOptions{Enabled: true, SNI: "www.microsoft.com", Fingerprint: "safari"},
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("DialClient: %v", err)
+	}
+	defer cli.Close()
+
+	// 1. Ephemeral port must fall in IANA / Windows / macOS range [49152, 65535].
+	cliPort := cli.LocalAddr().(*PeerAddr).Port
+	if cliPort < 49152 {
+		t.Fatalf("client ephemeral port = %d, want >= 49152", cliPort)
+	}
+
+	// 2. Safari WriteTo and WriteBatch frames must keep IPv4 ID == 0.
+	if _, err := cli.WriteTo([]byte("safari-single"), cli.RemoteAddr()); err != nil {
+		t.Fatalf("WriteTo: %v", err)
+	}
+	msgs := []ipv4.Message{
+		{Buffers: [][]byte{bytes.Repeat([]byte("A"), 1200)}},
+		{Buffers: [][]byte{bytes.Repeat([]byte("B"), 1200)}},
+		{Buffers: [][]byte{bytes.Repeat([]byte("C"), 1200)}},
+		{Buffers: [][]byte{bytes.Repeat([]byte("D"), 1200)}},
+	}
+	if n, err := cli.WriteBatch(msgs, 0); err != nil || n != len(msgs) {
+		t.Fatalf("WriteBatch: n=%d err=%v", n, err)
+	}
+	buf := make([]byte, 1600)
+	for i := 0; i < 5; i++ {
+		_ = srv.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, _, err := srv.ReadFrom(buf); err != nil {
+			t.Fatalf("srv.ReadFrom(%d): %v", i, err)
+		}
+	}
+
+	mu.Lock()
+	cFrames := append([][]byte(nil), cliFrames...)
+	sFrames := append([][]byte(nil), srvFrames...)
+	mu.Unlock()
+
+	var firstCHSegLen int
+	for i, raw := range cFrames {
+		if len(raw) < 34 {
+			continue
+		}
+		if ipID := binary.BigEndian.Uint16(raw[18:20]); ipID != 0 {
+			t.Fatalf("safari client frame[%d] IPv4 ID = %d, want 0", i, ipID)
+		}
+		var pf packet.ParsedFrame
+		if packet.ParseFrame(raw, false, &pf) == nil && firstCHSegLen == 0 && len(pf.Payload) > 0 {
+			firstCHSegLen = len(pf.Payload)
+		}
+	}
+	// 3. ClientHello first segment must use negotiated MSS=1460 (not hardcoded 1360).
+	if firstCHSegLen != packet.MaxTCPPayload {
+		t.Fatalf("ClientHello first segment len = %d, want %d (MSS)", firstCHSegLen, packet.MaxTCPPayload)
+	}
+
+	// 4. Server mid-flight ACK IP ID -> ServerHello IP ID must advance sequentially by +1.
+	var ackID, shID uint16
+	var gotAck, gotSH bool
+	for _, raw := range sFrames {
+		var pf packet.ParsedFrame
+		if packet.ParseFrame(raw, false, &pf) != nil {
+			continue
+		}
+		if (pf.Flags & packet.FlagSYN) != 0 {
+			continue
+		}
+		id := binary.BigEndian.Uint16(raw[18:20])
+		if !gotAck && pf.Flags == packet.FlagACK && len(pf.Payload) == 0 {
+			ackID = id
+			gotAck = true
+		} else if gotAck && !gotSH && len(pf.Payload) > 0 {
+			shID = id
+			gotSH = true
+			break
+		}
+	}
+	if !gotAck || !gotSH {
+		t.Fatalf("missing server mid-flight ACK (%v) or ServerHello (%v)", gotAck, gotSH)
+	}
+	if shID != ackID+1 {
+		t.Fatalf("server IP ID discontinuity: mid-ACK=%d ServerHello=%d (want %d)", ackID, shID, ackID+1)
+	}
+}
+
+func TestFallbackMSSSegmentation(t *testing.T) {
+	cliLink, srvLink := rawlink.NewMockPair()
+	defer cliLink.Close()
+	defer srvLink.Close()
+	cliEnv, srvEnv := testEnvs()
+
+	srv, err := ListenServer(srvLink, ServerConfig{
+		Env: srvEnv, ListenPort: 443, PSK: []byte("fb-mss-psk"), VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("ListenServer: %v", err)
+	}
+	defer srv.Close()
+
+	tpl := packet.NewHeaderTemplate(net.HardwareAddr(srvEnv.LocalMAC[:]), net.HardwareAddr(cliEnv.LocalMAC[:]), srvEnv.LocalIP, cliEnv.LocalIP, 443, 55000)
+	fp := &fallbackPeer{
+		tpl:     tpl,
+		sndNxt:  100,
+		rcvNxt:  200,
+		peerMSS: 1460,
+	}
+	fp.winTrack.init(serverProfileLinux.initWindow(false), serverProfileLinux.maxWin, serverProfileLinux.wscale)
+
+	srv.sendFallbackData(fp, make([]byte, 2000))
+	raw1, err := cliLink.ZeroCopyReadPacketData()
+	if err != nil {
+		t.Fatalf("read seg1: %v", err)
+	}
+	var pf1 packet.ParsedFrame
+	if err := packet.ParseFrame(raw1, true, &pf1); err != nil {
+		t.Fatalf("ParseFrame seg1: %v", err)
+	}
+	if len(pf1.Payload) != 1460 {
+		t.Fatalf("fallback seg1 len = %d, want 1460", len(pf1.Payload))
+	}
+	raw2, err := cliLink.ZeroCopyReadPacketData()
+	if err != nil {
+		t.Fatalf("read seg2: %v", err)
+	}
+	var pf2 packet.ParsedFrame
+	if err := packet.ParseFrame(raw2, true, &pf2); err != nil {
+		t.Fatalf("ParseFrame seg2: %v", err)
+	}
+	if len(pf2.Payload) != 540 {
+		t.Fatalf("fallback seg2 len = %d, want 540", len(pf2.Payload))
 	}
 }

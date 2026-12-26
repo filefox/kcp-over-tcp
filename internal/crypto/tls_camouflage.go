@@ -109,14 +109,24 @@ type TLSOptions struct {
 }
 
 type TLSClientHandshake struct {
-	psk         []byte
-	isnC        uint32
-	isnS        uint32
-	sni         string
-	priv        *ecdh.PrivateKey
-	clientPub   [PubKeyLen]byte
-	clientNonce [NonceLen]byte
-	clientTag   [AuthTagLen]byte
+	psk             []byte
+	isnC            uint32
+	isnS            uint32
+	sni             string
+	priv            *ecdh.PrivateKey
+	clientPub       [PubKeyLen]byte
+	clientNonce     [NonceLen]byte
+	clientTag       [AuthTagLen]byte
+	wireCipherSuite uint16
+}
+
+// WireCipherSuite returns the TLS 1.3 cipher suite advertised by the server's
+// ServerHello record (e.g. 0x1301, 0x1302, or 0x1303).
+func (h *TLSClientHandshake) WireCipherSuite() uint16 {
+	if h == nil {
+		return 0
+	}
+	return h.wireCipherSuite
 }
 
 func computeTLSClientTag(psk []byte, isnC, isnS uint32, clientPub, clientNonce []byte, sni string) [AuthTagLen]byte {
@@ -944,12 +954,14 @@ func buildServerHelloFlight(serverRandom [32]byte, echoedSessionID [32]byte, ser
 	return out
 }
 
-// BuildTLSClientFinishedFlight builds a realistic TLS 1.3 client ChangeCipherSpec (6B) +
-// encrypted Finished ApplicationData record (52..83B) sent once right after ServerHello.
-func BuildTLSClientFinishedFlight() []byte {
-	var b [1]byte
-	_, _ = rand.Read(b[:])
-	finLen := 52 + int(b[0]%32)
+// BuildTLSClientFinishedFlightForCipher builds an RFC 8446-compliant TLS 1.3 client
+// ChangeCipherSpec (6B) + encrypted Finished ApplicationData record sent once right
+// after ServerHello: 53B (SHA-256 suites) or 69B (AES-256-GCM / SHA-384).
+func BuildTLSClientFinishedFlightForCipher(cipherSuite uint16) []byte {
+	finLen := 53 // 4B handshake + 32B SHA-256 verify_data + 1B content_type + 16B AEAD tag
+	if cipherSuite == tlsCipherAES256GCM {
+		finLen = 69 // 4B handshake + 48B SHA-384 verify_data + 1B content_type + 16B AEAD tag
+	}
 	out := make([]byte, 6+5+finLen)
 	// Record 1: ChangeCipherSpec
 	out[0], out[1], out[2], out[3], out[4], out[5] = TLSRecordChangeCipherSpec, 0x03, 0x03, 0x00, 0x01, 0x01
@@ -958,6 +970,12 @@ func BuildTLSClientFinishedFlight() []byte {
 	binary.BigEndian.PutUint16(out[9:11], uint16(finLen))
 	_, _ = rand.Read(out[11:])
 	return out
+}
+
+// BuildTLSClientFinishedFlight builds an RFC 8446 TLS 1.3 client ChangeCipherSpec (6B) +
+// encrypted Finished ApplicationData record (53B for SHA-256 suites).
+func BuildTLSClientFinishedFlight() []byte {
+	return BuildTLSClientFinishedFlightForCipher(tlsCipherAES128GCM)
 }
 
 // SplitTLSRecordsForTCP packs complete TLS records from flight into TCP-sized segments (<=maxSeg)
@@ -999,6 +1017,7 @@ type parsedServerHelloFlight struct {
 	serverNonce    [NonceLen]byte
 	serverRandTail [16]byte
 	sessionID      [AuthTagLen]byte
+	cipherSuite    uint16
 	serverPub      [PubKeyLen]byte
 	serverTag      [AuthTagLen]byte
 }
@@ -1042,6 +1061,7 @@ func parseServerHelloFlight(raw []byte) (*parsedServerHelloFlight, error) {
 			}
 			copy(out.sessionID[:], body[off:off+sidLen])
 			off += sidLen
+			out.cipherSuite = binary.BigEndian.Uint16(body[off : off+2])
 			off += 3 // cipher_suite (2B) + compression (1B)
 			extLenTotal := int(binary.BigEndian.Uint16(body[off : off+2]))
 			off += 2
@@ -1166,6 +1186,7 @@ func (h *TLSClientHandshake) Complete(serverFlight []byte, cipherName string) (*
 	if err != nil {
 		return nil, err
 	}
+	h.wireCipherSuite = parsed.cipherSuite
 	return NewTLSSessionCipher(selectedCipher, keyC2S, ivC2S, hpC2S, keyS2C, ivS2C, hpS2C)
 }
 

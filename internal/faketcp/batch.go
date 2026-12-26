@@ -72,6 +72,7 @@ func flushRunWithGSO(
 	hdrLen, k int,
 	baseSeq, ack uint32,
 	baseIPID uint32,
+	zeroIPID bool,
 	nowNs, prevTx int64,
 	rxLen, rxCap int,
 	winTrack *tcpWindowTracker,
@@ -104,12 +105,16 @@ func flushRunWithGSO(
 			st.gsoSeq[nItems] = seq
 			st.gsoFlags[nItems] = flags
 			st.gsoWin[nItems] = win
+			ipID := uint16(0)
+			if !zeroIPID {
+				ipID = uint16(baseIPID + ipIdx)
+			}
 			if runN >= 2 {
 				totalPay := runN * sl
 				it := &st.gsoItems[nItems]
 				if hLen, err := tpl.BuildGSOSuperHeader(
 					st.gsoHdrs[nItems][:], &it.VNetHdr, sl, totalPay,
-					seq, ack, flags, win, uint16(baseIPID+ipIdx),
+					seq, ack, flags, win, ipID,
 				); err == nil {
 					it.IsGSO = true
 					it.Hdr = st.gsoHdrs[nItems][:hLen]
@@ -126,7 +131,7 @@ func flushRunWithGSO(
 				}
 			}
 			// Singleton segment: build complete standard frame inline to preserve wire ordering.
-			frameLen, err := tpl.BuildDataFrameWithOpts(st.frames[gStart][:], sl, seq, ack, flags, win, uint16(baseIPID+ipIdx))
+			frameLen, err := tpl.BuildDataFrameWithOpts(st.frames[gStart][:], sl, seq, ack, flags, win, ipID)
 			if err != nil {
 				return err
 			}
@@ -165,7 +170,11 @@ func flushRunWithGSO(
 				if j == sp[1]-1 {
 					uFlags = st.gsoFlags[u]
 				}
-				fLen, ferr := tpl.BuildDataFrameWithOpts(st.frames[j][:], sl, uSeq, ack, uFlags, uWin, uint16(baseIPID+uint32(j)))
+				fbIPID := uint16(0)
+				if !zeroIPID {
+					fbIPID = uint16(baseIPID + uint32(j))
+				}
+				fLen, ferr := tpl.BuildDataFrameWithOpts(st.frames[j][:], sl, uSeq, ack, uFlags, uWin, fbIPID)
 				if ferr != nil {
 					return ferr
 				}
@@ -197,7 +206,11 @@ func flushRunWithGSO(
 			flags = packet.FlagPSH | packet.FlagACK
 		}
 		win := winTrack.advertise(rxLen, rxCap, seq)
-		frameLen, err := tpl.BuildDataFrameWithOpts(st.frames[i][:], sl, seq, ack, flags, win, uint16(baseIPID+uint32(i)))
+		ipID := uint16(0)
+		if !zeroIPID {
+			ipID = uint16(baseIPID + uint32(i))
+		}
+		frameLen, err := tpl.BuildDataFrameWithOpts(st.frames[i][:], sl, seq, ack, flags, win, ipID)
 		if err != nil {
 			return err
 		}
@@ -385,10 +398,13 @@ func (c *ClientConn) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 		nowNs := time.Now().UnixNano()
 		prevTx := c.lastTxNano.Load()
 		rxLen, rxCap := len(c.rxCh), cap(c.rxCh)
-		baseIPID := c.ipID.Add(uint32(k)) - uint32(k) + 1
+		var baseIPID uint32
+		if !c.stackProfile.zeroIPID {
+			baseIPID = c.ipID.Add(uint32(k)) - uint32(k) + 1
+		}
 		writeErr := flushRunWithGSO(
 			st, &c.tpl, c.gsoWriter, c.batchWriter, c.writer,
-			hdrLen, k, baseSeq, ack, baseIPID, nowNs, prevTx, rxLen, rxCap, &c.winTrack,
+			hdrLen, k, baseSeq, ack, baseIPID, c.stackProfile.zeroIPID, nowNs, prevTx, rxLen, rxCap, &c.winTrack,
 		)
 		releaseFrames(k)
 		if writeErr != nil {

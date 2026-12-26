@@ -384,3 +384,80 @@ func TestSharePortMixedSharedAndDedicated(t *testing.T) {
 		t.Fatalf("ActiveCount = %d, want 2 (1 dedicated + 1 shared)", srv.ActiveCount())
 	}
 }
+
+func TestSharePortInheritsKernelWScale(t *testing.T) {
+	cliLink, srvLink := rawlink.NewMockPair()
+	defer cliLink.Close()
+	defer srvLink.Close()
+	cliEnv, srvEnv := testEnvs()
+	psk := []byte("share-wscale-psk")
+
+	verdicts := make(chan shareVerdictRec, 8)
+	srv, err := ListenServer(srvLink, ServerConfig{
+		Env:        srvEnv,
+		ListenPort: 443,
+		SharePort:  true,
+		ShareVerdict: func(id, verdict, mark uint32) {
+			verdicts <- shareVerdictRec{id: id, verdict: verdict, mark: mark}
+		},
+		PSK:            psk,
+		Cipher:         "aes-128-gcm",
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("ListenServer: %v", err)
+	}
+	defer srv.Close()
+
+	const cliPort = uint16(54321)
+	const isnC, isnS = uint32(1111), uint32(2222)
+	cliTpl := packet.NewHeaderTemplate(cliEnv.LocalMAC[:], srvEnv.LocalMAC[:], cliEnv.LocalIP, srvEnv.LocalIP, cliPort, 443)
+	srvTpl := packet.NewHeaderTemplate(srvEnv.LocalMAC[:], cliEnv.LocalMAC[:], srvEnv.LocalIP, cliEnv.LocalIP, 443, cliPort)
+
+	var synBuf, saBuf, authBuf [packet.MaxFrameSize]byte
+	// Client offers WScale=8, kernel SYN-ACK advertises non-default WScale=9.
+	cliOpts := []byte{0x02, 0x04, 0x05, 0xB4, 0x01, 0x03, 0x03, 0x08, 0x01, 0x01, 0x04, 0x02}
+	synN := cliTpl.BuildSYNWithOpts(synBuf[:], isnC, 64240, cliOpts, 1)
+	_ = cliLink.WritePacketData(synBuf[:synN])
+
+	kernelOpts := []byte{0x02, 0x04, 0x05, 0xB4, 0x01, 0x01, 0x04, 0x02, 0x01, 0x03, 0x03, 0x09}
+	saN := srvTpl.BuildSYNACKWithOpts(saBuf[:], isnS, isnC+1, 64240, kernelOpts, 0)
+	_ = cliLink.WritePacketData(saBuf[:saN])
+
+	key := srv.peerKey(cliEnv.LocalIP, cliPort, 443)
+	for i := 0; i < 50; i++ {
+		srv.mu.RLock()
+		pe := srv.pending[key]
+		ready := pe != nil && pe.synAckSeen
+		srv.mu.RUnlock()
+		if ready {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	_, authPayload, err := crypto.NewClientHandshake(psk, isnC, isnS)
+	if err != nil {
+		t.Fatalf("NewClientHandshake: %v", err)
+	}
+	copy(authBuf[packet.FixedHeaderLen:], authPayload)
+	fLen, err := cliTpl.BuildDataFrame(authBuf[:], len(authPayload), isnC+1, isnS+1, 2)
+	if err != nil {
+		t.Fatalf("BuildDataFrame: %v", err)
+	}
+	srv.HandleSharePacket(99, authBuf[packet.EthHeaderLen:fLen])
+	v := <-verdicts
+	if v.id != 99 || v.verdict != nfqueue.NFRepeat || v.mark != firewall.MarkShareHijack {
+		t.Fatalf("unexpected verdict: %+v", v)
+	}
+
+	srv.mu.RLock()
+	peer := srv.active[key]
+	srv.mu.RUnlock()
+	if peer == nil {
+		t.Fatal("expected promoted active peer")
+	}
+	if got := peer.winTrack.scale.Load(); got != 9 {
+		t.Fatalf("inherited kernel WScale = %d, want 9", got)
+	}
+}

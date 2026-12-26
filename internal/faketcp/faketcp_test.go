@@ -1382,7 +1382,27 @@ func TestAuthenticatedCloseNoticeAndSpoofedFINIgnored(t *testing.T) {
 		t.Fatalf("ActiveCount = %d, want 1", srv.ActiveCount())
 	}
 
-	// Unauthenticated plain TCP FIN|ACK must be ignored (no spoofed teardown).
+	// Capture server TX frames so we can assert:
+	//  - unauthenticated FIN emits zero reply
+	//  - non-clientAuthSeq 0x16 injection emits zero cachedServerAuth resend
+	//  - authenticated KFIN emits a standard FIN|ACK reply
+	var srvTxMu sync.Mutex
+	var srvTxFlags []uint8
+	var srvTxDataAfterPromo int
+	var trackResend bool
+	srvLink.SetOnWrite(func(raw []byte) {
+		var pf packet.ParsedFrame
+		if packet.ParseFrame(raw, false, &pf) == nil {
+			srvTxMu.Lock()
+			srvTxFlags = append(srvTxFlags, pf.Flags)
+			if trackResend && len(pf.Payload) > 0 {
+				srvTxDataAfterPromo++
+			}
+			srvTxMu.Unlock()
+		}
+	})
+
+	// Unauthenticated plain TCP FIN|ACK must be ignored (no spoofed teardown, no reply).
 	cli.sendFIN()
 	time.Sleep(80 * time.Millisecond)
 	if srv.ActiveCount() != 1 {
@@ -1394,7 +1414,31 @@ func TestAuthenticatedCloseNoticeAndSpoofedFINIgnored(t *testing.T) {
 	default:
 	}
 
-	// Authenticated ClientConn.Close() must immediately remove the peer and invoke the handler.
+	// Inject a spoofed 0x16 TLS Handshake frame at a wrong seq (not clientAuthSeq);
+	// server must NOT resend cachedServerAuth.
+	srvTxMu.Lock()
+	trackResend = true
+	srvTxMu.Unlock()
+	cliTpl := packet.NewHeaderTemplate(cliEnv.LocalMAC[:], srvEnv.LocalMAC[:], cliEnv.LocalIP, srvEnv.LocalIP, cli.localPort, 443)
+	var spoofBuf [packet.MaxFrameSize]byte
+	spoofPayload := []byte{crypto.TLSRecordHandshake, 0x03, 0x01, 0x00, 0x05, 0x01, 0x00, 0x00, 0x01, 0x00}
+	copy(spoofBuf[packet.FixedHeaderLen:], spoofPayload)
+	spoofN, err := cliTpl.BuildDataFrame(spoofBuf[:], len(spoofPayload), cli.isnC+9999, cli.rcvNxtAtomic.Load(), 7)
+	if err != nil {
+		t.Fatalf("BuildDataFrame spoof: %v", err)
+	}
+	_ = cliLink.WritePacketData(spoofBuf[:spoofN])
+	time.Sleep(60 * time.Millisecond)
+	srvTxMu.Lock()
+	resends := srvTxDataAfterPromo
+	txBeforeClose := len(srvTxFlags)
+	trackResend = false
+	srvTxMu.Unlock()
+	if resends != 0 {
+		t.Fatalf("spoofed 0x16 at wrong seq triggered %d server data frame(s), want 0", resends)
+	}
+
+	// Authenticated ClientConn.Close() must immediately remove the peer, emit FIN|ACK, and invoke the handler.
 	_ = cli.Close()
 	select {
 	case addr := <-closedCh:
@@ -1406,6 +1450,18 @@ func TestAuthenticatedCloseNoticeAndSpoofedFINIgnored(t *testing.T) {
 	}
 	if srv.ActiveCount() != 0 {
 		t.Fatalf("ActiveCount after authenticated close = %d, want 0", srv.ActiveCount())
+	}
+	srvTxMu.Lock()
+	gotFINACK := false
+	for _, f := range srvTxFlags[txBeforeClose:] {
+		if f == (packet.FlagFIN | packet.FlagACK) {
+			gotFINACK = true
+			break
+		}
+	}
+	srvTxMu.Unlock()
+	if !gotFINACK {
+		t.Fatal("expected server to reply with FIN|ACK after authenticated KFIN")
 	}
 }
 

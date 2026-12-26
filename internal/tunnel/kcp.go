@@ -1,6 +1,8 @@
 package tunnel
 
 import (
+	"crypto/rand"
+	"encoding/binary"
 	"time"
 
 	kcp "github.com/xtaci/kcp-go/v5"
@@ -111,7 +113,16 @@ func ApplyKCPConfig(sess *kcp.UDPSession, cfg config.KCPConfig) {
 func NewSmuxConfig() *smux.Config {
 	cfg := smux.DefaultConfig()
 	cfg.Version = 2
-	cfg.KeepAliveInterval = 8 * time.Second
+	// Randomize keepalive per session in [9s, 15s) to eliminate the uniform 8.000s
+	// bidirectional heartbeat pulse while staying well below slotSilentDeadNoRx (25s)
+	// and KeepAliveTimeout (45s).
+	var rnd [4]byte
+	if _, err := rand.Read(rnd[:]); err == nil {
+		jitterMs := int(binary.BigEndian.Uint32(rnd[:]) % 6000)
+		cfg.KeepAliveInterval = 9*time.Second + time.Duration(jitterMs)*time.Millisecond
+	} else {
+		cfg.KeepAliveInterval = 11 * time.Second
+	}
 	cfg.KeepAliveTimeout = 45 * time.Second
 	cfg.MaxFrameSize = 65535
 	cfg.MaxReceiveBuffer = 32 * 1024 * 1024

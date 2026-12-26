@@ -153,20 +153,26 @@ func TestTLSHandshakeSNIAllowlistAndDataCamouflage(t *testing.T) {
 		t.Fatalf("Complete(seg0): %v", err)
 	}
 
-	// Verify virtual multi-segment TLS records on bulk 1350B bursts:
-	// first packet has 17 03 03 with multi-KB declared length, subsequent packets omit 17 03 03,
-	// and dropping packet #1 still lets packets #2..#10 decrypt independently with zero HoL!
+	// Verify exact virtual multi-segment TLS records on bulk 1350B batches:
+	// first packet has 17 03 03 with exact run*segLen declared length, subsequent packets omit 17 03 03,
+	// and dropping packet #0 still lets packets #1..#9 decrypt independently with zero HoL!
 	bulkPayload := bytes.Repeat([]byte("KCP-BULK-"), 150) // 1350B
 	var bulkWires [10][]byte
+	bulkDsts := make([][]byte, 10)
+	bulkPlains := make([][]byte, 10)
+	bulkLens := make([]int, 10)
+	for i := 0; i < 10; i++ {
+		bulkDsts[i] = make([]byte, 1600)
+		bulkPlains[i] = bulkPayload
+	}
+	if sealed, err := cliCipher.SealBatchInto(bulkDsts, bulkPlains, bulkLens); err != nil || sealed != 10 {
+		t.Fatalf("SealBatchInto bulk: sealed=%d err=%v", sealed, err)
+	}
 	hdrCount := 0
 	for i := 0; i < 10; i++ {
-		var tmp [1600]byte
-		n, err := cliCipher.SealInto(tmp[:], bulkPayload)
-		if err != nil {
-			t.Fatalf("SealInto bulk %d: %v", i, err)
-		}
-		bulkWires[i] = append([]byte(nil), tmp[:n]...)
-		if n >= 5 && tmp[0] == TLSRecordAppData && tmp[1] == 0x03 && tmp[2] == 0x03 {
+		n := bulkLens[i]
+		bulkWires[i] = append([]byte(nil), bulkDsts[i][:n]...)
+		if n >= 5 && bulkWires[i][0] == TLSRecordAppData && bulkWires[i][1] == 0x03 && bulkWires[i][2] == 0x03 {
 			hdrCount++
 		}
 	}
@@ -1030,5 +1036,212 @@ func TestSafari263FingerprintAndJA4(t *testing.T) {
 	}
 	if got, err := cliCipher.OpenInto(plain[:], wire[:n]); err != nil || !bytes.Equal(got, msg) {
 		t.Fatalf("cli OpenInto: got=%q err=%v", got, err)
+	}
+}
+
+func TestTLSBatchExactVirtualRecordsNoStreamDesync(t *testing.T) {
+	var k, hp [32]byte
+	var iv [12]byte
+	for i := range k {
+		k[i] = byte(i + 3)
+		hp[i] = byte(251 - i)
+	}
+	for i := range iv {
+		iv[i] = byte(i + 7)
+	}
+
+	for _, cname := range []string{CipherAES128GCM, CipherAES256GCM, CipherChaCha20Poly1305} {
+		t.Run(cname, func(t *testing.T) {
+			tx, err := NewTLSSessionCipher(cname, k, iv, hp, k, iv, hp)
+			if err != nil {
+				t.Fatalf("NewTLSSessionCipher tx: %v", err)
+			}
+			rx, err := NewTLSSessionCipher(cname, k, iv, hp, k, iv, hp)
+			if err != nil {
+				t.Fatalf("NewTLSSessionCipher rx: %v", err)
+			}
+
+			// Mixed batch: 10x 1350B, 1x 32B ACK, 2x 1354B FEC, 1x 1350B, 5x 1350B, 1x 1354B, 3x 1350B tail.
+			sizes := []int{
+				1350, 1350, 1350, 1350, 1350, 1350, 1350, 1350, 1350, 1350,
+				32,
+				1354, 1354,
+				1350,
+				1350, 1350, 1350, 1350, 1350,
+				1354,
+				1350, 1350, 1350,
+			}
+			n := len(sizes)
+			plains := make([][]byte, n)
+			dsts := make([][]byte, n)
+			lens := make([]int, n)
+			for i, sz := range sizes {
+				p := make([]byte, sz)
+				for j := range p {
+					p[j] = byte((i*13 + j) & 0xFF)
+				}
+				plains[i] = p
+				dsts[i] = make([]byte, 1600)
+			}
+
+			if sealed, err := tx.SealBatchInto(dsts, plains, lens); err != nil || sealed != n {
+				t.Fatalf("SealBatchInto: sealed=%d err=%v", sealed, err)
+			}
+
+			// Append single-packet SealInto calls interleaved with a full-MTU payload.
+			var stream []byte
+			hdrCount := 0
+			for i := 0; i < n; i++ {
+				w := dsts[i][:lens[i]]
+				if len(w) >= 5 && w[0] == TLSRecordAppData && w[1] == 0x03 && w[2] == 0x03 {
+					hdrCount++
+				}
+				stream = append(stream, w...)
+			}
+			singlePlains := [][]byte{bytes.Repeat([]byte("S"), 1350), bytes.Repeat([]byte("a"), 37), bytes.Repeat([]byte("B"), 1350)}
+			var singleWires [3][]byte
+			for i, sp := range singlePlains {
+				var buf [1600]byte
+				wl, err := tx.SealInto(buf[:], sp)
+				if err != nil {
+					t.Fatalf("SealInto %d: %v", i, err)
+				}
+				if buf[0] != TLSRecordAppData || buf[1] != 0x03 || buf[2] != 0x03 {
+					t.Fatalf("single SealInto %d missing TLS record header", i)
+				}
+				if int(binary.BigEndian.Uint16(buf[3:5])) != wl-5 {
+					t.Fatalf("single SealInto %d declaredLen=%d, want %d", i, binary.BigEndian.Uint16(buf[3:5]), wl-5)
+				}
+				singleWires[i] = append([]byte(nil), buf[:wl]...)
+				stream = append(stream, singleWires[i]...)
+			}
+
+			// Batch should still emit multi-segment virtual records for the 10-run and 5-run.
+			if hdrCount >= n-8 {
+				t.Fatalf("expected virtual multi-segment batching to omit >=9 headers, got hdrCount=%d of %d", hdrCount, n)
+			}
+
+			// Strict RFC 8446 TLS record stream walk MUST consume 100% of bytes with zero desync.
+			pos := 0
+			recCount := 0
+			for pos < len(stream) {
+				if pos+5 > len(stream) {
+					t.Fatalf("truncated TLS record header at offset %d/%d", pos, len(stream))
+				}
+				if stream[pos] != TLSRecordAppData || stream[pos+1] != 0x03 || stream[pos+2] != 0x03 {
+					t.Fatalf("TLS stream desync at record #%d offset %d: got %x", recCount, pos, stream[pos:min(pos+8, len(stream))])
+				}
+				rl := int(binary.BigEndian.Uint16(stream[pos+3 : pos+5]))
+				if rl <= 0 || rl > 16384 || pos+5+rl > len(stream) {
+					t.Fatalf("invalid/overflow TLS record length %d at record #%d offset %d/%d", rl, recCount, pos, len(stream))
+				}
+				pos += 5 + rl
+				recCount++
+			}
+			if pos != len(stream) {
+				t.Fatalf("consumed %d/%d bytes", pos, len(stream))
+			}
+
+			// Verify SplitCoalescedFrames splits the 10-packet virtual run cleanly (even with hint=0).
+			var first10 []byte
+			for i := 0; i < 10; i++ {
+				first10 = append(first10, dsts[i][:lens[i]]...)
+			}
+			var subBuf [32][]byte
+			subs, ok := SplitCoalescedFrames(first10, true, 0, subBuf[:])
+			if !ok || len(subs) != 10 {
+				t.Fatalf("SplitCoalescedFrames(first10) = ok:%v len:%d, want true, 10", ok, len(subs))
+			}
+
+			// Verify SplitCoalescedFrames prefers 2x large segments over 4x small segments.
+			const seg2Len = 1344
+			twoRun := make([]byte, 5+2*seg2Len)
+			twoRun[0], twoRun[1], twoRun[2] = TLSRecordAppData, 0x03, 0x03
+			binary.BigEndian.PutUint16(twoRun[3:5], 2*seg2Len)
+			subs2, ok2 := SplitCoalescedFrames(twoRun, true, 0, subBuf[:])
+			if !ok2 || len(subs2) != 2 || len(subs2[0]) != 5+seg2Len || len(subs2[1]) != seg2Len {
+				t.Fatalf("SplitCoalescedFrames(2x1344) = ok:%v len:%d", ok2, len(subs2))
+			}
+
+			// Verify out-of-order independent decryption of every batch and single packet.
+			var pbuf [1600]byte
+			for i := n - 1; i >= 0; i-- {
+				got, err := rx.OpenInto(pbuf[:], dsts[i][:lens[i]])
+				if err != nil || !bytes.Equal(got, plains[i]) {
+					t.Fatalf("batch pkt %d OpenInto failed: err=%v", i, err)
+				}
+			}
+			for i := len(singleWires) - 1; i >= 0; i-- {
+				got, err := rx.OpenInto(pbuf[:], singleWires[i])
+				if err != nil || !bytes.Equal(got, singlePlains[i]) {
+					t.Fatalf("single pkt %d OpenInto failed: err=%v", i, err)
+				}
+			}
+		})
+	}
+}
+
+func TestTLSClientFinishedLengthsAndWireCipherSuite(t *testing.T) {
+	// Direct helper checks for RFC 8446 exact TLS 1.3 Finished record sizes.
+	for _, tc := range []struct {
+		suite   uint16
+		wantRec int
+	}{
+		{tlsCipherAES128GCM, 53},
+		{tlsCipherChaCha20Poly1305, 53},
+		{tlsCipherAES256GCM, 69},
+	} {
+		fl := BuildTLSClientFinishedFlightForCipher(tc.suite)
+		if len(fl) != 6+5+tc.wantRec {
+			t.Fatalf("suite 0x%04x finished flight len=%d, want %d", tc.suite, len(fl), 6+5+tc.wantRec)
+		}
+		if fl[0] != TLSRecordChangeCipherSpec || fl[6] != TLSRecordAppData {
+			t.Fatalf("suite 0x%04x unexpected record types: %x %x", tc.suite, fl[0], fl[6])
+		}
+		if got := int(binary.BigEndian.Uint16(fl[9:11])); got != tc.wantRec {
+			t.Fatalf("suite 0x%04x finished record len=%d, want %d", tc.suite, got, tc.wantRec)
+		}
+	}
+	if def := BuildTLSClientFinishedFlight(); len(def) != 6+5+53 {
+		t.Fatalf("default finished flight len=%d, want %d", len(def), 6+5+53)
+	}
+
+	// Verify WireCipherSuite tracks ServerHello's advertised suite even when it differs
+	// from the internal tunnel AEAD cipher (e.g. sampled fallback profile).
+	psk := []byte("finished-suite-psk")
+	isnC, isnS := uint32(100), uint32(200)
+	store := NewTLSFlightStore()
+	store.Set([]TLSFlightProfile{{
+		CipherSuite: tlsCipherAES256GCM,
+		HasCCS:      true,
+		RecordSizes: []int{900, 1100, 500},
+	}})
+	ch, chBytes, err := NewTLSClientHandshake(psk, isnC, isnS, TLSOptions{
+		Enabled:     true,
+		SNI:         "www.microsoft.com",
+		Fingerprint: "chrome",
+		Cipher:      CipherAES128GCM,
+	})
+	if err != nil {
+		t.Fatalf("NewTLSClientHandshake: %v", err)
+	}
+	flight, srvCipher, err := ServerHandleTLSClientHello(psk, isnC, isnS, chBytes, CipherAES128GCM, TLSOptions{
+		Enabled:     true,
+		ServerNames: []string{"www.microsoft.com"},
+		Cipher:      CipherAES128GCM,
+		Flights:     store,
+	})
+	if err != nil {
+		t.Fatalf("ServerHandleTLSClientHello: %v", err)
+	}
+	cliCipher, err := ch.Complete(SplitTLSRecordsForTCP(flight, 1460)[0], CipherAES128GCM)
+	if err != nil {
+		t.Fatalf("Complete: %v", err)
+	}
+	if srvCipher.Name() != CipherAES128GCM || cliCipher.Name() != CipherAES128GCM {
+		t.Fatalf("tunnel ciphers = (%s, %s), want aes-128-gcm", srvCipher.Name(), cliCipher.Name())
+	}
+	if got := ch.WireCipherSuite(); got != tlsCipherAES256GCM {
+		t.Fatalf("WireCipherSuite() = 0x%04x, want 0x%04x", got, tlsCipherAES256GCM)
 	}
 }

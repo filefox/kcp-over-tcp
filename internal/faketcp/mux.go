@@ -236,7 +236,8 @@ func (m *ClientMux) allocatePortHandlers(h muxPortHandler) (uint16, error) {
 			return p, nil
 		}
 	}
-	for p := uint16(32768); p <= 60999; p++ {
+	for port := 49152; port <= 65535; port++ {
+		p := uint16(port)
 		if _, exists := m.handlers[p]; !exists {
 			m.handlers[p] = h
 			m.publishHandlersLocked()

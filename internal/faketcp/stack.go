@@ -13,6 +13,7 @@ import (
 type tcpStackProfile struct {
 	ttl       uint8
 	wscale    uint8
+	zeroIPID  bool
 	synWinV4  uint16
 	synWinV6  uint16
 	initWinV4 uint32
@@ -38,6 +39,7 @@ var (
 	clientProfileDarwin = tcpStackProfile{
 		ttl:       64,
 		wscale:    6,
+		zeroIPID:  true,
 		synWinV4:  65535,
 		synWinV6:  65535,
 		initWinV4: 2 << 20,    // 2 MiB (scaled 32768)

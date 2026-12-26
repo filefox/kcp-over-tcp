@@ -150,10 +150,18 @@ func cryptoRandUint32() uint32 {
 	return binary.BigEndian.Uint32(b[:])
 }
 
+func effectiveSegMSS(tpl *packet.HeaderTemplate, peerMSS uint16) int {
+	maxSeg := tpl.MaxTCPPayload()
+	if peerMSS >= 536 && int(peerMSS) < maxSeg {
+		maxSeg = int(peerMSS)
+	}
+	return maxSeg
+}
+
 func randomEphemeralPort() uint16 {
-	// Ephemeral range [32768, 60999]
-	const minPort = 32768
-	const span = 60999 - minPort + 1
+	// IANA / Windows / macOS ephemeral range [49152, 65535]
+	const minPort = 49152
+	const span = 65535 - minPort + 1
 	return uint16(minPort + int(cryptoRandUint32()%span))
 }
 

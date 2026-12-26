@@ -59,6 +59,8 @@ type pendingEntry struct {
 	srcMAC        [6]byte
 	tpl           packet.HeaderTemplate
 	peerOffer     packet.TCPOffer
+	kernelWScale  int8 // -1 until observed on kernel SYN-ACK in share_port mode
+	ipID          atomic.Uint32
 	isnC          uint32
 	isnS          uint32
 	synAckSeen    bool
@@ -82,6 +84,8 @@ type activePeer struct {
 	sndNxt           uint32
 	rcvNxtAtomic     atomic.Uint32
 	authSeq          uint32
+	clientAuthSeq    uint32
+	createdAt        time.Time
 	cachedServerAuth []byte
 	hasCachedAuth    atomic.Bool
 	lastSeen         atomic.Int64
@@ -415,7 +419,8 @@ func (s *ServerConn) handleFrame(pkt *packet.ParsedFrame, nowNs int64) {
 				ap.lastSeen.Store(nowNs)
 				return
 			}
-			if pkt.Payload[0] == crypto.TLSRecordHandshake && ap.hasCachedAuth.Load() {
+			if pkt.Payload[0] == crypto.TLSRecordHandshake && ap.hasCachedAuth.Load() &&
+				pkt.Seq == ap.clientAuthSeq && time.Since(ap.createdAt) < s.cfg.PendingTimeout {
 				if !s.isSharePort(pkt.DstPort) {
 					s.handleClientAuth(key, pkt, time.Now())
 				}
@@ -432,7 +437,9 @@ func (s *ServerConn) handleFrame(pkt *packet.ParsedFrame, nowNs int64) {
 			s.handleDataPeer(key, ap, pkt, nowNs)
 			return
 		}
-		if pkt.Payload[0] == crypto.FrameClientAuth && ap.hasCachedAuth.Load() && !s.isSharePort(pkt.DstPort) {
+		if pkt.Payload[0] == crypto.FrameClientAuth && ap.hasCachedAuth.Load() &&
+			pkt.Seq == ap.clientAuthSeq && time.Since(ap.createdAt) < s.cfg.PendingTimeout &&
+			!s.isSharePort(pkt.DstPort) {
 			s.handleClientAuth(key, pkt, time.Now())
 			return
 		}
@@ -463,6 +470,12 @@ func (s *ServerConn) recordKernelSYNACK(pkt *packet.ParsedFrame) {
 	pe.localPort = pkt.SrcPort
 	pe.isnS = pkt.Seq
 	pe.synAckSeen = true
+	kOffer := packet.ParseTCPOptions(pkt.Options)
+	if kOffer.Scale >= 0 {
+		pe.kernelWScale = kOffer.Scale
+	} else {
+		pe.kernelWScale = 0
+	}
 	pe.srcMAC = pkt.DstMAC
 	srcMAC := pkt.SrcMAC
 	pe.tpl = packet.NewHeaderTemplate(
@@ -602,6 +615,8 @@ func (s *ServerConn) HandleSharePacket(nfqID uint32, rawIP []byte) {
 	srcMAC := pe.srcMAC
 	peerScale := pe.peerOffer.Scale
 	peerMSS := pe.peerOffer.MSS
+	kernelWScale := pe.kernelWScale
+	initIPID := pe.ipID.Load()
 	pe.mu.Unlock()
 	all := append(held, nfqHeldPkt{id: nfqID, seq: pkt.Seq})
 
@@ -630,17 +645,23 @@ func (s *ServerConn) HandleSharePacket(nfqID uint32, rawIP []byte) {
 		cipher:           sessCipher,
 		sndNxt:           authSeq + uint32(len(serverAuth)),
 		authSeq:          authSeq,
+		clientAuthSeq:    authStartSeq,
+		createdAt:        now,
 		cachedServerAuth: serverAuth,
 		peerMSS:          peerMSS,
 	}
 	peer.rcvNxtAtomic.Store(rcvNxt)
 	peer.hasCachedAuth.Store(len(serverAuth) > 0)
-	peer.ipID.Store(cryptoRandUint32() & 0xFFFF)
+	peer.ipID.Store(initIPID)
 	peer.lastSeen.Store(now.UnixNano())
 	peer.lastAuthRx.Store(now.UnixNano())
 	peer.lastTxNano.Store(now.UnixNano())
-	peer.winTrack.init(serverProfileLinux.initWindow(tpl.IsIPv6()), serverProfileLinux.maxWin, serverProfileLinux.wscale)
-	peer.winTrack.setNegotiatedScale(serverProfileLinux.wscale, peerScale)
+	localScale := serverProfileLinux.wscale
+	if kernelWScale >= 0 {
+		localScale = uint8(kernelWScale)
+	}
+	peer.winTrack.init(serverProfileLinux.initWindow(tpl.IsIPv6()), serverProfileLinux.maxWin, localScale)
+	peer.winTrack.setNegotiatedScale(localScale, peerScale)
 	peer.winTrack.onRecv(uint32(len(authPayload)))
 
 	s.mu.Lock()
@@ -650,7 +671,7 @@ func (s *ServerConn) HandleSharePacket(nfqID uint32, rawIP []byte) {
 	s.mu.Unlock()
 
 	s.releaseHeldNFQ(all, firewall.MarkShareHijack)
-	s.sendAuthFlight(&peer.tpl, serverAuth, authSeq, rcvNxt, &peer.ipID, &peer.winTrack)
+	s.sendAuthFlight(&peer.tpl, serverAuth, authSeq, rcvNxt, &peer.ipID, &peer.winTrack, effectiveSegMSS(&peer.tpl, peer.peerMSS))
 }
 
 func (s *ServerConn) handleSYN(key PeerKey, pkt *packet.ParsedFrame, now time.Time) {
@@ -691,11 +712,13 @@ func (s *ServerConn) handleSYN(key PeerKey, pkt *packet.ParsedFrame, now time.Ti
 				pkt.DstPort,
 				pkt.SrcPort,
 			),
-			peerOffer: packet.ParseTCPOptions(pkt.Options),
-			isnC:      pkt.Seq,
-			isnS:      isnS,
-			createdAt: now,
+			peerOffer:    packet.ParseTCPOptions(pkt.Options),
+			kernelWScale: -1,
+			isnC:         pkt.Seq,
+			isnS:         isnS,
+			createdAt:    now,
 		}
+		pe.ipID.Store(cryptoRandUint32() & 0xFFFF)
 		pe.tpl.SetTTL(serverProfileLinux.ttl)
 		s.pending[key] = pe
 	} else {
@@ -736,10 +759,15 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 		authSeq := ap.authSeq
 		rcvNxt := ap.rcvNxtAtomic.Load()
 		tpl := ap.tpl
+		peerMSS := ap.peerMSS
 		ap.mu.Unlock()
 		if len(cached) > 0 {
 			ap.lastSeen.Store(now.UnixNano())
-			s.sendAuthFlight(&tpl, cached, authSeq, rcvNxt, &ap.ipID, &ap.winTrack)
+			segMax := effectiveSegMSS(&tpl, peerMSS)
+			if segMax > 1360 {
+				segMax = 1360
+			}
+			s.sendAuthFlight(&tpl, cached, authSeq, rcvNxt, &ap.ipID, &ap.winTrack, segMax)
 		} else if s.cfg.Hooks.OnAuthDrop != nil {
 			s.cfg.Hooks.OnAuthDrop()
 		}
@@ -785,10 +813,11 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 		var extraOOO map[uint32][]byte
 		authPayload, authStartSeq, needMore, ackNum, extraOOO = pe.ingestTLSClientHello(pkt.Seq, pkt.Payload)
 		if needMore {
-			// Immediately ACK contiguous received bytes like real Linux TCP.
+			// Immediately ACK contiguous received bytes like real Linux TCP,
+			// advancing the flow's IPv4 ID sequentially into the promoted session.
 			buf := s.pool.Get()
 			win := serverProfileLinux.initWindow(pe.tpl.IsIPv6()) >> serverProfileLinux.wscale
-			n := pe.tpl.BuildACKWithWindow(buf[:], pe.isnS+1, ackNum, uint16(win), uint16(cryptoRandUint32()&0xFFFF))
+			n := pe.tpl.BuildACKWithWindow(buf[:], pe.isnS+1, ackNum, uint16(win), uint16(pe.ipID.Add(1)))
 			_ = s.link.WritePacketData(buf[:n])
 			s.pool.Put(buf)
 			return
@@ -843,12 +872,14 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 		cipher:           sessCipher,
 		sndNxt:           authSeq + uint32(len(serverAuth)),
 		authSeq:          authSeq,
+		clientAuthSeq:    authStartSeq,
+		createdAt:        now,
 		cachedServerAuth: serverAuth,
 		peerMSS:          pe.peerOffer.MSS,
 	}
 	peer.rcvNxtAtomic.Store(rcvNxt)
 	peer.hasCachedAuth.Store(len(serverAuth) > 0)
-	peer.ipID.Store(cryptoRandUint32() & 0xFFFF)
+	peer.ipID.Store(pe.ipID.Load())
 	peer.lastSeen.Store(now.UnixNano())
 	peer.lastAuthRx.Store(now.UnixNano())
 	peer.lastTxNano.Store(now.UnixNano())
@@ -862,7 +893,7 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 	s.publishActiveLocked()
 	s.mu.Unlock()
 
-	s.sendAuthFlight(&peer.tpl, serverAuth, authSeq, rcvNxt, &peer.ipID, &peer.winTrack)
+	s.sendAuthFlight(&peer.tpl, serverAuth, authSeq, rcvNxt, &peer.ipID, &peer.winTrack, effectiveSegMSS(&peer.tpl, peer.peerMSS))
 }
 
 func isTLSClientHelloStart(payload []byte) (int, bool) {
@@ -981,8 +1012,11 @@ func (pe *pendingEntry) ingestTLSClientHello(seq uint32, payload []byte) (out []
 	return nil, isnStart, true, pe.chRcvNxt, nil
 }
 
-func (s *ServerConn) sendAuthFlight(tpl *packet.HeaderTemplate, payload []byte, seq, ack uint32, ipID *atomic.Uint32, winTrack *tcpWindowTracker) {
-	segs := crypto.SplitTLSRecordsForTCP(payload, 1360)
+func (s *ServerConn) sendAuthFlight(tpl *packet.HeaderTemplate, payload []byte, seq, ack uint32, ipID *atomic.Uint32, winTrack *tcpWindowTracker, maxSeg int) {
+	if maxSeg <= 0 {
+		maxSeg = tpl.MaxTCPPayload()
+	}
+	segs := crypto.SplitTLSRecordsForTCP(payload, maxSeg)
 	curSeq := seq
 	hdrLen := tpl.HeaderLen()
 	for i, seg := range segs {
@@ -1065,6 +1099,17 @@ func (s *ServerConn) finishDeliver(peer *activePeer, endSeq uint32, wireLen int,
 		}
 		s.mu.Unlock()
 		if removed {
+			// Reply with a standard FIN|ACK only after verifying the AEAD-authenticated KFIN.
+			peer.mu.Lock()
+			finSeq := peer.sndNxt
+			peer.sndNxt++
+			peer.mu.Unlock()
+			finWin := peer.winTrack.advertise(len(s.rxCh), cap(s.rxCh), finSeq)
+			finBuf := s.pool.Get()
+			if finLen, err := peer.tpl.BuildDataFrameWithOpts(finBuf[:], 0, finSeq, endSeq, packet.FlagFIN|packet.FlagACK, finWin, uint16(peer.ipID.Add(1))); err == nil {
+				_ = s.link.WritePacketData(finBuf[:finLen])
+			}
+			s.pool.Put(finBuf)
 			s.notifyPeerClose(peer.addr)
 		}
 		return
