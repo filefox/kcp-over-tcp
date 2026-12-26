@@ -6124,4 +6124,159 @@ func TestBBRHighPhysLossProbeAndTransientStormNoPin(t *testing.T) {
 	}
 }
 
+func TestColdStartExtFECEscalationDoesNotPrematurelyExitStartup(t *testing.T) {
+	const mbps = 1_000_000.0 / 8.0
+	mc := &stubPacketConn{}
+	peer := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 92), Port: 443}
+	autoFEC := true
+	autoTune := true
+	cfg := config.KCPConfig{
+		Mode:             "brutal",
+		MTU:              1350,
+		DataShards:       10,
+		ParityShards:     3,
+		AutoFEC:          &autoFEC,
+		AutoTune:         &autoTune,
+		BandwidthMbps:    100,
+		MaxBandwidthMbps: 1000,
+	}
+	pacer := WrapBrutalPacketConn(mc, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+	sess, err := kcp.NewConn2(peer, nil, 10, 3, mc)
+	if err != nil {
+		t.Fatalf("NewConn2: %v", err)
+	}
+	defer sess.Close()
+	pacer.RegisterKCPSession(peer, sess)
+	hp := pacer.getPeer(peer).host
+
+	// (a) extFEC=true, fecExtUpAt=now (just escalated 30%->95%), srtt=120ms, startupOverrunRounds=1,
+	//     high pre-settle loss -> stays in bbrStartup, startupOverrunRounds == 0.
+	now := time.Now()
+	hp.mu.Lock()
+	hp.extFEC.Store(true)
+	hp.activeFECPct.Store(95)
+	hp.fecExtUpAt = now
+	hp.bbrStarted = true
+	hp.bbrState = bbrStartup
+	hp.startupCapBps = 100 * mbps
+	hp.effectiveTargetBps = 100 * mbps
+	hp.ceilingTargetBps = 1000 * mbps
+	hp.probeMaxBps = 1000 * mbps
+	hp.startupBestDeliv = 20 * mbps
+	hp.startupOverrunRounds = 1
+	hp.startupFullRounds = 0
+	hp.minSRTTMs = 120
+	hp.minSRTTMsAtomic.Store(120)
+	hp.minSRTTAt = now
+	hp.lastSRTTMs = 120
+	hp.srttSeeded.Store(true)
+	hp.peerRawLossValid = true
+	hp.peerRawLoss = 0.42
+	hp.peerRawLastAt = now
+	hp.peerWinInit = true
+	hp.peerWinExp = 100
+	hp.peerWinLost = 0
+	hp.peerRawExp = 200
+	hp.peerRawLost = 42
+	hp.sessTelemetry[sess] = sess.GetTelemetry()
+	hp.winNew = 800
+	hp.winRetrans = 1200
+	hp.winWireBytes = uint64(100 * mbps * 0.25)
+	hp.winAckedSegs.Store(50)
+	hp.winStart = now.Add(-250 * time.Millisecond)
+	pacer.updateWireBpsLocked(hp)
+	hp.mu.Unlock()
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, 1, 1200), peer)
+	hp.mu.Lock()
+	stA, overA := hp.bbrState, hp.startupOverrunRounds
+	hp.mu.Unlock()
+	if stA != bbrStartup || overA != 0 {
+		t.Fatalf("(a) ext-FEC settle window must suppress policer-overrun: state=%d overrunRounds=%d", stA, overA)
+	}
+
+	// (b) extFEC=true, fecExtUpAt=now-100ms (within 461ms settle window), startupFullRounds=2,
+	//     flat srtt=127ms, low early delivery -> stays in bbrStartup, startupFullRounds == 0.
+	now = time.Now()
+	hp.mu.Lock()
+	hp.extFEC.Store(true)
+	hp.activeFECPct.Store(95)
+	hp.fecExtUpAt = now.Add(-100 * time.Millisecond)
+	hp.bbrStarted = true
+	hp.bbrState = bbrStartup
+	hp.startupCapBps = 100 * mbps
+	hp.effectiveTargetBps = 100 * mbps
+	hp.startupBestDeliv = 20 * mbps
+	hp.startupOverrunRounds = 0
+	hp.startupFullRounds = 2
+	hp.minSRTTMs = 127
+	hp.minSRTTMsAtomic.Store(127)
+	hp.minSRTTAt = now
+	hp.lastSRTTMs = 127
+	hp.srttSeeded.Store(true)
+	hp.peerRawLossValid = true
+	hp.peerRawLoss = 0.40
+	hp.peerRawLastAt = now
+	hp.peerWinInit = false
+	hp.sessTelemetry[sess] = sess.GetTelemetry()
+	hp.winNew = 1200
+	hp.winRetrans = 0
+	hp.winWireBytes = uint64(100 * mbps * 0.25)
+	hp.winAckedSegs.Store(80)
+	hp.winStart = now.Add(-250 * time.Millisecond)
+	pacer.updateWireBpsLocked(hp)
+	hp.mu.Unlock()
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, 2, 1200), peer)
+	hp.mu.Lock()
+	stB, fullB := hp.bbrState, hp.startupFullRounds
+	hp.mu.Unlock()
+	if stB != bbrStartup || fullB != 0 {
+		t.Fatalf("(b) ext-FEC settle window must suppress plateauExit: state=%d fullRounds=%d", stB, fullB)
+	}
+
+	// (c) extFEC=true, fecExtUpAt=now-600ms (past settle window), activeFECPct=95,
+	//     startupOverrunRounds=1, genuine high-loss overrun -> exits cleanly to bbrDrain.
+	now = time.Now()
+	hp.mu.Lock()
+	hp.extFEC.Store(true)
+	hp.activeFECPct.Store(95)
+	hp.fecExtUpAt = now.Add(-600 * time.Millisecond)
+	hp.bbrStarted = true
+	hp.bbrState = bbrStartup
+	hp.startupCapBps = 200 * mbps
+	hp.effectiveTargetBps = 200 * mbps
+	hp.startupBestDeliv = 50 * mbps
+	hp.startupOverrunRounds = 1
+	hp.startupFullRounds = 0
+	hp.minSRTTMs = 120
+	hp.minSRTTMsAtomic.Store(120)
+	hp.minSRTTAt = now
+	hp.lastSRTTMs = 120
+	hp.srttSeeded.Store(true)
+	hp.peerRawLossValid = true
+	hp.peerRawLoss = 0.65
+	hp.peerRawLastAt = now
+	hp.peerWinInit = true
+	hp.peerWinExp = 100
+	hp.peerWinLost = 0
+	hp.peerRawExp = 200
+	hp.peerRawLost = 65
+	hp.fate.down = phaseBucket{samples: 100, lost: 20, lastAt: now}
+	hp.sessTelemetry[sess] = sess.GetTelemetry()
+	hp.winNew = 1200
+	hp.winRetrans = 1800
+	hp.winWireBytes = uint64(200 * mbps * 0.25)
+	hp.winAckedSegs.Store(50)
+	hp.winStart = now.Add(-250 * time.Millisecond)
+	pacer.updateWireBpsLocked(hp)
+	hp.mu.Unlock()
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, 3, 1200), peer)
+	hp.mu.Lock()
+	stC := hp.bbrState
+	hp.mu.Unlock()
+	if stC != bbrDrain {
+		t.Fatalf("(c) post-settle genuine overrun must exit to bbrDrain: state=%d", stC)
+	}
+}
+
 var _ = kcp.DefaultSnmp

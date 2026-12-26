@@ -4118,6 +4118,18 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 							hasDelivForExit && hp.minSRTTMs > 0 && isBulkWindow && continuousFlow &&
 							((startupSaturated && (srttSevere || resumeBloat || srttTrigger)) ||
 								(hp.rttBloatStreak >= 2 && (srttSevere || resumeBloat || srttTrigger)))
+						fecSettleDur := 400 * time.Millisecond
+						if hp.lastSRTTMs > 0 {
+							if d := time.Duration(hp.lastSRTTMs)*3*time.Millisecond + 80*time.Millisecond; d > fecSettleDur {
+								fecSettleDur = d
+							}
+							if fecSettleDur > 900*time.Millisecond {
+								fecSettleDur = 900 * time.Millisecond
+							}
+						}
+						fecStartupSettling := hp.extFEC.Load() && (hp.fecExtUpStreak > 0 ||
+							(!hp.fecExtUpAt.IsZero() && now.Sub(hp.fecExtUpAt) <= fecSettleDur) ||
+							(!hp.peerRawLossValid && !hp.hasCleanBaseline && !srttInflated && int(hp.activeFECPct.Load()) < p.maxFECPctForHost(hp)))
 						var obsLossFrac float64
 						if obsSamples > 0 {
 							obsLossFrac = float64(obsLost) / float64(obsSamples)
@@ -4131,13 +4143,20 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 						rawOverrun := isBulkWindow && obsSamples >= 16 && obsLossFrac > overrunThresh &&
 							(sampleLoss >= 0.05 || rtoDominated) &&
 							hp.startupBestDeliv > 0 && estBottleWireBps <= hp.startupBestDeliv*1.10
-						if rawOverrun || kcpOverrun {
+						if fecStartupSettling {
+							hp.startupOverrunRounds = 0
+						} else if rawOverrun || kcpOverrun {
 							hp.startupOverrunRounds++
 						} else {
 							hp.startupOverrunRounds = 0
 						}
 						overrunExit := hp.startupOverrunRounds >= 2
-						if estBottleWireBps > hp.startupBestDeliv*1.25 {
+						if fecStartupSettling {
+							if estBottleWireBps > hp.startupBestDeliv {
+								hp.startupBestDeliv = estBottleWireBps
+							}
+							hp.startupFullRounds = 0
+						} else if estBottleWireBps > hp.startupBestDeliv*1.25 {
 							hp.startupBestDeliv = estBottleWireBps
 							hp.startupFullRounds = 0
 						} else if estBottleWireBps > hp.startupBestDeliv {
