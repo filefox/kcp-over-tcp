@@ -7,7 +7,8 @@
 ## 核心参数分工
 
 - **`kcp.auto_tune`（默认 `true`，仅 `brutal` 模式）**：根据实时交付速率、RTT 与丢包变化自动调节发包速率，覆盖白天/晚高峰波动与线路限速，日常无需手动改 `bandwidth_mbps`。
-- **`kcp.max_bandwidth_mbps`（建议两端显式配置）**：设置真实物理端口或国际出口上限（如 `200`、`300`、`1000`、`2500`）。两端建连会自动取较小值生效；未设置时默认上探至 `min(2500, max(1000, 2 × bandwidth_mbps))`。
+- **`kcp.max_bandwidth_mbps`（建议两端显式配置）**：设置真实物理端口或国际出口上限（如 `200`、`300`、`1000`、`2500`）。两端建连会自动取较小值生效；未设置时默认上探至 `min(2500, max(1000, 2 × bandwidth_mbps))`。在客户端多节点配置中，顶层值作为**本地环境总上限**对所有节点取 `min(全局, 节点)`。
+- **`kcp.max_down_bandwidth_mbps` / `kcp.max_up_bandwidth_mbps`（可选，非对称宽带）**：分别设置入站（RX）与出站（TX）探测上限（Mbps，例如家宽下行 `1000`、上行 `100`）。各方向先受 `max_bandwidth_mbps`（以及客户端顶层全局值）钳制，再分方向与对端协商（`min(server_tx, client_rx)`、`min(server_rx, client_tx)`），避免大口子服务端超发打爆本地宽带上限导致丢包降速。
 - **`kcp.bandwidth_mbps`（默认 `250`）**：开启 `auto_tune` 时仅作初始提示值；关闭 `auto_tune` 时作固定目标线速。切勿直接填写机房本地 Speedtest 网卡速率，应对齐 `min(VPS 上行口, 本地宽带下行, 跨境出口可用带宽)`。
 - **`kcp.auto_fec`（默认 `true`）与 `stripe_conns`（默认 `auto`）**：低丢包时自动减少 FEC 校验分片以省流，高丢包时自动提升冗余；多管道默认按延迟、丢包与带宽利用率自动扩缩（仅 `≤50M` 窄带宽建议固定 `stripe_conns: 1`）。
 
@@ -25,6 +26,9 @@ kcp:
   auto_fec: true          # 默认开启，按丢包动态调节冗余
   bandwidth_mbps: 250     # 初始提示值
   max_bandwidth_mbps: 500 # 替换为真实端口/出口上限（200 / 300 / 1000 / 2500）
+  # 可选非对称下行/上行上限（分别受 max_bandwidth_mbps 钳制并分方向与对端协商）：
+  # max_down_bandwidth_mbps: 1000
+  # max_up_bandwidth_mbps: 100
 ```
 
 > 客户端会自动将历史 FEC 与时段速率先验保存在 `fec-memory.json`（Linux root systemd 默认 `/var/lib/kcp-over-tcp/fec-memory.json`）；如需关闭持久化，可设置 `kcp.fec_memory_path: "none"`。
@@ -35,6 +39,7 @@ kcp:
 | **20M–50M 小带宽 / 按流量计费** | `15–35` | `20–50` | `1`；建议 `sndwnd/rcvwnd: 1024`、`brutal_burst_kb: 16`、`brutal_max_loss: 0.30`；严格按流量计费可设 `data_shards: 0` 与 `parity_shards: 0` 关闭 FEC |
 | **200M–300M 端口** | `200` | `200` 或 `300` | `auto`，`auto_fec: true` |
 | **1G / 2.5G 大口子** | `250–600` | `1000` 或 `2500` | `auto`，`auto_fec: true`，`sndwnd/rcvwnd: 8192` |
+| **非对称家宽（客户端）** | `250` | `max_down: 1000`、`max_up: 100` | 建议写在多节点客户端顶层，自动对所有节点按方向取 `min(全局, 节点)` |
 
 ---
 

@@ -38,6 +38,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -58,6 +59,7 @@ var (
 type fastPcapLink struct {
 	handle *C.pcap_t
 	pollFD int
+	gso    *linuxGSOTX
 
 	// Preallocated heap fields for zero-alloc fastcgo RX out-parameters.
 	rxPtr unsafe.Pointer
@@ -92,7 +94,7 @@ func OpenPcap(ifaceName, bpfFilter string) (RawLink, error) {
 		}
 	}()
 
-	if C.pcap_set_snaplen(h, 8192) != 0 {
+	if C.pcap_set_snaplen(h, 65535) != 0 {
 		return nil, errors.New("pcap_set_snaplen failed")
 	}
 	if C.pcap_set_promisc(h, 0) != 0 {
@@ -144,10 +146,16 @@ func OpenPcap(ifaceName, bpfFilter string) (RawLink, error) {
 	var warmLen C.uint32_t
 	_ = C.kcp_pcap_next(h, &warmData, &warmLen)
 
+	var gso *linuxGSOTX
+	if iface, err := net.InterfaceByName(ifaceName); err == nil {
+		gso = openLinuxGSOTX(iface.Index)
+	}
+
 	ok = true
 	return &fastPcapLink{
 		handle: h,
 		pollFD: fd,
+		gso:    gso,
 	}, nil
 }
 
@@ -265,11 +273,29 @@ func (p *fastPcapLink) WritePacketBatch(frames [][]byte) (int, error) {
 	return n, nil
 }
 
+func (p *fastPcapLink) GSOEnabled() bool {
+	return !p.closed.Load() && p.gso.GSOEnabled()
+}
+
+func (p *fastPcapLink) WriteGSOBatch(items []GSOBatchItem) (int, error) {
+	if p.closed.Load() {
+		return 0, ErrLinkClosed
+	}
+	if p.gso == nil {
+		return 0, ErrGSOUnsupported
+	}
+	return p.gso.WriteGSOBatch(items)
+}
+
 func (p *fastPcapLink) Close() error {
 	p.closeMu.Lock()
 	defer p.closeMu.Unlock()
 	if p.closed.Swap(true) {
 		return nil
+	}
+	if p.gso != nil {
+		_ = p.gso.Close()
+		p.gso = nil
 	}
 	p.readMu.Lock()
 	if p.handle != nil {

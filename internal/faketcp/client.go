@@ -34,6 +34,7 @@ type ClientConn struct {
 	cfg         ClientConfig
 	writer      func([]byte) error
 	batchWriter func([][]byte) (int, error)
+	gsoWriter   rawlink.GSOBatchWriter
 	ownsLink    bool
 	link       rawlink.RawLink
 	mux        *ClientMux
@@ -141,20 +142,30 @@ func dialClientInternal(ctx context.Context, link rawlink.RawLink, mux *ClientMu
 	}
 	c.ipID.Store(cryptoRandUint32() & 0xFFFF)
 
+	var onAuthDrop func()
+	if c.cfg.Hooks.OnAuthDrop != nil {
+		onAuthDrop = c.cfg.Hooks.OnAuthDrop
+	}
 	if mux != nil {
-		port, err := mux.allocatePortOwned(c.handleFrame, c.handleFrameOwned)
+		port, err := mux.allocatePortOwned(c.handleFrame, c.handleFrameOwned, c.cipherHint, onAuthDrop)
 		if err != nil {
 			return nil, err
 		}
 		c.localPort = port
 		c.writer = mux.WritePacketData
 		c.batchWriter = mux.WritePacketBatch
+		if mux.linkGSO != nil {
+			c.gsoWriter = mux
+		}
 	} else {
 		c.localPort = randomEphemeralPort()
 		c.ownsLink = false
 		c.writer = link.WritePacketData
 		if bw, ok := link.(rawlink.BatchWriter); ok {
 			c.batchWriter = bw.WritePacketBatch
+		}
+		if gw, ok := link.(rawlink.GSOBatchWriter); ok {
+			c.gsoWriter = gw
 		}
 	}
 
@@ -190,8 +201,17 @@ func dialClientInternal(ctx context.Context, link rawlink.RawLink, mux *ClientMu
 	return c, nil
 }
 
+func (c *ClientConn) cipherHint() (tlsMode bool, hintSegLen int) {
+	sc := c.cipherAtomic.Load()
+	if sc == nil {
+		return c.cfg.TLS.Enabled, 0
+	}
+	return sc.IsTLSMode(), sc.LastRxContLen()
+}
+
 func (c *ClientConn) directReadLoop() {
 	var parsed packet.ParsedFrame
+	var subBuf [64][]byte
 	for {
 		raw, err := c.link.ZeroCopyReadPacketData()
 		if err != nil {
@@ -199,6 +219,31 @@ func (c *ClientConn) directReadLoop() {
 			return
 		}
 		if err := packet.ParseFrameDataFast(raw, c.cfg.VerifyChecksum, &parsed); err != nil {
+			continue
+		}
+		maxSeg := packet.MaxTCPPayload
+		if parsed.SrcIP.Is6() {
+			maxSeg = packet.MaxTCPPayloadV6
+		}
+		if len(parsed.Payload) > maxSeg && (parsed.Flags&(packet.FlagSYN|packet.FlagRST)) == 0 {
+			tlsMode, hintSeg := c.cipherHint()
+			if subs, ok := crypto.SplitCoalescedFrames(parsed.Payload, tlsMode, hintSeg, subBuf[:]); ok {
+				subSeq := parsed.Seq
+				for _, sub := range subs {
+					if len(sub) > packet.MaxFrameSize {
+						break
+					}
+					sp := parsed
+					sp.Seq = subSeq
+					sp.Payload = sub
+					c.handleFrame(&sp)
+					subSeq += uint32(len(sub))
+				}
+				continue
+			}
+			if c.cfg.Hooks.OnAuthDrop != nil {
+				c.cfg.Hooks.OnAuthDrop()
+			}
 			continue
 		}
 		c.handleFrame(&parsed)
@@ -522,6 +567,42 @@ func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[pac
 		if err != nil {
 			firstByte := pkt.Payload[0]
 			payloadLen := uint32(len(pkt.Payload))
+			// Fallback: small-packet GRO coalescing (<= maxTCPPayload) — split and decrypt each sub-frame.
+			if ownedBuf == nil && payloadLen >= 48 {
+				var subBuf [16][]byte
+				if subs, ok := crypto.SplitCoalescedFrames(pkt.Payload, cipher.IsTLSMode(), cipher.LastRxContLen(), subBuf[:]); ok {
+					delivered := false
+					subSeq := pkt.Seq
+					for _, sub := range subs {
+						if len(sub) > packet.MaxFrameSize {
+							break
+						}
+						sb := c.pool.Get()
+						pl, serr := cipher.OpenInto(sb[:], sub)
+						if serr != nil {
+							c.pool.Put(sb)
+							break
+						}
+						delivered = true
+						c.winTrack.onRecv(uint32(len(sub)))
+						advanceSeqAtomic(&c.rcvNxtAtomic, subSeq+uint32(len(sub)))
+						if c.cfg.Hooks.OnRx != nil {
+							c.cfg.Hooks.OnRx(len(pl))
+						}
+						select {
+						case c.rxCh <- rxItem{buf: sb, off: 0, n: len(pl), addr: c.remoteAddr}:
+						default:
+							c.pool.Put(sb)
+						}
+						subSeq += uint32(len(sub))
+					}
+					if delivered {
+						c.lastRxNano.Store(time.Now().UnixNano())
+						c.pool.Put(outBuf)
+						return
+					}
+				}
+			}
 			c.pool.Put(outBuf)
 			if c.cfg.TLS.Enabled && firstByte == crypto.TLSRecordAppData {
 				endSeq := pkt.Seq + payloadLen
@@ -542,6 +623,7 @@ func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[pac
 
 		c.winTrack.onRecv(uint32(len(pkt.Payload)))
 		advanceSeqAtomic(&c.rcvNxtAtomic, pkt.Seq+uint32(len(pkt.Payload)))
+		c.lastRxNano.Store(time.Now().UnixNano())
 		if c.cfg.Hooks.OnRx != nil {
 			c.cfg.Hooks.OnRx(outLen)
 		}
@@ -814,6 +896,9 @@ func (c *ClientConn) Close() error {
 
 func (c *ClientConn) LocalAddr() net.Addr  { return c.localAddr }
 func (c *ClientConn) RemoteAddr() net.Addr { return c.remoteAddr }
+
+// LastRxNano returns the Unix nanosecond timestamp of the last AEAD-authenticated payload received.
+func (c *ClientConn) LastRxNano() int64 { return c.lastRxNano.Load() }
 
 // PeerMSS returns the TCP MSS observed in the peer's SYN-ACK (0 if absent).
 func (c *ClientConn) PeerMSS() int {

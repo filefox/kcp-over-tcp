@@ -530,6 +530,8 @@ func RenderSharePortMultiRules(osName, listenIP string, ports []uint16, queueNum
 	switch resolved {
 	case "nftables":
 		pExpr := nftPortExpr(normPorts)
+		wantV4 := ipStr == "" || !isV6
+		wantV6 := ipStr == "" || isV6
 		inMatch := ""
 		outMatch := ""
 		if ipStr != "" {
@@ -540,21 +542,65 @@ func RenderSharePortMultiRules(osName, listenIP string, ports []uint16, queueNum
 			inMatch = fmt.Sprintf("%s daddr %s ", fam, ipStr)
 			outMatch = fmt.Sprintf("%s saddr %s ", fam, ipStr)
 		}
-		return []string{
+		rules := []string{
 			fmt.Sprintf("nft add table inet %s", nftShareTable),
 			fmt.Sprintf("nft add chain inet %s filter_input '{ type filter hook input priority filter; policy accept; }'", nftShareTable),
 			fmt.Sprintf("nft add chain inet %s filter_output '{ type filter hook output priority filter; policy accept; }'", nftShareTable),
+		}
+		if wantV4 {
+			rules = append(rules, fmt.Sprintf("nft add set inet %s hijack_v4 '{ type ipv4_addr . inet_service . inet_service; size 65535; flags dynamic,timeout; timeout 5m; }'", nftShareTable))
+		}
+		if wantV6 {
+			rules = append(rules, fmt.Sprintf("nft add set inet %s hijack_v6 '{ type ipv6_addr . inet_service . inet_service; size 65535; flags dynamic,timeout; timeout 5m; }'", nftShareTable))
+		}
+		rules = append(rules,
 			fmt.Sprintf(`nft add rule inet %s filter_input iifname "lo" return`, nftShareTable),
 			fmt.Sprintf("nft add rule inet %s filter_input %stcp dport %s meta mark 0x%x ct mark set 0x%x accept", nftShareTable, inMatch, pExpr, MarkSharePass, MarkSharePass),
+		)
+		if wantV4 {
+			rules = append(rules, fmt.Sprintf("nft 'add rule inet %s filter_input %stcp dport %s meta mark 0x%x update @hijack_v4 { ip saddr . tcp sport . tcp dport timeout 5m } ct mark set 0x%x drop'", nftShareTable, inMatch, pExpr, MarkShareHijack, MarkShareHijack))
+		}
+		if wantV6 {
+			rules = append(rules, fmt.Sprintf("nft 'add rule inet %s filter_input %stcp dport %s meta mark 0x%x update @hijack_v6 { ip6 saddr . tcp sport . tcp dport timeout 5m } ct mark set 0x%x drop'", nftShareTable, inMatch, pExpr, MarkShareHijack, MarkShareHijack))
+		}
+		rules = append(rules,
 			fmt.Sprintf("nft add rule inet %s filter_input %stcp dport %s meta mark 0x%x ct mark set 0x%x drop", nftShareTable, inMatch, pExpr, MarkShareHijack, MarkShareHijack),
+		)
+		// Separate SYN delete rules BEFORE @hijack drop and SYN accept so NFT_BREAK
+		// on a non-existent set element never skips accepting the new SYN.
+		if wantV4 {
+			rules = append(rules, fmt.Sprintf("nft 'add rule inet %s filter_input %stcp dport %s tcp flags & (fin|syn|rst|ack) == syn delete @hijack_v4 { ip saddr . tcp sport . tcp dport }'", nftShareTable, inMatch, pExpr))
+		}
+		if wantV6 {
+			rules = append(rules, fmt.Sprintf("nft 'add rule inet %s filter_input %stcp dport %s tcp flags & (fin|syn|rst|ack) == syn delete @hijack_v6 { ip6 saddr . tcp sport . tcp dport }'", nftShareTable, inMatch, pExpr))
+		}
+		rules = append(rules,
+			fmt.Sprintf("nft 'add rule inet %s filter_input %stcp dport %s tcp flags & (fin|syn|rst|ack) == syn ct mark set 0 accept'", nftShareTable, inMatch, pExpr),
+		)
+		// Fast-path @hijack kernel drop + 5m refresh before ct mark, fin|rst, and queue.
+		if wantV4 {
+			rules = append(rules, fmt.Sprintf("nft 'add rule inet %s filter_input %stcp dport %s ip saddr . tcp sport . tcp dport @hijack_v4 update @hijack_v4 { ip saddr . tcp sport . tcp dport timeout 5m } drop'", nftShareTable, inMatch, pExpr))
+		}
+		if wantV6 {
+			rules = append(rules, fmt.Sprintf("nft 'add rule inet %s filter_input %stcp dport %s ip6 saddr . tcp sport . tcp dport @hijack_v6 update @hijack_v6 { ip6 saddr . tcp sport . tcp dport timeout 5m } drop'", nftShareTable, inMatch, pExpr))
+		}
+		rules = append(rules,
 			fmt.Sprintf("nft add rule inet %s filter_input %stcp dport %s ct mark 0x%x accept", nftShareTable, inMatch, pExpr, MarkSharePass),
 			fmt.Sprintf("nft add rule inet %s filter_input %stcp dport %s ct mark 0x%x drop", nftShareTable, inMatch, pExpr, MarkShareHijack),
-			fmt.Sprintf("nft 'add rule inet %s filter_input %stcp dport %s tcp flags & (fin|syn|rst|ack) == syn ct mark set 0 accept'", nftShareTable, inMatch, pExpr),
 			fmt.Sprintf("nft 'add rule inet %s filter_input %stcp dport %s tcp flags & (fin|rst) != 0 accept'", nftShareTable, inMatch, pExpr),
 			fmt.Sprintf("nft add rule inet %s filter_input %stcp dport %s meta mark 0 queue num %d bypass", nftShareTable, inMatch, pExpr, queueNum),
 			fmt.Sprintf(`nft add rule inet %s filter_output oifname "lo" return`, nftShareTable),
+		)
+		if wantV4 {
+			rules = append(rules, fmt.Sprintf("nft 'add rule inet %s filter_output %stcp sport %s ip daddr . tcp dport . tcp sport @hijack_v4 drop'", nftShareTable, outMatch, pExpr))
+		}
+		if wantV6 {
+			rules = append(rules, fmt.Sprintf("nft 'add rule inet %s filter_output %stcp sport %s ip6 daddr . tcp dport . tcp sport @hijack_v6 drop'", nftShareTable, outMatch, pExpr))
+		}
+		rules = append(rules,
 			fmt.Sprintf("nft add rule inet %s filter_output %stcp sport %s ct mark 0x%x drop", nftShareTable, outMatch, pExpr, MarkShareHijack),
-		}, nil
+		)
+		return rules, nil
 	case "iptables":
 		dChunks := iptPortMatchChunks("dport", normPorts)
 		sChunks := iptPortMatchChunks("sport", normPorts)
@@ -676,27 +722,90 @@ func NewSharePortManager(osName, listenIP string, port, queueNum uint16, backend
 	return NewSharePortMultiManager(osName, listenIP, []uint16{port}, queueNum, backend, execFn)
 }
 
+// renderSharePortMultiNFTLegacyRules emits a ct-mark-only nftables ruleset
+// compatible with older Linux kernels (< 5.3) lacking dynamic timeout sets or
+// packet-path `delete @set`.
+func renderSharePortMultiNFTLegacyRules(listenIP string, normPorts []uint16, queueNum uint16) ([]string, error) {
+	if queueNum == 0 {
+		queueNum = 4430
+	}
+	isV6 := false
+	ipStr := ""
+	if listenIP != "" {
+		ip, err := parseFirewallIP(listenIP)
+		if err != nil {
+			return nil, fmt.Errorf("invalid listen IP %q: %w", listenIP, err)
+		}
+		isV6 = ip.Is6()
+		if !ip.IsUnspecified() {
+			ipStr = ip.String()
+		}
+	}
+	pExpr := nftPortExpr(normPorts)
+	inMatch := ""
+	outMatch := ""
+	if ipStr != "" {
+		fam := "ip"
+		if isV6 {
+			fam = "ip6"
+		}
+		inMatch = fmt.Sprintf("%s daddr %s ", fam, ipStr)
+		outMatch = fmt.Sprintf("%s saddr %s ", fam, ipStr)
+	}
+	return []string{
+		fmt.Sprintf("nft add table inet %s", nftShareTable),
+		fmt.Sprintf("nft add chain inet %s filter_input '{ type filter hook input priority filter; policy accept; }'", nftShareTable),
+		fmt.Sprintf("nft add chain inet %s filter_output '{ type filter hook output priority filter; policy accept; }'", nftShareTable),
+		fmt.Sprintf(`nft add rule inet %s filter_input iifname "lo" return`, nftShareTable),
+		fmt.Sprintf("nft add rule inet %s filter_input %stcp dport %s meta mark 0x%x ct mark set 0x%x accept", nftShareTable, inMatch, pExpr, MarkSharePass, MarkSharePass),
+		fmt.Sprintf("nft add rule inet %s filter_input %stcp dport %s meta mark 0x%x ct mark set 0x%x drop", nftShareTable, inMatch, pExpr, MarkShareHijack, MarkShareHijack),
+		fmt.Sprintf("nft add rule inet %s filter_input %stcp dport %s ct mark 0x%x accept", nftShareTable, inMatch, pExpr, MarkSharePass),
+		fmt.Sprintf("nft add rule inet %s filter_input %stcp dport %s ct mark 0x%x drop", nftShareTable, inMatch, pExpr, MarkShareHijack),
+		fmt.Sprintf("nft 'add rule inet %s filter_input %stcp dport %s tcp flags & (fin|syn|rst|ack) == syn ct mark set 0 accept'", nftShareTable, inMatch, pExpr),
+		fmt.Sprintf("nft 'add rule inet %s filter_input %stcp dport %s tcp flags & (fin|rst) != 0 accept'", nftShareTable, inMatch, pExpr),
+		fmt.Sprintf("nft add rule inet %s filter_input %stcp dport %s meta mark 0 queue num %d bypass", nftShareTable, inMatch, pExpr, queueNum),
+		fmt.Sprintf(`nft add rule inet %s filter_output oifname "lo" return`, nftShareTable),
+		fmt.Sprintf("nft add rule inet %s filter_output %stcp sport %s ct mark 0x%x drop", nftShareTable, outMatch, pExpr, MarkShareHijack),
+	}, nil
+}
+
+func appendFallback(head, next *Manager) {
+	if head == nil || next == nil {
+		return
+	}
+	cur := head
+	for cur.fallback != nil {
+		cur = cur.fallback
+	}
+	cur.fallback = next
+}
+
+func newAutoSharePortMultiManager(osName, listenIP string, ports []uint16, queueNum uint16, execFn func(cmd string) error, lookPath func(string) (string, error)) (*Manager, error) {
+	osNameLower := strings.ToLower(osName)
+	if osNameLower != "linux" {
+		return nil, fmt.Errorf("share_port firewall rules are only supported on linux, got %q", osNameLower)
+	}
+	cands, err := detectLinuxCandidates(lookPath)
+	if err != nil {
+		return nil, err
+	}
+	primary, err := NewSharePortMultiManager(osNameLower, listenIP, ports, queueNum, cands[0], execFn)
+	if err != nil {
+		return nil, err
+	}
+	if len(cands) > 1 {
+		if fb, err := NewSharePortMultiManager(osNameLower, listenIP, ports, queueNum, cands[1], execFn); err == nil {
+			appendFallback(primary, fb)
+		}
+	}
+	return primary, nil
+}
+
 // NewSharePortMultiManager creates a firewall Manager for multi-port kernel-native port sharing.
 func NewSharePortMultiManager(osName, listenIP string, ports []uint16, queueNum uint16, backend string, execFn func(cmd string) error) (*Manager, error) {
 	osNameLower := strings.ToLower(osName)
 	if strings.EqualFold(backend, "auto") {
-		if osNameLower != "linux" {
-			return nil, fmt.Errorf("share_port firewall rules are only supported on linux, got %q", osNameLower)
-		}
-		cands, err := detectLinuxCandidates(lookPathWithSbin)
-		if err != nil {
-			return nil, err
-		}
-		primary, err := NewSharePortMultiManager(osNameLower, listenIP, ports, queueNum, cands[0], execFn)
-		if err != nil {
-			return nil, err
-		}
-		if len(cands) > 1 {
-			if fb, err := NewSharePortMultiManager(osNameLower, listenIP, ports, queueNum, cands[1], execFn); err == nil {
-				primary.fallback = fb
-			}
-		}
-		return primary, nil
+		return newAutoSharePortMultiManager(osNameLower, listenIP, ports, queueNum, execFn, lookPathWithSbin)
 	}
 	applyRules, err := RenderSharePortMultiRules(osNameLower, listenIP, ports, queueNum, backend)
 	if err != nil {
@@ -712,22 +821,37 @@ func NewSharePortMultiManager(osName, listenIP string, ports []uint16, queueNum 
 	if execFn == nil {
 		execFn = defaultExec(osNameLower)
 	}
+	resolvedBackend := strings.ToLower(backend)
 	bestEffort := false
-	if strings.ToLower(backend) == "iptables" && listenIP != "" {
+	if resolvedBackend == "iptables" && listenIP != "" {
 		if ip, err := parseFirewallIP(listenIP); err == nil && ip.Is6() && ip.IsUnspecified() {
 			bestEffort = true
 		}
 	}
-	return &Manager{
+	mgr := &Manager{
 		osName:       osNameLower,
-		backend:      strings.ToLower(backend),
+		backend:      resolvedBackend,
 		bestEffortV4: bestEffort,
 		applySplit:   len(applyRules) / 2,
 		cleanSplit:   len(cleanupRules) / 2,
 		applyRules:   applyRules,
 		cleanupRules: cleanupRules,
 		execFn:       execFn,
-	}, nil
+	}
+	if resolvedBackend == "nftables" {
+		if normPorts, err := normalizePorts(ports); err == nil {
+			if legacyRules, err := renderSharePortMultiNFTLegacyRules(listenIP, normPorts, queueNum); err == nil {
+				appendFallback(mgr, &Manager{
+					osName:       osNameLower,
+					backend:      "nftables",
+					applyRules:   legacyRules,
+					cleanupRules: cleanupRules,
+					execFn:       execFn,
+				})
+			}
+		}
+	}
+	return mgr, nil
 }
 
 // RenderCleanupRules returns shell commands to remove previously installed rules.
@@ -1040,29 +1164,31 @@ func (m *Manager) applyOnce() error {
 }
 
 func (m *Manager) Apply() error {
-	err := m.applyOnce()
-	if err == nil {
-		return nil
-	}
 	if m.fallback == nil {
-		return err
+		return m.applyOnce()
 	}
-	primaryBackend := m.backend
-	if primaryBackend == "nftables" {
-		_ = m.Cleanup()
+	var errs []string
+	for cur := m; cur != nil; cur = cur.fallback {
+		err := cur.applyOnce()
+		if err == nil {
+			if cur != m {
+				m.backend = cur.backend
+				m.bestEffortV4 = cur.bestEffortV4
+				m.applySplit = cur.applySplit
+				m.cleanSplit = cur.cleanSplit
+				m.applyRules = cur.applyRules
+				m.cleanupRules = cur.cleanupRules
+				m.appliedClean = cur.appliedClean
+			}
+			m.fallback = nil
+			return nil
+		}
+		errs = append(errs, fmt.Sprintf("%s: %v", cur.backend, err))
+		if cur.backend == "nftables" {
+			_ = cur.Cleanup()
+		}
 	}
-	fb := m.fallback
-	fbErr := fb.applyOnce()
-	if fbErr != nil {
-		return fmt.Errorf("apply firewall failed (%s: %v; %s: %v)", primaryBackend, err, fb.backend, fbErr)
-	}
-	m.backend = fb.backend
-	m.bestEffortV4 = fb.bestEffortV4
-	m.applyRules = fb.applyRules
-	m.cleanupRules = fb.cleanupRules
-	m.appliedClean = fb.appliedClean
-	m.fallback = nil
-	return nil
+	return fmt.Errorf("apply firewall failed (%s)", strings.Join(errs, "; "))
 }
 
 func (m *Manager) Cleanup() error {

@@ -19,9 +19,9 @@
 
 ## Key Features
 
-- **IPv4 / IPv6 Fake-TCP Transport & `StreamFEC` (`v1.7.1`)**: Stateful Fake-TCP encapsulation with KCP + sliding-window **Extended Cauchy + rolling XOR `StreamFEC`** (multi-ISA `GFNI` / `AVX2` / `SSSE3` / `NEON+EOR3` / `Scalar` kernels, zero-pool 64-slot decoder, automatic fallback to legacy RS + Type-II HARQ), adaptive 256-bit RACK reordering, OWD directional RTT separation, unified `4%` pure-XOR guard across all clean scale-down paths (including `stable`), and concurrent-load low-latency isolation (non-blocking background `auto-stripe` expansion, Express interactive lane avoiding saturated bulk pipes, and per-session KCP `interval`/`ACKNoDelay` isolation).
-- **Optional TLS 1.3 Camouflage & Fallback**: Supports `chrome`/`firefox`/`safari` browser fingerprints and active-probe fallback; set `tls.enabled: false` to disable camouflage and send native encrypted frames directly.
-- **`:443` Port Sharing, Multi-Port Server & Multi-NIC Egress Binding**: Linux servers enable `share_port: true` by default to coexist with Caddy / Nginx / Xray on `:443`; add `listen_ports` for single-process multi-port mode, and `outbound_interface` to bind server-side TCP/UDP, active-probe fallback, TLS probe, and DNS dials to a specific egress interface on multi-NIC hosts.
+- **IPv4 / IPv6 Fake-TCP Transport & `StreamFEC` (`v1.7.2`)**: Stateful Fake-TCP encapsulation with KCP + sliding-window **Extended Cauchy + rolling XOR `StreamFEC`** (multi-ISA `GFNI` / `AVX2` / `SSSE3` / `NEON+EOR3` / `Scalar` kernels including 1-to-4 fused Cauchy, cross-burst tail FEC, zero-alloc 32768-bit `segmentHeap`, and legacy RS + Type-II HARQ fallback), 256-bit `VAES+VPCLMULQDQ` AES-GCM & batched HP, AVX2 `TCPChecksum`, 64 KiB RX GRO de-coalescing with dual-mode TLS/native server auto-detection, RFC 8382 OWD shared-bottleneck detection, proactive `auto-stripe` pre-dialing, LAS short-flow chunking / `≤4 KiB` first-chunk duplication, quiet idle 5-tuple rotation, unified `4%` pure-XOR guard, concurrent-load Express lane isolation, fast dead-pipe detection/reaping with `stripeHub` 5s orphan RST, asymmetric directional bandwidth ceilings (`max_down_bandwidth_mbps` / `max_up_bandwidth_mbps` with top-level local environment clamping), and extreme-loss BBR stability (noisy `extFEC` policer-knee & transient loss-storm guards).
+- **Optional TLS 1.3 Camouflage & Fallback**: Supports `chrome`/`firefox`/`safari` browser fingerprints and active-probe fallback; `v1.7.2+` servers auto-detect TLS 1.3 camouflage vs native encrypted frames per handshake (including `share_port` `NFQUEUE`), while clients choose via `tls.enabled` (`false` sends native frames and saves 4 bytes of record overhead).
+- **`:443` Port Sharing, Multi-Port Server & Multi-NIC Egress Binding**: Linux servers enable `share_port: true` by default to coexist with Caddy / Nginx / Xray on `:443` — with `nftables`, kernel-plane `hijack_v4` / `hijack_v6` dynamic timeout sets (`5m` auto-refresh, automatic stale-entry cleanup on client `SYN` port reuse, zero `conntrack`-expiry `NFQUEUE` floods) and an automatic 3-tier fallback for older Linux kernels (`< 5.3`: `nftables` dynamic sets → legacy `ct mark`-only `nftables` → `iptables`). Add `listen_ports` for single-process multi-port mode, and `outbound_interface` to bind server-side TCP/UDP, active-probe fallback, TLS probe, and DNS dials to a specific egress interface on multi-NIC hosts.
 - **Domain Endpoints & Cross-Platform Clients**: Supports domain `server_addr` (defaulting to `:443` when port is omitted) with periodic DNS refresh across Linux, Windows, and macOS (Demo).
 - **Multi-Protocol Inbounds & Clash Integration**: Built-in VLESS, HTTP, SOCKS5, TCP Forward, and Clash subscription endpoints (`/clash.yaml`, `/merge.yaml`, `/proxies.yaml`).
 
@@ -106,7 +106,7 @@ sudo ./install-macos.sh uninstall
 | `cipher` | Both | `auto` | AEAD cipher: `auto`, `aes-128-gcm`, `aes-256-gcm`, or `chacha20-poly1305` |
 | `listen_addr` | Server | `[::]:443` | Primary listen address and port (e.g., `[::]:443`, `0.0.0.0:443`) |
 | `listen_ports` | Server | empty | Optional extra listen ports (e.g., `[40443]`) for single-process multi-port mode |
-| `share_port` / `share_queue_num` | Server | `true` / `4430` | Linux port sharing and `NFQUEUE` number; set `false` for a dedicated port |
+| `share_port` / `share_queue_num` | Server | `true` / `4430` | Linux port sharing and `NFQUEUE` number (`nftables` uses kernel-plane `hijack_v4`/`hijack_v6` dynamic sets with automatic legacy `nftables`/`iptables` fallback on Linux `< 5.3`); set `false` for a dedicated port |
 | `server_addr` | Client | — | Server address: bare domain or IP (default `:443`), `domain:port`, `IPv4:port`, or `[IPv6]:port` |
 | `dns_refresh_interval` | Client | `60s` | Periodic DNS refresh interval for domain endpoints (skipped for literal IPs) |
 | `interface` / `local_ip` / `gateway_mac` | Both | empty | Leave empty for automatic interface, local IP, and gateway MAC discovery |
@@ -119,14 +119,14 @@ sudo ./install-macos.sh uninstall
 
 | Parameter | Side | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `tls.enabled` | Both | `true` in examples/scripts (`false` if omitted in YAML) | **Set `false` to disable TLS 1.3 camouflage** and send native encrypted Fake-TCP frames (saves 4 bytes of record overhead); **must match on server and client** |
+| `tls.enabled` | Both | `true` in examples/scripts (`false` if omitted in YAML) | **Set `false` to disable TLS 1.3 camouflage** and send native encrypted Fake-TCP frames (saves 4 bytes of record overhead); `v1.7.2+` servers auto-detect TLS 1.3 vs native frames per handshake (aligning both sides is only needed for pre-`v1.7.2` servers or server-side probe fallback behavior) |
 | `tls.sni` | Client | `www.microsoft.com` | SNI sent in TLS `ClientHello` |
 | `tls.server_names` | Server | empty | Allowed SNI allowlist; leave empty to allow any valid SNI |
 | `tls.fallback_addr` | Server | empty | Active-probe fallback target; defaults to `server_names[0]:443`, set `"none"` to disable |
 | `tls.fingerprint` | Client | `chrome` | Browser fingerprint preset: `chrome` (Chrome 155), `firefox` (Firefox 148), or `safari` (Safari 26.3) |
 | `tls.alpn` | Client | `["h2", "http/1.1"]` | TLS ALPN list |
 
-Disable TLS 1.3 camouflage (set on both server and client):
+Disable TLS 1.3 camouflage (auto-detected by `v1.7.2+` servers; also set on pre-`v1.7.2` servers or to align probe fallback behavior):
 
 ```yaml
 tls:
@@ -139,7 +139,8 @@ tls:
 | :--- | :--- | :--- | :--- |
 | `kcp.mode` | Both | `fast2` (`brutal` recommended) | Congestion control mode: `brutal`, `fast3`, `fast2`, `fast`, or `normal` |
 | `kcp.bandwidth_mbps` | Both | `0` | Initial target wire rate in Mbps (`0` disables wire pacing) |
-| `kcp.max_bandwidth_mbps` | Both | unset | Probe ceiling in Mbps; recommended to match your real port cap (e.g., `200`, `300`, `1000`, `2500`) |
+| `kcp.max_bandwidth_mbps` | Both | unset | Probe ceiling in Mbps; top-level client value acts as a local environment ceiling clamping endpoints (`min(global, endpoint)`) and negotiates `min(server, client)` with the peer |
+| `kcp.max_down_bandwidth_mbps` / `kcp.max_up_bandwidth_mbps` | Both | unset | Optional asymmetric RX/TX probe ceilings in Mbps (each clamped by `max_bandwidth_mbps` and negotiated per direction with the peer) |
 | `kcp.auto_tune` | Both | `true` in `brutal` mode | Set `false` to pin `bandwidth_mbps` without dynamic probing |
 | `kcp.mtu` | Both | `1350` | KCP MTU in bytes (must fit 1500B Ethernet minus IPv4/IPv6/TLS/FEC overhead) |
 | `kcp.sndwnd` / `kcp.rcvwnd` | Both | `4096` or `8192` in `brutal` (`2048` otherwise) | KCP send and receive window sizes |

@@ -147,16 +147,19 @@ func (seg *segment) encode(ptr []byte) []byte {
 	return ptr[IKCP_OVERHEAD:]
 }
 
-// segmentHeap is a min-heap of segments, used for receiving segments in order
+// segmentHeap is a min-heap of segments, used for receiving segments in order.
+// Deduplication uses a zero-allocation 32768-bit bitmap covering the active
+// receive window span, falling back to a lazy map only if span >= 32768.
 type segmentHeap struct {
-	segments []segment
-	marks    map[uint32]struct{} // to avoid duplicates
+	segments   []segment
+	marksBits  [512]uint64
+	bitMin     uint32
+	bitMax     uint32
+	extraMarks map[uint32]struct{}
 }
 
 func newSegmentHeap() *segmentHeap {
-	return &segmentHeap{
-		marks: make(map[uint32]struct{}),
-	}
+	return &segmentHeap{}
 }
 
 func (h *segmentHeap) Len() int { return len(h.segments) }
@@ -170,7 +173,33 @@ func (h *segmentHeap) Peek() segment {
 }
 
 func (h *segmentHeap) Push(seg segment) {
-	h.marks[seg.sn] = struct{}{}
+	sn := seg.sn
+	if len(h.segments) == 0 {
+		h.bitMin = sn
+		h.bitMax = sn
+		idx := sn & 32767
+		h.marksBits[idx>>6] |= uint64(1) << (idx & 63)
+	} else {
+		nMin := h.bitMin
+		nMax := h.bitMax
+		if _itimediff(sn, nMin) < 0 {
+			nMin = sn
+		}
+		if _itimediff(sn, nMax) > 0 {
+			nMax = sn
+		}
+		if uint32(nMax-nMin) < 32768 && len(h.extraMarks) == 0 {
+			h.bitMin = nMin
+			h.bitMax = nMax
+			idx := sn & 32767
+			h.marksBits[idx>>6] |= uint64(1) << (idx & 63)
+		} else {
+			if h.extraMarks == nil {
+				h.extraMarks = make(map[uint32]struct{})
+			}
+			h.extraMarks[sn] = struct{}{}
+		}
+	}
 	h.segments = append(h.segments, seg)
 	h.siftUp(len(h.segments) - 1)
 }
@@ -184,7 +213,20 @@ func (h *segmentHeap) Pop() segment {
 	if n > 0 {
 		h.siftDown(0)
 	}
-	delete(h.marks, top.sn)
+	if len(h.extraMarks) > 0 {
+		if _, ok := h.extraMarks[top.sn]; ok {
+			delete(h.extraMarks, top.sn)
+		} else {
+			idx := top.sn & 32767
+			h.marksBits[idx>>6] &^= uint64(1) << (idx & 63)
+		}
+	} else {
+		idx := top.sn & 32767
+		h.marksBits[idx>>6] &^= uint64(1) << (idx & 63)
+		if n > 0 {
+			h.bitMin = h.segments[0].sn
+		}
+	}
 	return top
 }
 
@@ -219,8 +261,19 @@ func (h *segmentHeap) siftDown(i int) {
 }
 
 func (h *segmentHeap) Has(sn uint32) bool {
-	_, exists := h.marks[sn]
-	return exists
+	if len(h.segments) == 0 {
+		return false
+	}
+	if len(h.extraMarks) > 0 {
+		if _, ok := h.extraMarks[sn]; ok {
+			return true
+		}
+	}
+	if uint32(sn-h.bitMin) < 32768 && _itimediff(sn, h.bitMax) <= 0 {
+		idx := sn & 32767
+		return (h.marksBits[idx>>6] & (uint64(1) << (idx & 63))) != 0
+	}
+	return false
 }
 
 // KCP defines a single KCP connection's protocol state machine.

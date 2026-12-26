@@ -460,6 +460,81 @@ func TestGF256CauchyFusedMatchesReference(t *testing.T) {
 	}); allocs != 0 {
 		t.Fatalf("expected 0 allocs/op for fused Cauchy kernels, got %.1f", allocs)
 	}
+
+	// Verify 1-to-4 fused Cauchy kernel across all SIMD tiers and sizes.
+	c2 := make([]byte, maxSrc)
+	c3 := make([]byte, maxSrc)
+	for i := 0; i < maxSrc; i++ {
+		c2[i] = streamCoeff(3, uint32(i+1))
+		c3[i] = streamCoeff(4, uint32(i+1))
+	}
+	ref4 := [4][]byte{make([]byte, maxBytes), make([]byte, maxBytes), make([]byte, maxBytes), make([]byte, maxBytes)}
+	got4 := [4][]byte{make([]byte, maxBytes), make([]byte, maxBytes), make([]byte, maxBytes), make([]byte, maxBytes)}
+	for _, nSrc := range []int{1, 2, 7, 28, 44} {
+		for _, nBytes := range []int{16, 31, 32, 33, 64, 1350, 1408, 1455} {
+			gfCauchy4SliceGeneric(ref4[0][:nBytes], ref4[1][:nBytes], ref4[2][:nBytes], ref4[3][:nBytes], srcPtrs[:nSrc], c0[:nSrc], c1[:nSrc], c2[:nSrc], c3[:nSrc], nBytes)
+			for _, m := range modes {
+				if !m.avail {
+					continue
+				}
+				gf256ForceScalar.Store(m.scal)
+				gf256ForceSSSE3.Store(m.ssse3)
+				gf256ForceAVX2.Store(m.avx2)
+				for o := 0; o < 4; o++ {
+					for j := 0; j < nBytes; j++ {
+						got4[o][j] = byte(0x33 + o)
+					}
+				}
+				gfCauchy4Slice(got4[0][:nBytes], got4[1][:nBytes], got4[2][:nBytes], got4[3][:nBytes], srcPtrs[:nSrc], c0[:nSrc], c1[:nSrc], c2[:nSrc], c3[:nSrc], nBytes)
+				for o := 0; o < 4; o++ {
+					if !bytes.Equal(got4[o][:nBytes], ref4[o][:nBytes]) {
+						t.Fatalf("gfCauchy4Slice mismatch mode=%s out=%d nSrc=%d nBytes=%d", m.name, o, nSrc, nBytes)
+					}
+				}
+			}
+		}
+	}
+	gf256ForceScalar.Store(false)
+	gf256ForceSSSE3.Store(false)
+	gf256ForceAVX2.Store(false)
+	if allocs := testing.AllocsPerRun(20, func() {
+		gfCauchy4Slice(got4[0][:1408], got4[1][:1408], got4[2][:1408], got4[3][:1408], srcPtrs[:28], c0[:28], c1[:28], c2[:28], c3[:28], 1408)
+	}); allocs != 0 {
+		t.Fatalf("expected 0 allocs/op for gfCauchy4Slice, got %.1f", allocs)
+	}
+}
+
+func TestSegmentHeapBitmapAndWrap(t *testing.T) {
+	h := newSegmentHeap()
+	// Wrap-around sequence numbers across uint32 boundary.
+	base := uint32(0xFFFFF800)
+	order := []uint32{base + 50, base + 10, base + 4096, base + 1, base + 1024, base + 40000, base + 5}
+	for _, sn := range order {
+		if h.Has(sn) {
+			t.Fatalf("unexpected Has(%d) before Push", sn)
+		}
+		h.Push(segment{sn: sn})
+		if !h.Has(sn) {
+			t.Fatalf("missing Has(%d) after Push", sn)
+		}
+	}
+	// Duplicate / distant sequence checks.
+	if h.Has(base + 32768 + 10) {
+		t.Fatalf("false positive modulo 32768 alias for sn+32768")
+	}
+	want := []uint32{base + 1, base + 5, base + 10, base + 50, base + 1024, base + 4096, base + 40000}
+	for _, w := range want {
+		got := h.Pop()
+		if got.sn != w {
+			t.Fatalf("Pop got sn=%d want %d", got.sn, w)
+		}
+		if h.Has(w) {
+			t.Fatalf("Has(%d) still true after Pop", w)
+		}
+	}
+	if h.Len() != 0 {
+		t.Fatalf("Len=%d want 0", h.Len())
+	}
 }
 
 func BenchmarkGF256Cauchy28(b *testing.B) {
@@ -521,4 +596,29 @@ func BenchmarkGF256Cauchy28(b *testing.B) {
 	run2("Cauchy2_SSSE3", hasSSSE3(), false, true, false)
 	run1("Cauchy1_GFNI", hasGFNI(), false, false, false)
 	run1("Cauchy1_AVX2", hasAVX2(), false, false, true)
+
+	var c2, c3 [nSrc]byte
+	for i := 0; i < nSrc; i++ {
+		c2[i] = streamCoeff(3, uint32(i+1))
+		c3[i] = streamCoeff(4, uint32(i+1))
+	}
+	dst2 := make([]byte, nBytes)
+	dst3 := make([]byte, nBytes)
+	run4 := func(name string, ok bool, scal, ssse3, avx2 bool) {
+		b.Run(name, func(b *testing.B) {
+			if !ok {
+				b.Skip("unsupported ISA")
+			}
+			gf256ForceScalar.Store(scal)
+			gf256ForceSSSE3.Store(ssse3)
+			gf256ForceAVX2.Store(avx2)
+			b.SetBytes(nBytes * 4)
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				gfCauchy4Slice(dst0, dst1, dst2, dst3, srcPtrs[:], c0[:], c1[:], c2[:], c3[:], nBytes)
+			}
+		})
+	}
+	run4("Cauchy4_GFNI", hasGFNI(), false, false, false)
+	run4("Cauchy4_AVX2", hasAVX2(), false, false, true)
 }

@@ -448,6 +448,66 @@ endpoints:
 	}
 }
 
+func TestGlobalAndAsymmetricMaxBandwidthCeilings(t *testing.T) {
+	raw := []byte(`
+psk: shared-psk
+kcp:
+  mode: brutal
+  bandwidth_mbps: 600
+  max_bandwidth_mbps: 1000
+  max_down_bandwidth_mbps: 1000
+  max_up_bandwidth_mbps: 50
+endpoints:
+  - name: high-cap
+    server_addr: 203.0.113.10:443
+    socks5: { listen: "127.0.0.1:1081" }
+    kcp:
+      max_bandwidth_mbps: 2500
+  - name: low-cap
+    server_addr: 203.0.113.20:443
+    socks5: { listen: "127.0.0.1:1082" }
+    kcp:
+      max_bandwidth_mbps: 200
+      max_up_bandwidth_mbps: 120
+  - name: unset-cap
+    server_addr: 203.0.113.30:443
+    socks5: { listen: "127.0.0.1:1083" }
+`)
+	cfg, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if err := cfg.Validate("client"); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	eps := cfg.ResolvedEndpoints()
+	if len(eps) != 3 {
+		t.Fatalf("len(eps)=%d, want 3", len(eps))
+	}
+	if eps[0].KCP.MaxBandwidthMbps != 1000 || eps[0].KCP.EffectiveMaxDownBandwidthMbps() != 1000 || eps[0].KCP.EffectiveMaxUpBandwidthMbps() != 50 {
+		t.Fatalf("high-cap mismatch: %+v", eps[0].KCP)
+	}
+	if eps[1].KCP.MaxBandwidthMbps != 200 || eps[1].KCP.EffectiveMaxDownBandwidthMbps() != 200 || eps[1].KCP.EffectiveMaxUpBandwidthMbps() != 50 {
+		t.Fatalf("low-cap mismatch: %+v", eps[1].KCP)
+	}
+	if eps[2].KCP.MaxBandwidthMbps != 1000 || eps[2].KCP.EffectiveMaxDownBandwidthMbps() != 1000 || eps[2].KCP.EffectiveMaxUpBandwidthMbps() != 50 {
+		t.Fatalf("unset-cap mismatch: %+v", eps[2].KCP)
+	}
+
+	for _, bad := range []string{
+		"psk: s\nserver_addr: 203.0.113.10:443\nkcp:\n  mode: brutal\n  max_down_bandwidth_mbps: 10001\n",
+		"psk: s\nserver_addr: 203.0.113.10:443\nkcp:\n  mode: brutal\n  max_up_bandwidth_mbps: -1\n",
+	} {
+		bc, err := Parse([]byte(bad))
+		if err != nil {
+			continue
+		}
+		if err := bc.Validate("client"); err == nil {
+			t.Fatalf("expected Validate error for %q", bad)
+		}
+	}
+}
+
 func TestValidateIPv6Configs(t *testing.T) {
 	cli, err := Parse([]byte(`
 psk: secret

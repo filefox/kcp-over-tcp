@@ -111,8 +111,8 @@ func ApplyKCPConfig(sess *kcp.UDPSession, cfg config.KCPConfig) {
 func NewSmuxConfig() *smux.Config {
 	cfg := smux.DefaultConfig()
 	cfg.Version = 2
-	cfg.KeepAliveInterval = 10 * time.Second
-	cfg.KeepAliveTimeout = 30 * time.Second
+	cfg.KeepAliveInterval = 8 * time.Second
+	cfg.KeepAliveTimeout = 45 * time.Second
 	cfg.MaxFrameSize = 65535
 	cfg.MaxReceiveBuffer = 24 * 1024 * 1024
 	cfg.MaxStreamBuffer = 12 * 1024 * 1024

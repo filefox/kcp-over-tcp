@@ -85,6 +85,7 @@ type activePeer struct {
 	cachedServerAuth []byte
 	hasCachedAuth    atomic.Bool
 	lastSeen         atomic.Int64
+	lastAuthRx       atomic.Int64
 	lastTxNano       atomic.Int64
 	ipID             atomic.Uint32
 	peerMSS          uint16
@@ -107,6 +108,7 @@ type ServerConn struct {
 	sharePortSet     map[uint16]struct{}
 	link             rawlink.RawLink
 	linkBatch        rawlink.BatchWriter
+	linkGSO          rawlink.GSOBatchWriter
 	localAddr        *PeerAddr
 	pool             *packet.FramePool
 
@@ -146,7 +148,7 @@ func ListenServer(link rawlink.RawLink, cfg ServerConfig) (*ServerConn, error) {
 	if cfg.SessionTimeout <= 0 {
 		cfg.SessionTimeout = 90 * time.Second
 	}
-	if cfg.TLS.Enabled && cfg.TLS.Flights == nil {
+	if cfg.TLS.Flights == nil {
 		cfg.TLS.Flights = crypto.NewTLSFlightStore()
 	}
 
@@ -194,6 +196,7 @@ func ListenServer(link rawlink.RawLink, cfg ServerConfig) (*ServerConn, error) {
 	}
 
 	bw, _ := link.(rawlink.BatchWriter)
+	gso, _ := link.(rawlink.GSOBatchWriter)
 	initActive := make(map[PeerKey]*activePeer)
 	s := &ServerConn{
 		cfg:              cfg,
@@ -203,6 +206,7 @@ func ListenServer(link rawlink.RawLink, cfg ServerConfig) (*ServerConn, error) {
 		sharePortSet:     shareSet,
 		link:             link,
 		linkBatch:        bw,
+		linkGSO:          gso,
 		localAddr:        NewPeerAddr(cfg.Env.LocalIP, primaryPort),
 		pool:             packet.NewFramePool(),
 		pending:          make(map[PeerKey]*pendingEntry),
@@ -402,10 +406,10 @@ func (s *ServerConn) handleFrame(pkt *packet.ParsedFrame, nowNs int64) {
 		return
 	}
 
-	if s.cfg.TLS.Enabled {
-		// Lock-free active peer lookup so virtual multi-segment TLS continuation
-		// packets (arbitrary high-entropy first byte) decrypt directly on the fast path.
-		if ap := s.lookupActive(key); ap != nil {
+	// Dual-mode active peer dispatch: inspect the authenticated peer's negotiated
+	// framing mode rather than requiring strict server-side TLS config parity.
+	if ap := s.lookupActive(key); ap != nil {
+		if ap.cipher.IsTLSMode() {
 			if pkt.Payload[0] == crypto.TLSRecordChangeCipherSpec {
 				advanceSeqAtomic(&ap.rcvNxtAtomic, pkt.Seq+uint32(len(pkt.Payload)))
 				ap.lastSeen.Store(nowNs)
@@ -424,32 +428,27 @@ func (s *ServerConn) handleFrame(pkt *packet.ParsedFrame, nowNs int64) {
 			s.handleDataPeer(key, ap, pkt, nowNs)
 			return
 		}
-		// In share_port mode, unauthenticated ClientHello inspection happens exclusively
-		// on the NFQUEUE path so we can hold/drop packets before Caddy sees them.
-		if s.isSharePort(pkt.DstPort) {
+		if pkt.Payload[0] == crypto.FrameData {
+			s.handleDataPeer(key, ap, pkt, nowNs)
 			return
 		}
-		// Unauthenticated peer: attempt TLS ClientHello auth (or fallback in Step 4).
-		s.handleClientAuth(key, pkt, time.Now())
-		return
-	}
-
-	switch pkt.Payload[0] {
-	case crypto.FrameClientAuth:
-		if !s.isSharePort(pkt.DstPort) {
+		if pkt.Payload[0] == crypto.FrameClientAuth && ap.hasCachedAuth.Load() && !s.isSharePort(pkt.DstPort) {
 			s.handleClientAuth(key, pkt, time.Now())
+			return
 		}
-	case crypto.FrameData:
-		if ap := s.lookupActive(key); ap != nil {
-			s.handleDataPeer(key, ap, pkt, nowNs)
-		} else if !s.isSharePort(pkt.DstPort) && s.cfg.Hooks.OnAuthDrop != nil {
-			s.cfg.Hooks.OnAuthDrop()
-		}
-	default:
 		if !s.isSharePort(pkt.DstPort) && s.cfg.Hooks.OnAuthDrop != nil {
 			s.cfg.Hooks.OnAuthDrop()
 		}
+		return
 	}
+
+	// In share_port mode, unauthenticated handshake inspection happens exclusively
+	// on the NFQUEUE path so we can hold/drop packets before Caddy sees them.
+	if s.isSharePort(pkt.DstPort) {
+		return
+	}
+	// Auto-detect TLS 1.3 ClientHello vs Native ClientAuth (with optional FallbackAddr probe relay).
+	s.handleClientAuth(key, pkt, time.Now())
 }
 
 func (s *ServerConn) recordKernelSYNACK(pkt *packet.ParsedFrame) {
@@ -539,6 +538,7 @@ func (s *ServerConn) HandleSharePacket(nfqID uint32, rawIP []byte) {
 	isnC := pe.isnC
 	isnS := pe.isnS
 	chStarted := pe.chStarted
+	hasOOO := len(pe.chOOO) > 0
 	heldCount := len(pe.nfqHeld)
 	pe.mu.Unlock()
 	if !synAckOK {
@@ -547,14 +547,17 @@ func (s *ServerConn) HandleSharePacket(nfqID uint32, rawIP []byte) {
 		return
 	}
 
-	if s.cfg.TLS.Enabled && !chStarted && heldCount == 0 && pkt.Seq == isnC+1 {
-		if _, ok := isTLSClientHelloStart(pkt.Payload); !ok {
+	isNativeCandidate := !chStarted && heldCount == 0 && !hasOOO && pkt.Seq == isnC+1 && len(pkt.Payload) == crypto.AuthFrameLen && pkt.Payload[0] == crypto.FrameClientAuth
+	_, isTLSStart := isTLSClientHelloStart(pkt.Payload)
+	isOOOAfterISN := !chStarted && SeqAfter(pkt.Seq, isnC+1)
+	if !chStarted && !isTLSStart && !isNativeCandidate && !isOOOAfterISN && heldCount == 0 && !hasOOO {
+		if pkt.Seq == isnC+1 {
 			s.mu.Lock()
 			delete(s.pending, key)
 			s.mu.Unlock()
-			s.emitShareVerdict(nfqID, nfqueue.NFRepeat, firewall.MarkSharePass)
-			return
 		}
+		s.emitShareVerdict(nfqID, nfqueue.NFRepeat, firewall.MarkSharePass)
+		return
 	}
 
 	var serverAuth []byte
@@ -563,7 +566,9 @@ func (s *ServerConn) HandleSharePacket(nfqID uint32, rawIP []byte) {
 	authPayload := pkt.Payload
 	authStartSeq := pkt.Seq
 
-	if s.cfg.TLS.Enabled {
+	if isNativeCandidate {
+		serverAuth, sessCipher, err = crypto.ServerHandleClientAuth(s.cfg.PSK, isnC, isnS, pkt.Payload, s.cfg.Cipher)
+	} else {
 		var needMore bool
 		authPayload, authStartSeq, needMore, _, _ = pe.ingestTLSClientHello(pkt.Seq, pkt.Payload)
 		if needMore {
@@ -588,8 +593,6 @@ func (s *ServerConn) HandleSharePacket(nfqID uint32, rawIP []byte) {
 			return
 		}
 		serverAuth, sessCipher, err = crypto.ServerHandleTLSClientHello(s.cfg.PSK, isnC, isnS, authPayload, s.cfg.Cipher, s.cfg.TLS)
-	} else {
-		serverAuth, sessCipher, err = crypto.ServerHandleClientAuth(s.cfg.PSK, isnC, isnS, pkt.Payload, s.cfg.Cipher)
 	}
 
 	pe.mu.Lock()
@@ -634,6 +637,7 @@ func (s *ServerConn) HandleSharePacket(nfqID uint32, rawIP []byte) {
 	peer.hasCachedAuth.Store(len(serverAuth) > 0)
 	peer.ipID.Store(cryptoRandUint32() & 0xFFFF)
 	peer.lastSeen.Store(now.UnixNano())
+	peer.lastAuthRx.Store(now.UnixNano())
 	peer.lastTxNano.Store(now.UnixNano())
 	peer.winTrack.init(serverProfileLinux.initWindow(tpl.IsIPv6()), serverProfileLinux.maxWin, serverProfileLinux.wscale)
 	peer.winTrack.setNegotiatedScale(serverProfileLinux.wscale, peerScale)
@@ -757,7 +761,24 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 	var err error
 	authPayload := pkt.Payload
 	authStartSeq := pkt.Seq
-	if s.cfg.TLS.Enabled {
+
+	pe.mu.Lock()
+	chStarted := pe.chStarted
+	hasOOO := len(pe.chOOO) > 0
+	pe.mu.Unlock()
+	_, isTLSStart := isTLSClientHelloStart(pkt.Payload)
+	isNativeCand := !chStarted && !hasOOO && pkt.Seq == pe.isnC+1 && len(pkt.Payload) == crypto.AuthFrameLen && pkt.Payload[0] == crypto.FrameClientAuth
+	isOOOAfterISN := !chStarted && SeqAfter(pkt.Seq, pe.isnC+1)
+
+	if isNativeCand {
+		serverAuth, sessCipher, err = crypto.ServerHandleClientAuth(s.cfg.PSK, pe.isnC, pe.isnS, pkt.Payload, s.cfg.Cipher)
+		if err != nil {
+			if s.cfg.Hooks.OnAuthDrop != nil {
+				s.cfg.Hooks.OnAuthDrop()
+			}
+			return
+		}
+	} else if chStarted || isTLSStart || isOOOAfterISN || hasOOO {
 		// Reassemble multi-segment / out-of-order PQ TLS ClientHello (Chrome 155 / Firefox 148 / Safari 26.3 ~1.5-2.0KB).
 		var needMore bool
 		var ackNum uint32
@@ -799,13 +820,13 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 			return
 		}
 	} else {
-		serverAuth, sessCipher, err = crypto.ServerHandleClientAuth(s.cfg.PSK, pe.isnC, pe.isnS, pkt.Payload, s.cfg.Cipher)
-		if err != nil {
-			if s.cfg.Hooks.OnAuthDrop != nil {
-				s.cfg.Hooks.OnAuthDrop()
-			}
-			return
+		if s.cfg.Hooks.OnAuthDrop != nil {
+			s.cfg.Hooks.OnAuthDrop()
 		}
+		if s.cfg.TLS.Enabled && s.cfg.FallbackAddr != "" {
+			s.startFallback(key, pe, pkt)
+		}
+		return
 	}
 
 	rcvNxt := pe.isnC + 1
@@ -829,6 +850,7 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 	peer.hasCachedAuth.Store(len(serverAuth) > 0)
 	peer.ipID.Store(cryptoRandUint32() & 0xFFFF)
 	peer.lastSeen.Store(now.UnixNano())
+	peer.lastAuthRx.Store(now.UnixNano())
 	peer.lastTxNano.Store(now.UnixNano())
 	peer.winTrack.init(serverProfileLinux.initWindow(pe.tpl.IsIPv6()), serverProfileLinux.maxWin, serverProfileLinux.wscale)
 	peer.winTrack.setNegotiatedScale(serverProfileLinux.wscale, pe.peerOffer.Scale)
@@ -1030,6 +1052,7 @@ func (s *ServerConn) finishDeliver(peer *activePeer, endSeq uint32, wireLen int,
 		peer.mu.Unlock()
 	}
 	peer.lastSeen.Store(nowNs)
+	peer.lastAuthRx.Store(nowNs)
 
 	if outLen == len(closeNoticePayload) && bytes.Equal(outBuf[outOff:outOff+outLen], closeNoticePayload) {
 		s.pool.Put(outBuf)
@@ -1074,6 +1097,32 @@ func (s *ServerConn) decryptAndDeliver(peer *activePeer, seq uint32, payload []b
 	plainBuf := s.pool.Get()
 	plain, err := peer.cipher.OpenInto(plainBuf[:], payload)
 	if err != nil {
+		// Small-packet NIC GRO coalescing fallback (<= maxTCPPayload).
+		if len(payload) >= 48 {
+			var subBuf [16][]byte
+			if subs, ok := crypto.SplitCoalescedFrames(payload, peer.cipher.IsTLSMode(), peer.cipher.LastRxContLen(), subBuf[:]); ok {
+				delivered := false
+				subSeq := seq
+				for _, sub := range subs {
+					if len(sub) > packet.MaxFrameSize {
+						break
+					}
+					sb := s.pool.Get()
+					pl, serr := peer.cipher.OpenInto(sb[:], sub)
+					if serr != nil {
+						s.pool.Put(sb)
+						break
+					}
+					delivered = true
+					s.finishDeliver(peer, subSeq+uint32(len(sub)), len(sub), sb, 0, len(pl), nowNs)
+					subSeq += uint32(len(sub))
+				}
+				if delivered {
+					s.pool.Put(plainBuf)
+					return
+				}
+			}
+		}
 		s.pool.Put(plainBuf)
 		if s.cfg.Hooks.OnAuthDrop != nil {
 			s.cfg.Hooks.OnAuthDrop()
@@ -1084,11 +1133,58 @@ func (s *ServerConn) decryptAndDeliver(peer *activePeer, seq uint32, payload []b
 }
 
 func (s *ServerConn) handleDataPeer(key PeerKey, peer *activePeer, pkt *packet.ParsedFrame, nowNs int64) {
+	if len(pkt.Payload) == 0 {
+		return
+	}
+	maxSeg := packet.MaxTCPPayload
+	if pkt.SrcIP.Is6() {
+		maxSeg = packet.MaxTCPPayloadV6
+	}
+	// De-coalesce >MTU Linux NIC GRO frames into individual <=MaxFrameSize sub-frames
+	// dispatched sequentially onto the exact same per-session RX worker shard.
+	if len(pkt.Payload) > maxSeg {
+		var subBuf [64][]byte
+		subs, ok := crypto.SplitCoalescedFrames(pkt.Payload, peer.cipher.IsTLSMode(), peer.cipher.LastRxContLen(), subBuf[:])
+		if !ok {
+			if s.cfg.Hooks.OnAuthDrop != nil {
+				s.cfg.Hooks.OnAuthDrop()
+			}
+			return
+		}
+		subSeq := pkt.Seq
+		for _, sub := range subs {
+			if len(sub) > packet.MaxFrameSize {
+				break
+			}
+			if nWorkers := len(s.rxWorkers); nWorkers > 0 {
+				shard := peerKeyShard(key, nWorkers)
+				ch := s.rxWorkers[shard]
+				cipherBuf := s.pool.Get()
+				n := copy(cipherBuf[:], sub)
+				select {
+				case ch <- rxDecryptJob{
+					peer:  peer,
+					seq:   subSeq,
+					buf:   cipherBuf,
+					n:     n,
+					nowNs: nowNs,
+				}:
+				default:
+					s.pool.Put(cipherBuf)
+				}
+			} else {
+				s.decryptAndDeliver(peer, subSeq, sub, nowNs)
+			}
+			subSeq += uint32(len(sub))
+		}
+		return
+	}
+
 	// Dispatch non-empty data frames from authenticated peers to per-session sharded
 	// multi-core AEAD decrypt workers on >=2 CPUs, preserving strict FIFO order per flow.
 	// When the shard queue is empty, small packets (<=256B, e.g. KCP ACKs on download
 	// servers) decrypt inline to avoid unnecessary copy + channel futex wakeups.
-	if nWorkers := len(s.rxWorkers); nWorkers > 0 && len(pkt.Payload) > 0 && len(pkt.Payload) <= packet.MaxFrameSize {
+	if nWorkers := len(s.rxWorkers); nWorkers > 0 && len(pkt.Payload) <= packet.MaxFrameSize {
 		shard := peerKeyShard(key, nWorkers)
 		ch := s.rxWorkers[shard]
 		if len(pkt.Payload) <= rxInlineFastPathMaxBytes && len(ch) == 0 {
@@ -1325,6 +1421,36 @@ func (s *ServerConn) SafeKCPMTU(addr net.Addr, fecEnabled bool) int {
 		mtu = 512
 	}
 	return mtu
+}
+
+// PeerLastAuthRxNano returns the Unix nanosecond timestamp of the last
+// AEAD-authenticated payload received from addr (0 if unknown).
+func (s *ServerConn) PeerLastAuthRxNano(addr net.Addr) int64 {
+	peer := s.activePeerByAddr(addr)
+	if peer == nil {
+		return 0
+	}
+	return peer.lastAuthRx.Load()
+}
+
+// ClosePeer evicts an active peer by address and notifies the peer-close handler.
+func (s *ServerConn) ClosePeer(addr net.Addr) {
+	pa, ok := addr.(*PeerAddr)
+	if !ok || pa == nil {
+		return
+	}
+	key := PeerKey{IP: pa.IP.Unmap(), Port: pa.Port, LocalPort: pa.LocalPort}
+	var closedAddr net.Addr
+	s.mu.Lock()
+	if cur, exists := s.active[key]; exists {
+		delete(s.active, key)
+		s.publishActiveLocked()
+		closedAddr = cur.addr
+	}
+	s.mu.Unlock()
+	if closedAddr != nil {
+		s.notifyPeerClose(closedAddr)
+	}
 }
 
 func (s *ServerConn) SetDeadline(t time.Time) error {

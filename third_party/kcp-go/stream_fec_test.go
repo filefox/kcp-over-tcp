@@ -1252,3 +1252,39 @@ func TestStreamFECDualCauchyEmitMatchesSingle(t *testing.T) {
 		t.Fatalf("dual Cauchy emit failed to recover 2-pkt burst: %d left", len(lost))
 	}
 }
+
+func TestStreamFECCrossBurstTailRecovery(t *testing.T) {
+	enc := newStreamFECEncoder(0)
+	enc.SetProfile(StreamFECProfileFast)
+	enc.SetFECPct(25)
+	enc.SetTailFlush(true)
+	enc.SetTailLossPermille(200)
+
+	dec := newStreamFECDecoder()
+	dec.SetProfile(StreamFECProfileFast)
+	defer dec.clear()
+
+	p0 := makeStreamTestDataPkt(0, 600, 0x11)
+	p1 := makeStreamTestDataPkt(1, 600, 0x22)
+	_ = enc.encode(p0, maxPacketSize)
+	_ = enc.encode(p1, maxPacketSize)
+
+	// Simulate +2ms flushTail being wiped out by a 15ms burst drop, then +22ms cross-burst tail arriving.
+	_ = enc.flushTail(maxPacketSize)
+	cb := enc.flushCrossBurstTail(maxPacketSize)
+	if cb == nil {
+		t.Fatalf("expected flushCrossBurstTail to emit 1 Cauchy repair")
+	}
+	lost := map[string]bool{string(p1[fecHeaderSize:]): true}
+	verifyRecoveredPayload(t, dec.decode(fecPacket(p0)), lost)
+	verifyRecoveredPayload(t, dec.decode(fecPacket(cb)), lost)
+	if len(lost) != 0 {
+		t.Fatalf("cross-burst tail failed to recover lost tail packet: %d left", len(lost))
+	}
+	// If a new packet was encoded after seal, flushCrossBurstTail must stay silent.
+	p2 := makeStreamTestDataPkt(2, 600, 0x33)
+	_ = enc.encode(p2, maxPacketSize)
+	if stale := enc.flushCrossBurstTail(maxPacketSize); stale != nil {
+		t.Fatalf("expected nil flushCrossBurstTail after new packet encoded")
+	}
+}

@@ -33,17 +33,18 @@ func buildAFPacketBPF(spec FilterSpec) []unix.SockFilter {
 }
 
 const (
-	tpacketBlockSize       = 65536 // 64 KiB per TPACKET_V3 block
-	tpacketBlockNr         = 256   // 256 * 64 KiB = 16 MiB zero-copy mmap RX ring
-	tpacketFallbackBlockNr = 64    // 4 MiB fallback for constrained-memory hosts
-	tpacketFrameSize       = 8192  // matches 8192B GRO snaplen
-	tpacketRetireMs        = 1     // 1ms retire timeout: crisp ACK latency + high-PPS batching
+	tpacketBlockSize       = 262144 // 256 KiB per TPACKET_V3 block (holds up to 3x 64 KiB GRO frames)
+	tpacketBlockNr         = 64     // 64 * 256 KiB = 16 MiB zero-copy mmap RX ring
+	tpacketFallbackBlockNr = 16     // 4 MiB fallback for constrained-memory hosts
+	tpacketFrameSize       = 65536  // full 64 KiB GRO snaplen (no >8 KiB truncation)
+	tpacketRetireMs        = 1      // 1ms retire timeout: crisp ACK latency + high-PPS batching
 )
 
 type afPacketLink struct {
 	fd      int
 	ifindex int
-	rxBuf   [8192]byte
+	rxBuf   [65664]byte // full 64 KiB L2+L3+L4 GRO frame
+	gso     *linuxGSOTX
 
 	// Optional TPACKET_V3 zero-copy mmap RX ring (nil if kernel fell back to recvfrom).
 	ring        []byte
@@ -142,6 +143,7 @@ func OpenLive(ifaceName string, spec FilterSpec) (RawLink, error) {
 		ifindex: iface.Index,
 		ring:    ring,
 		blockNr: ringBlockNr,
+		gso:     openLinuxGSOTX(iface.Index),
 	}, nil
 }
 
@@ -320,11 +322,29 @@ func (a *afPacketLink) WritePacketBatch(frames [][]byte) (int, error) {
 	return sendPacketBatch(uintptr(a.fd), &rsa, frames, a.closed.Load)
 }
 
+func (a *afPacketLink) GSOEnabled() bool {
+	return !a.closed.Load() && a.gso.GSOEnabled()
+}
+
+func (a *afPacketLink) WriteGSOBatch(items []GSOBatchItem) (int, error) {
+	if a.closed.Load() {
+		return 0, ErrLinkClosed
+	}
+	if a.gso == nil {
+		return 0, ErrGSOUnsupported
+	}
+	return a.gso.WriteGSOBatch(items)
+}
+
 func (a *afPacketLink) Close() error {
 	a.closeMu.Lock()
 	defer a.closeMu.Unlock()
 	if a.closed.Swap(true) {
 		return nil
+	}
+	if a.gso != nil {
+		_ = a.gso.Close()
+		a.gso = nil
 	}
 	a.readMu.Lock()
 	if a.ring != nil {

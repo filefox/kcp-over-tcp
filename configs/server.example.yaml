@@ -16,8 +16,9 @@ listen_addr: "[::]:443"
 #   - 40443
 
 # Kernel-native port sharing (default true on Linux for stealth & coexistence with Caddy/Nginx/Xray on :443).
-# Uses pure-Go NFQUEUE (fail-open bypass) + conntrack mark so unauthenticated traffic reaches the existing
-# service natively in the kernel while authenticated kcp-over-tcp flows are hijacked transparently.
+# Uses pure-Go NFQUEUE (fail-open bypass) + conntrack mark, and nftables dynamic hijack_v4/hijack_v6 sets (v1.7.2+)
+# with automatic legacy nftables/iptables fallback on older Linux kernels (< 5.3). Unauthenticated traffic reaches
+# the existing service natively in the kernel while authenticated kcp-over-tcp flows are hijacked transparently.
 # Set share_port: false if using a dedicated port with legacy raw-table RST suppression.
 share_port: true
 share_queue_num: 4430
@@ -36,7 +37,7 @@ pending_limit: 4096
 pending_timeout: 5s
 session_timeout: 90s
 
-# Xray-style TLS 1.3 camouflage (must match client tls.enabled)
+# Xray-style TLS 1.3 camouflage (v1.7.2+ servers auto-detect TLS 1.3 vs native frames per handshake)
 tls:
   enabled: true
   # Allowed SNI allowlist (like Xray REALITY serverNames; empty allows any valid SNI)
@@ -60,5 +61,8 @@ kcp:
   # on clean high-BDP routes and backs off monotonically at policer knees; set false to pin bandwidth_mbps
   auto_tune: true
   # max_bandwidth_mbps: 1000   # optional auto_tune probe ceiling (negotiated with the peer as min(server, client))
+  # Optional asymmetric RX/TX probe ceilings (each clamped by max_bandwidth_mbps and negotiated per direction)
+  # max_down_bandwidth_mbps: 1000
+  # max_up_bandwidth_mbps: 1000
   brutal_max_loss: 0.50
   brutal_burst_kb: 48

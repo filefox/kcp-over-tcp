@@ -19,9 +19,9 @@
 
 ## 核心特性
 
-- **IPv4 / IPv6 Fake-TCP 传输与 `StreamFEC`（`v1.7.1`）**：基于 KCP + 滑动窗口 **Extended Cauchy + 滚动 XOR `StreamFEC`**（多指令集 `GFNI` / `AVX2` / `SSSE3` / `NEON+EOR3` / `Scalar` 内核、64 槽零池化解码器、兼容旧版 RS + Type-II HARQ 自动回退），内置 256-bit RACK 自适应乱序窗口、OWD 单向时延分离、覆盖全部干净降冗路径（含 `stable`）的统一 `4%` 纯 XOR 保护下限，以及并发大流量低延迟隔离（非阻塞后台 `auto-stripe` 扩管、避开饱和大流量管道的 Express 交互快车道与每会话 KCP `interval`/`ACKNoDelay` 隔离）。
-- **可选 TLS 1.3 伪装与探测回落**：支持 `chrome`/`firefox`/`safari` 浏览器指纹与主动探测回落真站；也可设置 `tls.enabled: false` 关闭伪装，直走原生加密帧。
-- **`:443` 端口复用、单进程多端口与多网卡出口绑定**：Linux 服务端默认开启 `share_port: true`，可与同端口 Caddy / Nginx / Xray 共存；支持通过 `listen_ports` 单进程监听多个端口，并通过 `outbound_interface` 在多网卡服务器上将出口 TCP/UDP、探测回落、TLS 指纹采样与 DNS 查询绑定到指定出网网卡。
+- **IPv4 / IPv6 Fake-TCP 传输与 `StreamFEC`（`v1.7.2`）**：基于 KCP + 滑动窗口 **Extended Cauchy + 滚动 XOR `StreamFEC`**（多指令集 `GFNI` / `AVX2` / `SSSE3` / `NEON+EOR3` / `Scalar` 内核含 1-to-4 融合 Cauchy、跨突发尾校验、32768-bit 零分配 `segmentHeap` 位图与旧版 RS + Type-II HARQ 自动回退）、256-bit `VAES+VPCLMULQDQ` AES-GCM 与批量 HP、AVX2 `TCPChecksum`、64 KiB RX GRO 拆帧与服务端 TLS/原生双模自动识别、RFC 8382 OWD 共享瓶颈检测、主动非阻塞 `auto-stripe` 预拨号、LAS 短流切块 / `≤4 KiB` 首包双发、空闲静默五元组轮换、统一 `4%` 纯 XOR 保护下限、并发大流量 Express 快车道隔离、死管快速探测回收与 `stripeHub` 5s 孤儿流 RST、非对称上下行带宽上限（`max_down_bandwidth_mbps` / `max_up_bandwidth_mbps` 及客户端顶层环境钳制），以及极端高丢包 BBR 稳定性防护（高噪声 `extFEC` 限速误判与瞬时丢包风暴保护）。
+- **可选 TLS 1.3 伪装与探测回落**：支持 `chrome`/`firefox`/`safari` 浏览器指纹与主动探测回落真站；`v1.7.2+` 服务端支持按握手首包自动识别 TLS 1.3 伪装与原生加密帧（含 `share_port` `NFQUEUE`），客户端通过 `tls.enabled` 选择（设为 `false` 发送原生加密帧并节省 4 字节记录开销）。
+- **`:443` 端口复用、单进程多端口与多网卡出口绑定**：Linux 服务端默认开启 `share_port: true`，可与同端口 Caddy / Nginx / Xray 共存——`nftables` 后端启用内核态 `hijack_v4` / `hijack_v6` 动态超时集合（`5m` 自动续期、客户端 `SYN` 复用端口时自动清理陈旧项、消除 `conntrack` 过期导致的 `NFQUEUE` 泛洪），并内置面向低版本 Linux 内核（`< 5.3`）的三级自动回退（`nftables` 动态集合 → 旧版纯 `ct mark` `nftables` → `iptables`）。支持通过 `listen_ports` 单进程监听多个端口，并通过 `outbound_interface` 在多网卡服务器上将出口 TCP/UDP、探测回落、TLS 指纹采样与 DNS 查询绑定到指定出网网卡。
 - **域名节点与跨平台客户端**：客户端支持域名（省略端口默认 `:443`）与定时 DNS 更新，支持 Linux、Windows 与 macOS（Demo）。
 - **多协议入站与 Clash 集成**：内置 VLESS、HTTP、SOCKS5、TCP 转发及 Clash 订阅（`/clash.yaml`、`/merge.yaml`、`/proxies.yaml`）。
 
@@ -106,7 +106,7 @@ sudo ./install-macos.sh uninstall
 | `cipher` | 双端 | `auto` | AEAD 加密算法：`auto`、`aes-128-gcm`、`aes-256-gcm`、`chacha20-poly1305` |
 | `listen_addr` | 服务端 | `[::]:443` | 主监听地址与端口（如 `[::]:443`、`0.0.0.0:443`） |
 | `listen_ports` | 服务端 | 空 | 可选额外监听端口列表（如 `[40443]`），单进程监听多端口 |
-| `share_port` / `share_queue_num` | 服务端 | `true` / `4430` | Linux 端口复用与 `NFQUEUE` 队列号；设为 `false` 使用独占端口 |
+| `share_port` / `share_queue_num` | 服务端 | `true` / `4430` | Linux 端口复用与 `NFQUEUE` 队列号（`nftables` 启用内核态 `hijack_v4`/`hijack_v6` 动态集合，低版本内核 `< 5.3` 自动回退旧版 `nftables`/`iptables`）；设为 `false` 使用独占端口 |
 | `server_addr` | 客户端 | — | 服务端地址：支持纯域名/裸 IP（默认 `:443`）、`域名:端口`、`IPv4:端口`、`[IPv6]:端口` |
 | `dns_refresh_interval` | 客户端 | `60s` | 域名节点的定时 DNS 探测间隔（字面量 IP 不启动探测） |
 | `interface` / `local_ip` / `gateway_mac` | 双端 | 空 | 留空自动发现网卡、本机 IP 与网关 MAC |
@@ -119,14 +119,14 @@ sudo ./install-macos.sh uninstall
 
 | 参数 | 适用端 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `tls.enabled` | 双端 | 示例与脚本为 `true`（YAML 省略时为 `false`） | **设为 `false` 可关闭 TLS 1.3 伪装**，直接发送原生 Fake-TCP 加密帧并减少 4 字节记录开销；**服务端与客户端必须保持一致** |
+| `tls.enabled` | 双端 | 示例与脚本为 `true`（YAML 省略时为 `false`） | **设为 `false` 可关闭 TLS 1.3 伪装**，直接发送原生 Fake-TCP 加密帧并减少 4 字节记录开销；`v1.7.2+` 服务端按握手自动识别 TLS 1.3 与原生帧（仅兼容旧版服务端或控制服务端探测回落行为时需两端保持一致） |
 | `tls.sni` | 客户端 | `www.microsoft.com` | TLS `ClientHello` 中的 SNI 域名 |
 | `tls.server_names` | 服务端 | 空 | 允许的 SNI 白名单，留空则允许任意合法 SNI |
 | `tls.fallback_addr` | 服务端 | 空 | 主动探测回落目标；留空默认 `server_names[0]:443`，设为 `"none"` 关闭回落 |
 | `tls.fingerprint` | 客户端 | `chrome` | 浏览器指纹预设：`chrome`（Chrome 155）、`firefox`（Firefox 148）、`safari`（Safari 26.3） |
 | `tls.alpn` | 客户端 | `["h2", "http/1.1"]` | TLS ALPN 列表 |
 
-关闭 TLS 1.3 伪装（两端配置均需设置）：
+关闭 TLS 1.3 伪装（`v1.7.2+` 服务端自动识别；兼容旧版服务端或调整探测回落时可同步设置服务端）：
 
 ```yaml
 tls:
@@ -139,7 +139,8 @@ tls:
 | :--- | :--- | :--- | :--- |
 | `kcp.mode` | 双端 | `fast2`（推荐 `brutal`） | 拥塞控制模式：`brutal`、`fast3`、`fast2`、`fast`、`normal` |
 | `kcp.bandwidth_mbps` | 双端 | `0` | 初始目标线速（Mbps）；`0` 表示不启用线速平滑 |
-| `kcp.max_bandwidth_mbps` | 双端 | 未设置 | 探测上限（Mbps）；建议两端设为真实端口上限（如 `200`、`300`、`1000`、`2500`） |
+| `kcp.max_bandwidth_mbps` | 双端 | 未设置 | 探测上限（Mbps）；客户端顶层值作为本地环境上限对各节点取 `min(全局, 节点)`，并与服务端协商 `min(服务端, 客户端)` |
+| `kcp.max_down_bandwidth_mbps` / `kcp.max_up_bandwidth_mbps` | 双端 | 未设置 | 可选非对称下行/上行探测上限（Mbps），各自受 `max_bandwidth_mbps` 钳制并分方向与对端协商 |
 | `kcp.auto_tune` | 双端 | `brutal` 下为 `true` | 设为 `false` 时固定按 `bandwidth_mbps` 发送，不再动态探测调整 |
 | `kcp.mtu` | 双端 | `1350` | KCP MTU 字节数（须满足 1500B 以太网帧及 IPv4/IPv6/TLS/FEC 开销限制） |
 | `kcp.sndwnd` / `kcp.rcvwnd` | 双端 | `brutal` 为 `4096` 或 `8192`（其他 `2048`） | KCP 发送与接收窗口大小 |

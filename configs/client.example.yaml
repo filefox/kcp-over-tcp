@@ -48,6 +48,9 @@ kcp:
   # on clean high-BDP routes and backs off monotonically at policer knees; set false to pin bandwidth_mbps
   auto_tune: true
   # max_bandwidth_mbps: 1000   # optional auto_tune probe ceiling (negotiated with the peer as min(server, client))
+  # Optional asymmetric RX/TX probe ceilings (each clamped by max_bandwidth_mbps and negotiated per direction)
+  # max_down_bandwidth_mbps: 1000
+  # max_up_bandwidth_mbps: 100
   brutal_max_loss: 0.50
   brutal_burst_kb: 48
 

@@ -187,11 +187,13 @@ type (
 		// outgoing packet sender
 		sender sender
 
-		// 2ms silent tail-closing FEC timer state
-		tailFlushDue     atomic.Int64
-		tailFlushPending atomic.Bool
-		tailTimerMu      sync.Mutex
-		tailTimer        *time.Timer
+		// 2ms silent tail-closing FEC timer state + 20ms cross-burst tail check
+		tailFlushDue      atomic.Int64
+		tailFlushPending  atomic.Bool
+		crossBurstDue     atomic.Int64
+		crossBurstPending atomic.Bool
+		tailTimerMu       sync.Mutex
+		tailTimer         *time.Timer
 
 		// Type-II RS-HARQ (optional, negotiated via capHARQ)
 		harqEnabled atomic.Bool
@@ -660,6 +662,8 @@ func (s *UDPSession) doClose() {
 	s.tailTimerMu.Unlock()
 	s.tailFlushDue.Store(0)
 	s.tailFlushPending.Store(false)
+	s.crossBurstDue.Store(0)
+	s.crossBurstPending.Store(false)
 	freeDeadline(s.readDeadline)
 	freeDeadline(s.writeDeadline)
 
@@ -1152,17 +1156,26 @@ func (s *UDPSession) onTailTimer() {
 	if s.isClosed() {
 		return
 	}
-	due := s.tailFlushDue.Load()
-	if due <= 0 {
-		return
-	}
 	nowNs := time.Now().UnixNano()
-	if nowNs < due {
+	due := s.tailFlushDue.Load()
+	cbDue := s.crossBurstDue.Load()
+	if due > 0 {
+		if nowNs >= due {
+			s.tailFlushPending.Store(true)
+			s.kickSender()
+			return
+		}
 		s.armTailTimer(time.Duration(due - nowNs))
 		return
 	}
-	s.tailFlushPending.Store(true)
-	s.kickSender()
+	if cbDue > 0 {
+		if nowNs >= cbDue {
+			s.crossBurstPending.Store(true)
+			s.kickSender()
+			return
+		}
+		s.armTailTimer(time.Duration(cbDue - nowNs))
+	}
 }
 
 func (s *UDPSession) encryptECC(ecc [][]byte) {
@@ -1405,6 +1418,10 @@ func (s *UDPSession) postProcess(w *txWorker) (more bool) {
 							s.sendTx(w, bytesToSend)
 							bytesToSend = 0
 						}
+						if senc != nil && senc.tailLossPermille.Load() >= 80 && senc.activeWindow() > 0 {
+							s.crossBurstDue.Store(time.Now().UnixNano() + int64(20*time.Millisecond))
+							s.armTailTimer(20 * time.Millisecond)
+						}
 						if senc != nil {
 							hasPending = senc.HasPendingTail()
 						} else {
@@ -1412,8 +1429,35 @@ func (s *UDPSession) postProcess(w *txWorker) (more bool) {
 						}
 					}
 				}
+				if s.crossBurstPending.Swap(false) && senc != nil {
+					if cbDue := s.crossBurstDue.Load(); cbDue > 0 && time.Now().UnixNano() >= cbDue {
+						s.crossBurstDue.Store(0)
+						maxOut := maxPacketSize
+						if ac, ok := s.block.(*aeadCrypt); ok {
+							maxOut -= ac.Overhead()
+						}
+						if rep := senc.flushCrossBurstTail(maxOut); rep != nil {
+							ecc := [][]byte{rep}
+							s.encryptECC(ecc)
+							bts := defaultBufferPool.Get()[:len(ecc[0])]
+							copy(bts, ecc[0])
+							var msg ipv4.Message
+							msg.Addr = s.remoteAddr
+							if s.cmsg != nil {
+								msg.OOB = *s.cmsg
+							}
+							msg.Buffers = w.append(bts)
+							bytesToSend += len(bts)
+							w.txqueue = append(w.txqueue, msg)
+							s.sendTx(w, bytesToSend)
+							bytesToSend = 0
+						}
+					}
+				}
 				if !flushedTail {
 					if processedAny && tailEnabled && hasPending {
+						s.crossBurstDue.Store(0)
+						s.crossBurstPending.Store(false)
 						nowNs := time.Now().UnixNano()
 						newDue := nowNs + int64(2*time.Millisecond)
 						oldDue := s.tailFlushDue.Load()
@@ -1427,12 +1471,20 @@ func (s *UDPSession) postProcess(w *txWorker) (more bool) {
 						if rem := time.Duration(due - time.Now().UnixNano()); rem > 0 {
 							s.armTailTimer(rem)
 						}
+					} else if cbDue := s.crossBurstDue.Load(); cbDue > 0 {
+						if rem := time.Duration(cbDue - time.Now().UnixNano()); rem > 0 {
+							s.armTailTimer(rem)
+						}
 					}
 				}
 			}
 			return false
 		}
 		processedAny = true
+		if !req.oob {
+			s.crossBurstDue.Store(0)
+			s.crossBurstPending.Store(false)
+		}
 		buf := req.buffer
 		oob := req.oob
 		harqRepair := req.harqRepair
@@ -1645,12 +1697,18 @@ type SessionTelemetry struct {
 	InFlight         int
 	SenderQueueLen   int
 	QueueWaitMs      int32
+	DeadLink         bool
+	MaxXmit          uint32
 }
 
 // GetTelemetry returns a consistent snapshot of the session's KCP telemetry.
 func (s *UDPSession) GetTelemetry() SessionTelemetry {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
+	var maxXmit uint32
+	if s.kcp.snd_buf.Len() > 0 {
+		maxXmit = s.kcp.snd_buf.At(0).xmit
+	}
 	return SessionTelemetry{
 		SRTTMs:           s.kcp.rx_srtt,
 		RTTVarMs:         s.kcp.rx_rttvar,
@@ -1662,6 +1720,8 @@ func (s *UDPSession) GetTelemetry() SessionTelemetry {
 		InFlight:         s.kcp.snd_buf.Len(),
 		SenderQueueLen:   s.sender.queue.len(),
 		QueueWaitMs:      s.queueWaitMs.Load(),
+		DeadLink:         s.kcp.state == 0xFFFFFFFF,
+		MaxXmit:          maxXmit,
 	}
 }
 

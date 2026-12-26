@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -693,7 +694,7 @@ kcp:
 	if got := pool.activeStripeConns(); got != 8 {
 		t.Fatalf("bulk >=2 Mbps traffic at 18%% loss on 600M expected 8 pipes, got %d", got)
 	}
-	// Idle gap after bulk traffic steps back down to 1 pipe once the 15s hold timer expires and stays at 1.
+	// Idle gap shortly after bulk traffic on a high-loss/high-RTT link holds striped pipes for 45s.
 	hp.mu.Lock()
 	hp.lastTxAt = time.Now().Add(-5 * time.Second)
 	hp.lastRxAt = time.Now().Add(-5 * time.Second)
@@ -701,8 +702,15 @@ kcp:
 	pool.autoStripeMu.Lock()
 	pool.lastStripeChange = time.Now().Add(-16 * time.Second)
 	pool.autoStripeMu.Unlock()
+	if got := pool.activeStripeConns(); got != 8 {
+		t.Fatalf("short idle gap after bulk on high-loss/RTT link expected hold at 8 pipes, got %d", got)
+	}
+	// Once 45s elapse since last bulk traffic, auto-stripe steps back down to 1 pipe and stays at 1.
+	pool.autoStripeMu.Lock()
+	pool.lastStripeBulkAt = time.Now().Add(-46 * time.Second)
+	pool.autoStripeMu.Unlock()
 	if got := pool.activeStripeConns(); got != 1 {
-		t.Fatalf("idle gap after bulk traffic expected drop to 1 pipe, got %d", got)
+		t.Fatalf("idle gap >=45s after bulk traffic expected drop to 1 pipe, got %d", got)
 	}
 	if got := pool.activeStripeConns(); got != 1 {
 		t.Fatalf("subsequent idle check must stay at 1 pipe (no flapping), got %d", got)
@@ -1105,6 +1113,26 @@ func TestClientPoolIsolatesBulkSlotAndUsesExpressLane(t *testing.T) {
 		return pool.slots[idx].smuxSess.NumStreams()
 	}
 
+	// Wait for async dial-time negotiation streams on slots 0..3 to finish and
+	// drain any pre-warmed entries so NumStreams() delta assertions are deterministic.
+	settleDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(settleDeadline) {
+		pool.warmStreamCap.Store(false)
+		draining := true
+		for draining {
+			select {
+			case entry := <-pool.warmCh:
+				entry.closeAll()
+			default:
+				draining = false
+			}
+		}
+		if numStreams(0) == 0 && numStreams(1) == 0 && numStreams(2) == 0 && numStreams(3) == 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
 	// Part A: stripeN=3, slot[0] bulk, slot[1..2] clean -> OpenStream excludes slot[0] and uses slot[1..2].
 	pool.hostPacers.mu.Lock()
 	hp := pool.hostPacers.hosts["203.0.113.42"]
@@ -1173,5 +1201,591 @@ func TestClientPoolIsolatesBulkSlotAndUsesExpressLane(t *testing.T) {
 	}
 	if numStreams(1) != b1+1 {
 		t.Fatalf("Part B2 expected express stream on slot[1]: %d->%d", b1, numStreams(1))
+	}
+}
+
+func TestClientPoolExpressLaneAtMaxStripeAndSplitBulk(t *testing.T) {
+	cliLink, srvLink := rawlink.NewMockPair()
+	cliEnv := rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       netip.MustParseAddr("192.168.100.43"),
+		LocalMAC:      [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x93},
+		GatewayMAC:    [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}
+	srvEnv := rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       netip.MustParseAddr("203.0.113.43"),
+		LocalMAC:      [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}
+	srvCfg, _ := config.Parse([]byte("psk: max-exp-psk\nserver_addr: 203.0.113.43:443\nlisten_addr: 203.0.113.43:443\nkcp:\n  mode: brutal\n  bandwidth_mbps: 600\n"))
+	srvConn, err := faketcp.ListenServer(srvLink, faketcp.ServerConfig{
+		Env: srvEnv, ListenPort: 443, PSK: []byte(srvCfg.PSK), Cipher: srvCfg.Cipher, VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("ListenServer: %v", err)
+	}
+	srv, err := NewServer(srvConn, srvCfg, func(stream net.Conn) {
+		defer stream.Close()
+		_, _ = io.Copy(stream, stream)
+		if cw, ok := stream.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Serve(ctx) }()
+	defer srv.Close()
+
+	mux := faketcp.NewClientMux(cliLink, true)
+	defer mux.Close()
+	defer srvLink.Close()
+
+	cliCfg, _ := config.Parse([]byte("psk: max-exp-psk\nserver_addr: 203.0.113.43:443\nkcp:\n  mode: brutal\n  bandwidth_mbps: 600\n  fec_memory_path: none\n"))
+	pool, err := NewClientPool(func(dctx context.Context) (*faketcp.ClientConn, error) {
+		return faketcp.DialClientOnMux(dctx, mux, faketcp.ClientConfig{
+			Env: cliEnv, ServerIP: srvEnv.LocalIP, ServerPort: 443,
+			PSK: []byte(cliCfg.PSK), Cipher: cliCfg.Cipher, VerifyChecksum: true, HandshakeTimeout: 4 * time.Second,
+		})
+	}, cliCfg, nil)
+	if err != nil {
+		t.Fatalf("NewClientPool: %v", err)
+	}
+	defer pool.Close()
+
+	if pool.expressSlot == nil {
+		t.Fatal("expected lazy expressSlot allocated when AutoStripeEnabled()")
+	}
+	if len(pool.slots) != autoStripeMax {
+		t.Fatalf("expected len(slots)==%d, got %d", autoStripeMax, len(pool.slots))
+	}
+
+	// Pre-dial slots 0..7 and wait for async dial-time negotiation streams to settle.
+	for i := 0; i < autoStripeMax; i++ {
+		if err := pool.ensureSlotDialed(ctx, pool.slots[i]); err != nil {
+			t.Fatalf("ensureSlotDialed[%d]: %v", i, err)
+		}
+	}
+	numStreamsSlot := func(sl *poolSlot) int {
+		sl.mu.Lock()
+		defer sl.mu.Unlock()
+		if sl.smuxSess == nil {
+			return 0
+		}
+		return sl.smuxSess.NumStreams()
+	}
+	settleDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(settleDeadline) {
+		pool.warmStreamCap.Store(false)
+		draining := true
+		for draining {
+			select {
+			case entry := <-pool.warmCh:
+				entry.closeAll()
+			default:
+				draining = false
+			}
+		}
+		allZero := true
+		for i := 0; i < autoStripeMax; i++ {
+			if numStreamsSlot(pool.slots[i]) != 0 {
+				allZero = false
+				break
+			}
+		}
+		if allZero {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Keep 1 active stream on each of slots 0..7 to model an 8-pipe YouTube flow.
+	held := make([]net.Conn, autoStripeMax)
+	for i := 0; i < autoStripeMax; i++ {
+		st, _, _, _, ok := pool.slots[i].tryOpenExistingStream()
+		if !ok {
+			t.Fatalf("failed to open active stream on slot[%d]", i)
+		}
+		held[i] = st
+	}
+	defer func() {
+		for _, st := range held {
+			if st != nil {
+				_ = st.Close()
+			}
+		}
+	}()
+
+	// Force stripeN == 8 (20% loss on 600M) with split bulk: host 5 MiB/s, each pipe 600 KiB/s (<2 MiB/s).
+	pool.hostPacers.mu.Lock()
+	hp := pool.hostPacers.hosts["203.0.113.43"]
+	pool.hostPacers.mu.Unlock()
+	now := time.Now()
+	nowNs := now.UnixNano()
+	hp.mu.Lock()
+	hp.rxRawLossEWMA = 0.20
+	hp.rxLossHasSample.Store(true)
+	hp.knownWireCapBps = 600 * 1_000_000.0 / 8.0
+	hp.rxRateEWMAAtomic.Store(5 * 1024 * 1024)
+	hp.lastRxBps = 5 * 1024 * 1024
+	hp.lastRxAt = now
+	hp.bulkRateStreak = 2
+	hp.congested = false
+	hp.mu.Unlock()
+	if got := pool.activeStripeConns(); got != autoStripeMax {
+		t.Fatalf("expected activeStripeConns=%d, got %d", autoStripeMax, got)
+	}
+
+	setPeerRates := func(rateNs int64, rxBps int64, lastBulkNs int64) {
+		for i := 0; i < autoStripeMax; i++ {
+			sl := pool.slots[i]
+			addr := sl.fakeConn.RemoteAddr().String()
+			sl.paced.peersMu.RLock()
+			ps := sl.paced.peers[addr]
+			sl.paced.peersMu.RUnlock()
+			if ps == nil {
+				t.Fatalf("missing peerSession for slot[%d]", i)
+			}
+			ps.lastRxRateNs.Store(rateNs)
+			ps.rxBpsAtomic.Store(rxBps)
+			ps.lastBulkRxNs.Store(lastBulkNs)
+		}
+	}
+	setPeerRates(nowNs, 600*1024, nowNs)
+
+	// First OpenStream triggers background kickDialExpress().
+	stFirst, err := pool.OpenStream(ctx)
+	if err != nil {
+		t.Fatalf("OpenStream first: %v", err)
+	}
+	_ = stFirst.Close()
+
+	// Wait until lazy expressSlot becomes healthy.
+	dl := time.Now().Add(3 * time.Second)
+	for time.Now().Before(dl) {
+		if h, _, _ := pool.expressSlot.inspect(); h {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if h, _, _ := pool.expressSlot.inspect(); !h {
+		t.Fatal("expected lazy expressSlot to dial asynchronously at stripeN==8")
+	}
+	// Wait for async dial-time negotiation streams on expressSlot to settle so eStreams reflects user streams only.
+	expSettleDL := time.Now().Add(2 * time.Second)
+	for time.Now().Before(expSettleDL) && (pool.expressSlot.ctrlStreams.Load() != 0 || numStreamsSlot(pool.expressSlot) != 0) {
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Capture expressSlot's unique ephemeral local address and assert streams route
+	// deterministically onto it (without racing async dial-time negotiation streams).
+	pool.expressSlot.mu.Lock()
+	expressLocal := pool.expressSlot.fakeConn.LocalAddr().String()
+	pool.expressSlot.mu.Unlock()
+	checkEcho := func(label string, st net.Conn, msg string) {
+		t.Helper()
+		_ = st.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := st.Write([]byte(msg)); err != nil {
+			t.Fatalf("%s write: %v", label, err)
+		}
+		buf := make([]byte, len(msg))
+		if _, err := io.ReadFull(st, buf); err != nil {
+			t.Fatalf("%s read: %v", label, err)
+		}
+		if string(buf) != msg {
+			t.Fatalf("%s echo = %q, want %q", label, string(buf), msg)
+		}
+	}
+	checkNoSlotLeak := func(label string) {
+		t.Helper()
+		for i := 0; i < autoStripeMax; i++ {
+			if got := numStreamsSlot(pool.slots[i]); got != 1 {
+				t.Fatalf("%s leaked stream onto bulk slot[%d]: got %d streams, want 1", label, i, got)
+			}
+		}
+	}
+
+	// Next OpenStream MUST route to non-striped expressSlot (NOT StripedConn on slot[0..7]).
+	stExp1, err := pool.OpenStream(ctx)
+	if err != nil {
+		t.Fatalf("OpenStream express 1: %v", err)
+	}
+	defer stExp1.Close()
+	if _, isStriped := stExp1.(*StripedConn); isStriped {
+		t.Fatalf("expected single-pipe express stream on expressSlot, got *StripedConn")
+	}
+	if got := stExp1.LocalAddr().String(); got != expressLocal {
+		t.Fatalf("OpenStream express 1 local=%s, want expressSlot=%s", got, expressLocal)
+	}
+	checkNoSlotLeak("express 1")
+	checkEcho("express 1", stExp1, "ping1")
+
+	// Simulate a 3-second YouTube chunk pause (PeerRxBps==0, lastBulkRxNs 3s ago, NumStreams>0).
+	pauseNs := time.Now().Add(-3 * time.Second).UnixNano()
+	setPeerRates(pauseNs, 600*1024, pauseNs)
+	stExp2, err := pool.OpenStream(ctx)
+	if err != nil {
+		t.Fatalf("OpenStream express 2 (paused bulk): %v", err)
+	}
+	defer stExp2.Close()
+	if _, isStriped := stExp2.(*StripedConn); isStriped {
+		t.Fatalf("expected single-pipe express stream during 3s bulk pause, got *StripedConn")
+	}
+	if got := stExp2.LocalAddr().String(); got != expressLocal {
+		t.Fatalf("OpenStream express 2 local=%s, want expressSlot=%s", got, expressLocal)
+	}
+	checkNoSlotLeak("express 2")
+	checkEcho("express 2", stExp2, "ping2")
+
+	// With both stExp1 and stExp2 still open (2 active streams on expressSlot), a 3rd stream
+	// MUST fall through to multi-pipe striping across slots[0..7] instead of piling onto expressSlot.
+	stExp3, err := pool.OpenStream(ctx)
+	if err != nil {
+		t.Fatalf("OpenStream express 3 (overflow to striped): %v", err)
+	}
+	defer stExp3.Close()
+	sc3, isStriped := stExp3.(*StripedConn)
+	if !isStriped || len(sc3.pipes) != autoStripeMax {
+		t.Fatalf("expected 3rd stream to stripe across %d pipes when expressSlot has 2 streams, got %T", autoStripeMax, stExp3)
+	}
+	checkEcho("express 3", stExp3, "ping3")
+}
+
+func TestAutoStripeAsymmetricDownlinkIgnoresUplinkCap(t *testing.T) {
+	const mbps = 1_000_000.0 / 8.0
+	cliCfg, err := config.Parse([]byte(`
+mode: client
+psk: "test-psk-auto-stripe-asym"
+cipher: aes-128-gcm
+server_addr: "203.0.113.58:443"
+kcp:
+  mode: brutal
+  bandwidth_mbps: 600
+  max_bandwidth_mbps: 2500
+  data_shards: 10
+  parity_shards: 3
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	pool, err := NewClientPool(func(ctx context.Context) (*faketcp.ClientConn, error) {
+		return nil, context.Canceled
+	}, cliCfg, nil)
+	if err != nil {
+		t.Fatalf("NewClientPool: %v", err)
+	}
+	defer pool.Close()
+
+	pacer := WrapBrutalPacketConnShared(&stubPacketConn{}, cliCfg.KCP, pool.hostPacers).(*PacedPacketConn)
+	defer pacer.Close()
+	addr := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 58), Port: 443}
+	hp := pacer.getPeer(addr).host
+
+	hp.mu.Lock()
+	hp.bbrStarted = true
+	hp.bbrState = bbrProbeBW
+	hp.knownWireCapBps = 48 * mbps
+	hp.effectiveTargetBps = 48 * mbps
+	hp.rxRawLossEWMA = 0.18
+	hp.rxLossHasSample.Store(true)
+	hp.bulkRateStreak = 2
+	hp.lastSRTTMs = 128
+	hp.congested = false
+	hp.mu.Unlock()
+
+	resetPool := func() {
+		pool.autoStripeMu.Lock()
+		pool.curAutoStripe.Store(1)
+		pool.lastStripeChange = time.Time{}
+		pool.bwStripePrevPipes = 0
+		pool.bwStripePrevRateMbps = 0
+		pool.bwStripeSteppedAt = time.Time{}
+		pool.bwStripeCeiling = 0
+		pool.bwStripeCeilingUntil = time.Time{}
+		pool.autoStripeMu.Unlock()
+	}
+
+	// 1. Upload-dominant (tx=36M, rx=1M) respects low uplink cap (48M < 80M) -> stays 1 pipe.
+	now := time.Now()
+	hp.mu.Lock()
+	hp.lastTxBps = 36 * mbps
+	hp.lastTxAt = now
+	hp.lastRxBps = 1 * mbps
+	hp.rxRateEWMA = 1 * mbps
+	hp.lastRxAt = now
+	hp.mu.Unlock()
+	if got := pool.activeStripeConns(); got != 1 {
+		t.Fatalf("upload-dominant 36/48M expected 1 pipe, got %d", got)
+	}
+
+	// 2. Download-dominant (rx=241M, tx=2M, rxPeak=400M) ignores uplink 48M cap -> scales to 8 pipes.
+	now = time.Now()
+	hp.mu.Lock()
+	hp.lastRxBps = 241 * mbps
+	hp.rxRateEWMA = 241 * mbps
+	hp.lastRxAt = now
+	hp.lastTxBps = 2 * mbps
+	hp.lastTxAt = now
+	hp.rxPeakBps = 400 * mbps
+	hp.rxBWFilter.Reset(now, 400*mbps)
+	hp.mu.Unlock()
+	m := pool.hostPacers.AutoStripeMetrics(addr.String())
+	if m.WireCapMbps < 600 || m.MaxCapMbps < 600 {
+		t.Fatalf("expected download-dominant caps >= 600 Mbps, got wire=%.1f max=%.1f", m.WireCapMbps, m.MaxCapMbps)
+	}
+	if got := pool.activeStripeConns(); got != 8 {
+		t.Fatalf("download-dominant 241M rx (48M uplink cap, 18%% loss) expected 8 pipes, got %d", got)
+	}
+
+	// 3. Early download ramp (rx=10M, tx=0.5M, rxPeak=0) still uses ceilingTargetBps -> scales to 8 pipes.
+	resetPool()
+	now = time.Now()
+	hp.mu.Lock()
+	hp.lastRxBps = 10 * mbps
+	hp.rxRateEWMA = 10 * mbps
+	hp.lastRxAt = now
+	hp.lastTxBps = 0.5 * mbps
+	hp.lastTxAt = now
+	hp.rxPeakBps = 0
+	hp.rxBWFilter.Reset(time.Time{}, 0)
+	hp.mu.Unlock()
+	if got := pool.activeStripeConns(); got != 8 {
+		t.Fatalf("early download ramp 10M rx (48M uplink cap, 18%% loss) expected 8 pipes, got %d", got)
+	}
+
+	// 4. Upload phase right after a 400M download (within 60s) must keep recentRxCap >= 400M
+	//    and hold 8 pipes instead of collapsing 8->1 on the 31M uplink cap.
+	now = time.Now()
+	hp.mu.Lock()
+	hp.knownWireCapBps = 31 * mbps
+	hp.effectiveTargetBps = 31 * mbps
+	hp.rxPeakBps = 400 * mbps
+	hp.rxBWFilter.Reset(now, 400*mbps)
+	hp.lastTxBps = 26 * mbps
+	hp.lastTxAt = now
+	hp.lastRxBps = 0
+	hp.rxRateEWMA = 0
+	hp.lastRxAt = now.Add(-5 * time.Second)
+	hp.bulkRateStreak = 2
+	hp.congested = false
+	hp.mu.Unlock()
+	pool.autoStripeMu.Lock()
+	pool.lastStripeChange = now.Add(-16 * time.Second)
+	pool.autoStripeMu.Unlock()
+	m4 := pool.hostPacers.AutoStripeMetrics(addr.String())
+	if m4.WireCapMbps < 400 {
+		t.Fatalf("case 4 expected recentRxCap >= 400 Mbps during upload after download, got %.1f", m4.WireCapMbps)
+	}
+	if got := pool.activeStripeConns(); got != 8 {
+		t.Fatalf("case 4 upload after 400M download expected hold at 8 pipes, got %d", got)
+	}
+
+	// 5. rxBWFilter stale (>60s) but lastHighRxAt fresh (8s ago, 220M) with downMaxBps=1000M
+	//    must still ignore the 65M uplink cap and keep 8 pipes.
+	now = time.Now()
+	hp.mu.Lock()
+	hp.knownWireCapBps = 65 * mbps
+	hp.effectiveTargetBps = 65 * mbps
+	hp.rxPeakBps = 572 * mbps
+	hp.rxBWFilter.Reset(now.Add(-100*time.Second), 572*mbps)
+	hp.lastHighRxAt = now.Add(-8 * time.Second)
+	hp.lastHighRxBps = 220 * mbps
+	hp.downMaxBps = 1000 * mbps
+	hp.lastTxBps = 38 * mbps
+	hp.lastTxAt = now
+	hp.lastRxBps = 0
+	hp.rxRateEWMA = 0
+	hp.lastRxAt = now.Add(-5 * time.Second)
+	hp.bulkRateStreak = 2
+	hp.congested = false
+	hp.mu.Unlock()
+	pool.autoStripeMu.Lock()
+	pool.lastStripeChange = now.Add(-16 * time.Second)
+	pool.autoStripeMu.Unlock()
+	m5 := pool.hostPacers.AutoStripeMetrics(addr.String())
+	if m5.WireCapMbps < 220 {
+		t.Fatalf("case 5 expected WireCapMbps >= 220 Mbps via lastHighRxAt/downMaxBps, got %.1f", m5.WireCapMbps)
+	}
+	if got := pool.activeStripeConns(); got != 8 {
+		t.Fatalf("case 5 upload after 220M download (stale rxBWFilter) expected hold at 8 pipes, got %d", got)
+	}
+}
+
+func TestStripeHubOrphanEmitsRST(t *testing.T) {
+	origTTL := stripeOrphanTTL
+	stripeOrphanTTL = 50 * time.Millisecond
+	t.Cleanup(func() { stripeOrphanTTL = origTTL })
+
+	hub := newStripeHub()
+	defer hub.close()
+
+	c1a, c1b := net.Pipe()
+	c2a, c2b := net.Pipe()
+	defer c2a.Close()
+	defer c2b.Close()
+
+	// Only pipe 0 arrives at server hub; pipe 1 simulates a blackholed sibling.
+	if got := hub.addPipe(0x12345678, 2, 0, c1b, nil); got != nil {
+		t.Fatal("expected nil bonded conn with only 1 of 2 pipes")
+	}
+
+	sc := NewStripedConn([]net.Conn{c1a, c2a})
+	defer sc.Close()
+
+	errCh := make(chan error, 1)
+	go func() {
+		var buf [64]byte
+		_, err := sc.Read(buf[:])
+		errCh <- err
+	}()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, ErrStreamReset) {
+			t.Fatalf("expected ErrStreamReset from orphaned stripeHub pipe, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for ErrStreamReset from orphaned stripeHub pipe")
+	}
+}
+
+type dropRawLink struct {
+	rawlink.RawLink
+	drop atomic.Bool
+}
+
+func (d *dropRawLink) WritePacketData(data []byte) error {
+	if d.drop.Load() {
+		return nil
+	}
+	return d.RawLink.WritePacketData(data)
+}
+
+func TestClientPoolExcludesAndReapsDeadSlot(t *testing.T) {
+	origStall, origDead, origSilent := slotStallNoRx, slotDeadNoRx, slotSilentDeadNoRx
+	slotStallNoRx = 50 * time.Millisecond
+	slotDeadNoRx = 80 * time.Millisecond
+	slotSilentDeadNoRx = 150 * time.Millisecond
+	t.Cleanup(func() {
+		slotStallNoRx = origStall
+		slotDeadNoRx = origDead
+		slotSilentDeadNoRx = origSilent
+	})
+
+	cliLink, srvLinkRaw := rawlink.NewMockPair()
+	srvLink := &dropRawLink{RawLink: srvLinkRaw}
+
+	cliEnv := rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       netip.MustParseAddr("192.168.100.20"),
+		LocalMAC:      [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x66},
+		GatewayMAC:    [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}
+	srvEnv := rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       netip.MustParseAddr("203.0.113.20"),
+		LocalMAC:      [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}
+	srvCfg, err := config.Parse([]byte("psk: dead-slot-psk\nserver_addr: 203.0.113.20:443\nlisten_addr: 203.0.113.20:443\n"))
+	if err != nil {
+		t.Fatalf("config.Parse server: %v", err)
+	}
+	srvCfg.KCP.Mode = "brutal"
+	srvCfg.KCP.DataShards = 10
+	srvCfg.KCP.ParityShards = 3
+
+	srvConn, err := faketcp.ListenServer(srvLink, faketcp.ServerConfig{
+		Env:            srvEnv,
+		ListenPort:     443,
+		PSK:            []byte(srvCfg.PSK),
+		Cipher:         srvCfg.Cipher,
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("ListenServer: %v", err)
+	}
+	srv, err := NewServer(srvConn, srvCfg, func(stream net.Conn) {
+		defer stream.Close()
+		_, _ = io.Copy(io.Discard, stream)
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Serve(ctx) }()
+	defer srv.Close()
+
+	mux := faketcp.NewClientMux(cliLink, true)
+	defer mux.Close()
+	defer srvLinkRaw.Close()
+
+	dialFn := func(dctx context.Context) (*faketcp.ClientConn, error) {
+		return faketcp.DialClientOnMux(dctx, mux, faketcp.ClientConfig{
+			Env:              cliEnv,
+			ServerIP:         srvEnv.LocalIP,
+			ServerPort:       443,
+			PSK:              []byte(srvCfg.PSK),
+			Cipher:           srvCfg.Cipher,
+			VerifyChecksum:   true,
+			HandshakeTimeout: 4 * time.Second,
+		})
+	}
+	cliCfg, err := config.Parse([]byte("psk: dead-slot-psk\nserver_addr: 203.0.113.20:443\nconn_num: 1\n"))
+	if err != nil {
+		t.Fatalf("config.Parse client: %v", err)
+	}
+	cliCfg.KCP = srvCfg.KCP
+	pool, err := NewClientPool(dialFn, cliCfg, nil)
+	if err != nil {
+		t.Fatalf("NewClientPool: %v", err)
+	}
+	defer pool.Close()
+
+	st, err := pool.OpenStream(ctx)
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	defer st.Close()
+	// Wait briefly for initial negotiation packets to establish healthy LastRxNano.
+	time.Sleep(50 * time.Millisecond)
+	if h, _, _, _ := pool.slots[0].inspectWithStreams(false); !h {
+		t.Fatal("expected freshly dialed slot[0] to be healthy")
+	}
+
+	// Blackhole all server replies and write data so KCP retries hit MaxXmit >= 5.
+	srvLink.drop.Store(true)
+	if _, err := st.Write([]byte("blackhole-probe")); err != nil {
+		t.Fatalf("st.Write: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	excluded := false
+	for time.Now().Before(deadline) {
+		if h, _, _, _ := pool.slots[0].inspectWithStreams(false); !h {
+			excluded = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !excluded {
+		pool.slots[0].mu.Lock()
+		tm := pool.slots[0].kcpSess.GetTelemetry()
+		lastRx := pool.slots[0].fakeConn.LastRxNano()
+		pool.slots[0].mu.Unlock()
+		t.Fatalf("expected stalled slot[0] to be excluded by inspectWithStreams (noRx=%v inflight=%d maxXmit=%d dead=%v)",
+			time.Since(time.Unix(0, lastRx)), tm.InFlight, tm.MaxXmit, tm.DeadLink)
+	}
+
+	// Reap dead slot and assert slot[0] is closed (isHealthyLocked == false).
+	time.Sleep(120 * time.Millisecond)
+	pool.reapDeadSlots(time.Now())
+	pool.slots[0].mu.Lock()
+	stillHealthy := pool.slots[0].isHealthyLocked()
+	pool.slots[0].mu.Unlock()
+	if stillHealthy {
+		t.Fatal("expected reapDeadSlots to close dead slot[0]")
 	}
 }

@@ -183,11 +183,28 @@ type lossTracker struct {
 	settle     int
 	snapDir    int8 // +1 after upward changepoint, -1 after downward changepoint
 
-	slowLoss  float64
-	hasSample bool
+	slowLoss       float64
+	hasSample      bool
+	burstCountdown uint8
+	condBurstEWMA  float64
 }
 
 func (lt *lossTracker) pushOutcome(isLost uint8) {
+	if lt.burstCountdown > 0 {
+		obs := float64(isLost)
+		if lt.condBurstEWMA == 0 {
+			lt.condBurstEWMA = obs
+		} else {
+			lt.condBurstEWMA = 0.85*lt.condBurstEWMA + 0.15*obs
+		}
+		if isLost == 0 {
+			lt.burstCountdown--
+		} else {
+			lt.burstCountdown = 3
+		}
+	} else if isLost != 0 {
+		lt.burstCountdown = 3
+	}
 	if lt.ringLen == lossRingSize {
 		if lt.ring[lt.ringPos] != 0 {
 			lt.ringLost--
@@ -349,6 +366,51 @@ func (lt *lossTracker) Totals() (exp, lost uint32) {
 
 func (lt *lossTracker) Seen() int {
 	return lt.seen
+}
+
+// ConditionalBurstLoss returns a Gilbert-Elliott-inspired conditional loss upper
+// estimate combining the steady loss rate, the EWMA loss probability inside the
+// 3-packet window following a prior loss, and the peak 16-packet sub-window loss
+// in the 64-packet ring. Clamped to [Loss(), 0.75].
+func (lt *lossTracker) ConditionalBurstLoss() float64 {
+	base := lt.slowLoss
+	if base < 0 {
+		base = 0
+	} else if base > 0.75 {
+		base = 0.75
+	}
+	est := base
+	if lt.condBurstEWMA > est {
+		est = lt.condBurstEWMA
+	}
+	if lt.ringLen >= 16 {
+		const subSz = 16
+		nSubs := lt.ringLen / subSz
+		maxSub := 0.0
+		for s := 0; s < nSubs; s++ {
+			lost := 0
+			for j := 0; j < subSz; j++ {
+				idx := (lt.ringPos - 1 - s*subSz - j + lossRingSize*2) % lossRingSize
+				if lt.ring[idx] != 0 {
+					lost++
+				}
+			}
+			p := float64(lost) / float64(subSz)
+			if p > maxSub {
+				maxSub = p
+			}
+		}
+		if scaled := maxSub * 0.85; scaled > est {
+			est = scaled
+		}
+	}
+	if est < base {
+		est = base
+	}
+	if est > 0.75 {
+		est = 0.75
+	}
+	return est
 }
 
 func (lt *lossTracker) BurstLevel() uint8 {

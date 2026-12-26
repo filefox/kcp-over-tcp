@@ -419,6 +419,69 @@ func BenchmarkTCPChecksumRef(b *testing.B) {
 	}
 }
 
+func TestChecksumLargeAndBuildGSOSuperHeader(t *testing.T) {
+	pseudo := PseudoHeaderSum([4]byte{10, 0, 0, 1}, [4]byte{10, 0, 0, 2}, ProtoTCP)
+	// Test AVX2 checksum at sizes up to 65535 including all-0xFF carry saturation.
+	big := make([]byte, 65535)
+	for _, sz := range []int{63, 64, 65, 95, 96, 128, 1460, 8192, 32768, 64000, 65535} {
+		seg := big[:sz]
+		for i := range seg {
+			seg[i] = byte((i*73 + sz*19) & 0xFF)
+		}
+		if got, want := TCPChecksum(pseudo, seg), foldChecksum(pseudo+uint32(sz)+refSumBytes(seg)); got != want {
+			t.Fatalf("size=%d got=%#04x want=%#04x", sz, got, want)
+		}
+		for i := range seg {
+			seg[i] = 0xFF
+		}
+		if got, want := TCPChecksum(pseudo, seg), foldChecksum(pseudo+uint32(sz)+refSumBytes(seg)); got != want {
+			t.Fatalf("all-FF size=%d got=%#04x want=%#04x", sz, got, want)
+		}
+	}
+
+	// Verify IPv4 and IPv6 BuildGSOSuperHeader virtio_net_hdr & partial checksum.
+	for _, isV6 := range []bool{false, true} {
+		var tpl HeaderTemplate
+		if isV6 {
+			tpl = NewHeaderTemplate(
+				net.HardwareAddr{0x02, 1, 2, 3, 4, 5}, net.HardwareAddr{0x02, 6, 7, 8, 9, 10},
+				netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("2001:db8::2"), 50000, 443,
+			)
+		} else {
+			tpl = testTemplate()
+		}
+		var hdr [FixedHeaderLenV6]byte
+		var vnet [10]byte
+		segLen, totalPay := 1400, 1400*10
+		hLen, err := tpl.BuildGSOSuperHeader(hdr[:], &vnet, segLen, totalPay, 1000, 2000, FlagPSH|FlagACK, 32768, 77)
+		if err != nil {
+			t.Fatalf("isV6=%v BuildGSOSuperHeader: %v", isV6, err)
+		}
+		if hLen != tpl.HeaderLen() {
+			t.Fatalf("isV6=%v hLen=%d want %d", isV6, hLen, tpl.HeaderLen())
+		}
+		if vnet[0] != virtioNetHdrFNeedsCsum {
+			t.Fatalf("vnet flags=%d want %d", vnet[0], virtioNetHdrFNeedsCsum)
+		}
+		wantType := uint8(virtioNetHdrGSOTCPv4)
+		if isV6 {
+			wantType = virtioNetHdrGSOTCPv6
+		}
+		if vnet[1] != wantType {
+			t.Fatalf("vnet gso_type=%d want %d", vnet[1], wantType)
+		}
+		if !isV6 && IPv4Checksum(hdr[14:34]) != 0 {
+			t.Fatalf("bad IPv4 header checksum on GSO super-header")
+		}
+		tcpOff := hLen - TCPHeaderLen
+		gotPartial := uint16(hdr[tcpOff+16])<<8 | uint16(hdr[tcpOff+17])
+		wantPartial := TCPPseudoHeaderChecksum(tpl.pseudoSum, TCPHeaderLen+totalPay)
+		if gotPartial != wantPartial {
+			t.Fatalf("isV6=%v partial csum=%#04x want %#04x", isV6, gotPartial, wantPartial)
+		}
+	}
+}
+
 func BenchmarkTCPChecksum64(b *testing.B) {
 	pseudo := PseudoHeaderSum([4]byte{192, 168, 1, 4}, [4]byte{45, 129, 9, 105}, ProtoTCP)
 	seg := make([]byte, 1460)

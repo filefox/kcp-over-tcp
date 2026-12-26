@@ -8,6 +8,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"syscall"
 )
 
 const (
@@ -45,6 +46,12 @@ func relayConn(a, b net.Conn, onErr ...func(dir string, err error)) {
 		copyBufPool.Put(bp)
 		if err != nil && !errors.Is(err, io.EOF) && logErr != nil {
 			logErr(dir, err)
+		}
+		if err != nil && errors.Is(err, syscall.ECONNRESET) {
+			if rc, ok := dst.(interface{ CloseWithReset() error }); ok {
+				_ = rc.CloseWithReset()
+				return
+			}
 		}
 		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
