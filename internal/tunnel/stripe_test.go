@@ -705,12 +705,18 @@ kcp:
 	if got := pool.activeStripeConns(); got != 8 {
 		t.Fatalf("short idle gap after bulk on high-loss/RTT link expected hold at 8 pipes, got %d", got)
 	}
-	// Once 45s elapse since last bulk traffic, auto-stripe steps back down to 1 pipe and stays at 1.
+	// Once 90s elapse since last bulk traffic, auto-stripe steps back down to 1 pipe and stays at 1.
 	pool.autoStripeMu.Lock()
-	pool.lastStripeBulkAt = time.Now().Add(-46 * time.Second)
+	pool.lastStripeBulkAt = time.Now().Add(-60 * time.Second)
+	pool.autoStripeMu.Unlock()
+	if got := pool.activeStripeConns(); got != 8 {
+		t.Fatalf("60s idle gap after bulk on high-loss/RTT link expected hold at 8 pipes, got %d", got)
+	}
+	pool.autoStripeMu.Lock()
+	pool.lastStripeBulkAt = time.Now().Add(-91 * time.Second)
 	pool.autoStripeMu.Unlock()
 	if got := pool.activeStripeConns(); got != 1 {
-		t.Fatalf("idle gap >=45s after bulk traffic expected drop to 1 pipe, got %d", got)
+		t.Fatalf("idle gap >=90s after bulk traffic expected drop to 1 pipe, got %d", got)
 	}
 	if got := pool.activeStripeConns(); got != 1 {
 		t.Fatalf("subsequent idle check must stay at 1 pipe (no flapping), got %d", got)
@@ -1787,5 +1793,71 @@ func TestClientPoolExcludesAndReapsDeadSlot(t *testing.T) {
 	pool.slots[0].mu.Unlock()
 	if stillHealthy {
 		t.Fatal("expected reapDeadSlots to close dead slot[0]")
+	}
+}
+
+func TestAutoStripeHighRTTMidBandwidthAnd90sHold(t *testing.T) {
+	const mbps = 1_000_000.0 / 8.0
+	cliCfg, err := config.Parse([]byte(`
+mode: client
+psk: "test-psk-auto-stripe-highrtt"
+cipher: aes-128-gcm
+server_addr: "203.0.113.60:443"
+stripe_conns: auto
+kcp:
+  mode: brutal
+  bandwidth_mbps: 180
+  max_bandwidth_mbps: 200
+  data_shards: 10
+  parity_shards: 3
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	pool, err := NewClientPool(func(ctx context.Context) (*faketcp.ClientConn, error) {
+		return nil, context.Canceled
+	}, cliCfg, nil)
+	if err != nil {
+		t.Fatalf("NewClientPool: %v", err)
+	}
+	defer pool.Close()
+
+	pacer := WrapBrutalPacketConnShared(&stubPacketConn{}, cliCfg.KCP, pool.hostPacers).(*PacedPacketConn)
+	defer pacer.Close()
+	addr := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 60), Port: 443}
+	hp := pacer.getPeer(addr).host
+	now := time.Now()
+
+	hp.mu.Lock()
+	hp.bbrStarted = true
+	hp.bbrState = bbrProbeBW
+	hp.knownWireCapBps = 160 * mbps
+	hp.effectiveTargetBps = 160 * mbps
+	hp.lastRxBps = 50 * mbps
+	hp.rxRateEWMA = 50 * mbps
+	hp.lastRxAt = now
+	hp.rxRawLossEWMA = 0.20
+	hp.rxLossHasSample.Store(true)
+	hp.bulkRateStreak = 2
+	hp.lastSRTTMs = 165
+	hp.congested = false
+	hp.mu.Unlock()
+
+	if got := pool.activeStripeConns(); got != 4 {
+		t.Fatalf("165ms 20%% loss 160M expected 4 pipes, got %d", got)
+	}
+
+	// Lower cap to 120M with 16% loss at 165ms -> at least 3 pipes (holds 4 during 15s shrinkHold).
+	pool.autoStripeMu.Lock()
+	pool.curAutoStripe.Store(1)
+	pool.lastStripeChange = time.Time{}
+	pool.autoStripeMu.Unlock()
+	hp.mu.Lock()
+	hp.knownWireCapBps = 120 * mbps
+	hp.effectiveTargetBps = 120 * mbps
+	hp.rxRawLossEWMA = 0.16
+	hp.mu.Unlock()
+	if got := pool.activeStripeConns(); got != 3 {
+		t.Fatalf("165ms 16%% loss 120M expected 3 pipes, got %d", got)
 	}
 }

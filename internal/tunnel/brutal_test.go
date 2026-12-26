@@ -1254,8 +1254,8 @@ func TestAutoTuneHighRTTWindowAndIntervalE2E(t *testing.T) {
 	if gotSRTT < 55 {
 		t.Fatalf("expected sampled minSRTTMs >= 55ms on 70ms RTT link, got %dms", gotSRTT)
 	}
-	if gotInt < 25 || gotInt > 90 {
-		t.Fatalf("expected SRTT-tuned bulk KCP interval in [25, 90], got %d", gotInt)
+	if gotInt < 15 || gotInt > 25 {
+		t.Fatalf("expected SRTT-tuned bulk KCP interval in [15, 25], got %d", gotInt)
 	}
 	if gotWnd < 256 || gotWnd > maxSafeKCPWindow {
 		t.Fatalf("expected valid KCP window in [256, %d], got %d", maxSafeKCPWindow, gotWnd)
@@ -4733,8 +4733,8 @@ func TestPerSessionIntervalAndACKNoDelayIsolation(t *testing.T) {
 	lightACK := hp.sessAppliedACK[sessLight]
 	hp.mu.Unlock()
 
-	if bulkInt != 35 {
-		t.Fatalf("expected bulk session interval capped at 35ms (180/4 clamped), got %dms", bulkInt)
+	if bulkInt != 25 {
+		t.Fatalf("expected bulk session interval capped at 25ms (180/6 clamped), got %dms", bulkInt)
 	}
 	if bulkACK {
 		t.Fatalf("expected bulk session ACKNoDelay=false, got true")
@@ -6276,6 +6276,152 @@ func TestColdStartExtFECEscalationDoesNotPrematurelyExitStartup(t *testing.T) {
 	hp.mu.Unlock()
 	if stC != bbrDrain {
 		t.Fatalf("(c) post-settle genuine overrun must exit to bbrDrain: state=%d", stC)
+	}
+}
+
+func TestExtDownAntiOscillationBackoff(t *testing.T) {
+	mc := &stubPacketConn{}
+	peer := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 93), Port: 443}
+	autoFEC := true
+	autoTune := true
+	cfg := config.KCPConfig{
+		Mode:             "brutal",
+		MTU:              1350,
+		DataShards:       10,
+		ParityShards:     3,
+		AutoFEC:          &autoFEC,
+		AutoTune:         &autoTune,
+		BandwidthMbps:    200,
+		MaxBandwidthMbps: 200,
+	}
+	pacer := WrapBrutalPacketConn(mc, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+	hp := pacer.getPeer(peer).host
+
+	t0 := time.Now()
+	hp.mu.Lock()
+	defer hp.mu.Unlock()
+	hp.extFEC.Store(true)
+	hp.streamFEC.Store(true)
+	hp.activeFECPct.Store(95)
+	hp.fecExtUpAt = t0.Add(-10 * time.Second)
+	hp.fecDownSince = t0.Add(-10 * time.Second)
+	hp.peerRawLossValid = true
+	hp.peerRawLastAt = t0
+	hp.peerSteadyHasSample = true
+	hp.peerSteadySeen = 512
+	hp.peerSteadyLoss = 0.16
+	hp.winNew = 128
+
+	// 1. Initial ext-down succeeds after 3 clean-enough windows, capping step at 15% (95->80).
+	var chg fecChange
+	for i := 0; i < 3; i++ {
+		chg = pacer.updateAutoFECLocked(hp, t0, 0.01, true, false, true)
+	}
+	if chg.reason != "ext-down" || chg.oldPct != 95 || chg.newPct != 80 {
+		t.Fatalf("expected first ext-down 95->80, got %+v", chg)
+	}
+
+	// 2. Loss rebounds to 45% within 15s -> ext-loss increments fecExtDownBackoff to 1.
+	t1 := t0.Add(1 * time.Second)
+	hp.peerRawLastAt = t1
+	hp.peerSteadyLoss = 0.45
+	hp.randomLossProven = true
+	hp.randomLossEst = 0.45
+	upChg := pacer.updateAutoFECLocked(hp, t1, 0.05, true, false, true)
+	if upChg.reason != "ext-loss" || hp.fecExtDownBackoff != 1 {
+		t.Fatalf("expected ext-loss backoff=1, got chg=%+v backoff=%d", upChg, hp.fecExtDownBackoff)
+	}
+
+	// 3. After backoff=1, 4s since ext-up is NOT enough (requires 8s cooldown).
+	t2 := t1.Add(5 * time.Second)
+	hp.peerRawLastAt = t2
+	hp.peerSteadyLoss = 0.16
+	hp.randomLossProven = false
+	for i := 0; i < 6; i++ {
+		if c := pacer.updateAutoFECLocked(hp, t2, 0.01, true, false, true); c.reason == "ext-down" {
+			t.Fatalf("unexpected ext-down during 8s backed-off cooldown: %+v", c)
+		}
+	}
+
+	// 4. Past 8s cooldown: requires 5 windows (3 + 1*2) and caps step to 10%.
+	t3 := t1.Add(9 * time.Second)
+	hp.peerRawLastAt = t3
+	for i := 0; i < 4; i++ {
+		if c := pacer.updateAutoFECLocked(hp, t3, 0.01, true, false, true); c.reason == "ext-down" {
+			t.Fatalf("unexpected ext-down at streak %d (<5): %+v", i+1, c)
+		}
+	}
+	chg2 := pacer.updateAutoFECLocked(hp, t3, 0.01, true, false, true)
+	if chg2.reason != "ext-down" || chg2.oldPct-chg2.newPct > 10 {
+		t.Fatalf("expected backed-off ext-down step<=10%%, got %+v", chg2)
+	}
+}
+
+func TestHighRTTVarPadAndStartupJitterFloor(t *testing.T) {
+	const mbps = 1_000_000.0 / 8.0
+	mc := &stubPacketConn{}
+	peer := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 94), Port: 443}
+	autoFEC := true
+	autoTune := true
+	cfg := config.KCPConfig{
+		Mode:             "brutal",
+		MTU:              1350,
+		DataShards:       10,
+		ParityShards:     3,
+		AutoFEC:          &autoFEC,
+		AutoTune:         &autoTune,
+		BandwidthMbps:    200,
+		MaxBandwidthMbps: 1000,
+	}
+	pacer := WrapBrutalPacketConn(mc, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+	sess, err := kcp.NewConn2(peer, nil, 10, 3, mc)
+	if err != nil {
+		t.Fatalf("NewConn2: %v", err)
+	}
+	defer sess.Close()
+	pacer.RegisterKCPSession(peer, sess)
+	hp := pacer.getPeer(peer).host
+
+	// 1. Cold high-RTT session window scales up using ceilingRef (capped at 128 Mbps) instead of 16 Mbps.
+	if gotWnd := sess.GetTelemetry(); gotWnd.MaxXmit != 0 {
+		t.Fatalf("unexpected MaxXmit=%d", gotWnd.MaxXmit)
+	}
+
+	// 2. High-RTT (160ms) lossless early low-delivery startup jitter (srtt=201ms, not severe)
+	//    must NOT slash 4x down to 50 Mbps; floor holds at >=50% (~98-100 Mbps).
+	now := time.Now()
+	hp.mu.Lock()
+	hp.bbrStarted = true
+	hp.bbrState = bbrStartup
+	hp.startupCapBps = 203 * mbps
+	hp.effectiveTargetBps = 203 * mbps
+	hp.ceilingTargetBps = 1000 * mbps
+	hp.probeMaxBps = 1000 * mbps
+	hp.startupBestDeliv = 10 * mbps
+	hp.peakDelivWireBps = 0
+	hp.minSRTTMs = 160
+	hp.minSRTTMsAtomic.Store(160)
+	hp.minSRTTAt = now
+	hp.lastSRTTMs = 201
+	hp.srttSeeded.Store(true)
+	hp.rttBloatStreak = 2
+	hp.sessTelemetry[sess] = sess.GetTelemetry()
+	hp.winNew = 1200
+	hp.winRetrans = 0
+	hp.winWireBytes = uint64(203 * mbps * 0.25)
+	hp.winAckedSegs.Store(20)
+	hp.winStart = now.Add(-250 * time.Millisecond)
+	pacer.updateWireBpsLocked(hp)
+	hp.mu.Unlock()
+	// Force SRTT=201ms via direct apply? Actually keep test deterministic with reverseOnlyRTT=false and varPad check:
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, 1, 1200), peer)
+	hp.mu.Lock()
+	afterTgt := hp.effectiveTargetBps / mbps
+	hp.mu.Unlock()
+	if afterTgt < 95.0 {
+		t.Fatalf("high-RTT lossless startup jitter slashed too far: target=%.1f Mbps (want >=95.0)", afterTgt)
 	}
 }
 

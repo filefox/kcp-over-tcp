@@ -1106,11 +1106,13 @@ func (p *ClientPool) activeStripeConns() int {
 		case (loss >= 0.14 || (cur >= 6 && loss >= 0.10)) && capMbps >= 450:
 			lossWant = 6
 		case ((loss >= 0.10 || (cur >= 4 && loss >= 0.07)) && capMbps >= 300) ||
-			((loss >= 0.03 || (cur >= 4 && loss >= 0.02)) && capMbps >= 400 && srttMs >= 100):
+			((loss >= 0.03 || (cur >= 4 && loss >= 0.02)) && capMbps >= 400 && srttMs >= 100) ||
+			(loss >= 0.18 && srttMs >= 120 && capMbps >= 150):
 			lossWant = 4
 		case (loss >= 0.06 && (capMbps == 0 || capMbps >= 150)) ||
 			(loss >= 0.045 && capMbps >= 300) ||
-			(srttMs >= 100 && capMbps >= 300):
+			(srttMs >= 100 && capMbps >= 300) ||
+			(loss >= 0.15 && srttMs >= 120 && capMbps >= 100):
 			lossWant = 3
 		case loss >= 0.045:
 			if cur >= 3 && loss >= 0.055 && (capMbps == 0 || capMbps >= 120) {
@@ -1197,7 +1199,7 @@ func (p *ClientPool) activeStripeConns() int {
 	if want != cur {
 		shrinkHold := !p.lastStripeChange.IsZero() && now.Sub(p.lastStripeChange) < 15*time.Second
 		if !shrinkHold && want == 1 && cur > 1 && m.Interactive && (loss >= 0.08 || srttMs >= 100) && (refCap >= 300 || capMbps >= 300) &&
-			!p.lastStripeBulkAt.IsZero() && now.Sub(p.lastStripeBulkAt) < 45*time.Second {
+			!p.lastStripeBulkAt.IsZero() && now.Sub(p.lastStripeBulkAt) < 90*time.Second {
 			shrinkHold = true
 		}
 		if want < cur && !m.Congested && !bwReverted && shrinkHold {

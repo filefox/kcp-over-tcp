@@ -92,6 +92,7 @@
   - **WebRTC GCC Trendline 与低残余丢包 RTT 免疫**：`rttTrendEstimator`（8 样本 OLS 斜率）配合 `4s` 快速 `PROBE_RTT` 与 `3s` `drain-rtt-rebase` 区分基线 RTT 跃升与驻留队列；严格无丢包（`retrans < 1%`、`lossEWMA < 1.5%`、非 RTO、新鲜 OOB `< 2%`）用于 `auto_fec` 降冗，降速免疫 `losslessRate` 放宽至 KCP 残余丢包 `< 3%`、非 RTO、新鲜 OOB `< 15%`，跳过 `queue-bloat` / `rtt-bloat` / `standing-queue` 误降速，KCP BDP 发送窗口仅在 `lossEWMA >= 4%` 时才按 `2×minSRTT` 钳制（否则 `refSRTT` 最高放开至 `500ms`）。
   - **空闲防反弹、昼夜 Careful Resume 与静态回退**：`<30s` 短空闲保留已学上限，`≥30s` 长空闲以 `0.85×` 重启 `bbrStartup`；客户端 `fec-memory.json` 维护 **6 个 4 小时时段**跨天 EWMA 先验并结合 Safe Retreat 校验 RTT 偏差。`auto_tune: false` 时回退至静态 Brutal 公式并保留过载自保护。
   - **连续测速与极端高丢包稳定性（`v1.7.2`）**：在已证实高随机丢包的 `extFEC` 链路上抑制 `policer-knee` 误降速（`randomLossEst >= 12%` 且 `peerRawLoss < randomLossEst + 15%`），允许 `fecCovered && !rtoDominated` 保持巡航；当近期 `burstLearnedBps` 高于瞬时瓶颈（`>1.35×`，`5m` 窗口）时阻止瞬时 `>=35%` 物理丢包风暴钉死 `knownWireCapBps`；新增 `idleResetStartup`、`lastFECDownAt` 与 6 窗口 `500ms` `mtu-blackhole` 防护，并在存在健康兄弟管道时将死/卡顿会话的 `LostSegs` 与宿主级 `deltaLost` 隔离。
+  - **`v1.7.3` 高 RTT / 冷启动优化**：新增冷启动 `ext-FEC` 爬升期 `fecStartupSettling` 保护，防止高丢包冷启动时过早退出 `bbrStartup`；`ext-down` 降冗引入抗震荡指数退避（冷却时间与连续干净窗口随回退次数翻倍，单步上限收敛至 `10%`）；高 RTT 场景按 `minSRTT` 自适应放宽 `varPad` 容忍上限，在 `idleResetStartup` 下放行 `reverseOnlyRTT` 并将 `fromStartup` 抖动保底从 `0.25×` 抬升至 `0.50×`；扩容高 BDP 缓冲（`smux` `MaxReceiveBuffer 24→32 MiB` / `MaxStreamBuffer 12→24 MiB`、`senderQueueCap 256→512`、`makeKCPBucket 384→768 KiB`），`coldSnd` 初始窗口参考 `max(refRate, min(ceilingRef, 128 Mbps))`；`auto-stripe` 新增高 RTT 中带宽档位（`srtt ≥ 120ms`、`loss ≥ 15%/18%`）并将 `shrinkHold` 延长至 `90s`。
 - **加密控制帧（`CtrlMagic 0x03`）与预热流（`WarmStreamMagic 0x04`）**：建连后在加密 smux 通道内协商 `bandwidth_mbps`、非对称上下行探测上限 `ctrlOpMaxBandwidth`（携带 `max_down_bandwidth_mbps` 与 `max_up_bandwidth_mbps`，分别受 `max_bandwidth_mbps` 及客户端顶层环境上限 `min(全局, 节点)` 钳制，并按方向取 `min(server_tx, client_rx)` / `min(server_rx, client_tx)`）、能力位（`capStripeReinject`、`capWarmStream`、`capDynamicFEC`、`capExtFEC`、`capTailFEC`、`capHARQ`、`capStreamFEC`）、Careful Resume 先验与初始 FEC 记忆。
 - **滑动窗口 `StreamFEC`（`capStreamFEC = 0x40`，`v1.7.0`）与 RS-HARQ 回退**：
   - **Extended Cauchy + 滚动 XOR 编码**：非重叠区间采用 `O(1)` 滚动 XOR 累加（零伽罗瓦域乘法），重叠区间使用 Extended Cauchy（`GF(2⁸)`）配合 **缓存行分块单调用 SIMD 内核**（`gfCauchy{1,2,4}{GFNI,AVX2,SSSE3}` 与 32B/64B 零填充），`1-to-4` 融合核单次读源同时产出 4 个修复包；在尾包丢包率 `≥8%` 时于 `+22ms` 额外发射 1 包跨突发 Cauchy 尾校验。
@@ -104,7 +105,7 @@
 - **带宽利用率与高 RTT 感知 `auto-stripe` 及并发低延迟隔离（`v1.7.1 / v1.7.2`）**：透明将单条 TCP 流拆分至 `N` 条独立 Fake-TCP + KCP 管道并避让高在途包数（`txMaxSN - rxUNA`）的卡顿管道。交互低流量保持 `1` 管道；`SRTT ≥ 100ms` 且 `cap ≥ 300 Mbps` 的大流量线路即使 `0%` 丢包也保持 `≥3` 管道；`liveRate ≥ 16 Mbps` 且低于 `max_bandwidth_mbps` 利用率 `55%` 时按 `{1,2,3,4,6,8}` 渐进扩管，并经 **`+15%` 边际收益验证**（无增益立即回退并锁 `60s` 上限）。`perPipeBDP` 与 `senderQueueCap` 仅按活跃传输会话数（`2s` 进度窗口）计算，避免空闲备用槽位稀释活跃窗口。并发大流量下进一步启用多层隔离与快速恢复：
   - **非阻塞后台扩管**：`slotDialerLoop` / `kickDialSlots` 异步建立备用 `auto-stripe` 槽位，避免扩管阻塞前台请求。
   - **双向 `PeerBusyScore` 与 Express 交互快车道**：服务端使用双向 `PeerBusyScore`（`txInFlight` + 无锁 `PeerRxBps`）评估管道繁忙度；启用 `auto-stripe` 时 `OpenStream` / `buildWarmEntry` 排除饱和大流量槽位，将新建或交互流导向空闲兄弟槽位。
-  - **每会话 KCP 节奏隔离、RFC 8382 共享瓶颈检测与 LAS 调度**：大流量会话 `interval` 钳制在 `clamp(avgSRTT/4, 25ms, 35ms)`，轻量或新建兄弟会话保持 `interval=10ms` 与 `ACKNoDelay(true)`；按兄弟管道 `OWD` 队列协方差（`r ≥ 0.65`）抑制无收益的带宽扩管并在试探初期保持恒定总速率（`NoteStripeProbe`）；`StripedConn` 采用 `100ms` 半衰期 LAS（`<64 KiB` 首程 `16 KiB` 小分片 + 更灵敏抢注），并区分 `FIN` / `RST`（`0xFFFFFFFF`，保留错误响应正文） / `ErrUnexpectedEOF` 截断检测，重组缓冲按消费速率与 `GOMEMLIMIT` 动态收放（`1–32 MiB`）。
+  - **每会话 KCP 节奏隔离、RFC 8382 共享瓶颈检测与 LAS 调度**：大流量会话 `interval` 钳制在 `clamp(avgSRTT/6, 15ms, 25ms)`，轻量或新建兄弟会话保持 `interval=10ms` 与 `ACKNoDelay(true)`；按兄弟管道 `OWD` 队列协方差（`r ≥ 0.65`）抑制无收益的带宽扩管并在试探初期保持恒定总速率（`NoteStripeProbe`）；`StripedConn` 采用 `100ms` 半衰期 LAS（`<64 KiB` 首程 `16 KiB` 小分片 + 更灵敏抢注），并区分 `FIN` / `RST`（`0xFFFFFFFF`，保留错误响应正文） / `ErrUnexpectedEOF` 截断检测，重组缓冲按消费速率与 `GOMEMLIMIT` 动态收放（`1–32 MiB`）。
   - **死管快速探测、摘除、回收与 `stripeHub` 孤儿流 RST（`v1.7.2`）**：融合已认证收包时间戳（`ClientConn.LastRxNano`、`ServerConn.PeerLastAuthRxNano`）与 KCP `SessionTelemetry`（`DeadLink`、`MaxXmit`）。客户端连接池在 `3s` 无认证收包（且满足 `DeadLink` 或 `InFlight > 0 && MaxXmit >= 5`）时摘除卡顿槽位，并按 `2s` 周期在 `8s`（`DeadLink` 或 `MaxXmit >= 10`）或静默 `25s` 后关闭重拨；服务端按 `3s` 周期在 `12s`（`DeadLink` 或 `MaxXmit >= 12`）或静默 `35s` 后调用 `ClosePeer` 回收。`stripeHub` 将孤儿流 TTL 缩短至 `5s`，关闭前向已到达管道发送 8 字节 `stripeChunkRST`（`0xFFFFFFFF`），使 `StripedConn.Read` 及时返回 `ErrStreamReset`。
 
 ### 5. 域名节点、定时 DNS 热切换与多节点 Clash 网关
@@ -143,7 +144,7 @@
 
 ## 从源码编译
 
-> 仓库内置 `third_party/kcp-go`（已在 `go.mod` 中通过 `replace` 指向），无需额外拉取补丁依赖。可用 `-X main.version=v1.7.2 -X main.commit=<sha> -X main.buildDate=<rfc3339>` 注入版本信息。
+> 仓库内置 `third_party/kcp-go`（已在 `go.mod` 中通过 `replace` 指向），无需额外拉取补丁依赖。可用 `-X main.version=v1.7.3 -X main.commit=<sha> -X main.buildDate=<rfc3339>` 注入版本信息。
 
 ```bash
 git clone https://github.com/filefox/kcp-over-tcp.git && cd kcp-over-tcp

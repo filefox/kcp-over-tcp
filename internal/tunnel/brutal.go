@@ -157,6 +157,8 @@ type hostPacer struct {
 	lastFECDownAt        time.Time
 	fecCleanPkts         uint64
 	fecCleanBackoff      uint8
+	fecExtDownBackoff    uint8
+	fecLastExtDownAt     time.Time
 	fecLastCleanDropAt   time.Time
 	fecCleanZeroSince    time.Time
 	fecWarmupDone        bool
@@ -609,8 +611,8 @@ func senderQueueCapForWire(wireBps float64) int {
 	if q < 8 {
 		q = 8
 	}
-	if q > 256 {
-		q = 256
+	if q > 512 {
+		q = 512
 	}
 	return q
 }
@@ -624,8 +626,8 @@ func makeKCPBucket(appTargetBps float64, startEmpty bool) *ratelimit.Bucket {
 	if kcpCap < 16*1024 {
 		kcpCap = 16 * 1024
 	}
-	if kcpCap > 384*1024 {
-		kcpCap = 384 * 1024
+	if kcpCap > 768*1024 {
+		kcpCap = 768 * 1024
 	}
 	b := ratelimit.NewBucketWithRate(appBps, kcpCap)
 	if startEmpty {
@@ -1210,6 +1212,8 @@ func (p *PacedPacketConn) verifyFECProbeLocked(hp *hostPacer, now time.Time, sam
 		hp.fecFloorUntil = time.Time{}
 		hp.fecCleanPkts = 0
 		hp.fecCleanBackoff = 0
+		hp.fecExtDownBackoff = 0
+		hp.fecLastExtDownAt = time.Time{}
 		hp.fecLastCleanDropAt = time.Time{}
 		hp.fecCleanZeroSince = time.Time{}
 		hp.fecWarmupDone = true
@@ -1406,6 +1410,10 @@ func (p *PacedPacketConn) updateAutoFECLocked(hp *hostPacer, now time.Time, samp
 			} else if hp.fecCleanBackoff > 0 && now.Sub(hp.fecCleanZeroSince) >= 120*time.Second {
 				hp.fecCleanBackoff = 0
 			}
+			if (hp.fecExtDownBackoff > 0 || !hp.fecLastExtDownAt.IsZero()) && now.Sub(hp.fecCleanZeroSince) >= 30*time.Second {
+				hp.fecExtDownBackoff = 0
+				hp.fecLastExtDownAt = time.Time{}
+			}
 			hp.fecExtUpStreak = 0
 			hp.fecExtDownStreak = 0
 			return chg
@@ -1481,6 +1489,8 @@ func (p *PacedPacketConn) updateAutoFECLocked(hp *hostPacer, now time.Time, samp
 			hp.fecExtDownStreak = 0
 			hp.fecDownSince = now
 			hp.lastFECDownAt = now
+			hp.fecExtDownBackoff = 0
+			hp.fecLastExtDownAt = time.Time{}
 			hp.fecWarmupDone = true
 			if next <= guardPct {
 				hp.fecLastCleanDropAt = now
@@ -1511,6 +1521,12 @@ func (p *PacedPacketConn) updateAutoFECLocked(hp *hostPacer, now time.Time, samp
 					}
 					hp.fecLastCleanDropAt = time.Time{}
 				}
+				if !hp.fecLastExtDownAt.IsZero() && now.Sub(hp.fecLastExtDownAt) <= 15*time.Second {
+					if hp.fecExtDownBackoff < 3 {
+						hp.fecExtDownBackoff++
+					}
+					hp.fecLastExtDownAt = time.Time{}
+				}
 				hp.fecColdFastConverge = false
 				hp.fecDownSince = time.Time{}
 				hp.fecWarmupDone = false
@@ -1519,15 +1535,26 @@ func (p *PacedPacketConn) updateAutoFECLocked(hp *hostPacer, now time.Time, samp
 			return chg
 		}
 		hp.fecExtUpStreak = 0
-		extUpCooled := hp.fecExtUpAt.IsZero() || now.Sub(hp.fecExtUpAt) >= 4*time.Second
-		extDownCooled := hp.fecDownSince.IsZero() || now.Sub(hp.fecDownSince) >= 2500*time.Millisecond
+		downBackoff := hp.fecExtDownBackoff
+		if downBackoff > 3 {
+			downBackoff = 3
+		}
+		upCooldown := (4 * time.Second) << downBackoff
+		downShift := downBackoff
+		if downShift > 2 {
+			downShift = 2
+		}
+		downCooldown := (2500 * time.Millisecond) << downShift
+		needDownStreak := 3 + int(downBackoff)*2
+		extUpCooled := hp.fecExtUpAt.IsZero() || now.Sub(hp.fecExtUpAt) >= upCooldown
+		extDownCooled := hp.fecDownSince.IsZero() || now.Sub(hp.fecDownSince) >= downCooldown
 		if !congestedGate && wantPct <= cur-10 && allowScaleDown && extUpCooled && extDownCooled {
 			hp.fecExtDownStreak++
-			if hp.fecExtDownStreak >= 3 {
-				// Step down smoothly (10% when <=40%, 15% when >40%) to
-				// avoid 1-second ext-down <-> ext-loss oscillation.
+			if hp.fecExtDownStreak >= needDownStreak {
+				// Step down smoothly (10% when <=40% or backed off, 15% when >40%) to
+				// avoid ext-down <-> ext-loss sawtooth oscillation under bursty loss.
 				maxStep := 15
-				if cur <= 40 {
+				if cur <= 40 || downBackoff > 0 {
 					maxStep = 10
 				}
 				nextPct := wantPct
@@ -1538,7 +1565,11 @@ func (p *PacedPacketConn) updateAutoFECLocked(hp *hostPacer, now time.Time, samp
 				hp.fecExtDownStreak = 0
 				hp.fecDownSince = now
 				hp.lastFECDownAt = now
+				hp.fecLastExtDownAt = now
 				hp.fecWarmupDone = true
+				if hp.fecExtDownBackoff > 0 && !hp.fecExtUpAt.IsZero() && now.Sub(hp.fecExtUpAt) >= 45*time.Second {
+					hp.fecExtDownBackoff--
+				}
 				return fecChange{oldPct: cur, newPct: nextPct, reason: "ext-down", loss: pPhys}
 			}
 			return chg
@@ -1875,6 +1906,8 @@ func (p *PacedPacketConn) resetIdleFECLocked(hp *hostPacer, now time.Time) (chg 
 	hp.fecDownSince = time.Time{}
 	hp.fecCleanPkts = 0
 	hp.fecCleanBackoff = 0
+	hp.fecExtDownBackoff = 0
+	hp.fecLastExtDownAt = time.Time{}
 	hp.fecLastCleanDropAt = time.Time{}
 	hp.fecCleanZeroSince = time.Time{}
 	hp.fecWarmupDone = false
@@ -2566,6 +2599,7 @@ func (p *PacedPacketConn) RegisterKCPSession(addr net.Addr, sess *kcp.UDPSession
 	if hp.resumeWireBps > refRate {
 		refRate = hp.resumeWireBps
 	}
+	ceilingRef := hp.ceilingTargetBps
 	refRTTMs := hp.resumeMinRTTMs
 	if refRTTMs <= 0 {
 		refRTTMs = hp.minSRTTMs
@@ -2611,8 +2645,17 @@ func (p *PacedPacketConn) RegisterKCPSession(addr net.Addr, sess *kcp.UDPSession
 			if refRTTMs <= 0 {
 				refRTTMs = 100
 			}
-			if refRate > 0 && p.segPayloadB > 0 {
-				initBDP := int((refRate * (float64(refRTTMs) / 1000.0) * 2.0) / p.segPayloadB)
+			wndRefRate := refRate
+			if ceilingRef > 0 {
+				if cap128 := 128.0 * 1_000_000.0 / 8.0; ceilingRef > cap128 {
+					ceilingRef = cap128
+				}
+				if ceilingRef > wndRefRate {
+					wndRefRate = ceilingRef
+				}
+			}
+			if wndRefRate > 0 && p.segPayloadB > 0 {
+				initBDP := int((wndRefRate * (float64(refRTTMs) / 1000.0) * 2.0) / p.segPayloadB)
 				perPipe := (initBDP + sessionCount - 1) / sessionCount
 				if perPipe > coldSnd {
 					coldSnd = perPipe
@@ -3428,15 +3471,29 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 			if maxRTTVar > 0 {
 				if hp.lossEWMA >= 0.15 || (hp.peerRawLossValid && hp.peerRawLoss >= 0.10) {
 					varPad = maxRTTVar
-					if varPad > 45 {
-						varPad = 45
+					maxPad := int32(45)
+					if prevMinSRTT > 135 {
+						maxPad = prevMinSRTT / 3
+						if maxPad > 85 {
+							maxPad = 85
+						}
+					}
+					if varPad > maxPad {
+						varPad = maxPad
 					}
 				} else if maxRTTVar > 20 {
 					// Real WAN routing jitter on low-loss links can spike rttvar > 20ms
 					// without actual queue buildup (steady netem links stay < 5ms).
 					varPad = maxRTTVar / 3
-					if varPad > 30 {
-						varPad = 30
+					maxPad := int32(30)
+					if prevMinSRTT > 150 {
+						maxPad = prevMinSRTT / 5
+						if maxPad > 50 {
+							maxPad = 50
+						}
+					}
+					if varPad > maxPad {
+						varPad = maxPad
 					}
 				}
 			}
@@ -3613,7 +3670,7 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 		rtoDominated := hasSessTelemetry && kcpRetransTotal >= 8 && float64(deltaLost)/float64(kcpRetransTotal) >= 0.70
 		peerLossFresh := hp.peerRawLossValid && !hp.peerRawLastAt.IsZero() && now.Sub(hp.peerRawLastAt) <= 5*time.Second
 		rawLossless := retransLoss < 0.01 && hp.lossEWMA < 0.015 && !rtoDominated && (!peerLossFresh || hp.peerRawLoss < 0.02)
-		reverseOnlyRTT := srttInflated && hp.bbrState != bbrStartup &&
+		reverseOnlyRTT := srttInflated && (hp.bbrState != bbrStartup || (hp.idleResetStartup && !srttSevere && hp.minSRTTMs >= 120)) &&
 			hp.peerOWDValid && !hp.peerOWDAt.IsZero() && now.Sub(hp.peerOWDAt) <= 5*time.Second &&
 			hp.peerFwdQueueMs >= 0 && hp.peerFwdQueueMs < 12 && hp.peerFwdSlope <= 3.0
 		isQueueCongested := (srttInflated && !reverseOnlyRTT) || (rtoDominated && hp.deliveryEWMA > 0 && curSentWireBps > ewmaDelivWireBps*1.25)
@@ -3896,7 +3953,11 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 						// (loss < 5%) collapse a high-capacity host 20x down to ~10-35 Mbps in one step.
 						if fromStartup && hp.effectiveTargetBps > floorBps {
 							if sampleLoss < 0.05 {
-								if startFloor := hp.effectiveTargetBps * 0.25; bottle < startFloor {
+								startFloorFrac := 0.25
+								if sampleLoss < 0.01 && !srttSevere && !rtoDominated && hp.minSRTTMs >= 120 && hp.startupBestDeliv < hp.effectiveTargetBps*0.35 {
+									startFloorFrac = 0.50
+								}
+								if startFloor := hp.effectiveTargetBps * startFloorFrac; bottle < startFloor {
 									bottle = startFloor
 								}
 							}
@@ -5539,12 +5600,12 @@ func (p *PacedPacketConn) applyKCPWindowAndInterval(hp *hostPacer, sessions []*k
 		wantRcv = maxSafeKCPWindow
 	}
 
-	bulkInt := int(avgSRTT) / 4
-	if bulkInt < 25 {
-		bulkInt = 25
+	bulkInt := int(avgSRTT) / 6
+	if bulkInt < 15 {
+		bulkInt = 15
 	}
-	if bulkInt > 35 {
-		bulkInt = 35
+	if bulkInt > 25 {
+		bulkInt = 25
 	}
 	enterBulk := txBps >= 4*1024*1024 && avgSRTT >= 50 && curLossEWMA < 0.035
 	stayBulkCond := avgSRTT >= 40 && curLossEWMA < 0.05
