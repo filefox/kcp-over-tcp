@@ -18,13 +18,13 @@ import (
 	"kcp-over-tcp/internal/rawlink"
 )
 
-func TestNewSmuxConfigForVersionV2(t *testing.T) {
-	cfg := NewSmuxConfigForVersion(2)
+func TestNewSmuxConfigDisableKeepAlive(t *testing.T) {
+	cfg := NewSmuxConfig(true)
 	if err := smux.VerifyConfig(cfg); err != nil {
-		t.Fatalf("smux.VerifyConfig(v2): %v", err)
+		t.Fatalf("smux.VerifyConfig(true): %v", err)
 	}
 	if !cfg.KeepAliveDisabled {
-		t.Fatal("expected KeepAliveDisabled=true for protoVer=2")
+		t.Fatal("expected KeepAliveDisabled=true for TLS v2 sessions")
 	}
 }
 
@@ -112,7 +112,7 @@ func TestCtrlOpInitV2SingleStreamNegotiation(t *testing.T) {
 
 	// Verify single-stream ctrlOpInitV2 negotiation completed.
 	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && !pool.maxBWNegotiated.Load() {
+	for time.Now().Before(deadline) && (!pool.maxBWNegotiated.Load() || !pool.warmStreamCap.Load()) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	if !pool.maxBWNegotiated.Load() {

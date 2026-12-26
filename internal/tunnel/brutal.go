@@ -2189,7 +2189,7 @@ func (p *PacedPacketConn) AttachSessionOOB(addr net.Addr, sess *kcp.UDPSession) 
 	ps := p.getPeer(addr)
 	hp := ps.host
 	_ = sess.SetOOBHandler(func(data []byte) {
-		permille, flags, rxExp, rxLost, fwdQ, fwdSlope, hasOWD, ok := decodeLossReportOOBAny(data)
+		permille, flags, rxExp, rxLost, fwdQ, fwdSlope, hasOWD, ok := decodeLossReportOOB(data)
 		if !ok {
 			return
 		}
@@ -2298,10 +2298,10 @@ func (p *PacedPacketConn) maybeSendOOBLossReport(hp *hostPacer, nowNs int64) {
 		hp.mu.Unlock()
 		return
 	}
-	useV2 := hp.streamFEC.Load() && hp.rxOWD.HasSample()
+	hasOWD := hp.rxOWD.HasSample()
 	var fwdQ uint16
 	var fwdSlope float64
-	if useV2 {
+	if hasOWD {
 		q := hp.rxOWD.QueueMs()
 		if q > 65000 {
 			q = 65000
@@ -2313,12 +2313,7 @@ func (p *PacedPacketConn) maybeSendOOBLossReport(hp *hostPacer, nowNs int64) {
 	hp.lastOOBReportedPermille.Store(permille)
 	hp.mu.Unlock()
 
-	if useV2 {
-		pkt := encodeLossReportOOBV2(uint16(permille), burstFlags, exp, lost, fwdQ, fwdSlope, true)
-		_ = target.SendOOB(pkt[:])
-		return
-	}
-	pkt := encodeLossReportOOB(uint16(permille), burstFlags, exp, lost)
+	pkt := encodeLossReportOOB(uint16(permille), burstFlags, exp, lost, fwdQ, fwdSlope, hasOWD)
 	_ = target.SendOOB(pkt[:])
 }
 
@@ -2555,7 +2550,7 @@ func (p *PacedPacketConn) RegisterKCPSession(addr net.Addr, sess *kcp.UDPSession
 	hp.sessions[sess] = struct{}{}
 	hp.sessPeer[sess] = ps
 	hp.sessTxBps[sess] = 0
-	// Never inherit host-level dynamic/ext/tail FEC flags onto a new session before it negotiates ctrlOpCaps.
+	// Never inherit host-level dynamic/ext/tail FEC flags onto a new session before it negotiates ctrlOpInitV2.
 	hp.sessCaps[sess] = 0
 	if p.autoTune && !hp.bbrStarted {
 		hp.bbrStarted = true

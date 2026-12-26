@@ -15,23 +15,17 @@ import (
 )
 
 const (
-	minSampledFirstAppRecord   = AuthTagLen + 4 // 36B (>= 32B serverTag)
-	maxSampledFirstAppRecord   = 1180           // keeps ServerHello + CCS + first AppData inside 1360B Seg 1
-	maxSampledTrailAppRecord   = 1355           // each trailing record fits in 1 TCP segment (<=1360B with 5B hdr)
-	maxSampledAppRecords       = 8
-	maxSampledTotalAppBytes    = 8192
-	maxRawSampledAppRecords    = 12
-	maxRawSampledTotalAppBytes = 12288
+	maxSampledAppRecords    = 12
+	maxSampledTotalAppBytes = 12288
 )
 
 // TLSFlightProfile captures the wire-level TLS 1.3 ServerHello flight shape
 // observed from a real HTTPS fallback origin.
 type TLSFlightProfile struct {
-	CipherSuite    uint16
-	HasCCS         bool
-	KeyShareGroup  uint16 // 0x11ec (X25519MLKEM768) or 0x001d (X25519)
-	RecordSizes    []int  // v1 normalized (first rec >= 36B, segment-capped)
-	RawRecordSizes []int  // v2 exact un-inflated real-site encrypted record lengths
+	CipherSuite   uint16
+	HasCCS        bool
+	KeyShareGroup uint16 // 0x11ec (X25519MLKEM768) or 0x001d (X25519)
+	RecordSizes   []int  // exact un-inflated real-site encrypted record lengths
 }
 
 // TLSFlightStore holds normalized TLSFlightProfiles for lock-free concurrent
@@ -101,82 +95,32 @@ func isValidTLS13Cipher(suite uint16) bool {
 	}
 }
 
-// normalizeFlightProfile ensures a real server's sampled record sizes always
-// preserve 1-RTT Segment 1 delivery (ServerHello + CCS + first AppData >= 32B
-// within 1360B) while faithfully matching the real site's cipher suite and
-// encrypted flight volume.
+// normalizeFlightProfile validates a sampled real server TLS 1.3 flight while
+// preserving the exact un-inflated encrypted ApplicationData record lengths.
 func normalizeFlightProfile(p TLSFlightProfile) (TLSFlightProfile, bool) {
 	if !isValidTLS13Cipher(p.CipherSuite) || len(p.RecordSizes) == 0 {
 		return TLSFlightProfile{}, false
 	}
-	raw := make([]int, 0, len(p.RecordSizes))
-	for _, sz := range p.RecordSizes {
-		if sz > 0 {
-			raw = append(raw, sz)
-		}
-	}
-	if len(raw) == 0 {
-		return TLSFlightProfile{}, false
-	}
-
-	// Ensure the first ApplicationData record can hold serverTag (>= 36B) and
-	// still fit alongside ServerHello + CCS in Segment 1 (<= maxSampledFirstAppRecord).
-	if raw[0] < minSampledFirstAppRecord {
-		if len(raw) > 1 && raw[0]+raw[1] <= maxSampledFirstAppRecord {
-			raw[0] += raw[1]
-			raw = append(raw[:1], raw[2:]...)
-		} else {
-			deficit := minSampledFirstAppRecord - raw[0]
-			raw[0] = minSampledFirstAppRecord
-			if len(raw) > 1 && raw[1] > deficit+32 {
-				raw[1] -= deficit
-			}
-		}
-	}
-
-	out := make([]int, 0, len(raw)+2)
+	sizes := make([]int, 0, len(p.RecordSizes))
 	total := 0
-	for i, sz := range raw {
-		limit := maxSampledTrailAppRecord
-		if i == 0 {
-			limit = maxSampledFirstAppRecord
-		}
-		rem := sz
-		for rem > 0 && len(out) < maxSampledAppRecords && total < maxSampledTotalAppBytes {
-			chunk := rem
-			if chunk > limit {
-				chunk = limit
-			}
-			if total+chunk > maxSampledTotalAppBytes {
-				chunk = maxSampledTotalAppBytes - total
-			}
-			if len(out) == 0 && chunk < minSampledFirstAppRecord {
-				chunk = minSampledFirstAppRecord
-			}
-			out = append(out, chunk)
-			total += chunk
-			rem -= chunk
-			limit = maxSampledTrailAppRecord
-		}
-	}
-	rawIn := p.RawRecordSizes
-	if len(rawIn) == 0 {
-		rawIn = p.RecordSizes
-	}
-	rawSizes := make([]int, 0, len(rawIn))
-	rawTotal := 0
-	for _, sz := range rawIn {
-		if sz <= 0 || len(rawSizes) >= maxRawSampledAppRecords {
+	for _, sz := range p.RecordSizes {
+		if sz <= 0 || len(sizes) >= maxSampledAppRecords {
 			continue
 		}
-		if rawTotal+sz > maxRawSampledTotalAppBytes {
-			if len(rawSizes) == 0 {
-				rawSizes = append(rawSizes, maxRawSampledTotalAppBytes)
+		if sz > 16384 {
+			sz = 16384
+		}
+		if total+sz > maxSampledTotalAppBytes {
+			if len(sizes) == 0 {
+				sizes = append(sizes, maxSampledTotalAppBytes)
 			}
 			break
 		}
-		rawSizes = append(rawSizes, sz)
-		rawTotal += sz
+		sizes = append(sizes, sz)
+		total += sz
+	}
+	if len(sizes) == 0 {
+		return TLSFlightProfile{}, false
 	}
 
 	group := p.KeyShareGroup
@@ -184,15 +128,11 @@ func normalizeFlightProfile(p TLSFlightProfile) (TLSFlightProfile, bool) {
 		group = tlsGroupX25519
 	}
 
-	if len(out) == 0 || out[0] < AuthTagLen {
-		return TLSFlightProfile{}, false
-	}
 	return TLSFlightProfile{
-		CipherSuite:    p.CipherSuite,
-		HasCCS:         p.HasCCS,
-		KeyShareGroup:  group,
-		RecordSizes:    out,
-		RawRecordSizes: rawSizes,
+		CipherSuite:   p.CipherSuite,
+		HasCCS:        p.HasCCS,
+		KeyShareGroup: group,
+		RecordSizes:   sizes,
 	}, true
 }
 
@@ -308,7 +248,7 @@ func probeSingleTLSFlight(
 	var prof TLSFlightProfile
 	gotSH := false
 	var hdr [5]byte
-	for len(prof.RecordSizes) < maxRawSampledAppRecords {
+	for len(prof.RecordSizes) < maxSampledAppRecords {
 		if gotSH && len(prof.RecordSizes) > 0 {
 			// Once ServerHello + first encrypted record arrive, use a short idle
 			// deadline to collect any remaining flight records without blocking.

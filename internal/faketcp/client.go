@@ -62,7 +62,6 @@ type ClientConn struct {
 	shRcvNxt         uint32
 	shOOO            map[uint32][]byte
 	wireCipherSuite  uint16
-	protoVer         atomic.Uint32
 	usedPQ           atomic.Bool
 	cipher           *crypto.SessionCipher
 	cipherAtomic     atomic.Pointer[crypto.SessionCipher]
@@ -562,7 +561,7 @@ func (c *ClientConn) sendCloseNotice() {
 	frame := c.pool.Get()
 	hdrLen := c.tpl.HeaderLen()
 	var sealedLen int
-	if cipher.ProtocolVersion() >= 2 {
+	if cipher.IsTLSMode() {
 		c.stateMu.Lock()
 		seq := c.sndNxt
 		sealedLen = cipher.BuildV2CloseNotify(frame[hdrLen:], seq)
@@ -605,7 +604,7 @@ func (c *ClientConn) sendV2Keepalive(isPong bool) {
 		return
 	}
 	cipher := c.cipherAtomic.Load()
-	if cipher == nil || cipher.ProtocolVersion() < 2 {
+	if cipher == nil || !cipher.IsTLSMode() {
 		return
 	}
 	frame := c.pool.Get()
@@ -906,7 +905,7 @@ func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[pac
 				}
 				endSeq = reasmEnd
 				matched = true
-				sessCipher, err = tlsHS.Complete(fullSH, c.cfg.Cipher)
+				sessCipher, err = tlsHS.Complete(fullSH)
 			}
 		} else {
 			if len(pkt.Payload) == crypto.AuthFrameLen && pkt.Payload[0] == crypto.FrameServerAuth && hs != nil {
@@ -930,10 +929,7 @@ func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[pac
 			if c.phase == clientPhaseAuthSent {
 				if tlsHS != nil {
 					c.wireCipherSuite = tlsHS.WireCipherSuite()
-					c.protoVer.Store(uint32(tlsHS.ProtocolVersion()))
 					c.usedPQ.Store(tlsHS.UsedPQ())
-				} else {
-					c.protoVer.Store(1)
 				}
 				c.resetServerHelloReasmLocked()
 				c.cipher = sessCipher
@@ -959,9 +955,9 @@ func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[pac
 
 func (c *ClientConn) keepaliveLoop() {
 	base := c.cfg.KeepaliveInterval
-	isV2 := c.protoVer.Load() >= 2
+	isTLS := c.cfg.TLS.Enabled
 	nextWait := func() time.Duration {
-		if isV2 {
+		if isTLS {
 			// Variable-interval keepalive in [5s, 12s) to keep NAT/idle liveness
 			// safely below slotSilentDeadNoRx (25s) without periodic spikes.
 			return 5*time.Second + time.Duration(cryptoRandUint32()%7000)*time.Millisecond
@@ -981,7 +977,7 @@ func (c *ClientConn) keepaliveLoop() {
 		case <-c.doneCh:
 			return
 		case <-timer.C:
-			if isV2 {
+			if isTLS {
 				sinceRx := time.Since(time.Unix(0, c.lastRxNano.Load()))
 				if sinceRx >= 4*time.Second {
 					c.sendV2Keepalive(false)
@@ -1034,9 +1030,9 @@ func (c *ClientConn) NegotiatedCipher() string {
 	return c.cfg.Cipher
 }
 
-// ProtocolVersion returns the negotiated framing protocol version (1 or 2).
-func (c *ClientConn) ProtocolVersion() uint8 {
-	return uint8(c.protoVer.Load())
+// IsTLSMode reports whether this connection uses TLS 1.3 record framing.
+func (c *ClientConn) IsTLSMode() bool {
+	return c.cfg.TLS.Enabled
 }
 
 // UsedPQ reports whether the TLS handshake completed with X25519MLKEM768.
@@ -1173,10 +1169,7 @@ func (c *ClientConn) SafeKCPMTU(fecEnabled bool) int {
 	eff := effectiveSegMSSWithLocal(&c.tpl, uint16(pmss), localMSS)
 	overhead := packet.AEADHeaderLen + packet.AEADTagLen
 	if c.cfg.TLS.Enabled {
-		overhead = packet.TLSDataHeaderLen + packet.AEADTagLen
-		if c.protoVer.Load() >= 2 {
-			overhead++
-		}
+		overhead = packet.TLSDataHeaderLen + packet.AEADTagLen + 1
 	}
 	if fecEnabled {
 		overhead += 10

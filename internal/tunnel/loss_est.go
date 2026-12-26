@@ -12,12 +12,10 @@ const (
 	phaseMinSamples  = 24.0
 	phaseFreshWindow = 30 * time.Second
 
-	lossReportOOBLen        = 14
-	lossReportOOBV2Len      = 18
+	lossReportOOBLen        = 18
 	lossReportMagic0        = 'R'
 	lossReportMagic1        = 'L'
-	lossReportVersion       = 1
-	lossReportVersionV2     = 2
+	lossReportVersion       = 2
 	lossReportFlagBurstMask = byte(0x03)
 	owdQueueInvalid         = uint16(0xFFFF)
 	owdMinFilterWindow      = 30 * time.Second
@@ -631,34 +629,12 @@ func (pf *phaseFate) JudgeProbe(probeGain, upDeliv, cruiseDeliv float64, srttInf
 	return true, false
 }
 
-// encodeLossReportOOB encodes a 14-byte receiver->sender physical loss report
-// transmitted unreliably via KCP OOB frames.
-func encodeLossReportOOB(lossPermille uint16, flags byte, rxExpected, rxLost uint32) [lossReportOOBLen]byte {
+// encodeLossReportOOB encodes an 18-byte receiver->sender physical loss + OWD report.
+func encodeLossReportOOB(lossPermille uint16, flags byte, rxExpected, rxLost uint32, fwdQueueMs uint16, fwdSlopeMsPerSec float64, hasOWD bool) [lossReportOOBLen]byte {
 	var buf [lossReportOOBLen]byte
 	buf[0] = lossReportMagic0
 	buf[1] = lossReportMagic1
 	buf[2] = lossReportVersion
-	buf[3] = flags
-	binary.BigEndian.PutUint16(buf[4:6], lossPermille)
-	binary.BigEndian.PutUint32(buf[6:10], rxExpected)
-	binary.BigEndian.PutUint32(buf[10:14], rxLost)
-	return buf
-}
-
-// decodeLossReportOOB parses a 14-byte OOB loss report.
-func decodeLossReportOOB(data []byte) (lossPermille uint16, flags byte, rxExpected, rxLost uint32, ok bool) {
-	if len(data) != lossReportOOBLen || data[0] != lossReportMagic0 || data[1] != lossReportMagic1 || data[2] != lossReportVersion {
-		return 0, 0, 0, 0, false
-	}
-	return binary.BigEndian.Uint16(data[4:6]), data[3], binary.BigEndian.Uint32(data[6:10]), binary.BigEndian.Uint32(data[10:14]), true
-}
-
-// encodeLossReportOOBV2 encodes an 18-byte receiver->sender physical loss + OWD report.
-func encodeLossReportOOBV2(lossPermille uint16, flags byte, rxExpected, rxLost uint32, fwdQueueMs uint16, fwdSlopeMsPerSec float64, hasOWD bool) [lossReportOOBV2Len]byte {
-	var buf [lossReportOOBV2Len]byte
-	buf[0] = lossReportMagic0
-	buf[1] = lossReportMagic1
-	buf[2] = lossReportVersionV2
 	buf[3] = flags
 	binary.BigEndian.PutUint16(buf[4:6], lossPermille)
 	binary.BigEndian.PutUint32(buf[6:10], rxExpected)
@@ -679,13 +655,9 @@ func encodeLossReportOOBV2(lossPermille uint16, flags byte, rxExpected, rxLost u
 	return buf
 }
 
-// decodeLossReportOOBAny decodes either a v1 (14B) or v2 (18B) OOB loss report.
-func decodeLossReportOOBAny(data []byte) (lossPermille uint16, flags byte, rxExpected, rxLost uint32, fwdQueueMs int32, fwdSlope float64, hasOWD bool, ok bool) {
-	if len(data) == lossReportOOBLen {
-		p, fl, exp, lost, valid := decodeLossReportOOB(data)
-		return p, fl, exp, lost, 0, 0, false, valid
-	}
-	if len(data) != lossReportOOBV2Len || data[0] != lossReportMagic0 || data[1] != lossReportMagic1 || data[2] != lossReportVersionV2 {
+// decodeLossReportOOB decodes an 18-byte receiver->sender physical loss + OWD report.
+func decodeLossReportOOB(data []byte) (lossPermille uint16, flags byte, rxExpected, rxLost uint32, fwdQueueMs int32, fwdSlope float64, hasOWD bool, ok bool) {
+	if len(data) != lossReportOOBLen || data[0] != lossReportMagic0 || data[1] != lossReportMagic1 || data[2] != lossReportVersion {
 		return 0, 0, 0, 0, 0, 0, false, false
 	}
 	lossPermille = binary.BigEndian.Uint16(data[4:6])

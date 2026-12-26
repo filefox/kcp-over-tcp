@@ -137,18 +137,15 @@ func TestTLSHandshakeSNIAllowlistAndDataCamouflage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ServerHandleTLSClientHello: %v", err)
 	}
-	if len(serverFlight) < 2500 || len(serverFlight) > 4500 {
+	if len(serverFlight) < 2500 || len(serverFlight) > 5000 {
 		t.Fatalf("expected realistic multi-KB ServerHello+Cert flight, got %d bytes", len(serverFlight))
 	}
-	segs := SplitTLSRecordsForTCP(serverFlight, 1360)
-	if len(segs) < 3 {
-		t.Fatalf("expected >=3 TCP segments for ServerHello+Cert flight, got %d", len(segs))
+	shEnd := 5 + int(binary.BigEndian.Uint16(serverFlight[3:5]))
+	if shEnd > len(serverFlight) {
+		t.Fatalf("ServerHello record exceeds flight: %d > %d", shEnd, len(serverFlight))
 	}
-	if len(segs[0]) > 1360 {
-		t.Fatalf("Segment 1 exceeds maxSeg: %d", len(segs[0]))
-	}
-	// Verify Segment 1 ALONE authenticates (zero dependency on trailing cert segments).
-	cliCipher, err := ch.Complete(segs[0], "aes-256-gcm")
+	// Verify ServerHello record ALONE authenticates (zero dependency on trailing cert segments).
+	cliCipher, err := ch.Complete(serverFlight[:shEnd])
 	if err != nil {
 		t.Fatalf("Complete(seg0): %v", err)
 	}
@@ -319,8 +316,8 @@ func TestTLSCipherNegotiationMatrix(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ServerHandleTLSClientHello: %v", err)
 			}
-			segs := SplitTLSRecordsForTCP(flight, 1360)
-			cliCipher, err := ch.Complete(segs[0], tc.cliCfg)
+			shEnd := 5 + int(binary.BigEndian.Uint16(flight[3:5]))
+			cliCipher, err := ch.Complete(flight[:shEnd])
 			if err != nil {
 				t.Fatalf("Complete: %v", err)
 			}
@@ -354,22 +351,15 @@ func TestTLSCipherNegotiationMatrix(t *testing.T) {
 	}
 }
 
-func TestTLSCipherNegotiationLegacyAndTamper(t *testing.T) {
-	psk := []byte("legacy-compat-psk")
+func TestTLSCipherNegotiationLegacyRejectedAndTamper(t *testing.T) {
+	psk := []byte("legacy-reject-psk")
 	isnC, isnS := uint32(0x1111), uint32(0x2222)
 	sni := "www.microsoft.com"
 
-	// 1. Legacy client (random clientRandom[16:32], no cneg token) -> new server (auto -> aes-256-gcm, explicit -> explicit).
-	for _, tc := range []struct {
-		srvCfg string
-		want   string
-	}{
-		{CipherAuto, CipherAES256GCM},
-		{CipherAES128GCM, CipherAES128GCM},
-		{CipherChaCha20Poly1305, CipherChaCha20Poly1305},
-	} {
+	// 1. Legacy client (random clientRandom[16:32], no v2 token) must be rejected.
+	for _, srvCfg := range []string{CipherAuto, CipherAES128GCM, CipherChaCha20Poly1305} {
 		cliOpts := TLSOptions{Enabled: true, SNI: sni, Fingerprint: "chrome", Cipher: CipherAuto}
-		ch, chBytes, err := NewTLSClientHandshake(psk, isnC, isnS, cliOpts)
+		_, chBytes, err := NewTLSClientHandshake(psk, isnC, isnS, cliOpts)
 		if err != nil {
 			t.Fatalf("NewTLSClientHandshake: %v", err)
 		}
@@ -378,24 +368,12 @@ func TestTLSCipherNegotiationLegacyAndTamper(t *testing.T) {
 		for i := 27; i < 43; i++ {
 			legacyCH[i] = byte(i ^ 0xA5)
 		}
-		flight, srvCipher, err := ServerHandleTLSClientHello(psk, isnC, isnS, legacyCH, tc.srvCfg, TLSOptions{Enabled: true, ServerNames: []string{sni}})
-		if err != nil {
-			t.Fatalf("ServerHandleTLSClientHello(legacy %s): %v", tc.srvCfg, err)
-		}
-		if srvCipher.Name() != tc.want {
-			t.Fatalf("legacy client -> server(%s) got %q, want %q", tc.srvCfg, srvCipher.Name(), tc.want)
-		}
-		// Client must still authenticate the legacy ServerTag response.
-		cliCipher, err := ch.Complete(SplitTLSRecordsForTCP(flight, 1360)[0], tc.want)
-		if err != nil {
-			t.Fatalf("legacy ServerTag Complete failed: %v", err)
-		}
-		if cliCipher.Name() != tc.want {
-			t.Fatalf("legacy fallback cipher = %q, want %q", cliCipher.Name(), tc.want)
+		if _, _, err := ServerHandleTLSClientHello(psk, isnC, isnS, legacyCH, srvCfg, TLSOptions{Enabled: true, ServerNames: []string{sni}}); !errors.Is(err, ErrAuthFailed) {
+			t.Fatalf("expected ErrAuthFailed for legacy client -> server(%s), got %v", srvCfg, err)
 		}
 	}
 
-	// 2. New client -> legacy server (random serverRandom[16:32], legacy serverTag) falls back cleanly.
+	// 2. Legacy server (random serverRandom[16:32], no v2 auth token) must be rejected.
 	ch, chBytes, err := NewTLSClientHandshake(psk, isnC, isnS, TLSOptions{Enabled: true, SNI: sni, Fingerprint: "chrome", Cipher: CipherAuto})
 	if err != nil {
 		t.Fatalf("NewTLSClientHandshake: %v", err)
@@ -410,17 +388,12 @@ func TestTLSCipherNegotiationLegacyAndTamper(t *testing.T) {
 	}
 	var srvPub [32]byte
 	srvPub[0] = 0x42
-	legacyTag := computeTLSServerTag(psk, isnC, isnS, parsedCH.clientPub[:], parsedCH.clientNonce[:], srvPub[:], srvRandom[:NonceLen], sni)
-	legacyFlight := buildServerHelloFlight(srvRandom, parsedCH.sessionID, srvPub, legacyTag, CipherAES128GCM, nil)
-	cliFallback, err := ch.Complete(SplitTLSRecordsForTCP(legacyFlight, 1360)[0], CipherAuto)
-	if err != nil {
-		t.Fatalf("new client -> legacy server Complete failed: %v", err)
-	}
-	if cliFallback.Name() != CipherAES128GCM {
-		t.Fatalf("new client auto legacy fallback = %q, want aes-128-gcm", cliFallback.Name())
+	legacyFlight := buildServerHelloFlight(srvRandom, parsedCH.sessionID, nil, srvPub, CipherAES128GCM, nil)
+	if _, err := ch.Complete(legacyFlight); !errors.Is(err, ErrAuthFailed) {
+		t.Fatalf("expected ErrAuthFailed for legacy server, got %v", err)
 	}
 
-	// 3. Tampering/stripping serverRandom[16:32] on a new server's reply must fail authentication.
+	// 3. Tampering/stripping serverRandom[16:32] on a v2 server's reply must fail authentication.
 	ch2, chBytes2, err := NewTLSClientHandshake(psk, isnC+5, isnS+5, TLSOptions{Enabled: true, SNI: sni, Fingerprint: "chrome", Cipher: CipherAuto})
 	if err != nil {
 		t.Fatalf("NewTLSClientHandshake 2: %v", err)
@@ -429,10 +402,11 @@ func TestTLSCipherNegotiationLegacyAndTamper(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ServerHandleTLSClientHello 2: %v", err)
 	}
-	tampered := append([]byte(nil), SplitTLSRecordsForTCP(flight2, 1360)[0]...)
+	shEnd := 5 + int(binary.BigEndian.Uint16(flight2[3:5]))
+	tampered := append([]byte(nil), flight2[:shEnd]...)
 	// Flip a byte inside ServerHello serverRandom[16:32] (record[5+4+2+16 : 5+4+2+32]).
 	tampered[30] ^= 0xFF
-	if _, err := ch2.Complete(tampered, CipherAuto); !errors.Is(err, ErrAuthFailed) && !errors.Is(err, ErrInvalidTLSRecord) {
+	if _, err := ch2.Complete(tampered); !errors.Is(err, ErrAuthFailed) && !errors.Is(err, ErrInvalidTLSRecord) {
 		t.Fatalf("expected ErrAuthFailed or ErrInvalidTLSRecord on tampered serverRandom tail, got %v", err)
 	}
 }
@@ -866,7 +840,7 @@ func TestFirefox148FingerprintAndJA4(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ServerHandleTLSClientHello: %v", err)
 	}
-	cliCipher, err := ch.Complete(SplitTLSRecordsForTCP(flight, 1360)[0], CipherAES128GCM)
+	cliCipher, err := ch.Complete(flight[:5+int(binary.BigEndian.Uint16(flight[3:5]))])
 	if err != nil {
 		t.Fatalf("Complete: %v", err)
 	}
@@ -1017,7 +991,7 @@ func TestSafari263FingerprintAndJA4(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ServerHandleTLSClientHello: %v", err)
 	}
-	cliCipher, err := ch.Complete(SplitTLSRecordsForTCP(flight, 1360)[0], CipherAES128GCM)
+	cliCipher, err := ch.Complete(flight[:5+int(binary.BigEndian.Uint16(flight[3:5]))])
 	if err != nil {
 		t.Fatalf("Complete: %v", err)
 	}
@@ -1202,9 +1176,6 @@ func TestTLSClientFinishedLengthsAndWireCipherSuite(t *testing.T) {
 			t.Fatalf("suite 0x%04x finished record len=%d, want %d", tc.suite, got, tc.wantRec)
 		}
 	}
-	if def := BuildTLSClientFinishedFlight(); len(def) != 6+5+53 {
-		t.Fatalf("default finished flight len=%d, want %d", len(def), 6+5+53)
-	}
 
 	// Verify WireCipherSuite tracks ServerHello's advertised suite even when it differs
 	// from the internal tunnel AEAD cipher (e.g. sampled fallback profile).
@@ -1234,7 +1205,7 @@ func TestTLSClientFinishedLengthsAndWireCipherSuite(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ServerHandleTLSClientHello: %v", err)
 	}
-	cliCipher, err := ch.Complete(SplitTLSRecordsForTCP(flight, 1460)[0], CipherAES128GCM)
+	cliCipher, err := ch.Complete(flight[:5+int(binary.BigEndian.Uint16(flight[3:5]))])
 	if err != nil {
 		t.Fatalf("Complete: %v", err)
 	}

@@ -198,7 +198,7 @@ func TestSharePortKernelPassthroughAndHijack(t *testing.T) {
 	if shPkt.Seq != 4001 || shPkt.SrcPort != 443 || shPkt.DstPort != 51002 {
 		t.Fatalf("unexpected ServerHello tuple seq=%d %d->%d", shPkt.Seq, shPkt.SrcPort, shPkt.DstPort)
 	}
-	if _, err := cliHS.Complete(shPkt.Payload, "aes-128-gcm"); err != nil {
+	if _, err := cliHS.Complete(shPkt.Payload); err != nil {
 		t.Fatalf("cliHS.Complete failed on share_port ServerHello: %v", err)
 	}
 	_ = net.IPv4zero

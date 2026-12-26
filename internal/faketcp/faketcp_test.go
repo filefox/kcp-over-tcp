@@ -922,7 +922,7 @@ func runMultiSegmentOutOfOrderAuth(t *testing.T, fp string) {
 		if packet.ParseFrame(raw, true, &parsed) != nil || len(parsed.Payload) == 0 {
 			continue
 		}
-		if c, err := cliHS.Complete(parsed.Payload, crypto.CipherAES128GCM); err == nil {
+		if c, err := cliHS.Complete(parsed.Payload); err == nil {
 			cliCipher = c
 			break
 		}
@@ -1386,7 +1386,7 @@ func TestAuthenticatedCloseNoticeAndSpoofedFINIgnored(t *testing.T) {
 	// Capture server TX frames so we can assert:
 	//  - unauthenticated FIN emits zero reply
 	//  - non-clientAuthSeq 0x16 injection emits zero cachedServerAuth resend
-	//  - authenticated KFIN emits a standard FIN|ACK reply
+	//  - authenticated close_notify emits a standard FIN|ACK reply
 	var srvTxMu sync.Mutex
 	var srvTxFlags []uint8
 	var srvTxDataAfterPromo int
@@ -1462,7 +1462,7 @@ func TestAuthenticatedCloseNoticeAndSpoofedFINIgnored(t *testing.T) {
 	}
 	srvTxMu.Unlock()
 	if !gotFINACK {
-		t.Fatal("expected server to reply with FIN|ACK after authenticated KFIN")
+		t.Fatal("expected server to reply with FIN|ACK after authenticated close_notify")
 	}
 }
 

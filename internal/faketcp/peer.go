@@ -29,10 +29,8 @@ func (e *timeoutError) Error() string   { return "i/o timeout" }
 func (e *timeoutError) Timeout() bool   { return true }
 func (e *timeoutError) Temporary() bool { return true }
 
-// closeNoticePayload is an 8-byte AEAD-authenticated graceful-close sentinel sent
-// inside the encrypted data stream before TCP FIN|ACK. Because it is shorter than
-// KCP's 24-byte header (IKCP_OVERHEAD), older servers silently ignore it while
-// updated servers immediately tear down the session instead of waiting for SessionTimeout.
+// closeNoticePayload is an 8-byte AEAD-authenticated graceful-close sentinel used
+// only in non-TLS native mode (TLS mode uses the exact 24B close_notify record).
 var closeNoticePayload = []byte{0x00, 0x00, 0x00, 0x00, 'K', 'F', 'I', 'N'}
 
 // Hooks provides optional lock-free metric callbacks for TX, RX, and auth/replay drops.
@@ -115,10 +113,7 @@ func (a *PeerAddr) Key() PeerKey {
 func maxPlaintextForTemplate(tpl *packet.HeaderTemplate, cipher *crypto.SessionCipher) int {
 	if tpl != nil && tpl.IsIPv6() {
 		if cipher.IsTLSMode() {
-			if cipher.ProtocolVersion() >= 2 {
-				return packet.MaxTLSPlaintextV6 - 1
-			}
-			return packet.MaxTLSPlaintextV6
+			return packet.MaxTLSPlaintextV6 - 1
 		}
 		return packet.MaxPlaintextLenV6
 	}

@@ -547,7 +547,7 @@ func TestAutoFECEndToEndKCPCompat(t *testing.T) {
 
 	// Force server's activeFECPct to 0 (zero-compute parity skip or pacer pruning while
 	// keeping FEC 10/3 framing) and transfer 256 KiB round-trip to verify lossless decoding!
-	// Wait briefly for the client's async ctrlOpFEC handshake to complete so it cannot
+	// Wait briefly for the client's async ctrlOpInitV2 handshake to complete so it cannot
 	// overwrite ActiveFECPct back to 30% mid-transfer.
 	deadline := time.Now().Add(500 * time.Millisecond)
 	for {
@@ -955,7 +955,7 @@ func TestAutoTuneCleanRouteProbeAndPolicerKnee(t *testing.T) {
 		t.Fatalf("expected monotonic policer-knee backoff below %.1f, got %.1f", preKnee, postKnee)
 	}
 
-	// 3. Verify ctrlOpMaxBandwidth negotiation over MockPair (server 1200 vs client 900 -> 900).
+	// 3. Verify max_bandwidth_mbps negotiation via ctrlOpInitV2 over MockPair (server 1200 vs client 900 -> 900).
 	cliLink, srvLink := rawlink.NewMockPair()
 	cliEnv := rawlink.NetEnv{
 		InterfaceName: "eth0",
@@ -4645,9 +4645,9 @@ drained:
 			if len(pkt) < 12+lossReportOOBLen {
 				t.Fatalf("OOB packet too short: %d", len(pkt))
 			}
-			_, _, e, l, _, _, _, ok := decodeLossReportOOBAny(pkt[12:])
+			_, _, e, l, _, _, _, ok := decodeLossReportOOB(pkt[12:])
 			if !ok {
-				t.Fatalf("decodeLossReportOOBAny failed on len=%d payload=%x", len(pkt)-12, pkt[12:])
+				t.Fatalf("decodeLossReportOOB failed on len=%d payload=%x", len(pkt)-12, pkt[12:])
 			}
 			return e, l
 		case <-time.After(time.Second):

@@ -109,24 +109,16 @@ func ApplyKCPConfig(sess *kcp.UDPSession, cfg config.KCPConfig) {
 	}
 }
 
-// NewSmuxConfig returns the high-BDP smux v2 configuration for v1.x sessions.
-func NewSmuxConfig() *smux.Config {
-	return NewSmuxConfigForVersion(1)
-}
-
-// NewSmuxConfigForVersion returns the high-BDP smux v2 configuration tailored to
-// the Fake-TCP framing version. On v2.0+ sessions, smux's periodic keepalive ticker
-// is disabled because variable-interval encrypted faketcp Ping/Pong keepalives
-// already maintain liveness without fixed-period spikes.
-func NewSmuxConfigForVersion(protoVer uint8) *smux.Config {
+// NewSmuxConfig returns the high-BDP smux v2 configuration. On TLS v2 sessions,
+// disableKeepAlive is true because variable-interval encrypted faketcp Ping/Pong
+// keepalives maintain liveness without periodic spikes; native non-TLS sessions
+// use a randomized [9s, 15s) interval.
+func NewSmuxConfig(disableKeepAlive bool) *smux.Config {
 	cfg := smux.DefaultConfig()
 	cfg.Version = 2
-	if protoVer >= 2 {
+	if disableKeepAlive {
 		cfg.KeepAliveDisabled = true
 	} else {
-		// Randomize keepalive per session in [9s, 15s) to eliminate the uniform 8.000s
-		// bidirectional heartbeat pulse while staying well below slotSilentDeadNoRx (25s)
-		// and KeepAliveTimeout (45s).
 		var rnd [4]byte
 		if _, err := rand.Read(rnd[:]); err == nil {
 			jitterMs := int(binary.BigEndian.Uint32(rnd[:]) % 6000)

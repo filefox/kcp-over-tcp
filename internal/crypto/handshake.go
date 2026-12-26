@@ -121,6 +121,14 @@ func NewClientHandshake(psk []byte, isnC, isnS uint32) (*ClientHandshake, []byte
 }
 
 // Complete verifies the ServerAuth frame and derives the client-side SessionCipher.
+func resolveNativeCipher(name string) string {
+	n := NormalizeCipher(name)
+	if n == CipherAuto {
+		return CipherAES256GCM
+	}
+	return n
+}
+
 func (h *ClientHandshake) Complete(serverAuth []byte, cipherName string) (*SessionCipher, error) {
 	if len(serverAuth) != AuthFrameLen || serverAuth[0] != FrameServerAuth {
 		return nil, ErrInvalidAuthFrame
@@ -147,7 +155,7 @@ func (h *ClientHandshake) Complete(serverAuth []byte, cipherName string) (*Sessi
 	if err != nil {
 		return nil, err
 	}
-	return NewSessionCipher(ResolveLegacyCipher(cipherName), keyC2S, ivC2S, keyS2C, ivS2C)
+	return NewSessionCipher(resolveNativeCipher(cipherName), keyC2S, ivC2S, keyS2C, ivS2C)
 }
 
 // ServerHandleClientAuth verifies ClientAuth against (psk, isnC, isnS), generates
@@ -189,7 +197,7 @@ func ServerHandleClientAuth(psk []byte, isnC, isnS uint32, clientAuth []byte, ci
 		return nil, nil, err
 	}
 	// Server TX uses s2c, Server RX uses c2s.
-	sessCipher, err := NewSessionCipher(ResolveLegacyCipher(cipherName), keyS2C, ivS2C, keyC2S, ivC2S)
+	sessCipher, err := NewSessionCipher(resolveNativeCipher(cipherName), keyS2C, ivS2C, keyC2S, ivC2S)
 	if err != nil {
 		return nil, nil, err
 	}

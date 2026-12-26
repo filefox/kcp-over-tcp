@@ -692,7 +692,7 @@ func (s *ServerConn) HandleSharePacket(nfqID uint32, rawIP []byte) {
 			_ = destroyKernelTCPSocket(dstIP, dstPort, srcIP, srcPort)
 		})
 	}
-	s.sendAuthFlight(&peer.tpl, serverAuth, authSeq, rcvNxt, &peer.ipID, &peer.winTrack, effectiveSegMSSWithLocal(&peer.tpl, peer.peerMSS, peer.localMSS), sessCipher.ProtocolVersion() >= 2)
+	s.sendAuthFlight(&peer.tpl, serverAuth, authSeq, rcvNxt, &peer.ipID, &peer.winTrack, effectiveSegMSSWithLocal(&peer.tpl, peer.peerMSS, peer.localMSS))
 }
 
 func (s *ServerConn) effectiveLocalMSS(isV6 bool, kernelMSS uint16) uint16 {
@@ -796,7 +796,7 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 			if segMax > 1200 {
 				segMax = 1200
 			}
-			s.sendAuthFlight(&tpl, cached, authSeq, rcvNxt, &ap.ipID, &ap.winTrack, segMax, ap.cipher != nil && ap.cipher.ProtocolVersion() >= 2)
+			s.sendAuthFlight(&tpl, cached, authSeq, rcvNxt, &ap.ipID, &ap.winTrack, segMax)
 		} else if s.cfg.Hooks.OnAuthDrop != nil {
 			s.cfg.Hooks.OnAuthDrop()
 		}
@@ -924,7 +924,7 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 	s.publishActiveLocked()
 	s.mu.Unlock()
 
-	s.sendAuthFlight(&peer.tpl, serverAuth, authSeq, rcvNxt, &peer.ipID, &peer.winTrack, effectiveSegMSSWithLocal(&peer.tpl, peer.peerMSS, peer.localMSS), sessCipher.ProtocolVersion() >= 2)
+	s.sendAuthFlight(&peer.tpl, serverAuth, authSeq, rcvNxt, &peer.ipID, &peer.winTrack, effectiveSegMSSWithLocal(&peer.tpl, peer.peerMSS, peer.localMSS))
 }
 
 func isTLSClientHelloStart(payload []byte) (int, bool) {
@@ -1043,21 +1043,17 @@ func (pe *pendingEntry) ingestTLSClientHello(seq uint32, payload []byte) (out []
 	return nil, isnStart, true, pe.chRcvNxt, nil
 }
 
-func (s *ServerConn) sendAuthFlight(tpl *packet.HeaderTemplate, payload []byte, seq, ack uint32, ipID *atomic.Uint32, winTrack *tcpWindowTracker, maxSeg int, rawMSSPack bool) {
+func (s *ServerConn) sendAuthFlight(tpl *packet.HeaderTemplate, payload []byte, seq, ack uint32, ipID *atomic.Uint32, winTrack *tcpWindowTracker, maxSeg int) {
 	if maxSeg <= 0 {
 		maxSeg = tpl.MaxTCPPayload()
 	}
 	var segs [][]byte
-	if rawMSSPack {
-		for off := 0; off < len(payload); off += maxSeg {
-			end := off + maxSeg
-			if end > len(payload) {
-				end = len(payload)
-			}
-			segs = append(segs, payload[off:end])
+	for off := 0; off < len(payload); off += maxSeg {
+		end := off + maxSeg
+		if end > len(payload) {
+			end = len(payload)
 		}
-	} else {
-		segs = crypto.SplitTLSRecordsForTCP(payload, maxSeg)
+		segs = append(segs, payload[off:end])
 	}
 	curSeq := seq
 	hdrLen := tpl.HeaderLen()
@@ -1143,7 +1139,7 @@ func (s *ServerConn) handleAuthenticatedClose(peer *activePeer, endSeq uint32) {
 }
 
 func (s *ServerConn) sendV2Keepalive(peer *activePeer, isPong bool) {
-	if peer == nil || peer.cipher == nil || peer.cipher.ProtocolVersion() < 2 {
+	if peer == nil || peer.cipher == nil || !peer.cipher.IsTLSMode() {
 		return
 	}
 	frame := s.pool.Get()
@@ -1196,7 +1192,7 @@ func (s *ServerConn) finishDeliver(peer *activePeer, endSeq uint32, wireLen int,
 	peer.lastSeen.Store(nowNs)
 	peer.lastAuthRx.Store(nowNs)
 
-	if outLen == len(closeNoticePayload) && bytes.Equal(outBuf[outOff:outOff+outLen], closeNoticePayload) {
+	if !peer.cipher.IsTLSMode() && outLen == len(closeNoticePayload) && bytes.Equal(outBuf[outOff:outOff+outLen], closeNoticePayload) {
 		s.pool.Put(outBuf)
 		s.handleAuthenticatedClose(peer, endSeq)
 		return
@@ -1283,7 +1279,7 @@ func (s *ServerConn) handleDataPeer(key PeerKey, peer *activePeer, pkt *packet.P
 	if len(pkt.Payload) == 0 {
 		return
 	}
-	if len(pkt.Payload) == crypto.V2CloseNotifyLen && peer.cipher.VerifyV2CloseNotify(pkt.Payload, pkt.Seq) {
+	if peer.cipher.IsTLSMode() && len(pkt.Payload) == crypto.V2CloseNotifyLen && peer.cipher.VerifyV2CloseNotify(pkt.Payload, pkt.Seq) {
 		endSeq := pkt.Seq + uint32(len(pkt.Payload))
 		peer.winTrack.onRecv(uint32(len(pkt.Payload)))
 		advanceSeqAtomic(&peer.rcvNxtAtomic, endSeq)
@@ -1562,10 +1558,7 @@ func (s *ServerConn) SafeKCPMTU(addr net.Addr, fecEnabled bool) int {
 	eff := effectiveSegMSSWithLocal(&peer.tpl, peer.peerMSS, peer.localMSS)
 	overhead := packet.AEADHeaderLen + packet.AEADTagLen
 	if s.cfg.TLS.Enabled {
-		overhead = packet.TLSDataHeaderLen + packet.AEADTagLen
-		if peer.cipher != nil && peer.cipher.ProtocolVersion() >= 2 {
-			overhead++
-		}
+		overhead = packet.TLSDataHeaderLen + packet.AEADTagLen + 1
 	}
 	if fecEnabled {
 		overhead += 10
@@ -1577,13 +1570,13 @@ func (s *ServerConn) SafeKCPMTU(addr net.Addr, fecEnabled bool) int {
 	return mtu
 }
 
-// PeerProtocolVersion returns the negotiated framing protocol version for addr (0 if unknown).
-func (s *ServerConn) PeerProtocolVersion(addr net.Addr) uint8 {
+// PeerIsTLSMode reports whether addr uses TLS 1.3 record framing.
+func (s *ServerConn) PeerIsTLSMode(addr net.Addr) bool {
 	peer := s.activePeerByAddr(addr)
 	if peer == nil || peer.cipher == nil {
-		return 0
+		return false
 	}
-	return peer.cipher.ProtocolVersion()
+	return peer.cipher.IsTLSMode()
 }
 
 // PeerLastAuthRxNano returns the Unix nanosecond timestamp of the last

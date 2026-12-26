@@ -261,8 +261,10 @@ kcp:
 		},
 	}
 
+	cliMux := faketcp.NewClientMux(cliLink, true)
+	defer cliMux.Close()
 	pool, err := NewClientPool(func(ctx context.Context) (*faketcp.ClientConn, error) {
-		return faketcp.DialClient(ctx, cliLink, faketcp.ClientConfig{
+		return faketcp.DialClientOnMux(ctx, cliMux, faketcp.ClientConfig{
 			Env: cliEnv, ServerIP: srvEnv.LocalIP, ServerPort: 443,
 			PSK: []byte(cliCfg.PSK), Cipher: cliCfg.Cipher,
 			TLS:            crypto.TLSOptions{Enabled: true, SNI: "www.microsoft.com", Fingerprint: "chrome"},
@@ -283,7 +285,7 @@ kcp:
 	}
 	defer st.Close()
 
-	// Wait briefly for asynchronous ctrlOpFEC negotiation to complete.
+	// Wait briefly for asynchronous ctrlOpInitV2 negotiation to complete.
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if tunSrv.paced.Stats().ActiveFECPct == 0 {
@@ -292,7 +294,7 @@ kcp:
 		time.Sleep(20 * time.Millisecond)
 	}
 	if got := tunSrv.paced.Stats().ActiveFECPct; got != 0 {
-		t.Fatalf("server did not apply remembered down_fec_pct=0%% via ctrlOpFEC: got %d%%", got)
+		t.Fatalf("server did not apply remembered down_fec_pct=0%% via ctrlOpInitV2: got %d%%", got)
 	}
 
 	// Verify server unlocked extended K=40 95% ceiling for this client.

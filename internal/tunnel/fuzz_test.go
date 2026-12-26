@@ -28,12 +28,12 @@ func (c *sliceConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *sliceConn) SetWriteDeadline(time.Time) error { return nil }
 
 func FuzzTunnelWireFraming(f *testing.F) {
-	// Seed valid ctrl frames (without leading CtrlMagic) and stripe pipe headers.
-	f.Add([]byte{ctrlOpBandwidth, 0x00, 0xFA, 0x00, 0xFA})
-	f.Add([]byte{ctrlOpCaps, capStripeReinject | capWarmStream | capDynamicFEC | capStreamFEC, 0, 0, 0})
-	f.Add([]byte{ctrlOpMaxBandwidth, 0x03, 0xE8, 0x03, 0xE8})
-	f.Add([]byte{ctrlOpFEC, fecCtrlFlagDynamic | fecCtrlFlagHasMem, 20, 10, 0})
-	f.Add([]byte{ctrlOpResume, 0x01, 0x00, 0x00, 0x32})
+	// Seed legacy opcode bytes (rejected cleanly), valid ctrlOpInitV2 frames, and stripe pipe headers.
+	f.Add([]byte{0x01, 0x00, 0xFA, 0x00, 0xFA})
+	f.Add([]byte{0x02, capStripeReinject | capWarmStream | capDynamicFEC | capStreamFEC, 0, 0, 0})
+	f.Add([]byte{0x03, 0x03, 0xE8, 0x03, 0xE8})
+	f.Add([]byte{0x04, fecCtrlFlagDynamic | fecCtrlFlagHasMem, 20, 10, 0})
+	f.Add([]byte{0x05, 0x01, 0x00, 0x00, 0x32})
 
 	for _, pad := range []byte{0, 32, 160, 255} {
 		initV2 := make([]byte, ctrlInitV2ReqHdr-1+int(pad))
@@ -78,27 +78,19 @@ func FuzzTunnelWireFraming(f *testing.F) {
 }
 
 func FuzzLossReportAndTracker(f *testing.F) {
-	r1 := encodeLossReportOOB(123, 0x02, 1000, 50)
-	r2 := encodeLossReportOOBV2(250, 0x01, 2000, 120, 42, -12.5, true)
-	r2NoOWD := encodeLossReportOOBV2(0, 0, 500, 0, 0, 0, false)
-	f.Add(r1[:], []byte{10, 1, 20, 0, 5, 3, 2, 1}, uint16(123), byte(1), uint32(1000), uint32(50), uint16(42), int16(-125), true)
+	v1Legacy := []byte{'R', 'L', 1, 0x02, 0x00, 0x7b, 0, 0, 0x03, 0xe8, 0, 0, 0, 0x32}
+	r2 := encodeLossReportOOB(250, 0x01, 2000, 120, 42, -12.5, true)
+	r2NoOWD := encodeLossReportOOB(0, 0, 500, 0, 0, 0, false)
+	f.Add(v1Legacy, []byte{10, 1, 20, 0, 5, 3, 2, 1}, uint16(123), byte(1), uint32(1000), uint32(50), uint16(42), int16(-125), true)
 	f.Add(r2[:], []byte{64, 0, 32, 32, 1, 0, 100, 20}, uint16(500), byte(3), uint32(99999), uint32(1234), uint16(0), int16(5000), true)
 	f.Add(r2NoOWD[:], []byte{}, uint16(0), byte(0), uint32(0), uint32(0), uint16(0xFFFF), int16(0), false)
 	f.Add([]byte{}, []byte{0, 255, 255, 0}, uint16(1000), byte(0xFF), uint32(1), uint32(1), uint16(1), int16(0), true)
 
 	f.Fuzz(func(t *testing.T, raw []byte, script []byte, pm uint16, fl byte, exp, lost uint32, qMs uint16, slope10 int16, hasOWD bool) {
-		_, _, _, _, _ = decodeLossReportOOB(raw)
-		_, _, _, _, _, _, _, _ = decodeLossReportOOBAny(raw)
+		_, _, _, _, _, _, _, _ = decodeLossReportOOB(raw)
 
-		e1 := encodeLossReportOOB(pm, fl, exp, lost)
-		dpm, dfl, dexp, dlost, ok := decodeLossReportOOB(e1[:])
-		if !ok || dpm != pm || dfl != fl || dexp != exp || dlost != lost {
-			t.Fatalf("v1 loss report round-trip mismatch: ok=%v got=(%d,%d,%d,%d) want=(%d,%d,%d,%d)",
-				ok, dpm, dfl, dexp, dlost, pm, fl, exp, lost)
-		}
-
-		e2 := encodeLossReportOOBV2(pm, fl, exp, lost, qMs, float64(slope10)/10.0, hasOWD)
-		dpm2, dfl2, dexp2, dlost2, _, _, dHasOWD, ok2 := decodeLossReportOOBAny(e2[:])
+		e2 := encodeLossReportOOB(pm, fl, exp, lost, qMs, float64(slope10)/10.0, hasOWD)
+		dpm2, dfl2, dexp2, dlost2, _, _, dHasOWD, ok2 := decodeLossReportOOB(e2[:])
 		wantHasOWD := hasOWD && qMs != owdQueueInvalid
 		if !ok2 || dpm2 != pm || dfl2 != fl || dexp2 != exp || dlost2 != lost || dHasOWD != wantHasOWD {
 			t.Fatalf("v2 loss report round-trip mismatch: ok=%v hasOWD=%v/%v", ok2, dHasOWD, wantHasOWD)

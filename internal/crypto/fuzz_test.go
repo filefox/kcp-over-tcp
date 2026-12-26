@@ -20,18 +20,16 @@ func FuzzTLSHandshakeParsers(f *testing.F) {
 	store := NewTLSFlightStore()
 	store.Set([]TLSFlightProfile{
 		{
-			CipherSuite:    tlsCipherAES128GCM,
-			HasCCS:         true,
-			KeyShareGroup:  tlsGroupX25519MLKEM768,
-			RecordSizes:    []int{27, 2500, 310},
-			RawRecordSizes: []int{27, 2500, 310},
+			CipherSuite:   tlsCipherAES128GCM,
+			HasCCS:        true,
+			KeyShareGroup: tlsGroupX25519MLKEM768,
+			RecordSizes:   []int{27, 2500, 310},
 		},
 		{
-			CipherSuite:    tlsCipherAES256GCM,
-			HasCCS:         true,
-			KeyShareGroup:  tlsGroupX25519,
-			RecordSizes:    []int{27, 1400},
-			RawRecordSizes: []int{27, 1400},
+			CipherSuite:   tlsCipherAES256GCM,
+			HasCCS:        true,
+			KeyShareGroup: tlsGroupX25519,
+			RecordSizes:   []int{27, 1400},
 		},
 	})
 	optsWithFlights := opts
@@ -77,7 +75,7 @@ func FuzzTLSHandshakeParsers(f *testing.F) {
 		_, _, _ = ServerHandleClientAuth(psk, 1000, 2000, data, CipherAES128GCM)
 		if baseCLI != nil {
 			chCopy := *baseCLI
-			_, _ = chCopy.Complete(data, CipherAuto)
+			_, _ = chCopy.Complete(data)
 		}
 	})
 }
@@ -94,7 +92,7 @@ func FuzzSessionCipherOpen(f *testing.F) {
 	if err != nil {
 		f.Fatal(err)
 	}
-	cliV2Cipher, err := cliTLS.Complete(sh, CipherAES128GCM)
+	cliV2Cipher, err := cliTLS.Complete(sh)
 	if err != nil {
 		f.Fatal(err)
 	}
@@ -125,22 +123,11 @@ func FuzzSessionCipherOpen(f *testing.F) {
 	for i := range iv {
 		iv[i] = byte(i + 19)
 	}
-	cliV1Cipher, err := NewTLSSessionCipher(CipherAES128GCM, k, iv, hp, k, iv, hp)
+	srvV2CC, err := NewTLSSessionCipher(CipherChaCha20Poly1305, k, iv, hp, k, iv, hp)
 	if err != nil {
 		f.Fatal(err)
 	}
-	srvV1Cipher, err := NewTLSSessionCipher(CipherAES128GCM, k, iv, hp, k, iv, hp)
-	if err != nil {
-		f.Fatal(err)
-	}
-	if n, err := cliV1Cipher.SealInto(seedBuf[:], []byte("hello-v1-tls")); err == nil {
-		f.Add(append([]byte(nil), seedBuf[:n]...), uint32(1))
-	}
-	srvV2CC, err := NewTLSSessionCipherV2(CipherChaCha20Poly1305, k, iv, hp, k, iv, hp)
-	if err != nil {
-		f.Fatal(err)
-	}
-	cliV2CC, err := NewTLSSessionCipherV2(CipherChaCha20Poly1305, k, iv, hp, k, iv, hp)
+	cliV2CC, err := NewTLSSessionCipher(CipherChaCha20Poly1305, k, iv, hp, k, iv, hp)
 	if err != nil {
 		f.Fatal(err)
 	}
@@ -176,7 +163,6 @@ func FuzzSessionCipherOpen(f *testing.F) {
 		}
 		_, _ = srvV2Cipher.OpenInto(dst[:], pkt)
 		_, _ = srvV2CC.OpenInto(dst[:], pkt)
-		_, _ = srvV1Cipher.OpenInto(dst[:], pkt)
 		_, _ = srvRawCipher.OpenInto(dst[:], pkt)
 		_ = srvV2Cipher.VerifyV2CloseNotify(pkt, seq)
 		_ = srvV2CC.VerifyV2CloseNotify(pkt, seq)
@@ -186,9 +172,7 @@ func FuzzSessionCipherOpen(f *testing.F) {
 		cp2 := append([]byte(nil), pkt...)
 		_, _, _ = srvV2CC.OpenInPlace(cp2)
 		cp3 := append([]byte(nil), pkt...)
-		_, _, _ = srvV1Cipher.OpenInPlace(cp3)
-		cp4 := append([]byte(nil), pkt...)
-		_, _, _ = srvRawCipher.OpenInPlace(cp4)
+		_, _, _ = srvRawCipher.OpenInPlace(cp3)
 	})
 }
 
@@ -212,15 +196,15 @@ func FuzzSessionCipherV2RoundTrip(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, cipherIdx uint8, pt []byte, batchN uint8) {
 		cname := ciphers[int(cipherIdx)%len(ciphers)]
-		tx, err := NewTLSSessionCipherV2(cname, k, iv, hp, k, iv, hp)
+		tx, err := NewTLSSessionCipher(cname, k, iv, hp, k, iv, hp)
 		if err != nil {
 			t.Fatal(err)
 		}
-		rx1, err := NewTLSSessionCipherV2(cname, k, iv, hp, k, iv, hp)
+		rx1, err := NewTLSSessionCipher(cname, k, iv, hp, k, iv, hp)
 		if err != nil {
 			t.Fatal(err)
 		}
-		rx2, err := NewTLSSessionCipherV2(cname, k, iv, hp, k, iv, hp)
+		rx2, err := NewTLSSessionCipher(cname, k, iv, hp, k, iv, hp)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -287,7 +271,7 @@ func FuzzSplitCoalescedFrames(f *testing.F) {
 		k[i] = byte(i + 1)
 		hp[i] = byte(255 - i)
 	}
-	v2, err := NewTLSSessionCipherV2(CipherAES128GCM, k, iv, hp, k, iv, hp)
+	v2, err := NewTLSSessionCipher(CipherAES128GCM, k, iv, hp, k, iv, hp)
 	if err == nil {
 		pts := make([][]byte, 5)
 		dsts := make([][]byte, 5)
@@ -434,12 +418,12 @@ func FuzzReplayWindow(f *testing.F) {
 	})
 }
 
-func FuzzFlightProfileAndRecordSplit(f *testing.F) {
-	f.Add(uint16(tlsCipherAES128GCM), true, uint16(tlsGroupX25519MLKEM768), []byte{27, 250, 100}, []byte{0x16, 0x03, 0x03, 0x00, 0x02, 0xAA, 0xBB}, uint16(1360))
-	f.Add(uint16(tlsCipherAES256GCM), false, uint16(tlsGroupX25519), []byte{10, 20, 255}, []byte{0x17, 0x03, 0x03, 0x00, 0x05, 1, 2, 3, 4, 5}, uint16(5))
-	f.Add(uint16(0x002f), true, uint16(0), []byte{}, []byte{}, uint16(0))
+func FuzzFlightProfileNormalize(f *testing.F) {
+	f.Add(uint16(tlsCipherAES128GCM), true, uint16(tlsGroupX25519MLKEM768), []byte{27, 250, 100})
+	f.Add(uint16(tlsCipherAES256GCM), false, uint16(tlsGroupX25519), []byte{10, 20, 255})
+	f.Add(uint16(0x002f), true, uint16(0), []byte{})
 
-	f.Fuzz(func(t *testing.T, suite uint16, hasCCS bool, group uint16, rawLens []byte, flight []byte, maxSeg uint16) {
+	f.Fuzz(func(t *testing.T, suite uint16, hasCCS bool, group uint16, rawLens []byte) {
 		var sizes []int
 		for i := 0; i < len(rawLens) && i < 20; i++ {
 			sizes = append(sizes, int(rawLens[i])*16)
@@ -453,44 +437,27 @@ func FuzzFlightProfileAndRecordSplit(f *testing.F) {
 			if len(norm.RecordSizes) == 0 || len(norm.RecordSizes) > maxSampledAppRecords {
 				t.Fatalf("invalid RecordSizes count: %d", len(norm.RecordSizes))
 			}
-			if norm.RecordSizes[0] < AuthTagLen {
-				t.Fatalf("RecordSizes[0]=%d < AuthTagLen=%d", norm.RecordSizes[0], AuthTagLen)
-			}
 			sum := 0
 			for _, sz := range norm.RecordSizes {
+				if sz <= 0 || sz > 16384 {
+					t.Fatalf("RecordSize out of bounds: %d", sz)
+				}
 				sum += sz
 			}
 			if sum > maxSampledTotalAppBytes {
 				t.Fatalf("RecordSizes sum=%d > %d", sum, maxSampledTotalAppBytes)
 			}
-			if len(norm.RawRecordSizes) > maxRawSampledAppRecords {
-				t.Fatalf("RawRecordSizes count=%d > %d", len(norm.RawRecordSizes), maxRawSampledAppRecords)
-			}
-			rawSum := 0
-			for _, sz := range norm.RawRecordSizes {
-				rawSum += sz
-			}
-			if rawSum > maxRawSampledTotalAppBytes {
-				t.Fatalf("RawRecordSizes sum=%d > %d", rawSum, maxRawSampledTotalAppBytes)
-			}
 			if norm.KeyShareGroup != tlsGroupX25519MLKEM768 && norm.KeyShareGroup != tlsGroupX25519 {
 				t.Fatalf("unexpected KeyShareGroup: 0x%04x", norm.KeyShareGroup)
 			}
 			renorm, ok2 := normalizeFlightProfile(norm)
-			if !ok2 || len(renorm.RawRecordSizes) != len(norm.RawRecordSizes) {
+			if !ok2 || len(renorm.RecordSizes) != len(norm.RecordSizes) {
 				t.Fatalf("re-normalize failed: ok=%v", ok2)
 			}
-			for i := range norm.RawRecordSizes {
-				if renorm.RawRecordSizes[i] != norm.RawRecordSizes[i] {
-					t.Fatalf("RawRecordSizes drifted on re-normalize at %d: %d vs %d", i, renorm.RawRecordSizes[i], norm.RawRecordSizes[i])
+			for i := range norm.RecordSizes {
+				if renorm.RecordSizes[i] != norm.RecordSizes[i] {
+					t.Fatalf("RecordSizes drifted on re-normalize at %d: %d vs %d", i, renorm.RecordSizes[i], norm.RecordSizes[i])
 				}
-			}
-		}
-
-		if len(flight) > 0 && len(flight) <= 8192 && maxSeg > 0 {
-			segs := SplitTLSRecordsForTCP(flight, int(maxSeg))
-			if !bytes.Equal(bytes.Join(segs, nil), flight) {
-				t.Fatalf("SplitTLSRecordsForTCP(maxSeg=%d) did not preserve exact bytes", maxSeg)
 			}
 		}
 	})

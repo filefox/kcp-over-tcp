@@ -116,18 +116,22 @@ func TestPhaseFateRandomProofAndJudgeProbe(t *testing.T) {
 }
 
 func TestOOBLossReportCodec(t *testing.T) {
-	pkt := encodeLossReportOOB(375, 0x01, 123456, 46296)
-	permille, flags, rxExp, rxLost, ok := decodeLossReportOOB(pkt[:])
-	if !ok || permille != 375 || flags != 0x01 || rxExp != 123456 || rxLost != 46296 {
-		t.Fatalf("decodeLossReportOOB = (%d, %d, %d, %d, %v), want (375, 1, 123456, 46296, true)",
-			permille, flags, rxExp, rxLost, ok)
+	pkt := encodeLossReportOOB(375, 0x01, 123456, 46296, 25, 4.2, true)
+	permille, flags, rxExp, rxLost, fwdQ, slope, hasOWD, ok := decodeLossReportOOB(pkt[:])
+	if !ok || !hasOWD || permille != 375 || flags != 0x01 || rxExp != 123456 || rxLost != 46296 || fwdQ != 25 || math.Abs(slope-4.2) > 0.15 {
+		t.Fatalf("decodeLossReportOOB = (%d, %d, %d, %d, %d, %v, %v, %v)",
+			permille, flags, rxExp, rxLost, fwdQ, slope, hasOWD, ok)
 	}
-	if _, _, _, _, ok := decodeLossReportOOB(pkt[:10]); ok {
-		t.Fatal("expected short OOB report rejected")
+	if _, _, _, _, _, _, _, ok := decodeLossReportOOB(pkt[:14]); ok {
+		t.Fatal("expected 14B v1-length OOB report rejected")
+	}
+	v1Frame := []byte{'R', 'L', 1, 0x01, 0x01, 0x77, 0, 0, 0, 10, 0, 0, 0, 1}
+	if _, _, _, _, _, _, _, ok := decodeLossReportOOB(v1Frame); ok {
+		t.Fatal("expected v1 OOB report rejected")
 	}
 	bad := pkt
 	bad[0] = 'X'
-	if _, _, _, _, ok := decodeLossReportOOB(bad[:]); ok {
+	if _, _, _, _, _, _, _, ok := decodeLossReportOOB(bad[:]); ok {
 		t.Fatal("expected bad-magic OOB report rejected")
 	}
 }
@@ -294,8 +298,9 @@ kcp:
 		ServerAddr: "203.0.113.20:443",
 		PSK:        srvCfg.PSK,
 		Cipher:     srvCfg.Cipher,
-		ConnNum:    1,
-		TLS:        config.TLSConfig{Enabled: true, SNI: "www.microsoft.com", Fingerprint: "chrome"},
+		ConnNum:     1,
+		StripeConns: 1,
+		TLS:         config.TLSConfig{Enabled: true, SNI: "www.microsoft.com", Fingerprint: "chrome"},
 		KCP: config.KCPConfig{
 			Mode:          "brutal",
 			MTU:           1350,
@@ -309,8 +314,10 @@ kcp:
 		},
 	}
 
+	cliMux := faketcp.NewClientMux(cliLink, true)
+	defer cliMux.Close()
 	pool, err := NewClientPool(func(ctx context.Context) (*faketcp.ClientConn, error) {
-		return faketcp.DialClient(ctx, cliLink, faketcp.ClientConfig{
+		return faketcp.DialClientOnMux(ctx, cliMux, faketcp.ClientConfig{
 			Env: cliEnv, ServerIP: srvEnv.LocalIP, ServerPort: 443,
 			PSK: []byte(cliCfg.PSK), Cipher: cliCfg.Cipher,
 			TLS:            crypto.TLSOptions{Enabled: true, SNI: "www.microsoft.com", Fingerprint: "chrome"},
@@ -331,7 +338,7 @@ kcp:
 	}
 	defer st.Close()
 
-	// Wait for capExtFEC, capTailFEC, and ctrlOpResume negotiation.
+	// Wait for capExtFEC, capTailFEC, and resume negotiation via ctrlOpInitV2.
 	dl := time.Now().Add(2 * time.Second)
 	var gotResume int32
 	var gotExt, gotTail bool
@@ -645,20 +652,19 @@ func TestRxSeenWindow256Bit(t *testing.T) {
 	}
 }
 
-func TestOWDTrackerAndOOBV2Codec(t *testing.T) {
-	// 1. OOB v1/v2 round-trip compatibility.
-	v1 := encodeLossReportOOB(125, 0x02, 1000, 125)
-	p, fl, exp, lost, q, slope, hasOWD, ok := decodeLossReportOOBAny(v1[:])
-	if !ok || hasOWD || p != 125 || fl != 0x02 || exp != 1000 || lost != 125 || q != 0 || slope != 0 {
-		t.Fatalf("v1 decode mismatch: p=%d fl=%d exp=%d lost=%d q=%d slope=%v has=%v ok=%v", p, fl, exp, lost, q, slope, hasOWD, ok)
+func TestOWDTrackerAndOOBCodec(t *testing.T) {
+	// 1. 18B v2 OOB round-trip and rejection of legacy 14B v1 frames.
+	v1 := []byte{'R', 'L', 1, 0x02, 0x00, 0x7d, 0, 0, 0x03, 0xe8, 0, 0, 0, 0x7d}
+	if _, _, _, _, _, _, _, ok := decodeLossReportOOB(v1); ok {
+		t.Fatalf("expected legacy 14B v1 OOB report to be rejected")
 	}
-	v2 := encodeLossReportOOBV2(250, 0x01, 2048, 512, 37, 14.3, true)
-	p, fl, exp, lost, q, slope, hasOWD, ok = decodeLossReportOOBAny(v2[:])
+	v2 := encodeLossReportOOB(250, 0x01, 2048, 512, 37, 14.3, true)
+	p, fl, exp, lost, q, slope, hasOWD, ok := decodeLossReportOOB(v2[:])
 	if !ok || !hasOWD || p != 250 || fl != 0x01 || exp != 2048 || lost != 512 || q != 37 || math.Abs(slope-14.3) > 0.15 {
 		t.Fatalf("v2 decode mismatch: p=%d fl=%d exp=%d lost=%d q=%d slope=%.2f has=%v ok=%v", p, fl, exp, lost, q, slope, hasOWD, ok)
 	}
-	v2No := encodeLossReportOOBV2(10, 0, 100, 1, 0, 0, false)
-	_, _, _, _, _, _, hasOWD, ok = decodeLossReportOOBAny(v2No[:])
+	v2No := encodeLossReportOOB(10, 0, 100, 1, 0, 0, false)
+	_, _, _, _, _, _, hasOWD, ok = decodeLossReportOOB(v2No[:])
 	if !ok || hasOWD {
 		t.Fatalf("v2 invalid OWD decode mismatch: has=%v ok=%v", hasOWD, ok)
 	}

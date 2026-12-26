@@ -394,7 +394,7 @@ func TestClientPoolUpdateTargetSwitchesServer(t *testing.T) {
 func TestNewSmuxConfigRandomizedKeepAlive(t *testing.T) {
 	seen := make(map[time.Duration]bool)
 	for i := 0; i < 16; i++ {
-		cfg := NewSmuxConfig()
+		cfg := NewSmuxConfig(false)
 		if err := smux.VerifyConfig(cfg); err != nil {
 			t.Fatalf("smux.VerifyConfig failed: %v", err)
 		}

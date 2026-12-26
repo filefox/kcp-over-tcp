@@ -68,11 +68,11 @@ func TestV2LowMSSPQServerHelloReassemblyAndCloseNotify(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DialClient v2 low-MSS failed: %v", err)
 	}
-	if cli.ProtocolVersion() != 2 || !cli.UsedPQ() {
-		t.Fatalf("client protoVer=%d usedPQ=%v, want 2, true", cli.ProtocolVersion(), cli.UsedPQ())
+	if !cli.UsedPQ() {
+		t.Fatalf("client usedPQ=%v, want true", cli.UsedPQ())
 	}
-	if srv.PeerProtocolVersion(cli.LocalAddr()) != 2 {
-		t.Fatalf("server PeerProtocolVersion = %d, want 2", srv.PeerProtocolVersion(cli.LocalAddr()))
+	if !srv.PeerIsTLSMode(cli.LocalAddr()) {
+		t.Fatalf("server PeerIsTLSMode = false, want true")
 	}
 
 	// Bidirectional data transfer + keepalive Ping/Pong check.
@@ -121,6 +121,27 @@ func TestV2LowMSSPQServerHelloReassemblyAndCloseNotify(t *testing.T) {
 	srv.handleDataPeer(peer.key, peer, badPkt, time.Now().UnixNano())
 	if srv.ActiveCount() != 1 {
 		t.Fatalf("tampered 24B close_notify evicted active peer")
+	}
+
+	// Encrypted v1 KFIN sentinel sent over a TLS session must NOT evict the active peer.
+	var kfinBuf [packet.MaxFrameSize]byte
+	kfinLen, err := cli.cipher.SealInto(kfinBuf[:], closeNoticePayload)
+	if err != nil {
+		t.Fatalf("SealInto KFIN: %v", err)
+	}
+	kfinPkt := &packet.ParsedFrame{
+		SrcIP:   cliEnv.LocalIP,
+		DstIP:   srvEnv.LocalIP,
+		SrcPort: cli.LocalAddr().(*PeerAddr).Port,
+		DstPort: 443,
+		Seq:     peer.rcvNxtAtomic.Load(),
+		Flags:   packet.FlagPSH | packet.FlagACK,
+		Payload: kfinBuf[:kfinLen],
+	}
+	srv.handleDataPeer(peer.key, peer, kfinPkt, time.Now().UnixNano())
+	time.Sleep(50 * time.Millisecond)
+	if srv.ActiveCount() != 1 {
+		t.Fatalf("legacy KFIN over TLS session evicted active peer")
 	}
 
 	// Genuine Close() sends 24B close_notify; server deletes peer and sends FIN|ACK.
@@ -176,8 +197,8 @@ func TestV2LowMSSKeepaliveConcurrentlySafe(t *testing.T) {
 	}
 	wg.Wait()
 	time.Sleep(80 * time.Millisecond)
-	if cli.ProtocolVersion() != 2 {
-		t.Fatalf("protoVer = %d, want 2", cli.ProtocolVersion())
+	if !cli.IsTLSMode() {
+		t.Fatalf("IsTLSMode = false, want true")
 	}
 }
 
@@ -220,7 +241,7 @@ func TestV2ServerHelloOutOfOrderAndCorruptedRetry(t *testing.T) {
 	if !bytes.Equal(full, shFlight[:shRecLen]) || endSeq != isnS+1+uint32(shRecLen) || needACK {
 		t.Fatalf("seg1 drain failed: len=%d want=%d endSeq=%d needACK=%v", len(full), shRecLen, endSeq, needACK)
 	}
-	if _, err := tlsHS.Complete(full, crypto.CipherAuto); err != nil {
+	if _, err := tlsHS.Complete(full); err != nil {
 		t.Fatalf("Complete on OOO PQ ServerHello failed: %v", err)
 	}
 
@@ -230,7 +251,7 @@ func TestV2ServerHelloOutOfOrderAndCorruptedRetry(t *testing.T) {
 	cli.resetServerHelloReasmLocked()
 	_, _, _, _ = cli.ingestServerHelloLocked(isnS+1, seg1)
 	fullBad, _, _, _ := cli.ingestServerHelloLocked(isnS+1+uint32(len(seg1)), badSeg2)
-	if _, err := tlsHS.Complete(fullBad, crypto.CipherAuto); err == nil {
+	if _, err := tlsHS.Complete(fullBad); err == nil {
 		t.Fatal("expected Complete to fail on corrupted ServerHello")
 	}
 	cli.resetServerHelloReasmLocked()
@@ -239,7 +260,7 @@ func TestV2ServerHelloOutOfOrderAndCorruptedRetry(t *testing.T) {
 	if !bytes.Equal(fullGood, shFlight[:shRecLen]) {
 		t.Fatal("retry after reset failed to reassemble clean ServerHello")
 	}
-	if _, err := tlsHS.Complete(fullGood, crypto.CipherAuto); err != nil {
+	if _, err := tlsHS.Complete(fullGood); err != nil {
 		t.Fatalf("Complete after reset retry failed: %v", err)
 	}
 }
@@ -387,7 +408,7 @@ func TestV2SharePortLowKernelMSSAndCachedServerHelloRetry(t *testing.T) {
 	if !bytes.Equal(shRetry, shInit) {
 		t.Fatalf("cached ServerHello retry mismatch: got %dB want %dB", len(shRetry), len(shInit))
 	}
-	if _, err := cliHS.Complete(shRetry, crypto.CipherAuto); err != nil {
+	if _, err := cliHS.Complete(shRetry); err != nil {
 		t.Fatalf("cliHS.Complete on cached share_port retry failed: %v", err)
 	}
 }

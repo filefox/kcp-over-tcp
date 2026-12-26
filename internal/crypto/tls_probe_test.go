@@ -79,17 +79,16 @@ func TestProbeSiteTLSAgainstRealGoTLS13Server(t *testing.T) {
 		if !isValidTLS13Cipher(p.CipherSuite) {
 			t.Errorf("profile[%d] invalid cipher 0x%04x", i, p.CipherSuite)
 		}
-		if len(p.RecordSizes) == 0 {
-			t.Errorf("profile[%d] empty RecordSizes", i)
+		if len(p.RecordSizes) == 0 || len(p.RecordSizes) > maxSampledAppRecords {
+			t.Errorf("profile[%d] invalid RecordSizes len=%d", i, len(p.RecordSizes))
 		}
-		if p.RecordSizes[0] < AuthTagLen || p.RecordSizes[0] > maxSampledFirstAppRecord {
-			t.Errorf("profile[%d] first record size %d out of 1-RTT bounds [%d,%d]",
-				i, p.RecordSizes[0], AuthTagLen, maxSampledFirstAppRecord)
+		if p.KeyShareGroup != tlsGroupX25519MLKEM768 && p.KeyShareGroup != tlsGroupX25519 {
+			t.Errorf("profile[%d] unexpected KeyShareGroup 0x%04x", i, p.KeyShareGroup)
 		}
 	}
 
 	// Verify the sampled profile produces a valid 1-RTT ServerHello flight whose
-	// Segment 1 completes authentication immediately.
+	// ServerHello record alone completes authentication immediately.
 	store := NewTLSFlightStore()
 	store.Set(profiles)
 	if store.Count() != 3 {
@@ -113,17 +112,16 @@ func TestProbeSiteTLSAgainstRealGoTLS13Server(t *testing.T) {
 		t.Fatalf("ServerHandleTLSClientHello: %v", err)
 	}
 
-	// Check Segment 1 alone completes 1-RTT handshake!
-	segs := SplitTLSRecordsForTCP(flight, 1360)
-	if len(segs) == 0 {
-		t.Fatal("SplitTLSRecordsForTCP returned empty segments")
+	shRecLen := 5 + int(binary.BigEndian.Uint16(flight[3:5]))
+	if shRecLen > len(flight) {
+		t.Fatalf("ServerHello record len %d > flight len %d", shRecLen, len(flight))
 	}
-	cliCipher, err := cliHS.Complete(segs[0], "aes-128-gcm")
+	cliCipher, err := cliHS.Complete(flight[:shRecLen])
 	if err != nil {
-		t.Fatalf("cliHS.Complete(seg1) failed: %v (seg1 len=%d)", err, len(segs[0]))
+		t.Fatalf("cliHS.Complete(sh) failed: %v (shRecLen=%d)", err, shRecLen)
 	}
 	// Verify wire cipher_suite in ServerHello matches sampled profile.
-	shRecLen := int(binary.BigEndian.Uint16(flight[3:5]))
+	shRecLen = int(binary.BigEndian.Uint16(flight[3:5]))
 	if shRecLen < 4+2+32+1+32+2 {
 		t.Fatalf("unexpected ServerHello record len %d", shRecLen)
 	}
@@ -145,7 +143,7 @@ func TestProbeSiteTLSAgainstRealGoTLS13Server(t *testing.T) {
 }
 
 func TestNormalizeFlightProfileEdgeCases(t *testing.T) {
-	// 1. Single huge coalesced record (3600B) -> split cleanly, preserving total volume.
+	// 1. Single huge coalesced record (3600B) -> preserved exactly, default KeyShareGroup=X25519.
 	p, ok := normalizeFlightProfile(TLSFlightProfile{
 		CipherSuite: tlsCipherAES128GCM,
 		HasCCS:      true,
@@ -154,48 +152,52 @@ func TestNormalizeFlightProfileEdgeCases(t *testing.T) {
 	if !ok {
 		t.Fatal("expected valid normalized profile")
 	}
-	sum := 0
-	for _, s := range p.RecordSizes {
-		sum += s
+	if len(p.RecordSizes) != 1 || p.RecordSizes[0] != 3600 {
+		t.Errorf("RecordSizes = %v, want [3600]", p.RecordSizes)
 	}
-	if sum != 3600 {
-		t.Errorf("total bytes = %d, want 3600 (records=%v)", sum, p.RecordSizes)
-	}
-	if p.RecordSizes[0] > maxSampledFirstAppRecord || p.RecordSizes[0] < AuthTagLen {
-		t.Errorf("first record %d out of bounds", p.RecordSizes[0])
+	if p.KeyShareGroup != tlsGroupX25519 {
+		t.Errorf("default KeyShareGroup = 0x%04x, want 0x%04x", p.KeyShareGroup, tlsGroupX25519)
 	}
 
-	// 2. Tiny first record (22B EncryptedExtensions) + medium second record (900B) -> coalesced.
+	// 2. Tiny first record (22B EncryptedExtensions) + trailing records -> preserved un-inflated.
 	p2, ok := normalizeFlightProfile(TLSFlightProfile{
-		CipherSuite: tlsCipherAES256GCM,
-		HasCCS:      true,
-		RecordSizes: []int{22, 900, 300},
+		CipherSuite:   tlsCipherAES256GCM,
+		HasCCS:        true,
+		KeyShareGroup: tlsGroupX25519MLKEM768,
+		RecordSizes:   []int{22, 900, 300},
 	})
 	if !ok {
 		t.Fatal("expected valid normalized profile for tiny first record")
 	}
-	if p2.RecordSizes[0] != 922 || len(p2.RecordSizes) != 2 || p2.RecordSizes[1] != 300 {
-		t.Errorf("unexpected coalesced records: %v", p2.RecordSizes)
+	if len(p2.RecordSizes) != 3 || p2.RecordSizes[0] != 22 || p2.RecordSizes[1] != 900 || p2.RecordSizes[2] != 300 {
+		t.Errorf("unexpected un-inflated records: %v", p2.RecordSizes)
+	}
+	if p2.KeyShareGroup != tlsGroupX25519MLKEM768 {
+		t.Errorf("KeyShareGroup = 0x%04x, want 0x%04x", p2.KeyShareGroup, tlsGroupX25519MLKEM768)
 	}
 
-	// 3. Tiny first record (22B) + huge second record (2000B) -> first bumped to minSampledFirstAppRecord, second deducted.
+	// 3. Total byte cap (12288) and record count cap (12) enforced.
+	many := make([]int, 20)
+	for i := range many {
+		many[i] = 1500
+	}
 	p3, ok := normalizeFlightProfile(TLSFlightProfile{
 		CipherSuite: tlsCipherChaCha20Poly1305,
 		HasCCS:      false,
-		RecordSizes: []int{22, 2000},
+		RecordSizes: many,
 	})
 	if !ok {
 		t.Fatal("expected valid normalized profile")
 	}
-	if p3.RecordSizes[0] != minSampledFirstAppRecord {
-		t.Errorf("first record = %d, want %d", p3.RecordSizes[0], minSampledFirstAppRecord)
+	if len(p3.RecordSizes) > maxSampledAppRecords {
+		t.Errorf("len(RecordSizes) = %d > %d", len(p3.RecordSizes), maxSampledAppRecords)
 	}
 	sum3 := 0
 	for _, s := range p3.RecordSizes {
 		sum3 += s
 	}
-	if sum3 != 2022 {
-		t.Errorf("total bytes = %d, want 2022 (records=%v)", sum3, p3.RecordSizes)
+	if sum3 > maxSampledTotalAppBytes {
+		t.Errorf("total bytes = %d > %d (records=%v)", sum3, maxSampledTotalAppBytes, p3.RecordSizes)
 	}
 
 	// 4. Invalid cipher suite or empty records rejected.

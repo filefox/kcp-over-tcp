@@ -1140,8 +1140,8 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 				return
 			}
 			srvConn.SetTLSFlights(profiles)
-			logger.Printf("TLS ServerHello profile sampled from %s (%d samples, cipher=0x%04x, group=0x%04x, ccs=%v, records=%v, raw_records=%v)",
-				probeAddr, len(profiles), profiles[0].CipherSuite, profiles[0].KeyShareGroup, profiles[0].HasCCS, profiles[0].RecordSizes, profiles[0].RawRecordSizes)
+			logger.Printf("TLS ServerHello profile sampled from %s (%d samples, cipher=0x%04x, group=0x%04x, ccs=%v, records=%v)",
+				probeAddr, len(profiles), profiles[0].CipherSuite, profiles[0].KeyShareGroup, profiles[0].HasCCS, profiles[0].RecordSizes)
 		}()
 	}
 
