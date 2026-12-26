@@ -153,12 +153,50 @@ func cryptoRandUint32() uint32 {
 	return binary.BigEndian.Uint32(b[:])
 }
 
-func effectiveSegMSS(tpl *packet.HeaderTemplate, peerMSS uint16) int {
+func detectLocalInterfaceMTU(ifaceName string) int {
+	if ifaceName == "" {
+		return 0
+	}
+	ifi, err := net.InterfaceByName(ifaceName)
+	if err != nil || ifi.MTU < 576 || ifi.MTU > 65535 {
+		return 0
+	}
+	return ifi.MTU
+}
+
+func localMTUtoMSS(mtu int, isV6 bool) uint16 {
+	if mtu <= 0 {
+		return 0
+	}
+	hdr := 40
+	capMSS := packet.MaxTCPPayload
+	if isV6 {
+		hdr = 60
+		capMSS = packet.MaxTCPPayloadV6
+	}
+	mss := mtu - hdr
+	if mss < 536 {
+		mss = 536
+	}
+	if mss > capMSS {
+		mss = capMSS
+	}
+	return uint16(mss)
+}
+
+func effectiveSegMSSWithLocal(tpl *packet.HeaderTemplate, peerMSS, localMSS uint16) int {
 	maxSeg := tpl.MaxTCPPayload()
 	if peerMSS >= 536 && int(peerMSS) < maxSeg {
 		maxSeg = int(peerMSS)
 	}
+	if localMSS >= 536 && int(localMSS) < maxSeg {
+		maxSeg = int(localMSS)
+	}
 	return maxSeg
+}
+
+func effectiveSegMSS(tpl *packet.HeaderTemplate, peerMSS uint16) int {
+	return effectiveSegMSSWithLocal(tpl, peerMSS, 0)
 }
 
 func randomEphemeralPort() uint16 {

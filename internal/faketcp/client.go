@@ -76,6 +76,7 @@ type ClientConn struct {
 	lastRxNano         atomic.Int64
 	lastChallengeAckNs atomic.Int64
 	peerMSS            atomic.Uint32
+	localMTU           int
 	stackProfile       tcpStackProfile
 	winTrack           tcpWindowTracker
 
@@ -282,6 +283,7 @@ func dialClientInternal(ctx context.Context, link rawlink.RawLink, mux *ClientMu
 	}
 
 	c.localAddr = NewPeerAddr(cfg.Env.LocalIP, c.localPort)
+	c.localMTU = detectLocalInterfaceMTU(cfg.Env.InterfaceName)
 	c.stackProfile = clientStackProfile(cfg.TLS.Fingerprint)
 	c.tpl = packet.NewHeaderTemplate(
 		net.HardwareAddr(cfg.Env.LocalMAC[:]),
@@ -427,11 +429,15 @@ synDone:
 	backoff = 200 * time.Millisecond
 	attempt := 0
 	for {
-		maxSeg := effectiveSegMSS(&c.tpl, uint16(c.peerMSS.Load()))
+		localMSS := localMTUtoMSS(c.localMTU, c.tpl.IsIPv6())
+		maxSeg := effectiveSegMSSWithLocal(&c.tpl, uint16(c.peerMSS.Load()), localMSS)
 		if attempt == 1 && maxSeg > 1360 {
 			maxSeg = 1360
 		} else if attempt >= 2 && maxSeg > 1200 {
 			maxSeg = 1200
+		}
+		if localMSS >= 536 && int(localMSS) < maxSeg {
+			maxSeg = int(localMSS)
 		}
 		if err := c.sendRawPayload(clientAuth, authSeq, ackNum, maxSeg); err != nil {
 			return fmt.Errorf("%w: send ClientAuth: %v", ErrHandshakeFail, err)
@@ -643,7 +649,7 @@ func (c *ClientConn) sendFIN() {
 
 func (c *ClientConn) sendRawPayload(payload []byte, seq, ack uint32, maxSeg int) error {
 	if maxSeg <= 0 {
-		maxSeg = effectiveSegMSS(&c.tpl, uint16(c.peerMSS.Load()))
+		maxSeg = effectiveSegMSSWithLocal(&c.tpl, uint16(c.peerMSS.Load()), localMTUtoMSS(c.localMTU, c.tpl.IsIPv6()))
 	}
 	hdrLen := c.tpl.HeaderLen()
 	for off := 0; off < len(payload) || (len(payload) == 0 && off == 0); {
@@ -1160,13 +1166,11 @@ func (c *ClientConn) PeerMSS() int {
 // MSS option was seen.
 func (c *ClientConn) SafeKCPMTU(fecEnabled bool) int {
 	pmss := int(c.peerMSS.Load())
-	if pmss <= 0 {
+	localMSS := localMTUtoMSS(c.localMTU, c.tpl.IsIPv6())
+	if pmss <= 0 && localMSS == 0 {
 		return 0
 	}
-	eff := c.tpl.MaxTCPPayload()
-	if pmss < eff {
-		eff = pmss
-	}
+	eff := effectiveSegMSSWithLocal(&c.tpl, uint16(pmss), localMSS)
 	overhead := packet.AEADHeaderLen + packet.AEADTagLen
 	if c.cfg.TLS.Enabled {
 		overhead = packet.TLSDataHeaderLen + packet.AEADTagLen

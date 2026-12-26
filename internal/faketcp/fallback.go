@@ -198,7 +198,7 @@ func (s *ServerConn) sendFallbackFIN(fp *fallbackPeer) {
 }
 
 func (s *ServerConn) sendFallbackData(fp *fallbackPeer, data []byte) {
-	segMax := effectiveSegMSS(&fp.tpl, fp.peerMSS)
+	segMax := effectiveSegMSSWithLocal(&fp.tpl, fp.peerMSS, s.effectiveLocalMSS(fp.tpl.IsIPv6(), 0))
 	for len(data) > 0 {
 		n := len(data)
 		if n > segMax {

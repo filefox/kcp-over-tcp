@@ -60,7 +60,8 @@ type pendingEntry struct {
 	srcMAC        [6]byte
 	tpl           packet.HeaderTemplate
 	peerOffer     packet.TCPOffer
-	kernelWScale  int8 // -1 until observed on kernel SYN-ACK in share_port mode
+	kernelWScale  int8   // -1 until observed on kernel SYN-ACK in share_port mode
+	kernelMSS     uint16 // observed on kernel SYN-ACK in share_port mode
 	ipID          atomic.Uint32
 	isnC          uint32
 	isnS          uint32
@@ -94,6 +95,7 @@ type activePeer struct {
 	lastTxNano       atomic.Int64
 	ipID             atomic.Uint32
 	peerMSS          uint16
+	localMSS         uint16
 	winTrack         tcpWindowTracker
 }
 
@@ -115,6 +117,7 @@ type ServerConn struct {
 	linkBatch        rawlink.BatchWriter
 	linkGSO          rawlink.GSOBatchWriter
 	localAddr        *PeerAddr
+	localMTU         int
 	pool             *packet.FramePool
 
 	mu            sync.RWMutex
@@ -213,6 +216,7 @@ func ListenServer(link rawlink.RawLink, cfg ServerConfig) (*ServerConn, error) {
 		linkBatch:        bw,
 		linkGSO:          gso,
 		localAddr:        NewPeerAddr(cfg.Env.LocalIP, primaryPort),
+		localMTU:         detectLocalInterfaceMTU(cfg.Env.InterfaceName),
 		pool:             packet.NewFramePool(),
 		pending:          make(map[PeerKey]*pendingEntry),
 		active:           make(map[PeerKey]*activePeer),
@@ -422,9 +426,7 @@ func (s *ServerConn) handleFrame(pkt *packet.ParsedFrame, nowNs int64) {
 			}
 			if pkt.Payload[0] == crypto.TLSRecordHandshake && ap.hasCachedAuth.Load() &&
 				pkt.Seq == ap.clientAuthSeq && time.Since(ap.createdAt) < s.cfg.PendingTimeout {
-				if !s.isSharePort(pkt.DstPort) {
-					s.handleClientAuth(key, pkt, time.Now())
-				}
+				s.handleClientAuth(key, pkt, time.Now())
 				return
 			}
 			// Ignore late retransmitted ClientHello continuation segments after promotion.
@@ -439,8 +441,7 @@ func (s *ServerConn) handleFrame(pkt *packet.ParsedFrame, nowNs int64) {
 			return
 		}
 		if pkt.Payload[0] == crypto.FrameClientAuth && ap.hasCachedAuth.Load() &&
-			pkt.Seq == ap.clientAuthSeq && time.Since(ap.createdAt) < s.cfg.PendingTimeout &&
-			!s.isSharePort(pkt.DstPort) {
+			pkt.Seq == ap.clientAuthSeq && time.Since(ap.createdAt) < s.cfg.PendingTimeout {
 			s.handleClientAuth(key, pkt, time.Now())
 			return
 		}
@@ -476,6 +477,9 @@ func (s *ServerConn) recordKernelSYNACK(pkt *packet.ParsedFrame) {
 		pe.kernelWScale = kOffer.Scale
 	} else {
 		pe.kernelWScale = 0
+	}
+	if kOffer.MSS >= 536 {
+		pe.kernelMSS = kOffer.MSS
 	}
 	pe.srcMAC = pkt.DstMAC
 	srcMAC := pkt.SrcMAC
@@ -617,6 +621,7 @@ func (s *ServerConn) HandleSharePacket(nfqID uint32, rawIP []byte) {
 	peerScale := pe.peerOffer.Scale
 	peerMSS := pe.peerOffer.MSS
 	kernelWScale := pe.kernelWScale
+	kernelMSS := pe.kernelMSS
 	initIPID := pe.ipID.Load()
 	pe.mu.Unlock()
 	all := append(held, nfqHeldPkt{id: nfqID, seq: pkt.Seq})
@@ -638,6 +643,7 @@ func (s *ServerConn) HandleSharePacket(nfqID uint32, rawIP []byte) {
 		rcvNxt = endSeq
 	}
 	authSeq := isnS + 1
+	localMSS := s.effectiveLocalMSS(tpl.IsIPv6(), kernelMSS)
 	peer := &activePeer{
 		key:              key,
 		addr:             s.peerAddr(pkt.SrcIP, pkt.SrcPort, pkt.DstPort),
@@ -650,6 +656,7 @@ func (s *ServerConn) HandleSharePacket(nfqID uint32, rawIP []byte) {
 		createdAt:        now,
 		cachedServerAuth: serverAuth,
 		peerMSS:          peerMSS,
+		localMSS:         localMSS,
 	}
 	peer.rcvNxtAtomic.Store(rcvNxt)
 	peer.hasCachedAuth.Store(len(serverAuth) > 0)
@@ -685,7 +692,15 @@ func (s *ServerConn) HandleSharePacket(nfqID uint32, rawIP []byte) {
 			_ = destroyKernelTCPSocket(dstIP, dstPort, srcIP, srcPort)
 		})
 	}
-	s.sendAuthFlight(&peer.tpl, serverAuth, authSeq, rcvNxt, &peer.ipID, &peer.winTrack, effectiveSegMSS(&peer.tpl, peer.peerMSS), sessCipher.ProtocolVersion() >= 2)
+	s.sendAuthFlight(&peer.tpl, serverAuth, authSeq, rcvNxt, &peer.ipID, &peer.winTrack, effectiveSegMSSWithLocal(&peer.tpl, peer.peerMSS, peer.localMSS), sessCipher.ProtocolVersion() >= 2)
+}
+
+func (s *ServerConn) effectiveLocalMSS(isV6 bool, kernelMSS uint16) uint16 {
+	m := localMTUtoMSS(s.localMTU, isV6)
+	if kernelMSS >= 536 && (m == 0 || kernelMSS < m) {
+		m = kernelMSS
+	}
+	return m
 }
 
 func (s *ServerConn) handleSYN(key PeerKey, pkt *packet.ParsedFrame, now time.Time) {
@@ -777,9 +792,9 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 		ap.mu.Unlock()
 		if len(cached) > 0 {
 			ap.lastSeen.Store(now.UnixNano())
-			segMax := effectiveSegMSS(&tpl, peerMSS)
-			if segMax > 1360 {
-				segMax = 1360
+			segMax := effectiveSegMSSWithLocal(&tpl, peerMSS, ap.localMSS)
+			if segMax > 1200 {
+				segMax = 1200
 			}
 			s.sendAuthFlight(&tpl, cached, authSeq, rcvNxt, &ap.ipID, &ap.winTrack, segMax, ap.cipher != nil && ap.cipher.ProtocolVersion() >= 2)
 		} else if s.cfg.Hooks.OnAuthDrop != nil {
@@ -878,6 +893,7 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 		rcvNxt = endSeq
 	}
 	authSeq := pe.isnS + 1
+	localMSS := s.effectiveLocalMSS(pe.tpl.IsIPv6(), 0)
 	peer := &activePeer{
 		key:              key,
 		addr:             s.peerAddr(pkt.SrcIP, pkt.SrcPort, pe.localPort),
@@ -890,6 +906,7 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 		createdAt:        now,
 		cachedServerAuth: serverAuth,
 		peerMSS:          pe.peerOffer.MSS,
+		localMSS:         localMSS,
 	}
 	peer.rcvNxtAtomic.Store(rcvNxt)
 	peer.hasCachedAuth.Store(len(serverAuth) > 0)
@@ -907,7 +924,7 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 	s.publishActiveLocked()
 	s.mu.Unlock()
 
-	s.sendAuthFlight(&peer.tpl, serverAuth, authSeq, rcvNxt, &peer.ipID, &peer.winTrack, effectiveSegMSS(&peer.tpl, peer.peerMSS), sessCipher.ProtocolVersion() >= 2)
+	s.sendAuthFlight(&peer.tpl, serverAuth, authSeq, rcvNxt, &peer.ipID, &peer.winTrack, effectiveSegMSSWithLocal(&peer.tpl, peer.peerMSS, peer.localMSS), sessCipher.ProtocolVersion() >= 2)
 }
 
 func isTLSClientHelloStart(payload []byte) (int, bool) {
@@ -1536,16 +1553,13 @@ func (s *ServerConn) PeerMSS(addr net.Addr) int {
 }
 
 // SafeKCPMTU computes the largest non-fragmenting KCP MTU for addr from the
-// passively learned SYN MSS. Returns 0 if unavailable or no MSS was offered.
+// passively learned SYN MSS and local NIC/kernel MSS. Returns 0 if unavailable.
 func (s *ServerConn) SafeKCPMTU(addr net.Addr, fecEnabled bool) int {
 	peer := s.activePeerByAddr(addr)
-	if peer == nil || peer.peerMSS == 0 {
+	if peer == nil || (peer.peerMSS == 0 && peer.localMSS == 0) {
 		return 0
 	}
-	eff := peer.tpl.MaxTCPPayload()
-	if int(peer.peerMSS) < eff {
-		eff = int(peer.peerMSS)
-	}
+	eff := effectiveSegMSSWithLocal(&peer.tpl, peer.peerMSS, peer.localMSS)
 	overhead := packet.AEADHeaderLen + packet.AEADTagLen
 	if s.cfg.TLS.Enabled {
 		overhead = packet.TLSDataHeaderLen + packet.AEADTagLen

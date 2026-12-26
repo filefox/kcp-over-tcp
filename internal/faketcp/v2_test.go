@@ -243,3 +243,151 @@ func TestV2ServerHelloOutOfOrderAndCorruptedRetry(t *testing.T) {
 		t.Fatalf("Complete after reset retry failed: %v", err)
 	}
 }
+
+func TestV2SharePortLowKernelMSSAndCachedServerHelloRetry(t *testing.T) {
+	cliLink, srvLink := rawlink.NewMockPair()
+	defer cliLink.Close()
+	defer srvLink.Close()
+	cliEnv, srvEnv := testEnvs()
+	psk := []byte("v2-share-low-mss-psk")
+
+	var mu sync.Mutex
+	var verdicts []struct {
+		id, verdict, mark uint32
+	}
+	txCh := make(chan []byte, 32)
+	srvLink.SetOnWrite(func(raw []byte) {
+		txCh <- append([]byte(nil), raw...)
+	})
+	srv, err := ListenServer(srvLink, ServerConfig{
+		Env:            srvEnv,
+		ListenPort:     443,
+		SharePort:      true,
+		PSK:            psk,
+		Cipher:         "auto",
+		TLS:            crypto.TLSOptions{Enabled: true, ServerNames: []string{"www.example.com"}},
+		VerifyChecksum: true,
+		PendingTimeout: 5 * time.Second,
+		ShareVerdict: func(id, verdict, mark uint32) {
+			mu.Lock()
+			verdicts = append(verdicts, struct{ id, verdict, mark uint32 }{id, verdict, mark})
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("ListenServer: %v", err)
+	}
+	defer srv.Close()
+
+	// Client SYN advertises MSS=1452; kernel SYN-ACK advertises MSS=1410 (e.g. ens7 MTU=1450).
+	const cliPort, isnC, isnS = uint16(54321), uint32(10000), uint32(20000)
+	cliTpl := packet.NewHeaderTemplate(cliEnv.LocalMAC[:], srvEnv.LocalMAC[:], cliEnv.LocalIP, srvEnv.LocalIP, cliPort, 443)
+	srvTpl := packet.NewHeaderTemplate(srvEnv.LocalMAC[:], cliEnv.LocalMAC[:], srvEnv.LocalIP, cliEnv.LocalIP, 443, cliPort)
+	var buf [packet.MaxFrameSize]byte
+	cliSYNOpts := []byte{0x02, 0x04, 0x05, 0xAC, 0x01, 0x03, 0x03, 0x08, 0x01, 0x01, 0x04, 0x02} // MSS=1452, WS=8
+	srvSYNOpts := []byte{0x02, 0x04, 0x05, 0x82, 0x01, 0x01, 0x04, 0x02, 0x01, 0x03, 0x03, 0x09} // MSS=1410, WS=9
+	nSYN := cliTpl.BuildSYNWithOpts(buf[:], isnC, 64240, cliSYNOpts, 1)
+	_ = cliLink.WritePacketData(buf[:nSYN])
+	time.Sleep(15 * time.Millisecond)
+
+	// Inject kernel-emitted SYN-ACK into server rawlink.
+	var kbuf [packet.MaxFrameSize]byte
+	nSA := srvTpl.BuildSYNACKWithOpts(kbuf[:], isnS, isnC+1, 32430, srvSYNOpts, 0)
+	var parsedSA packet.ParsedFrame
+	if err := packet.ParseFrame(kbuf[:nSA], true, &parsedSA); err != nil {
+		t.Fatal(err)
+	}
+	srv.recordKernelSYNACK(&parsedSA)
+
+	// Build v2 PQ ClientHello and feed through HandleSharePacket (seg2 out-of-order first).
+	cliHS, chBytes, err := crypto.NewTLSClientHandshake(psk, isnC, isnS, crypto.TLSOptions{
+		Enabled: true, SNI: "www.example.com", Fingerprint: "chrome", Cipher: crypto.CipherAuto,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(chBytes) <= 1410 {
+		t.Fatalf("expected ClientHello > 1410B, got %d", len(chBytes))
+	}
+	seg1 := chBytes[:1410]
+	seg2 := chBytes[1410:]
+	copy(buf[packet.FixedHeaderLenV4:], seg2)
+	n2, err := cliTpl.BuildDataFrameWithOpts(buf[:], len(seg2), isnC+1+1410, isnS+1, packet.FlagPSH|packet.FlagACK, 32768, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.HandleSharePacket(101, buf[packet.EthHeaderLen:n2])
+	copy(buf[packet.FixedHeaderLenV4:], seg1)
+	n1, err := cliTpl.BuildDataFrameWithOpts(buf[:], len(seg1), isnC+1, isnS+1, packet.FlagACK, 32768, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.HandleSharePacket(102, buf[packet.EthHeaderLen:n1])
+
+	// Drain initial ServerHello flight and verify every segment <= kernel MSS (1410).
+	var shInit []byte
+	dl := time.After(time.Second)
+	for {
+		var raw []byte
+		select {
+		case raw = <-txCh:
+		case <-dl:
+			t.Fatal("timed out waiting for initial ServerHello flight")
+		}
+		var pf packet.ParsedFrame
+		if packet.ParseFrame(raw, true, &pf) != nil || len(pf.Payload) == 0 {
+			continue
+		}
+		if len(pf.Payload) > 1410 {
+			t.Fatalf("share_port ServerHello segment len=%d exceeds kernel MSS 1410", len(pf.Payload))
+		}
+		shInit = append(shInit, pf.Payload...)
+		if pf.Flags&packet.FlagPSH != 0 {
+			break
+		}
+	}
+	if len(shInit) == 0 {
+		t.Fatal("expected initial ServerHello flight")
+	}
+
+	// Simulate dropped initial ServerHello: client retransmits ClientHello seg1 at isnC+1 into handleFrame.
+	var retryPkt packet.ParsedFrame
+	retryPkt.SrcIP = cliEnv.LocalIP
+	retryPkt.DstIP = srvEnv.LocalIP
+	retryPkt.SrcPort = cliPort
+	retryPkt.DstPort = 443
+	retryPkt.Seq = isnC + 1
+	retryPkt.Ack = isnS + 1
+	retryPkt.Flags = packet.FlagACK
+	retryPkt.Payload = seg1[:1200]
+	srv.handleFrame(&retryPkt, time.Now().UnixNano())
+
+	// Assert cached ServerHello was retransmitted in share_port mode with every segment <= 1200B.
+	var shRetry []byte
+	dl2 := time.After(time.Second)
+	for {
+		var raw []byte
+		select {
+		case raw = <-txCh:
+		case <-dl2:
+			t.Fatal("timed out waiting for cached ServerHello retry")
+		}
+		var pf packet.ParsedFrame
+		if packet.ParseFrame(raw, true, &pf) != nil || len(pf.Payload) == 0 {
+			continue
+		}
+		if len(pf.Payload) > 1200 {
+			t.Fatalf("cached ServerHello retry segment len=%d exceeds backoff cap 1200", len(pf.Payload))
+		}
+		shRetry = append(shRetry, pf.Payload...)
+		if pf.Flags&packet.FlagPSH != 0 {
+			break
+		}
+	}
+	if !bytes.Equal(shRetry, shInit) {
+		t.Fatalf("cached ServerHello retry mismatch: got %dB want %dB", len(shRetry), len(shInit))
+	}
+	if _, err := cliHS.Complete(shRetry, crypto.CipherAuto); err != nil {
+		t.Fatalf("cliHS.Complete on cached share_port retry failed: %v", err)
+	}
+}
