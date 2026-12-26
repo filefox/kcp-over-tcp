@@ -829,14 +829,15 @@ func NewSharePortMultiManager(osName, listenIP string, ports []uint16, queueNum 
 		}
 	}
 	mgr := &Manager{
-		osName:       osNameLower,
-		backend:      resolvedBackend,
-		bestEffortV4: bestEffort,
-		applySplit:   len(applyRules) / 2,
-		cleanSplit:   len(cleanupRules) / 2,
-		applyRules:   applyRules,
-		cleanupRules: cleanupRules,
-		execFn:       execFn,
+		osName:           osNameLower,
+		backend:          resolvedBackend,
+		bestEffortV4:     bestEffort,
+		dynamicHijackSet: resolvedBackend == "nftables",
+		applySplit:       len(applyRules) / 2,
+		cleanSplit:       len(cleanupRules) / 2,
+		applyRules:       applyRules,
+		cleanupRules:     cleanupRules,
+		execFn:           execFn,
 	}
 	if resolvedBackend == "nftables" {
 		if normPorts, err := normalizePorts(ports); err == nil {
@@ -892,21 +893,27 @@ func RenderCleanupRules(osName, mode, serverIP string, serverPort uint16, backen
 }
 
 type Manager struct {
-	osName       string
-	backend      string
-	bestEffortV4 bool // dual-stack iptables: tolerate IPv4-only or IPv6-only hosts
-	applySplit   int  // number of IPv4 rules in applyRules when bestEffortV4 is true
-	cleanSplit   int  // number of IPv4 rules in cleanupRules when bestEffortV4 is true
-	applyRules   []string
-	cleanupRules []string
-	appliedClean []string
-	execFn       func(cmd string) error
-	fallback     *Manager
+	osName           string
+	backend          string
+	bestEffortV4     bool // dual-stack iptables: tolerate IPv4-only or IPv6-only hosts
+	dynamicHijackSet bool // true only when nftables dynamic @hijack_v4/@hijack_v6 sets are active
+	applySplit       int  // number of IPv4 rules in applyRules when bestEffortV4 is true
+	cleanSplit       int  // number of IPv4 rules in cleanupRules when bestEffortV4 is true
+	applyRules       []string
+	cleanupRules     []string
+	appliedClean     []string
+	execFn           func(cmd string) error
+	fallback         *Manager
 }
 
 // Backend returns the active firewall backend name (updated if auto-fallback occurs during Apply).
 func (m *Manager) Backend() string {
 	return m.backend
+}
+
+// HasDynamicHijackSet reports whether dynamic nftables @hijack_v4/@hijack_v6 drop sets are active.
+func (m *Manager) HasDynamicHijackSet() bool {
+	return m != nil && m.dynamicHijackSet
 }
 
 func newAutoManager(osName, mode, serverIP string, serverPort uint16, execFn func(cmd string) error, lookPath func(string) (string, error)) (*Manager, error) {
@@ -1174,6 +1181,7 @@ func (m *Manager) Apply() error {
 			if cur != m {
 				m.backend = cur.backend
 				m.bestEffortV4 = cur.bestEffortV4
+				m.dynamicHijackSet = cur.dynamicHijackSet
 				m.applySplit = cur.applySplit
 				m.cleanSplit = cur.cleanSplit
 				m.applyRules = cur.applyRules

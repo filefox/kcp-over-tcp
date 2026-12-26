@@ -33,7 +33,20 @@ var (
 	ErrInvalidUUID    = errors.New("VLESS UUID mismatch")
 	ErrUnsupportedCmd = errors.New("unsupported VLESS command")
 	ErrInvalidAddr    = errors.New("invalid VLESS address type")
+	ErrInvalidDomain  = errors.New("invalid VLESS domain name")
 )
+
+func isValidDomainBytes(dom []byte) bool {
+	if len(dom) == 0 || len(dom) > 255 {
+		return false
+	}
+	for _, b := range dom {
+		if b <= 0x20 || b >= 0x7f || b == '[' || b == ']' || b == ':' || b == '/' || b == '\\' {
+			return false
+		}
+	}
+	return true
+}
 
 var copyBufPool = sync.Pool{
 	New: func() any {
@@ -143,6 +156,9 @@ func ReadRequest(r io.Reader, expectedUUID [16]byte) (*Request, error) {
 		dom := make([]byte, ln[0])
 		if _, err := io.ReadFull(r, dom); err != nil {
 			return nil, err
+		}
+		if !isValidDomainBytes(dom) {
+			return nil, ErrInvalidDomain
 		}
 		host = string(dom)
 	case AddrIPv6:

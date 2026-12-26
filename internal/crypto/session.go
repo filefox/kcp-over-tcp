@@ -3,6 +3,9 @@ package crypto
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -57,27 +60,41 @@ var (
 	ErrReplay           = errors.New("replayed or stale packet counter")
 	ErrInvalidDataFrame = errors.New("invalid encrypted data frame")
 	ErrDstTooSmall      = errors.New("destination buffer too small")
+	ErrV2KeepalivePing  = errors.New("v2 keepalive ping")
+	ErrV2KeepalivePong  = errors.New("v2 keepalive pong")
+)
+
+const (
+	V2CloseNotifyLen   = 24
+	v2EnvMaxPad        = 48
+	v2EnvKeepalivePing = 0xFF
+	v2EnvKeepalivePong = 0xFE
 )
 
 type SessionCipher struct {
 	cipherName string
 	tlsMode    bool
+	protoVer   uint8
 
-	txMu      sync.Mutex
-	txAEAD    cipher.AEAD
-	txHP      cipher.Block     // AES block for QUIC-style counter header protection in TLS mode
-	txHPMulti *vaesBlockCipher // optional 256-bit VAES multi-block HP encoder
-	txIV      [12]byte
-	txNonce   [12]byte
-	txAAD     [13]byte
-	txMask    [16]byte
-	txHPIn    [8 * 16]byte
-	txHPOut   [8 * 16]byte
-	txCounter uint64
+	txMu       sync.Mutex
+	txAEAD     cipher.AEAD
+	txHP       cipher.Block     // AES block for QUIC-style counter header protection in TLS mode
+	txHPMulti  *vaesBlockCipher // optional 256-bit VAES multi-block HP encoder
+	txHPKey    [32]byte
+	txIV       [12]byte
+	txNonce    [12]byte
+	txAAD      [13]byte
+	txMask     [16]byte
+	txHPIn     [8 * 16]byte
+	txHPOut    [8 * 16]byte
+	txPadState uint64
+	txScratch  [packet.MaxTCPPayload]byte
+	txCounter  uint64
 
 	rxMu          sync.Mutex
 	rxAEAD        cipher.AEAD
 	rxHP          cipher.Block
+	rxHPKey       [32]byte
 	rxIV          [12]byte
 	rxNonce       [12]byte
 	rxAAD         [13]byte
@@ -142,13 +159,102 @@ func NewTLSSessionCipher(cipherName string, txKey [32]byte, txIV [12]byte, txHPK
 		return nil, err
 	}
 	sc.tlsMode = true
+	sc.protoVer = protoVersionV1
 	sc.txHP = txHP
 	sc.txHPMulti = txHPMulti
 	sc.rxHP = rxHP
 	return sc, nil
 }
 
-func (s *SessionCipher) IsTLSMode() bool { return s.tlsMode }
+// NewTLSSessionCipherV2 creates a v2.0 TLS-framed SessionCipher with a 1-byte
+// envelope (random small-packet padding 1..48B, keepalive Ping/Pong, and exact
+// 24B close_notify authentication keyed by the per-direction HP keys).
+func NewTLSSessionCipherV2(cipherName string, txKey [32]byte, txIV [12]byte, txHPKey [32]byte, rxKey [32]byte, rxIV [12]byte, rxHPKey [32]byte) (*SessionCipher, error) {
+	sc, err := NewTLSSessionCipher(cipherName, txKey, txIV, txHPKey, rxKey, rxIV, rxHPKey)
+	if err != nil {
+		return nil, err
+	}
+	sc.protoVer = protoVersionV2
+	sc.txHPKey = txHPKey
+	sc.rxHPKey = rxHPKey
+	var seed [8]byte
+	_, _ = rand.Read(seed[:])
+	sc.txPadState = binary.LittleEndian.Uint64(seed[:])
+	if sc.txPadState == 0 {
+		sc.txPadState = 0x9e3779b97f4a7c15
+	}
+	return sc, nil
+}
+
+func (s *SessionCipher) IsTLSMode() bool        { return s.tlsMode }
+func (s *SessionCipher) ProtocolVersion() uint8 { return s.protoVer }
+
+func (s *SessionCipher) nextPadRandLocked() uint64 {
+	x := s.txPadState
+	if x == 0 {
+		x = 0x9e3779b97f4a7c15
+	}
+	x ^= x << 13
+	x ^= x >> 7
+	x ^= x << 17
+	s.txPadState = x
+	return x
+}
+
+func (s *SessionCipher) wrapV2Locked(pt []byte) ([]byte, bool) {
+	padLen := 0
+	if len(pt) < 256 {
+		padLen = 1 + int(s.nextPadRandLocked()%v2EnvMaxPad)
+	}
+	envLen := 1 + len(pt) + padLen
+	if envLen > len(s.txScratch) {
+		return nil, false
+	}
+	s.txScratch[0] = byte(padLen)
+	copy(s.txScratch[1:1+len(pt)], pt)
+	if padLen > 0 {
+		clear(s.txScratch[1+len(pt) : envLen])
+	}
+	return s.txScratch[:envLen], true
+}
+
+func unwrapV2Envelope(plain []byte) ([]byte, error) {
+	if len(plain) < 1 {
+		return nil, ErrInvalidDataFrame
+	}
+	b0 := plain[0]
+	switch b0 {
+	case v2EnvKeepalivePing:
+		return nil, ErrV2KeepalivePing
+	case v2EnvKeepalivePong:
+		return nil, ErrV2KeepalivePong
+	}
+	padLen := int(b0)
+	if padLen > v2EnvMaxPad || 1+padLen > len(plain) {
+		return nil, ErrInvalidDataFrame
+	}
+	n := len(plain) - 1 - padLen
+	copy(plain[:n], plain[1:1+n])
+	return plain[:n], nil
+}
+
+func unwrapV2EnvelopeOffsets(buf []byte, off, n int) (int, int, error) {
+	if n < 1 {
+		return 0, 0, ErrInvalidDataFrame
+	}
+	b0 := buf[off]
+	switch b0 {
+	case v2EnvKeepalivePing:
+		return 0, 0, ErrV2KeepalivePing
+	case v2EnvKeepalivePong:
+		return 0, 0, ErrV2KeepalivePong
+	}
+	padLen := int(b0)
+	if padLen > v2EnvMaxPad || 1+padLen > n {
+		return 0, 0, ErrInvalidDataFrame
+	}
+	return off + 1, n - 1 - padLen, nil
+}
 
 // LastRxContLen returns the wire length of the most recently authenticated
 // continuation TLS or native frame (used as an RX GRO de-coalescing hint).
@@ -341,6 +447,9 @@ func SplitCoalescedFrames(payload []byte, tlsMode bool, hintSegLen int, dst [][]
 
 func (s *SessionCipher) MaxPlaintextLen() int {
 	if s.tlsMode {
+		if s.protoVer >= protoVersionV2 {
+			return packet.MaxTLSPlaintextLen - 1
+		}
 		return packet.MaxTLSPlaintextLen
 	}
 	return packet.MaxPlaintextLen
@@ -386,16 +495,25 @@ func (s *SessionCipher) SealInto(dst []byte, plaintext []byte) (int, error) {
 }
 
 func (s *SessionCipher) sealTLSInto(dst []byte, plaintext []byte) (int, error) {
-	segLen := 8 + len(plaintext) + packet.AEADTagLen
-	needed := packet.TLSRecordHeaderLen + segLen
-	if len(dst) < needed || segLen > 0xFFFF {
-		return 0, ErrDstTooSmall
-	}
-
 	s.txMu.Lock()
 	if s.txCounter == math.MaxUint64 {
 		s.txMu.Unlock()
 		return 0, ErrCounterExhausted
+	}
+	pt := plaintext
+	if s.protoVer >= protoVersionV2 {
+		var ok bool
+		pt, ok = s.wrapV2Locked(plaintext)
+		if !ok {
+			s.txMu.Unlock()
+			return 0, ErrDstTooSmall
+		}
+	}
+	segLen := 8 + len(pt) + packet.AEADTagLen
+	needed := packet.TLSRecordHeaderLen + segLen
+	if len(dst) < needed || segLen > 0xFFFF {
+		s.txMu.Unlock()
+		return 0, ErrDstTooSmall
 	}
 	s.txCounter++
 	counter := s.txCounter
@@ -412,13 +530,96 @@ func (s *SessionCipher) sealTLSInto(dst []byte, plaintext []byte) (int, error) {
 	binary.BigEndian.PutUint64(s.txAAD[5:13], counter)
 
 	fillNonce(&s.txNonce, &s.txIV, counter)
-	s.txAEAD.Seal(dst[13:13], s.txNonce[:], plaintext, s.txAAD[:])
+	s.txAEAD.Seal(dst[13:13], s.txNonce[:], pt, s.txAAD[:])
 
 	// QUIC-style header protection: derive 8B counter mask from AES(hpKey, AEADTag).
 	s.txHP.Encrypt(s.txMask[:], dst[needed-packet.AEADTagLen:needed])
 	binary.LittleEndian.PutUint64(dst[5:13], binary.LittleEndian.Uint64(s.txAAD[5:13])^binary.LittleEndian.Uint64(s.txMask[0:8]))
 	s.txMu.Unlock()
 	return needed, nil
+}
+
+// SealV2KeepaliveInto emits a standalone variable-length (46..110B wire)
+// encrypted v2 keepalive Ping or Pong TLS 1.3 Application Data record.
+func (s *SessionCipher) SealV2KeepaliveInto(dst []byte, isPong bool) (int, error) {
+	if !s.tlsMode || s.protoVer < protoVersionV2 {
+		return 0, ErrInvalidDataFrame
+	}
+	s.txMu.Lock()
+	if s.txCounter == math.MaxUint64 {
+		s.txMu.Unlock()
+		return 0, ErrCounterExhausted
+	}
+	padLen := 16 + int(s.nextPadRandLocked()%65) // 16..80B -> env 17..81B -> wire 46..110B
+	envLen := 1 + padLen
+	segLen := 8 + envLen + packet.AEADTagLen
+	needed := packet.TLSRecordHeaderLen + segLen
+	if len(dst) < needed {
+		s.txMu.Unlock()
+		return 0, ErrDstTooSmall
+	}
+	if isPong {
+		s.txScratch[0] = v2EnvKeepalivePong
+	} else {
+		s.txScratch[0] = v2EnvKeepalivePing
+	}
+	clear(s.txScratch[1:envLen])
+
+	s.txCounter++
+	counter := s.txCounter
+	dst[0] = TLSRecordAppData
+	dst[1] = 0x03
+	dst[2] = 0x03
+	binary.BigEndian.PutUint16(dst[3:5], uint16(segLen))
+	copy(s.txAAD[0:5], dst[0:5])
+	binary.BigEndian.PutUint64(s.txAAD[5:13], counter)
+	fillNonce(&s.txNonce, &s.txIV, counter)
+	s.txAEAD.Seal(dst[13:13], s.txNonce[:], s.txScratch[:envLen], s.txAAD[:])
+	s.txHP.Encrypt(s.txMask[:], dst[needed-packet.AEADTagLen:needed])
+	binary.LittleEndian.PutUint64(dst[5:13], binary.LittleEndian.Uint64(s.txAAD[5:13])^binary.LittleEndian.Uint64(s.txMask[0:8]))
+	s.txMu.Unlock()
+	return needed, nil
+}
+
+// BuildV2CloseNotify writes an exact 24-byte TLS 1.3 close_notify-shaped
+// record authenticated with HMAC-SHA256(txHPKey, "kcp-tcp-v2-close" || seqBE).
+func (s *SessionCipher) BuildV2CloseNotify(dst []byte, seq uint32) int {
+	if s.protoVer < protoVersionV2 || len(dst) < V2CloseNotifyLen {
+		return 0
+	}
+	dst[0] = TLSRecordAppData
+	dst[1] = 0x03
+	dst[2] = 0x03
+	dst[3] = 0x00
+	dst[4] = 0x13
+	var seqB [4]byte
+	binary.BigEndian.PutUint32(seqB[:], seq)
+	mac := hmac.New(sha256.New, s.txHPKey[:])
+	mac.Write([]byte(tlsV2CloseDomain))
+	mac.Write(seqB[:])
+	var tag [32]byte
+	mac.Sum(tag[:0])
+	copy(dst[5:V2CloseNotifyLen], tag[:19])
+	return V2CloseNotifyLen
+}
+
+// VerifyV2CloseNotify checks a 24-byte v2 close_notify record against rxHPKey and seq.
+func (s *SessionCipher) VerifyV2CloseNotify(framePayload []byte, seq uint32) bool {
+	if s.protoVer < protoVersionV2 || len(framePayload) != V2CloseNotifyLen {
+		return false
+	}
+	if framePayload[0] != TLSRecordAppData || framePayload[1] != 0x03 || framePayload[2] != 0x03 ||
+		framePayload[3] != 0x00 || framePayload[4] != 0x13 {
+		return false
+	}
+	var seqB [4]byte
+	binary.BigEndian.PutUint32(seqB[:], seq)
+	mac := hmac.New(sha256.New, s.rxHPKey[:])
+	mac.Write([]byte(tlsV2CloseDomain))
+	mac.Write(seqB[:])
+	var tag [32]byte
+	mac.Sum(tag[:0])
+	return hmac.Equal(framePayload[5:V2CloseNotifyLen], tag[:19])
 }
 
 // SealBatchInto encrypts len(plaintexts) payloads into dsts[i] under a single txMu lock,
@@ -456,8 +657,18 @@ func (s *SessionCipher) SealBatchInto(dsts [][]byte, plaintexts [][]byte, outLen
 
 	var hdrOffs [64]int
 	var counters [64]uint64
+	isV2 := s.protoVer >= protoVersionV2
 	for i := 0; i < k; {
 		pt := plaintexts[i]
+		origLen := len(pt)
+		if isV2 {
+			var ok bool
+			pt, ok = s.wrapV2Locked(pt)
+			if !ok {
+				s.txMu.Unlock()
+				return i, ErrDstTooSmall
+			}
+		}
 		segLen := 8 + len(pt) + packet.AEADTagLen
 		needed := packet.TLSRecordHeaderLen + segLen
 		if segLen > 0xFFFF {
@@ -470,10 +681,10 @@ func (s *SessionCipher) SealBatchInto(dsts [][]byte, plaintexts [][]byte, outLen
 		// bytes emitted (never truncated by interleaved ACKs/FEC packets). Require
 		// run >= 4 for full backwards compatibility with v1.7.3 GRO splitters.
 		run := 1
-		if len(pt) >= 1000 && segLen*4 <= 16000 {
+		if origLen >= 1000 && segLen*4 <= 16000 {
 			nextCounter := s.txCounter + 1
 			maxRun := 8 + int(((nextCounter*2654435761)>>28)%3) // 8..10 segments
-			for i+run < k && run < maxRun && len(plaintexts[i+run]) == len(pt) && (run+1)*segLen <= 16000 {
+			for i+run < k && run < maxRun && len(plaintexts[i+run]) == origLen && (run+1)*segLen <= 16000 {
 				run++
 			}
 			if run < 4 {
@@ -520,6 +731,14 @@ func (s *SessionCipher) SealBatchInto(dsts [][]byte, plaintexts [][]byte, outLen
 		for r := 1; r < run; r++ {
 			idx := i + r
 			rpt := plaintexts[idx]
+			if isV2 {
+				var ok bool
+				rpt, ok = s.wrapV2Locked(rpt)
+				if !ok {
+					s.txMu.Unlock()
+					return idx, ErrDstTooSmall
+				}
+			}
 			rdst := dsts[idx]
 			s.txCounter++
 			rcounter := s.txCounter
@@ -637,6 +856,9 @@ func (s *SessionCipher) openTLSInto(dst []byte, framePayload []byte) ([]byte, er
 							s.lastRxContLen.Store(uint32(contLen))
 						}
 					}
+					if s.protoVer >= protoVersionV2 {
+						return unwrapV2Envelope(plain)
+					}
 					return plain, nil
 				}
 			} else if recLen == len(framePayload)-packet.TLSRecordHeaderLen {
@@ -673,6 +895,9 @@ func (s *SessionCipher) openTLSInto(dst []byte, framePayload []byte) ([]byte, er
 	s.rxMu.Unlock()
 	if len(framePayload) >= 500 {
 		s.lastRxContLen.Store(uint32(len(framePayload)))
+	}
+	if s.protoVer >= protoVersionV2 {
+		return unwrapV2Envelope(plain)
 	}
 	return plain, nil
 }
@@ -737,6 +962,9 @@ func (s *SessionCipher) openTLSInPlace(framePayload []byte) (int, int, error) {
 							s.lastRxContLen.Store(uint32(contLen))
 						}
 					}
+					if s.protoVer >= protoVersionV2 {
+						return unwrapV2EnvelopeOffsets(framePayload, 13, len(plain))
+					}
 					return 13, len(plain), nil
 				}
 				s.rxMu.Unlock()
@@ -769,6 +997,9 @@ func (s *SessionCipher) openTLSInPlace(framePayload []byte) (int, int, error) {
 	s.rxMu.Unlock()
 	if len(framePayload) >= 500 {
 		s.lastRxContLen.Store(uint32(len(framePayload)))
+	}
+	if s.protoVer >= protoVersionV2 {
+		return unwrapV2EnvelopeOffsets(framePayload, 8, len(plain))
 	}
 	return 8, len(plain), nil
 }

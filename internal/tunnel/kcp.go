@@ -109,19 +109,31 @@ func ApplyKCPConfig(sess *kcp.UDPSession, cfg config.KCPConfig) {
 	}
 }
 
-// NewSmuxConfig returns the high-BDP smux v2 configuration used by both client and server.
+// NewSmuxConfig returns the high-BDP smux v2 configuration for v1.x sessions.
 func NewSmuxConfig() *smux.Config {
+	return NewSmuxConfigForVersion(1)
+}
+
+// NewSmuxConfigForVersion returns the high-BDP smux v2 configuration tailored to
+// the Fake-TCP framing version. On v2.0+ sessions, smux's periodic keepalive ticker
+// is disabled because variable-interval encrypted faketcp Ping/Pong keepalives
+// already maintain liveness without fixed-period spikes.
+func NewSmuxConfigForVersion(protoVer uint8) *smux.Config {
 	cfg := smux.DefaultConfig()
 	cfg.Version = 2
-	// Randomize keepalive per session in [9s, 15s) to eliminate the uniform 8.000s
-	// bidirectional heartbeat pulse while staying well below slotSilentDeadNoRx (25s)
-	// and KeepAliveTimeout (45s).
-	var rnd [4]byte
-	if _, err := rand.Read(rnd[:]); err == nil {
-		jitterMs := int(binary.BigEndian.Uint32(rnd[:]) % 6000)
-		cfg.KeepAliveInterval = 9*time.Second + time.Duration(jitterMs)*time.Millisecond
+	if protoVer >= 2 {
+		cfg.KeepAliveDisabled = true
 	} else {
-		cfg.KeepAliveInterval = 11 * time.Second
+		// Randomize keepalive per session in [9s, 15s) to eliminate the uniform 8.000s
+		// bidirectional heartbeat pulse while staying well below slotSilentDeadNoRx (25s)
+		// and KeepAliveTimeout (45s).
+		var rnd [4]byte
+		if _, err := rand.Read(rnd[:]); err == nil {
+			jitterMs := int(binary.BigEndian.Uint32(rnd[:]) % 6000)
+			cfg.KeepAliveInterval = 9*time.Second + time.Duration(jitterMs)*time.Millisecond
+		} else {
+			cfg.KeepAliveInterval = 11 * time.Second
+		}
 	}
 	cfg.KeepAliveTimeout = 45 * time.Second
 	cfg.MaxFrameSize = 65535

@@ -540,7 +540,7 @@ func TestPassiveSYNACKMSSClamping(t *testing.T) {
 	if got := cli.PeerMSS(); got != 1360 {
 		t.Fatalf("client PeerMSS = %d, want 1360", got)
 	}
-	wantMTU := 1360 - (packet.TLSDataHeaderLen + packet.AEADTagLen) - 10 // 1321
+	wantMTU := 1360 - (packet.TLSDataHeaderLen + packet.AEADTagLen) - 10 - 1 // 1320 (v2 1B envelope)
 	if got := cli.SafeKCPMTU(true); got != wantMTU {
 		t.Fatalf("client SafeKCPMTU(true) = %d, want %d", got, wantMTU)
 	}

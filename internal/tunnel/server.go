@@ -156,7 +156,7 @@ func (s *Server) serveSession(ctx context.Context, kcpSess *kcp.UDPSession) {
 		s.paced.AttachSessionOOB(peerAddr, kcpSess)
 		defer s.paced.UnregisterKCPSession(peerAddr, kcpSess)
 	}
-	smuxSess, err := smux.Server(kcpSess, NewSmuxConfig())
+	smuxSess, err := smux.Server(kcpSess, NewSmuxConfigForVersion(s.conn.PeerProtocolVersion(peerAddr)))
 	if err != nil {
 		return
 	}

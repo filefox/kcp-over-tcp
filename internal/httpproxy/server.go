@@ -271,22 +271,34 @@ func normalizeTarget(authority, defaultPort string) (string, error) {
 	if err != nil {
 		// Handle bare host or bracketed IPv6 without port.
 		bare := strings.TrimPrefix(strings.TrimSuffix(authority, "]"), "[")
-		if bare == "" {
+		if bare == "" || strings.ContainsAny(bare, "[] \t\r\n") {
 			return "", fmt.Errorf("invalid target host %q", authority)
 		}
 		if defaultPort == "" {
 			return "", fmt.Errorf("missing port in %q", authority)
 		}
-		return net.JoinHostPort(bare, defaultPort), nil
+		pNum, pErr := strconv.Atoi(defaultPort)
+		if pErr != nil || pNum <= 0 || pNum > 65535 {
+			return "", fmt.Errorf("invalid default port %q", defaultPort)
+		}
+		target := net.JoinHostPort(bare, strconv.Itoa(pNum))
+		if _, _, serr := net.SplitHostPort(target); serr != nil {
+			return "", fmt.Errorf("invalid target host %q: %w", authority, serr)
+		}
+		return target, nil
 	}
-	if host == "" {
-		return "", fmt.Errorf("empty host in %q", authority)
+	if host == "" || strings.ContainsAny(host, "[] \t\r\n") {
+		return "", fmt.Errorf("empty or invalid host in %q", authority)
 	}
 	portNum, err := strconv.Atoi(portStr)
 	if err != nil || portNum <= 0 || portNum > 65535 {
 		return "", fmt.Errorf("invalid port %q", portStr)
 	}
-	return net.JoinHostPort(host, strconv.Itoa(portNum)), nil
+	target := net.JoinHostPort(host, strconv.Itoa(portNum))
+	if _, _, serr := net.SplitHostPort(target); serr != nil {
+		return "", fmt.Errorf("invalid target host %q: %w", authority, serr)
+	}
+	return target, nil
 }
 
 func (s *Server) dialTunnel(ctx context.Context, _, addr string) (net.Conn, error) {

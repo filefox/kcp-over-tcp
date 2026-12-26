@@ -77,6 +77,18 @@ const (
 	tlsServerAuthDomain = "kcp-tcp-v1-tls-sauth"
 	tlsKeyDeriveInfo    = "kcp-tcp-v1-tls-keys"
 
+	protoVersionV1 byte = 0x01
+	protoVersionV2 byte = 0x02
+
+	mlkem768EncapKeyLen   = 1184
+	mlkem768CiphertextLen = 1088
+	hybridClientShareLen  = mlkem768EncapKeyLen + PubKeyLen   // 1216B (ClientHello 0x11ec)
+	hybridPQKeyShareLen   = mlkem768CiphertextLen + PubKeyLen // 1120B (ServerHello 0x11ec)
+
+	tlsV2KeyDeriveInfo = "kcp-tcp-v2-tls-keys"
+	tlsV2ServerAuthDom = "kcp-tcp-v2-sauth"
+	tlsV2CloseDomain   = "kcp-tcp-v2-close"
+
 	cipherNegVersion         byte = 0x01
 	cipherCodeAuto           byte = 0x00
 	cipherCodeAES128GCM      byte = 0x01
@@ -115,9 +127,30 @@ type TLSClientHandshake struct {
 	sni             string
 	priv            *ecdh.PrivateKey
 	clientPub       [PubKeyLen]byte
+	mlkemDK         *mlkem.DecapsulationKey768
+	hybridPriv      *ecdh.PrivateKey
+	hybridClientPub [PubKeyLen]byte
 	clientNonce     [NonceLen]byte
 	clientTag       [AuthTagLen]byte
 	wireCipherSuite uint16
+	protoVer        uint8
+	usedPQ          bool
+}
+
+// ProtocolVersion returns the negotiated framing protocol version (1 or 2).
+func (h *TLSClientHandshake) ProtocolVersion() uint8 {
+	if h == nil {
+		return 0
+	}
+	return h.protoVer
+}
+
+// UsedPQ reports whether the handshake completed using X25519MLKEM768.
+func (h *TLSClientHandshake) UsedPQ() bool {
+	if h == nil {
+		return false
+	}
+	return h.usedPQ
 }
 
 // WireCipherSuite returns the TLS 1.3 cipher suite advertised by the server's
@@ -236,28 +269,45 @@ func NegotiateTLSCipher(serverCfg, clientPref string, clientSupportsNeg bool) st
 	return CipherAES128GCM
 }
 
-func writeCipherNegMask(macHash func(extra []byte) [32]byte, cipherName string, dst *[16]byte) {
+func writeCipherNegMaskWithVer(macHash func(extra []byte) [32]byte, ver byte, cipherName string, dst *[16]byte) {
 	code, ok := cipherToCode(cipherName)
 	if !ok {
 		code = cipherCodeAuto
 	}
 	mask := macHash(nil)
-	dst[0] = cipherNegVersion ^ mask[0]
+	dst[0] = ver ^ mask[0]
 	dst[1] = code ^ mask[1]
 	tag := macHash(dst[0:2])
 	copy(dst[2:16], tag[:14])
 }
 
-func readCipherNegMask(macHash func(extra []byte) [32]byte, tail [16]byte, allowAuto bool) (string, bool) {
+func readCipherNegMaskWithVer(macHash func(extra []byte) [32]byte, tail [16]byte, allowAuto bool) (byte, string, bool) {
 	tag := macHash(tail[0:2])
 	if !hmac.Equal(tail[2:16], tag[:14]) {
-		return "", false
+		return 0, "", false
 	}
 	mask := macHash(nil)
-	if (tail[0] ^ mask[0]) != cipherNegVersion {
+	ver := tail[0] ^ mask[0]
+	if ver != protoVersionV1 && ver != protoVersionV2 {
+		return 0, "", false
+	}
+	c, ok := codeToCipher(tail[1]^mask[1], allowAuto)
+	if !ok {
+		return 0, "", false
+	}
+	return ver, c, true
+}
+
+func writeCipherNegMask(macHash func(extra []byte) [32]byte, cipherName string, dst *[16]byte) {
+	writeCipherNegMaskWithVer(macHash, cipherNegVersion, cipherName, dst)
+}
+
+func readCipherNegMask(macHash func(extra []byte) [32]byte, tail [16]byte, allowAuto bool) (string, bool) {
+	ver, c, ok := readCipherNegMaskWithVer(macHash, tail, allowAuto)
+	if !ok || ver != cipherNegVersion {
 		return "", false
 	}
-	return codeToCipher(tail[1]^mask[1], allowAuto)
+	return c, true
 }
 
 func tlsClientNegMACHash(psk []byte, isnC, isnS uint32, clientPub, clientNonce []byte, sni string) func([]byte) [32]byte {
@@ -302,6 +352,58 @@ func tlsServerNegMACHash(psk []byte, isnC, isnS uint32, clientPub, clientNonce, 
 		mac.Sum(out[:0])
 		return out
 	}
+}
+
+func tlsServerV2AuthMACHash(psk []byte, isnC, isnS uint32, clientPubUsed, clientNonce, serverPub, serverNonce []byte, sni string, kemCTHash [32]byte) func([]byte) [32]byte {
+	lowerSNI := []byte(strings.ToLower(sni))
+	var isns [8]byte
+	binary.BigEndian.PutUint32(isns[0:4], isnC)
+	binary.BigEndian.PutUint32(isns[4:8], isnS)
+	return func(extra []byte) [32]byte {
+		mac := hmac.New(sha256.New, psk)
+		mac.Write([]byte(tlsV2ServerAuthDom))
+		mac.Write(isns[:])
+		mac.Write(clientPubUsed)
+		mac.Write(clientNonce)
+		mac.Write(serverPub)
+		mac.Write(serverNonce)
+		mac.Write(lowerSNI)
+		mac.Write(kemCTHash[:])
+		if len(extra) > 0 {
+			mac.Write(extra)
+		}
+		var out [32]byte
+		mac.Sum(out[:0])
+		return out
+	}
+}
+
+func deriveTLSKeyMaterialV2(x25519Shared, kemShared, psk, clientNonce, serverNonce []byte) (
+	keyC2S [32]byte, ivC2S [12]byte, hpC2S [32]byte,
+	keyS2C [32]byte, ivS2C [12]byte, hpS2C [32]byte,
+	err error,
+) {
+	ikm := make([]byte, 0, len(x25519Shared)+len(kemShared)+len(psk))
+	ikm = append(ikm, x25519Shared...)
+	ikm = append(ikm, kemShared...)
+	ikm = append(ikm, psk...)
+
+	salt := make([]byte, 0, len(clientNonce)+len(serverNonce))
+	salt = append(salt, clientNonce...)
+	salt = append(salt, serverNonce...)
+
+	r := hkdf.New(sha256.New, ikm, salt, []byte(tlsV2KeyDeriveInfo))
+	var raw [152]byte // (32+12+32)*2
+	if _, err = io.ReadFull(r, raw[:]); err != nil {
+		return keyC2S, ivC2S, hpC2S, keyS2C, ivS2C, hpS2C, fmt.Errorf("tls v2 hkdf read: %w", err)
+	}
+	copy(keyC2S[:], raw[0:32])
+	copy(ivC2S[:], raw[32:44])
+	copy(hpC2S[:], raw[44:76])
+	copy(keyS2C[:], raw[76:108])
+	copy(ivS2C[:], raw[108:120])
+	copy(hpS2C[:], raw[120:152])
+	return keyC2S, ivC2S, hpC2S, keyS2C, ivS2C, hpS2C, nil
 }
 
 func deriveTLSKeyMaterial(sharedSecret, psk, clientNonce, serverNonce []byte) (
@@ -464,20 +566,20 @@ func buildGREASEECHExtBody(aeadIDs []uint16, payloadLens []int) []byte {
 
 // buildX25519MLKEM768Share builds a 1216-byte hybrid key share:
 // valid 1184B ML-KEM-768 encapsulation key || 32B X25519 public key.
-// When reuseX25519 is non-nil (Firefox 148 ReuseHybridAndClassicalKeyShares),
-// it reuses that classical X25519 share; otherwise (Chrome 155, Safari 26.3)
-// it generates an independent ephemeral X25519 public key.
-func buildX25519MLKEM768Share(reuseX25519 *[PubKeyLen]byte) []byte {
-	share := make([]byte, 0, 1184+PubKeyLen)
-	if dk, err := mlkem.GenerateKey768(); err == nil {
+// When mlkemEK or x25519Pub is nil, ephemeral keys are generated on the fly.
+func buildX25519MLKEM768Share(mlkemEK []byte, x25519Pub *[PubKeyLen]byte) []byte {
+	share := make([]byte, 0, hybridClientShareLen)
+	if len(mlkemEK) == mlkem768EncapKeyLen {
+		share = append(share, mlkemEK...)
+	} else if dk, err := mlkem.GenerateKey768(); err == nil {
 		share = append(share, dk.EncapsulationKey().Bytes()...)
 	} else {
-		var tmp [1184]byte
+		var tmp [mlkem768EncapKeyLen]byte
 		_, _ = rand.Read(tmp[:])
 		share = append(share, tmp[:]...)
 	}
-	if reuseX25519 != nil {
-		share = append(share, reuseX25519[:]...)
+	if x25519Pub != nil {
+		share = append(share, x25519Pub[:]...)
 	} else if priv, err := ecdh.X25519().GenerateKey(rand.Reader); err == nil {
 		share = append(share, priv.PublicKey().Bytes()...)
 	} else {
@@ -514,7 +616,7 @@ func randomGreaseValues() (gCipher, gExt1, gExt2, gGroup, gVer, gSig uint16) {
 	return gCipher, gExt1, gExt2, gGroup, gVer, gSig
 }
 
-func buildClientHelloRecord(clientRandom [32]byte, sessionID [32]byte, clientPub [32]byte, opts TLSOptions) []byte {
+func buildClientHelloRecord(clientRandom [32]byte, sessionID [32]byte, clientPub [32]byte, opts TLSOptions, mlkemEK []byte, hybridX25519 *[PubKeyLen]byte) []byte {
 	fp := strings.ToLower(strings.TrimSpace(opts.Fingerprint))
 	if fp == "" {
 		fp = "chrome"
@@ -582,7 +684,7 @@ func buildClientHelloRecord(clientRandom [32]byte, sessionID [32]byte, clientPub
 		addMid(tlsExtDelegatedCredentials, buildU16ListExtBody([]uint16{0x0403, 0x0503, 0x0603, 0x0203}))
 		addMid(tlsExtSCT, nil)
 
-		hybridShare := buildX25519MLKEM768Share(&clientPub)
+		hybridShare := buildX25519MLKEM768Share(mlkemEK, &clientPub)
 		p256Share := buildP256KeyShare()
 		ksEntries := make([]byte, 0, 4+len(hybridShare)+4+PubKeyLen+4+len(p256Share))
 		ksEntries = appendU16(ksEntries, tlsGroupX25519MLKEM768)
@@ -632,7 +734,7 @@ func buildClientHelloRecord(clientRandom [32]byte, sessionID [32]byte, clientPub
 		}))
 		addMid(tlsExtSCT, nil)
 
-		hybridShare := buildX25519MLKEM768Share(nil)
+		hybridShare := buildX25519MLKEM768Share(mlkemEK, hybridX25519)
 		ksEntries := make([]byte, 0, 5+4+len(hybridShare)+4+PubKeyLen)
 		ksEntries = appendU16(ksEntries, gGroup)
 		ksEntries = appendU16(ksEntries, 1)
@@ -681,7 +783,7 @@ func buildClientHelloRecord(clientRandom [32]byte, sessionID [32]byte, clientPub
 		addMid(tlsExtPSKKeyExchangeModes, []byte{0x01, 0x01})
 		addMid(tlsExtSupportedVersions, []byte{0x06, byte(gVer >> 8), byte(gVer), 0x03, 0x04, 0x03, 0x03})
 
-		hybridShare := buildX25519MLKEM768Share(nil)
+		hybridShare := buildX25519MLKEM768Share(mlkemEK, hybridX25519)
 		ksEntries := make([]byte, 0, 5+4+len(hybridShare)+4+PubKeyLen)
 		ksEntries = appendU16(ksEntries, gGroup)
 		ksEntries = appendU16(ksEntries, 1)
@@ -744,11 +846,14 @@ func buildClientHelloRecord(clientRandom [32]byte, sessionID [32]byte, clientPub
 }
 
 type parsedClientHello struct {
-	sni            string
-	clientNonce    [NonceLen]byte
-	clientRandTail [16]byte
-	sessionID      [AuthTagLen]byte
-	clientPub      [PubKeyLen]byte
+	sni             string
+	clientNonce     [NonceLen]byte
+	clientRandTail  [16]byte
+	sessionID       [AuthTagLen]byte
+	clientPub       [PubKeyLen]byte
+	hasMLKEM        bool
+	clientMLKEMKey  [mlkem768EncapKeyLen]byte
+	hybridX25519Pub [PubKeyLen]byte
 }
 
 func parseClientHelloRecord(raw []byte) (*parsedClientHello, error) {
@@ -856,6 +961,10 @@ func parseClientHelloRecord(raw []byte) (*parsedClientHello, error) {
 				if grp == tlsGroupX25519 && klen == PubKeyLen {
 					copy(out.clientPub[:], ks[:klen])
 					foundKeyShare = true
+				} else if grp == tlsGroupX25519MLKEM768 && klen == hybridClientShareLen {
+					copy(out.clientMLKEMKey[:], ks[:mlkem768EncapKeyLen])
+					copy(out.hybridX25519Pub[:], ks[mlkem768EncapKeyLen:hybridClientShareLen])
+					out.hasMLKEM = true
 				}
 				ks = ks[klen:]
 			}
@@ -1013,12 +1122,96 @@ func SplitTLSRecordsForTCP(flight []byte, maxSeg int) [][]byte {
 	return segs
 }
 
+func buildServerHelloFlightV2(serverRandom [32]byte, echoedSessionID [32]byte, kemCT []byte, serverPub [32]byte, cipherName string, profile *TLSFlightProfile) []byte {
+	selectedCipher := tlsCipherAES256GCM
+	switch cipherName {
+	case "aes-128-gcm":
+		selectedCipher = tlsCipherAES128GCM
+	case "chacha20-poly1305":
+		selectedCipher = tlsCipherChaCha20Poly1305
+	}
+	hasCCS := true
+	var recSizes []int
+	if profile != nil && isValidTLS13Cipher(profile.CipherSuite) && len(profile.RawRecordSizes) > 0 {
+		selectedCipher = profile.CipherSuite
+		hasCCS = profile.HasCCS
+		recSizes = profile.RawRecordSizes
+	}
+
+	var exts []byte
+	exts = appendTLSExt(exts, tlsExtSupportedVersions, []byte{0x03, 0x04})
+	var ksBody []byte
+	if len(kemCT) == mlkem768CiphertextLen {
+		ksBody = make([]byte, 0, 4+hybridPQKeyShareLen)
+		ksBody = appendU16(ksBody, tlsGroupX25519MLKEM768)
+		ksBody = appendU16(ksBody, hybridPQKeyShareLen)
+		ksBody = append(ksBody, kemCT...)
+		ksBody = append(ksBody, serverPub[:]...)
+	} else {
+		ksBody = make([]byte, 0, 4+PubKeyLen)
+		ksBody = appendU16(ksBody, tlsGroupX25519)
+		ksBody = appendU16(ksBody, PubKeyLen)
+		ksBody = append(ksBody, serverPub[:]...)
+	}
+	exts = appendTLSExt(exts, tlsExtKeyShare, ksBody)
+
+	shBody := make([]byte, 0, 2+32+1+32+2+1+2+len(exts))
+	shBody = appendU16(shBody, TLSVersion12)
+	shBody = append(shBody, serverRandom[:]...)
+	shBody = append(shBody, 32)
+	shBody = append(shBody, echoedSessionID[:]...)
+	shBody = appendU16(shBody, selectedCipher)
+	shBody = append(shBody, 0x00)
+	shBody = appendU16(shBody, uint16(len(exts)))
+	shBody = append(shBody, exts...)
+
+	if len(recSizes) == 0 {
+		var rnd [3]byte
+		_, _ = rand.Read(rnd[:])
+		eeLen := 27 + int(rnd[0]%19)
+		certLen := 2200 + int(binary.BigEndian.Uint16(rnd[1:3])%1301)
+		recSizes = []int{eeLen, certLen}
+	}
+
+	hsLen := 4 + len(shBody)
+	totalCap := 5 + hsLen
+	if hasCCS {
+		totalCap += 6
+	}
+	for _, sz := range recSizes {
+		totalCap += 5 + sz
+	}
+	out := make([]byte, 0, totalCap)
+
+	out = append(out, TLSRecordHandshake, 0x03, 0x03)
+	out = appendU16(out, uint16(hsLen))
+	out = append(out, TLSHandshakeServerHello, byte(len(shBody)>>16), byte(len(shBody)>>8), byte(len(shBody)))
+	out = append(out, shBody...)
+
+	if hasCCS {
+		out = append(out, TLSRecordChangeCipherSpec, 0x03, 0x03, 0x00, 0x01, 0x01)
+	}
+
+	for _, sz := range recSizes {
+		out = append(out, TLSRecordAppData, 0x03, 0x03)
+		out = appendU16(out, uint16(sz))
+		start := len(out)
+		out = append(out, make([]byte, sz)...)
+		_, _ = rand.Read(out[start:])
+	}
+	return out
+}
+
 type parsedServerHelloFlight struct {
 	serverNonce    [NonceLen]byte
 	serverRandTail [16]byte
 	sessionID      [AuthTagLen]byte
 	cipherSuite    uint16
+	hasKEMCT       bool
+	kemCT          [mlkem768CiphertextLen]byte
 	serverPub      [PubKeyLen]byte
+	hasApp         bool
+	hasServerTag   bool
 	serverTag      [AuthTagLen]byte
 }
 
@@ -1026,12 +1219,14 @@ func parseServerHelloFlight(raw []byte) (*parsedServerHelloFlight, error) {
 	out := &parsedServerHelloFlight{}
 	cur := raw
 	gotSH := false
-	gotApp := false
 
 	for len(cur) >= 5 {
 		recType := cur[0]
 		recLen := int(binary.BigEndian.Uint16(cur[3:5]))
 		if 5+recLen > len(cur) {
+			if gotSH {
+				break
+			}
 			return nil, ErrInvalidTLSRecord
 		}
 		payload := cur[5 : 5+recLen]
@@ -1079,11 +1274,16 @@ func parseServerHelloFlight(raw []byte) (*parsedServerHelloFlight, error) {
 				}
 				eb := exts[:el]
 				exts = exts[el:]
-				if et == tlsExtKeyShare && len(eb) == 4+PubKeyLen {
+				if et == tlsExtKeyShare && len(eb) >= 4 {
 					grp := binary.BigEndian.Uint16(eb[0:2])
 					kl := int(binary.BigEndian.Uint16(eb[2:4]))
-					if grp == tlsGroupX25519 && kl == PubKeyLen {
+					if grp == tlsGroupX25519 && kl == PubKeyLen && len(eb) == 4+PubKeyLen {
 						copy(out.serverPub[:], eb[4:4+PubKeyLen])
+						foundKeyShare = true
+					} else if grp == tlsGroupX25519MLKEM768 && kl == hybridPQKeyShareLen && len(eb) == 4+hybridPQKeyShareLen {
+						copy(out.kemCT[:], eb[4:4+mlkem768CiphertextLen])
+						copy(out.serverPub[:], eb[4+mlkem768CiphertextLen:4+hybridPQKeyShareLen])
+						out.hasKEMCT = true
 						foundKeyShare = true
 					}
 				}
@@ -1097,43 +1297,60 @@ func parseServerHelloFlight(raw []byte) (*parsedServerHelloFlight, error) {
 			// Expected middlebox-compat record; ignore content.
 
 		case TLSRecordAppData:
-			if len(payload) < AuthTagLen {
-				return nil, ErrInvalidTLSRecord
-			}
-			// First ApplicationData record carries serverTag; subsequent records mimic cert chain.
-			if !gotApp {
+			out.hasApp = true
+			if !out.hasServerTag && len(payload) >= AuthTagLen {
 				copy(out.serverTag[:], payload[:AuthTagLen])
-				gotApp = true
+				out.hasServerTag = true
 			}
 		}
 	}
 
-	if !gotSH || !gotApp {
+	if !gotSH {
 		return nil, ErrInvalidTLSRecord
 	}
 	return out, nil
 }
 
-// NewTLSClientHandshake builds a realistic TLS 1.3 ClientHello carrying ephemeral X25519
-// in key_share, ClientNonce in Random, and HMAC-SHA256 ClientTag in 32-byte SessionID.
+// NewTLSClientHandshake builds a realistic TLS 1.3 ClientHello carrying ephemeral
+// X25519MLKEM768 + X25519 in key_share, ClientNonce in Random, and HMAC-SHA256
+// ClientTag in 32-byte SessionID.
 func NewTLSClientHandshake(psk []byte, isnC, isnS uint32, opts TLSOptions) (*TLSClientHandshake, []byte, error) {
 	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, nil, fmt.Errorf("x25519 keygen: %w", err)
 	}
+	mlkemDK, err := mlkem.GenerateKey768()
+	if err != nil {
+		return nil, nil, fmt.Errorf("mlkem768 keygen: %w", err)
+	}
+	fp := strings.ToLower(strings.TrimSpace(opts.Fingerprint))
+	if fp == "" {
+		fp = "chrome"
+	}
+	hybridPriv := priv
+	if fp != "firefox" {
+		hybridPriv, err = ecdh.X25519().GenerateKey(rand.Reader)
+		if err != nil {
+			return nil, nil, fmt.Errorf("hybrid x25519 keygen: %w", err)
+		}
+	}
+
 	sni := opts.SNI
 	if sni == "" {
 		sni = "www.microsoft.com"
 	}
 
 	h := &TLSClientHandshake{
-		psk:  append([]byte(nil), psk...),
-		isnC: isnC,
-		isnS: isnS,
-		sni:  sni,
-		priv: priv,
+		psk:        append([]byte(nil), psk...),
+		isnC:       isnC,
+		isnS:       isnS,
+		sni:        sni,
+		priv:       priv,
+		mlkemDK:    mlkemDK,
+		hybridPriv: hybridPriv,
 	}
 	copy(h.clientPub[:], priv.PublicKey().Bytes())
+	copy(h.hybridClientPub[:], hybridPriv.PublicKey().Bytes())
 
 	var clientRandom [32]byte
 	if _, err := io.ReadFull(rand.Reader, clientRandom[:]); err != nil {
@@ -1141,15 +1358,16 @@ func NewTLSClientHandshake(psk []byte, isnC, isnS uint32, opts TLSOptions) (*TLS
 	}
 	copy(h.clientNonce[:], clientRandom[:NonceLen])
 	var tail [16]byte
-	writeCipherNegMask(tlsClientNegMACHash(h.psk, isnC, isnS, h.clientPub[:], h.clientNonce[:], sni), opts.Cipher, &tail)
+	writeCipherNegMaskWithVer(tlsClientNegMACHash(h.psk, isnC, isnS, h.clientPub[:], h.clientNonce[:], sni), protoVersionV2, opts.Cipher, &tail)
 	copy(clientRandom[NonceLen:32], tail[:])
 	h.clientTag = computeTLSClientTag(h.psk, isnC, isnS, h.clientPub[:], h.clientNonce[:], sni)
 
-	record := buildClientHelloRecord(clientRandom, h.clientTag, h.clientPub, opts)
+	record := buildClientHelloRecord(clientRandom, h.clientTag, h.clientPub, opts, mlkemDK.EncapsulationKey().Bytes(), &h.hybridClientPub)
 	return h, record, nil
 }
 
-// Complete verifies the ServerHello+CCS+AppData response and returns a TLS-record-framed SessionCipher.
+// Complete verifies the ServerHello+CCS+AppData response (v2 PQ/classic first,
+// falling back seamlessly to v1.x servers) and returns a TLS-record-framed SessionCipher.
 func (h *TLSClientHandshake) Complete(serverFlight []byte, cipherName string) (*SessionCipher, error) {
 	parsed, err := parseServerHelloFlight(serverFlight)
 	if err != nil {
@@ -1157,6 +1375,50 @@ func (h *TLSClientHandshake) Complete(serverFlight []byte, cipherName string) (*
 	}
 	if !hmac.Equal(parsed.sessionID[:], h.clientTag[:]) {
 		return nil, ErrAuthFailed
+	}
+
+	// Try v2 authenticated ServerHello first (bound via ServerHello.Random[16:32]).
+	var kemCTHash [32]byte
+	cliPubUsed := h.clientPub[:]
+	if parsed.hasKEMCT {
+		kemCTHash = sha256.Sum256(parsed.kemCT[:])
+		cliPubUsed = h.hybridClientPub[:]
+	}
+	v2Hash := tlsServerV2AuthMACHash(h.psk, h.isnC, h.isnS, cliPubUsed, h.clientNonce[:], parsed.serverPub[:], parsed.serverNonce[:], h.sni, kemCTHash)
+	if ver, negCipher, ok := readCipherNegMaskWithVer(v2Hash, parsed.serverRandTail, false); ok && ver == protoVersionV2 {
+		var kemShared []byte
+		ecdhPriv := h.priv
+		if parsed.hasKEMCT {
+			if h.mlkemDK == nil || h.hybridPriv == nil {
+				return nil, ErrInvalidTLSRecord
+			}
+			kemShared, err = h.mlkemDK.Decapsulate(parsed.kemCT[:])
+			if err != nil {
+				return nil, fmt.Errorf("mlkem768 decapsulate: %w", err)
+			}
+			ecdhPriv = h.hybridPriv
+		}
+		serverPub, err := ecdh.X25519().NewPublicKey(parsed.serverPub[:])
+		if err != nil {
+			return nil, fmt.Errorf("parse server x25519 pub: %w", err)
+		}
+		shared, err := ecdhPriv.ECDH(serverPub)
+		if err != nil {
+			return nil, fmt.Errorf("x25519 ecdh: %w", err)
+		}
+		keyC2S, ivC2S, hpC2S, keyS2C, ivS2C, hpS2C, err := deriveTLSKeyMaterialV2(shared, kemShared, h.psk, h.clientNonce[:], parsed.serverNonce[:])
+		if err != nil {
+			return nil, err
+		}
+		h.wireCipherSuite = parsed.cipherSuite
+		h.protoVer = protoVersionV2
+		h.usedPQ = parsed.hasKEMCT
+		return NewTLSSessionCipherV2(negCipher, keyC2S, ivC2S, hpC2S, keyS2C, ivS2C, hpS2C)
+	}
+
+	// Fallback to v1.x server authentication (classic X25519 + serverTag inside AppData).
+	if !parsed.hasServerTag || parsed.hasKEMCT {
+		return nil, ErrInvalidTLSRecord
 	}
 	selectedCipher := ResolveAutoClientFallback(cipherName)
 	negHash := tlsServerNegMACHash(h.psk, h.isnC, h.isnS, h.clientPub[:], h.clientNonce[:], parsed.serverPub[:], parsed.serverNonce[:], h.sni)
@@ -1187,6 +1449,8 @@ func (h *TLSClientHandshake) Complete(serverFlight []byte, cipherName string) (*
 		return nil, err
 	}
 	h.wireCipherSuite = parsed.cipherSuite
+	h.protoVer = protoVersionV1
+	h.usedPQ = false
 	return NewTLSSessionCipher(selectedCipher, keyC2S, ivC2S, hpC2S, keyS2C, ivS2C, hpS2C)
 }
 
@@ -1205,6 +1469,8 @@ func sniAllowed(sni string, allowlist []string) bool {
 // ServerHandleTLSClientHello authenticates a camouflaged TLS 1.3 ClientHello, checks
 // optional SNI allowlist (like Xray REALITY serverNames), and returns a TLS 1.3
 // ServerHello+CCS+AppData flight together with the server-side TLS-framed SessionCipher.
+// v2 clients negotiate PQ X25519MLKEM768 (when supported by the sampled site profile)
+// and exact raw record lengths; v1.x clients remain fully supported.
 func ServerHandleTLSClientHello(psk []byte, isnC, isnS uint32, clientHello []byte, cipherName string, opts TLSOptions) ([]byte, *SessionCipher, error) {
 	parsed, err := parseClientHelloRecord(clientHello)
 	if err != nil {
@@ -1219,41 +1485,86 @@ func ServerHandleTLSClientHello(psk []byte, isnC, isnS uint32, clientHello []byt
 		return nil, nil, ErrAuthFailed
 	}
 
-	clientPub, err := ecdh.X25519().NewPublicKey(parsed.clientPub[:])
-	if err != nil {
-		return nil, nil, fmt.Errorf("parse client x25519 pub: %w", err)
-	}
-	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		return nil, nil, fmt.Errorf("x25519 keygen: %w", err)
-	}
-	shared, err := priv.ECDH(clientPub)
-	if err != nil {
-		return nil, nil, fmt.Errorf("x25519 ecdh: %w", err)
+	var prof *TLSFlightProfile
+	if opts.Flights != nil {
+		if p, ok := opts.Flights.Pick(); ok {
+			prof = &p
+		}
 	}
 
-	var serverRandom [32]byte
-	if _, err := io.ReadFull(rand.Reader, serverRandom[:]); err != nil {
-		return nil, nil, fmt.Errorf("server random: %w", err)
-	}
-	var serverNonce [NonceLen]byte
-	copy(serverNonce[:], serverRandom[:NonceLen])
-
-	var serverPub [PubKeyLen]byte
-	copy(serverPub[:], priv.PublicKey().Bytes())
-
-	clientPref, clientSupportsNeg := readCipherNegMask(
+	clientProtoVer, clientPref, clientSupportsNeg := readCipherNegMaskWithVer(
 		tlsClientNegMACHash(psk, isnC, isnS, parsed.clientPub[:], parsed.clientNonce[:], parsed.sni),
 		parsed.clientRandTail,
 		true,
 	)
 	chosenCipher := NegotiateTLSCipher(cipherName, clientPref, clientSupportsNeg)
 
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, nil, fmt.Errorf("x25519 keygen: %w", err)
+	}
+	var serverRandom [32]byte
+	if _, err := io.ReadFull(rand.Reader, serverRandom[:]); err != nil {
+		return nil, nil, fmt.Errorf("server random: %w", err)
+	}
+	var serverNonce [NonceLen]byte
+	copy(serverNonce[:], serverRandom[:NonceLen])
+	var serverPub [PubKeyLen]byte
+	copy(serverPub[:], priv.PublicKey().Bytes())
+
+	if clientSupportsNeg && clientProtoVer == protoVersionV2 {
+		usePQ := parsed.hasMLKEM && (prof == nil || prof.KeyShareGroup == tlsGroupX25519MLKEM768)
+		var kemCT, kemShared []byte
+		var kemCTHash [32]byte
+		cliPubBytes := parsed.clientPub[:]
+		if usePQ {
+			if ek, err := mlkem.NewEncapsulationKey768(parsed.clientMLKEMKey[:]); err == nil {
+				kemShared, kemCT = ek.Encapsulate()
+				kemCTHash = sha256.Sum256(kemCT)
+				cliPubBytes = parsed.hybridX25519Pub[:]
+			}
+		}
+		clientPub, err := ecdh.X25519().NewPublicKey(cliPubBytes)
+		if err != nil {
+			return nil, nil, fmt.Errorf("parse client x25519 pub: %w", err)
+		}
+		shared, err := priv.ECDH(clientPub)
+		if err != nil {
+			return nil, nil, fmt.Errorf("x25519 ecdh: %w", err)
+		}
+		keyC2S, ivC2S, hpC2S, keyS2C, ivS2C, hpS2C, err := deriveTLSKeyMaterialV2(shared, kemShared, psk, parsed.clientNonce[:], serverNonce[:])
+		if err != nil {
+			return nil, nil, err
+		}
+		sessCipher, err := NewTLSSessionCipherV2(chosenCipher, keyS2C, ivS2C, hpS2C, keyC2S, ivC2S, hpC2S)
+		if err != nil {
+			return nil, nil, err
+		}
+		var tail [16]byte
+		writeCipherNegMaskWithVer(
+			tlsServerV2AuthMACHash(psk, isnC, isnS, cliPubBytes, parsed.clientNonce[:], serverPub[:], serverNonce[:], parsed.sni, kemCTHash),
+			protoVersionV2,
+			chosenCipher,
+			&tail,
+		)
+		copy(serverRandom[NonceLen:32], tail[:])
+		flight := buildServerHelloFlightV2(serverRandom, parsed.sessionID, kemCT, serverPub, chosenCipher, prof)
+		return flight, sessCipher, nil
+	}
+
+	// v1.x compatibility path
+	clientPub, err := ecdh.X25519().NewPublicKey(parsed.clientPub[:])
+	if err != nil {
+		return nil, nil, fmt.Errorf("parse client x25519 pub: %w", err)
+	}
+	shared, err := priv.ECDH(clientPub)
+	if err != nil {
+		return nil, nil, fmt.Errorf("x25519 ecdh: %w", err)
+	}
 	keyC2S, ivC2S, hpC2S, keyS2C, ivS2C, hpS2C, err := deriveTLSKeyMaterial(shared, psk, parsed.clientNonce[:], serverNonce[:])
 	if err != nil {
 		return nil, nil, err
 	}
-	// Server TX uses s2c, Server RX uses c2s.
 	sessCipher, err := NewTLSSessionCipher(chosenCipher, keyS2C, ivS2C, hpS2C, keyC2S, ivC2S, hpC2S)
 	if err != nil {
 		return nil, nil, err
@@ -1271,12 +1582,6 @@ func ServerHandleTLSClientHello(psk []byte, isnC, isnS uint32, clientHello []byt
 		serverTag = computeTLSServerTagWithCipher(psk, isnC, isnS, parsed.clientPub[:], parsed.clientNonce[:], serverPub[:], serverNonce[:], parsed.sni, chosenCipher)
 	} else {
 		serverTag = computeTLSServerTag(psk, isnC, isnS, parsed.clientPub[:], parsed.clientNonce[:], serverPub[:], serverNonce[:], parsed.sni)
-	}
-	var prof *TLSFlightProfile
-	if opts.Flights != nil {
-		if p, ok := opts.Flights.Pick(); ok {
-			prof = &p
-		}
 	}
 	flight := buildServerHelloFlight(serverRandom, parsed.sessionID, serverPub, serverTag, chosenCipher, prof)
 	return flight, sessCipher, nil

@@ -25,6 +25,7 @@ type DialFakeTCPFunc func(ctx context.Context) (*faketcp.ClientConn, error)
 
 type poolSlot struct {
 	mu            sync.Mutex
+	hasSession    atomic.Bool
 	fakeConn      *faketcp.ClientConn
 	paced         *PacedPacketConn
 	kcpSess       *kcp.UDPSession
@@ -137,6 +138,7 @@ func (s *poolSlot) isDeadLocked(nowNs int64) (dead bool, noRx time.Duration, tm 
 }
 
 func (s *poolSlot) closeLocked() {
+	s.hasSession.Store(false)
 	if s.smuxSess != nil {
 		_ = s.smuxSess.Close()
 		s.smuxSess = nil
@@ -207,6 +209,9 @@ func (s *poolSlot) inspectForBulk(splitBulk bool) (healthy bool, busy bool, scor
 }
 
 func (s *poolSlot) inspectWithStreams(splitBulk bool) (healthy bool, busy bool, score int, numStreams int) {
+	if !s.hasSession.Load() {
+		return false, false, 0, 0
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.isHealthyLocked() || s.isStalledLocked(time.Now().UnixNano()) {
@@ -265,6 +270,7 @@ type ClientPool struct {
 	fecMemory        *FECMemoryStore
 	fecNegotiated    atomic.Bool // ensure initial FEC negotiation runs once per pool epoch
 	maxBWNegotiated  atomic.Bool
+	v2Logged         atomic.Bool
 	hostPacers       *HostPacerTable
 	stripeReinject   atomic.Bool
 	curAutoStripe        atomic.Int32
@@ -472,7 +478,7 @@ func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isRecon
 			paced.AttachSessionOOB(fakeConn.RemoteAddr(), kcpSess)
 		}
 
-		smuxSess, err := smux.Client(kcpSess, NewSmuxConfig())
+		smuxSess, err := smux.Client(kcpSess, NewSmuxConfigForVersion(fakeConn.ProtocolVersion()))
 		if err != nil {
 			if paced != nil {
 				paced.UnregisterKCPSession(fakeConn.RemoteAddr(), kcpSess)
@@ -487,47 +493,14 @@ func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isRecon
 		slot.paced = paced
 		slot.kcpSess = kcpSess
 		slot.smuxSess = smuxSess
+		slot.hasSession.Store(true)
 		nowDial := time.Now()
 		slot.dialedAt = nowDial
 		slot.rotateAfter = nextSlotRotateAfter(time.Duration(p.slotRotateMinAge.Load()))
 		slot.lastStreamAt.Store(nowDial.UnixNano())
 
-		// Negotiate min(server, client) Brutal bandwidth, max_bandwidth_mbps, and capabilities asynchronously (backwards-compatible).
-		if p.cfg.KCP.BandwidthMbps > 0 || p.cfg.KCP.AutoTuneEnabled() {
-			slot.ctrlStreams.Add(1)
-			go func() {
-				defer slot.ctrlStreams.Add(-1)
-				negotiateClientBandwidth(smuxSess, p.cfg.KCP.BandwidthMbps, func(_ int, effUpMbps int) {
-					if paced != nil && effUpMbps > 0 {
-						paced.SetHostTargetMbps(fakeConn.RemoteAddr(), effUpMbps)
-					}
-				})
-			}()
-		}
 		cliMaxDown := p.cfg.KCP.EffectiveMaxDownBandwidthMbps()
 		cliMaxUp := p.cfg.KCP.EffectiveMaxUpBandwidthMbps()
-		if cliMaxDown > 0 || cliMaxUp > 0 || p.cfg.KCP.AutoTuneEnabled() {
-			slot.ctrlStreams.Add(1)
-			go func() {
-				defer slot.ctrlStreams.Add(-1)
-				negotiateClientMaxBandwidth(smuxSess, cliMaxDown, cliMaxUp, func(effDownMbps, effUpMbps int) {
-					if paced != nil {
-						if effUpMbps > 0 {
-							paced.SetHostMaxTargetMbps(fakeConn.RemoteAddr(), effUpMbps)
-						}
-						if effDownMbps > 0 {
-							paced.SetHostDownMaxTargetMbps(fakeConn.RemoteAddr(), effDownMbps)
-						}
-					}
-					if p.maxBWNegotiated.CompareAndSwap(false, true) {
-						if fnPtr := p.fecLogf.Load(); fnPtr != nil && *fnPtr != nil {
-							(*fnPtr)("[auto-tune] node=%s negotiated max_bandwidth_mbps (down=%d up=%d)",
-								p.currentServerAddr(), effDownMbps, effUpMbps)
-						}
-					}
-				})
-			}()
-		}
 		caps := capWarmStream
 		if p.cfg.StripeConns > 1 || p.cfg.AutoStripeEnabled() {
 			caps |= capStripeReinject
@@ -536,67 +509,200 @@ func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isRecon
 			caps |= capDynamicFEC | capExtFEC | capTailFEC | capHARQ | capStreamFEC
 		}
 		remoteAddr := fakeConn.RemoteAddr()
-		var streamFECNegotiated atomic.Bool
-		slot.ctrlStreams.Add(1)
-		go func() {
-			defer slot.ctrlStreams.Add(-1)
-			negotiateClientCapabilities(smuxSess, caps, func(agreed byte) {
-				if agreed&capStripeReinject != 0 {
-					p.stripeReinject.Store(true)
+
+		if fakeConn.ProtocolVersion() >= 2 {
+			// v2.0+: collapse all startup negotiation into a single randomly padded ctrlOpInitV2 stream.
+			slot.ctrlStreams.Add(1)
+			go func() {
+				defer slot.ctrlStreams.Add(-1)
+				req := ctrlInitV2Request{
+					ReqDownMbps:    p.cfg.KCP.BandwidthMbps,
+					ReqUpMbps:      p.cfg.KCP.BandwidthMbps,
+					ReqMaxDownMbps: cliMaxDown,
+					ReqMaxUpMbps:   cliMaxUp,
+					Caps:           caps,
 				}
-				if paced != nil {
-					paced.EnableSessionFECCaps(remoteAddr, kcpSess,
-						agreed&capDynamicFEC != 0,
-						agreed&capExtFEC != 0,
-						agreed&capTailFEC != 0,
-					)
-					if agreed&capStreamFEC != 0 {
-						streamFECNegotiated.Store(true)
-						paced.EnableSessionStreamFEC(remoteAddr, kcpSess, true)
+				doFEC := false
+				hasMem := false
+				memKey := ""
+				if p.cfg.KCP.AutoFECEnabled() && paced != nil && p.fecNegotiated.CompareAndSwap(false, true) {
+					doFEC = true
+					memKey = p.fecMemoryKey(remoteAddr)
+					memStore := p.getFECMemoryStore()
+					now := time.Now()
+					if lossRatio, hasLoss := memStore.ResolveInitialLoss(memKey, now); hasLoss {
+						paced.SeedHostRXLoss(remoteAddr, lossRatio)
 					}
-				}
-				if kcpSess != nil && agreed&capHARQ != 0 {
-					kcpSess.SetHARQEnabled(true)
-				}
-				if agreed&capWarmStream != 0 {
-					p.warmStreamCap.Store(true)
-					p.kickWarm()
-				}
-			})
-			if p.cfg.KCP.AutoFECEnabled() && paced != nil && p.fecNegotiated.CompareAndSwap(false, true) {
-				memKey := p.fecMemoryKey(remoteAddr)
-				memStore := p.getFECMemoryStore()
-				now := time.Now()
-				if lossRatio, hasLoss := memStore.ResolveInitialLoss(memKey, now); hasLoss {
-					paced.SeedHostRXLoss(remoteAddr, lossRatio)
-				}
-				if bwMbps, minRTTMs, hasResume := memStore.ResolveResume(memKey, now); hasResume {
-					slot.ctrlStreams.Add(1)
-					go func() {
-						defer slot.ctrlStreams.Add(-1)
-						negotiateClientResume(smuxSess, bwMbps, minRTTMs)
-					}()
-				}
-				downPct, upPct, hasMem := memStore.ResolveInitial(memKey, now, extMaxFECPct)
-				negotiateClientFEC(smuxSess, true, hasMem, downPct, upPct, func(dynamic bool, effDown, effUp, maxPct int) {
-					if dynamic {
-						paced.EnableSessionFECCaps(remoteAddr, kcpSess, true, false, false)
+					if bwMbps, minRTTMs, hasResume := memStore.ResolveResume(memKey, now); hasResume {
+						req.ResumeDownMbps = bwMbps
+						req.ResumeMinRTTMs = minRTTMs
 					}
-					appliedUp := paced.SetHostInitialFECPct(remoteAddr, effUp, hasMem)
-					if fnPtr := p.fecLogf.Load(); fnPtr != nil && *fnPtr != nil {
-						mode := "cold-start"
-						if hasMem {
-							mode = "memory"
+					downPct, upPct, hm := memStore.ResolveInitial(memKey, now, extMaxFECPct)
+					hasMem = hm
+					req.WantFEC = true
+					req.WantDynamicFEC = true
+					req.HasFECMem = hm
+					req.FECDownPct = downPct
+					req.FECUpPct = upPct
+				}
+				negotiateClientInitV2(smuxSess, req, func(resp ctrlInitV2Response) {
+					if p.v2Logged.CompareAndSwap(false, true) {
+						if fnPtr := p.fecLogf.Load(); fnPtr != nil && *fnPtr != nil {
+							(*fnPtr)("[v2] node=%s negotiated proto=v2 pq=%v cipher=%s",
+								p.currentServerAddr(), fakeConn.UsedPQ(), fakeConn.NegotiatedCipher())
 						}
-						(*fnPtr)("[auto-fec] node=%s negotiated (%s, dynamic=%v, stream_fec=%v, max=%d%%, init down=%d%% up=%d%%)",
-							memKey, mode, dynamic, streamFECNegotiated.Load(), maxPct, effDown, appliedUp)
+					}
+					if paced != nil && resp.EffUpMbps > 0 {
+						paced.SetHostTargetMbps(remoteAddr, resp.EffUpMbps)
+					}
+					if paced != nil {
+						if resp.EffMaxUpMbps > 0 {
+							paced.SetHostMaxTargetMbps(remoteAddr, resp.EffMaxUpMbps)
+						}
+						if resp.EffMaxDownMbps > 0 {
+							paced.SetHostDownMaxTargetMbps(remoteAddr, resp.EffMaxDownMbps)
+						}
+					}
+					if (resp.EffMaxDownMbps > 0 || resp.EffMaxUpMbps > 0) && p.maxBWNegotiated.CompareAndSwap(false, true) {
+						if fnPtr := p.fecLogf.Load(); fnPtr != nil && *fnPtr != nil {
+							(*fnPtr)("[auto-tune] node=%s negotiated max_bandwidth_mbps (down=%d up=%d)",
+								p.currentServerAddr(), resp.EffMaxDownMbps, resp.EffMaxUpMbps)
+						}
+					}
+					if resp.AgreedCaps&capStripeReinject != 0 {
+						p.stripeReinject.Store(true)
+					}
+					streamFEC := resp.AgreedCaps&capStreamFEC != 0
+					if paced != nil {
+						paced.EnableSessionFECCaps(remoteAddr, kcpSess,
+							resp.AgreedCaps&capDynamicFEC != 0 || (doFEC && resp.DynamicFEC),
+							resp.AgreedCaps&capExtFEC != 0,
+							resp.AgreedCaps&capTailFEC != 0,
+						)
+						if streamFEC {
+							paced.EnableSessionStreamFEC(remoteAddr, kcpSess, true)
+						}
+					}
+					if kcpSess != nil && resp.AgreedCaps&capHARQ != 0 {
+						kcpSess.SetHARQEnabled(true)
+					}
+					if doFEC && paced != nil {
+						appliedUp := paced.SetHostInitialFECPct(remoteAddr, resp.EffFECUp, hasMem)
+						if fnPtr := p.fecLogf.Load(); fnPtr != nil && *fnPtr != nil {
+							mode := "cold-start"
+							if hasMem {
+								mode = "memory"
+							}
+							(*fnPtr)("[auto-fec] node=%s negotiated (%s, dynamic=%v, stream_fec=%v, max=%d%%, init down=%d%% up=%d%%)",
+								memKey, mode, resp.DynamicFEC, streamFEC, resp.MaxFECPct, resp.EffFECDown, appliedUp)
+						}
+					}
+					if resp.AgreedCaps&capWarmStream != 0 {
+						p.warmStreamCap.Store(true)
+						p.kickWarm()
 					}
 				})
+				if p.cfg.AutoStripeEnabled() {
+					p.kickStripeCheck()
+				}
+			}()
+		} else {
+			// Negotiate min(server, client) Brutal bandwidth, max_bandwidth_mbps, and capabilities asynchronously (v1.x backwards-compatible).
+			if p.cfg.KCP.BandwidthMbps > 0 || p.cfg.KCP.AutoTuneEnabled() {
+				slot.ctrlStreams.Add(1)
+				go func() {
+					defer slot.ctrlStreams.Add(-1)
+					negotiateClientBandwidth(smuxSess, p.cfg.KCP.BandwidthMbps, func(_ int, effUpMbps int) {
+						if paced != nil && effUpMbps > 0 {
+							paced.SetHostTargetMbps(fakeConn.RemoteAddr(), effUpMbps)
+						}
+					})
+				}()
 			}
-			if p.cfg.AutoStripeEnabled() {
-				p.kickStripeCheck()
+			if cliMaxDown > 0 || cliMaxUp > 0 || p.cfg.KCP.AutoTuneEnabled() {
+				slot.ctrlStreams.Add(1)
+				go func() {
+					defer slot.ctrlStreams.Add(-1)
+					negotiateClientMaxBandwidth(smuxSess, cliMaxDown, cliMaxUp, func(effDownMbps, effUpMbps int) {
+						if paced != nil {
+							if effUpMbps > 0 {
+								paced.SetHostMaxTargetMbps(fakeConn.RemoteAddr(), effUpMbps)
+							}
+							if effDownMbps > 0 {
+								paced.SetHostDownMaxTargetMbps(fakeConn.RemoteAddr(), effDownMbps)
+							}
+						}
+						if p.maxBWNegotiated.CompareAndSwap(false, true) {
+							if fnPtr := p.fecLogf.Load(); fnPtr != nil && *fnPtr != nil {
+								(*fnPtr)("[auto-tune] node=%s negotiated max_bandwidth_mbps (down=%d up=%d)",
+									p.currentServerAddr(), effDownMbps, effUpMbps)
+							}
+						}
+					})
+				}()
 			}
-		}()
+			var streamFECNegotiated atomic.Bool
+			slot.ctrlStreams.Add(1)
+			go func() {
+				defer slot.ctrlStreams.Add(-1)
+				negotiateClientCapabilities(smuxSess, caps, func(agreed byte) {
+					if agreed&capStripeReinject != 0 {
+						p.stripeReinject.Store(true)
+					}
+					if paced != nil {
+						paced.EnableSessionFECCaps(remoteAddr, kcpSess,
+							agreed&capDynamicFEC != 0,
+							agreed&capExtFEC != 0,
+							agreed&capTailFEC != 0,
+						)
+						if agreed&capStreamFEC != 0 {
+							streamFECNegotiated.Store(true)
+							paced.EnableSessionStreamFEC(remoteAddr, kcpSess, true)
+						}
+					}
+					if kcpSess != nil && agreed&capHARQ != 0 {
+						kcpSess.SetHARQEnabled(true)
+					}
+					if agreed&capWarmStream != 0 {
+						p.warmStreamCap.Store(true)
+						p.kickWarm()
+					}
+				})
+				if p.cfg.KCP.AutoFECEnabled() && paced != nil && p.fecNegotiated.CompareAndSwap(false, true) {
+					memKey := p.fecMemoryKey(remoteAddr)
+					memStore := p.getFECMemoryStore()
+					now := time.Now()
+					if lossRatio, hasLoss := memStore.ResolveInitialLoss(memKey, now); hasLoss {
+						paced.SeedHostRXLoss(remoteAddr, lossRatio)
+					}
+					if bwMbps, minRTTMs, hasResume := memStore.ResolveResume(memKey, now); hasResume {
+						slot.ctrlStreams.Add(1)
+						go func() {
+							defer slot.ctrlStreams.Add(-1)
+							negotiateClientResume(smuxSess, bwMbps, minRTTMs)
+						}()
+					}
+					downPct, upPct, hasMem := memStore.ResolveInitial(memKey, now, extMaxFECPct)
+					negotiateClientFEC(smuxSess, true, hasMem, downPct, upPct, func(dynamic bool, effDown, effUp, maxPct int) {
+						if dynamic {
+							paced.EnableSessionFECCaps(remoteAddr, kcpSess, true, false, false)
+						}
+						appliedUp := paced.SetHostInitialFECPct(remoteAddr, effUp, hasMem)
+						if fnPtr := p.fecLogf.Load(); fnPtr != nil && *fnPtr != nil {
+							mode := "cold-start"
+							if hasMem {
+								mode = "memory"
+							}
+							(*fnPtr)("[auto-fec] node=%s negotiated (%s, dynamic=%v, stream_fec=%v, max=%d%%, init down=%d%% up=%d%%)",
+								memKey, mode, dynamic, streamFECNegotiated.Load(), maxPct, effDown, appliedUp)
+						}
+					})
+				}
+				if p.cfg.AutoStripeEnabled() {
+					p.kickStripeCheck()
+				}
+			}()
+		}
 
 		// Tear down smux/KCP promptly if underlying Fake-TCP receives valid RST or closes.
 		go func(fc *faketcp.ClientConn, pc *PacedPacketConn, ks *kcp.UDPSession, ss *smux.Session) {

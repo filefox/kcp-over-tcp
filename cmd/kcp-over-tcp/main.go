@@ -260,7 +260,7 @@ func runProxy(mode string, args []string, stdout, stderr io.Writer) int {
 	return runServer(ctx, cfg, *autoFW, *fwBackend, counters, logger)
 }
 
-func setupServerFirewall(listenIP string, ports []uint16, sharePort bool, queueNum uint16, autoFW bool, backend string, logger *log.Logger) func() {
+func setupServerFirewall(listenIP string, ports []uint16, sharePort bool, queueNum uint16, autoFW bool, backend string, logger *log.Logger) (func(), bool) {
 	if !autoFW {
 		if sharePort {
 			logger.Println("NOTE: host firewall was NOT modified (--auto-firewall=false). Ensure these share_port NFQUEUE rules are active:")
@@ -271,7 +271,7 @@ func setupServerFirewall(listenIP string, ports []uint16, sharePort bool, queueN
 			} else {
 				logger.Printf("share_port firewall rules unavailable for %s: %v", runtime.GOOS, err)
 			}
-			return func() {}
+			return func() {}, false
 		}
 		logger.Println("NOTE: host firewall was NOT modified (--auto-firewall=false). Ensure these RST-suppression rules are active:")
 		if rules, err := firewall.RenderServerMultiPortRules(runtime.GOOS, listenIP, ports, backend); err == nil {
@@ -281,7 +281,7 @@ func setupServerFirewall(listenIP string, ports []uint16, sharePort bool, queueN
 		} else {
 			logger.Printf("firewall rules unavailable for %s: %v", runtime.GOOS, err)
 		}
-		return func() {}
+		return func() {}, false
 	}
 	var mgr *firewall.Manager
 	var err error
@@ -292,14 +292,14 @@ func setupServerFirewall(listenIP string, ports []uint16, sharePort bool, queueN
 	}
 	if err != nil {
 		logger.Printf("WARNING: auto-firewall init failed (%v); kernel RST packets may disrupt Fake-TCP. Run as root / with CAP_NET_ADMIN or pass --auto-firewall=false to disable.", err)
-		return func() {}
+		return func() {}, false
 	}
 	if err := mgr.Apply(); err != nil {
 		logger.Printf("WARNING: auto-firewall apply failed (%v); kernel RST packets may disrupt Fake-TCP. Run as root / with CAP_NET_ADMIN or pass --auto-firewall=false to disable.", err)
-		return func() {}
+		return func() {}, false
 	}
 	if sharePort {
-		logger.Printf("applied auto-firewall share_port rules (backend=%s, queue=%d, fail-open bypass)", mgr.Backend(), queueNum)
+		logger.Printf("applied auto-firewall share_port rules (backend=%s, queue=%d, fail-open bypass, dyn_hijack=%v)", mgr.Backend(), queueNum, mgr.HasDynamicHijackSet())
 	} else {
 		logger.Printf("applied auto-firewall RST-suppression rules (backend=%s)", mgr.Backend())
 	}
@@ -309,7 +309,7 @@ func setupServerFirewall(listenIP string, ports []uint16, sharePort bool, queueN
 		} else {
 			logger.Printf("cleaned up auto-firewall rules (backend=%s)", mgr.Backend())
 		}
-	}
+	}, mgr.HasDynamicHijackSet()
 }
 
 func dedupFirewallTargets(targets []firewall.Target) []firewall.Target {
@@ -960,12 +960,14 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 		defer nfq.Close()
 	}
 
+	hasDynHijack := false
 	if len(sharedPorts) > 0 {
-		cleanupShareFW := setupServerFirewall(listenIP.String(), sharedPorts, true, queueNum, autoFW, fwBackend, logger)
+		var cleanupShareFW func()
+		cleanupShareFW, hasDynHijack = setupServerFirewall(listenIP.String(), sharedPorts, true, queueNum, autoFW, fwBackend, logger)
 		defer cleanupShareFW()
 	}
 	if len(dedicatedPorts) > 0 {
-		cleanupDedFW := setupServerFirewall(listenIP.String(), dedicatedPorts, false, queueNum, autoFW, fwBackend, logger)
+		cleanupDedFW, _ := setupServerFirewall(listenIP.String(), dedicatedPorts, false, queueNum, autoFW, fwBackend, logger)
 		defer cleanupDedFW()
 	}
 
@@ -1060,13 +1062,14 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 	}
 
 	srvConn, err := faketcp.ListenServer(link, faketcp.ServerConfig{
-		Env:          *env,
-		ListenPort:   listenPort,
-		ListenPorts:  listenPorts,
-		DualStack:    dualStack,
-		SharePort:    useSharePort,
-		SharePorts:   sharedPorts,
-		ShareVerdict: shareVerdict,
+		Env:                *env,
+		ListenPort:         listenPort,
+		ListenPorts:        listenPorts,
+		DualStack:          dualStack,
+		SharePort:          useSharePort,
+		SharePorts:         sharedPorts,
+		ShareDestroyOrphan: useSharePort && hasDynHijack,
+		ShareVerdict:       shareVerdict,
 		PSK:          []byte(cfg.PSK),
 		Cipher:     cfg.Cipher,
 		TLS: crypto.TLSOptions{
@@ -1137,8 +1140,8 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 				return
 			}
 			srvConn.SetTLSFlights(profiles)
-			logger.Printf("TLS ServerHello profile sampled from %s (%d samples, cipher=0x%04x, ccs=%v, records=%v)",
-				probeAddr, len(profiles), profiles[0].CipherSuite, profiles[0].HasCCS, profiles[0].RecordSizes)
+			logger.Printf("TLS ServerHello profile sampled from %s (%d samples, cipher=0x%04x, group=0x%04x, ccs=%v, records=%v, raw_records=%v)",
+				probeAddr, len(profiles), profiles[0].CipherSuite, profiles[0].KeyShareGroup, profiles[0].HasCCS, profiles[0].RecordSizes, profiles[0].RawRecordSizes)
 		}()
 	}
 

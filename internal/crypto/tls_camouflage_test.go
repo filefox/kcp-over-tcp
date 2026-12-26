@@ -432,8 +432,8 @@ func TestTLSCipherNegotiationLegacyAndTamper(t *testing.T) {
 	tampered := append([]byte(nil), SplitTLSRecordsForTCP(flight2, 1360)[0]...)
 	// Flip a byte inside ServerHello serverRandom[16:32] (record[5+4+2+16 : 5+4+2+32]).
 	tampered[30] ^= 0xFF
-	if _, err := ch2.Complete(tampered, CipherAuto); !errors.Is(err, ErrAuthFailed) {
-		t.Fatalf("expected ErrAuthFailed on tampered serverRandom tail, got %v", err)
+	if _, err := ch2.Complete(tampered, CipherAuto); !errors.Is(err, ErrAuthFailed) && !errors.Is(err, ErrInvalidTLSRecord) {
+		t.Fatalf("expected ErrAuthFailed or ErrInvalidTLSRecord on tampered serverRandom tail, got %v", err)
 	}
 }
 

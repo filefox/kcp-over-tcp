@@ -25,10 +25,23 @@ var (
 	ErrUnsupportedVersion = errors.New("unsupported subprotocol version")
 	ErrUnsupportedCommand = errors.New("unsupported subprotocol command")
 	ErrUnsupportedAddr    = errors.New("unsupported address type")
+	ErrInvalidDomain      = errors.New("invalid domain name")
 	ErrUDPPayloadTooLarge = errors.New("udp payload exceeds max size")
 	ErrBufferTooSmall     = errors.New("udp read buffer too small")
 	ErrUDPFragmented      = errors.New("fragmented socks5 udp datagrams are not supported")
 )
+
+func isValidDomainBytes(dom []byte) bool {
+	if len(dom) == 0 || len(dom) > 255 {
+		return false
+	}
+	for _, b := range dom {
+		if b <= 0x20 || b >= 0x7f || b == '[' || b == ']' || b == ':' || b == '/' || b == '\\' {
+			return false
+		}
+	}
+	return true
+}
 
 func encodeAddress(dst []byte, addr string) ([]byte, error) {
 	if addr == "" {
@@ -51,8 +64,8 @@ func encodeAddress(dst []byte, addr string) ([]byte, error) {
 			dst = append(dst, ip.To16()...)
 		}
 	} else {
-		if len(host) == 0 || len(host) > 255 {
-			return nil, fmt.Errorf("invalid domain length %d", len(host))
+		if !isValidDomainBytes([]byte(host)) {
+			return nil, fmt.Errorf("%w: %q", ErrInvalidDomain, host)
 		}
 		dst = append(dst, AddrDomain, byte(len(host)))
 		dst = append(dst, host...)
@@ -90,6 +103,9 @@ func readAddress(r io.Reader) (string, error) {
 		dom := make([]byte, ln[0])
 		if _, err := io.ReadFull(r, dom); err != nil {
 			return "", err
+		}
+		if !isValidDomainBytes(dom) {
+			return "", ErrInvalidDomain
 		}
 		host = string(dom)
 	default:
@@ -211,6 +227,9 @@ func ParseSOCKS5UDPDatagram(pkt []byte) (string, []byte, error) {
 		off++
 		if len(pkt) < off+dlen+2 {
 			return "", nil, io.ErrUnexpectedEOF
+		}
+		if !isValidDomainBytes(pkt[off : off+dlen]) {
+			return "", nil, ErrInvalidDomain
 		}
 		host = string(pkt[off : off+dlen])
 		off += dlen

@@ -2,6 +2,7 @@ package faketcp
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -56,7 +57,13 @@ type ClientConn struct {
 	establishedAt    time.Time
 	handshake        *crypto.ClientHandshake
 	tlsHandshake     *crypto.TLSClientHandshake
+	shBuf            []byte
+	shExpectedLen    int
+	shRcvNxt         uint32
+	shOOO            map[uint32][]byte
 	wireCipherSuite  uint16
+	protoVer         atomic.Uint32
+	usedPQ           atomic.Bool
 	cipher           *crypto.SessionCipher
 	cipherAtomic     atomic.Pointer[crypto.SessionCipher]
 
@@ -85,7 +92,111 @@ const (
 	clientPhaseSynSent     = 0
 	clientPhaseAuthSent    = 1
 	clientPhaseEstablished = 2
+
+	maxClientSHReasm = 2048
+	maxClientSHOOO   = 4
 )
+
+func (c *ClientConn) resetServerHelloReasmLocked() {
+	c.shBuf = nil
+	c.shExpectedLen = 0
+	c.shRcvNxt = 0
+	c.shOOO = nil
+}
+
+// ingestServerHelloLocked reassembles single-segment, split, overlapping, and
+// out-of-order TLS ServerHello records anchored at isnS+1.
+func (c *ClientConn) ingestServerHelloLocked(seq uint32, payload []byte) (fullSH []byte, endSeq uint32, needACK bool, ackNum uint32) {
+	isnStart := c.isnS + 1
+	endSeq = seq + uint32(len(payload))
+	if len(c.shBuf) == 0 {
+		if seq == isnStart && len(payload) > 5 && payload[0] == crypto.TLSRecordHandshake {
+			recLen := int(binary.BigEndian.Uint16(payload[3:5]))
+			total := 5 + recLen
+			if total <= len(payload) || total > maxClientSHReasm {
+				c.shOOO = nil
+				return payload, endSeq, false, 0
+			}
+			c.shBuf = append(c.shBuf[:0], payload...)
+			c.shExpectedLen = total
+			c.shRcvNxt = endSeq
+		} else if len(payload) > 0 && SeqAfter(seq, isnStart) {
+			rel := uint32(seq - isnStart)
+			if int(rel)+len(payload) <= maxClientSHReasm && len(c.shOOO) < maxClientSHOOO {
+				if c.shOOO == nil {
+					c.shOOO = make(map[uint32][]byte, 2)
+				}
+				if prev, exists := c.shOOO[seq]; !exists || len(payload) > len(prev) {
+					c.shOOO[seq] = append([]byte(nil), payload...)
+				}
+				return nil, 0, true, isnStart
+			}
+			return nil, 0, false, 0
+		} else if len(payload) > 5 && payload[0] == crypto.TLSRecordHandshake {
+			return payload, endSeq, false, 0
+		} else {
+			return nil, 0, false, 0
+		}
+	} else if len(payload) > 0 {
+		if !SeqAfter(seq, c.shRcvNxt) {
+			if SeqAfter(endSeq, c.shRcvNxt) {
+				skip := int(c.shRcvNxt - seq)
+				need := c.shExpectedLen - len(c.shBuf)
+				chunk := payload[skip:]
+				if len(chunk) > need {
+					chunk = chunk[:need]
+				}
+				c.shBuf = append(c.shBuf, chunk...)
+				c.shRcvNxt += uint32(len(chunk))
+			}
+		} else if len(c.shOOO) < maxClientSHOOO {
+			rel := uint32(seq - isnStart)
+			if int(rel)+len(payload) <= maxClientSHReasm {
+				if c.shOOO == nil {
+					c.shOOO = make(map[uint32][]byte, 2)
+				}
+				if prev, exists := c.shOOO[seq]; !exists || len(payload) > len(prev) {
+					c.shOOO[seq] = append([]byte(nil), payload...)
+				}
+			}
+		}
+	}
+
+	// Drain any contiguous out-of-order segments unlocked by c.shRcvNxt advancing.
+	for len(c.shOOO) > 0 && len(c.shBuf) < c.shExpectedLen {
+		progressed := false
+		for oSeq, oData := range c.shOOO {
+			if SeqAfter(oSeq, c.shRcvNxt) {
+				continue
+			}
+			delete(c.shOOO, oSeq)
+			oEnd := oSeq + uint32(len(oData))
+			if SeqAfter(oEnd, c.shRcvNxt) {
+				skip := int(c.shRcvNxt - oSeq)
+				need := c.shExpectedLen - len(c.shBuf)
+				chunk := oData[skip:]
+				if len(chunk) > need {
+					chunk = chunk[:need]
+				}
+				c.shBuf = append(c.shBuf, chunk...)
+				c.shRcvNxt += uint32(len(chunk))
+			}
+			progressed = true
+			break
+		}
+		if !progressed {
+			break
+		}
+	}
+
+	if len(c.shBuf) >= c.shExpectedLen {
+		fullSH = append([]byte(nil), c.shBuf[:c.shExpectedLen]...)
+		endSeq = c.shRcvNxt
+		c.shOOO = nil
+		return fullSH, endSeq, false, 0
+	}
+	return nil, 0, true, c.shRcvNxt
+}
 
 // DialClient establishes a stateful Fake-TCP + 1-RTT X25519/PSK authenticated PacketConn
 // over an exclusive RawLink.
@@ -444,6 +555,27 @@ func (c *ClientConn) sendCloseNotice() {
 	}
 	frame := c.pool.Get()
 	hdrLen := c.tpl.HeaderLen()
+	var sealedLen int
+	if cipher.ProtocolVersion() >= 2 {
+		c.stateMu.Lock()
+		seq := c.sndNxt
+		sealedLen = cipher.BuildV2CloseNotify(frame[hdrLen:], seq)
+		if sealedLen <= 0 {
+			c.stateMu.Unlock()
+			c.pool.Put(frame)
+			return
+		}
+		c.sndNxt += uint32(sealedLen)
+		c.stateMu.Unlock()
+		ack := c.rcvNxtAtomic.Load()
+		win := c.winTrack.advertise(len(c.rxCh), cap(c.rxCh), seq)
+		frameLen, err := c.tpl.BuildDataFrameWithOpts(frame[:], sealedLen, seq, ack, packet.FlagPSH|packet.FlagACK, win, c.nextIPID())
+		if err == nil {
+			_ = c.writer(frame[:frameLen])
+		}
+		c.pool.Put(frame)
+		return
+	}
 	sealedLen, err := cipher.SealInto(frame[hdrLen:], closeNoticePayload)
 	if err != nil {
 		c.pool.Put(frame)
@@ -458,6 +590,36 @@ func (c *ClientConn) sendCloseNotice() {
 	frameLen, err := c.tpl.BuildDataFrameWithOpts(frame[:], sealedLen, seq, ack, packet.FlagPSH|packet.FlagACK, win, c.nextIPID())
 	if err == nil {
 		_ = c.writer(frame[:frameLen])
+	}
+	c.pool.Put(frame)
+}
+
+func (c *ClientConn) sendV2Keepalive(isPong bool) {
+	if c.phaseAtomic.Load() != clientPhaseEstablished {
+		return
+	}
+	cipher := c.cipherAtomic.Load()
+	if cipher == nil || cipher.ProtocolVersion() < 2 {
+		return
+	}
+	frame := c.pool.Get()
+	hdrLen := c.tpl.HeaderLen()
+	sealedLen, err := cipher.SealV2KeepaliveInto(frame[hdrLen:], isPong)
+	if err != nil {
+		c.pool.Put(frame)
+		return
+	}
+	c.stateMu.Lock()
+	seq := c.sndNxt
+	c.sndNxt += uint32(sealedLen)
+	c.stateMu.Unlock()
+	ack := c.rcvNxtAtomic.Load()
+	win := c.winTrack.advertise(len(c.rxCh), cap(c.rxCh), seq)
+	frameLen, err := c.tpl.BuildDataFrameWithOpts(frame[:], sealedLen, seq, ack, packet.FlagPSH|packet.FlagACK, win, c.nextIPID())
+	if err == nil {
+		if c.writer(frame[:frameLen]) == nil {
+			c.lastTxNano.Store(time.Now().UnixNano())
+		}
 	}
 	c.pool.Put(frame)
 }
@@ -582,7 +744,16 @@ func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[pac
 			outLen = len(plain)
 		}
 		if err != nil {
-			firstByte := pkt.Payload[0]
+			if errors.Is(err, crypto.ErrV2KeepalivePing) || errors.Is(err, crypto.ErrV2KeepalivePong) {
+				c.winTrack.onRecv(uint32(len(pkt.Payload)))
+				advanceSeqAtomic(&c.rcvNxtAtomic, pkt.Seq+uint32(len(pkt.Payload)))
+				c.lastRxNano.Store(time.Now().UnixNano())
+				c.pool.Put(outBuf)
+				if errors.Is(err, crypto.ErrV2KeepalivePing) {
+					go c.sendV2Keepalive(true)
+				}
+				return
+			}
 			payloadLen := uint32(len(pkt.Payload))
 			// Fallback: small-packet GRO coalescing (<= maxTCPPayload) — split and decrypt each sub-frame.
 			if ownedBuf == nil && payloadLen >= 48 {
@@ -598,6 +769,16 @@ func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[pac
 						pl, serr := cipher.OpenInto(sb[:], sub)
 						if serr != nil {
 							c.pool.Put(sb)
+							if errors.Is(serr, crypto.ErrV2KeepalivePing) || errors.Is(serr, crypto.ErrV2KeepalivePong) {
+								delivered = true
+								c.winTrack.onRecv(uint32(len(sub)))
+								advanceSeqAtomic(&c.rcvNxtAtomic, subSeq+uint32(len(sub)))
+								if errors.Is(serr, crypto.ErrV2KeepalivePing) {
+									go c.sendV2Keepalive(true)
+								}
+								subSeq += uint32(len(sub))
+								continue
+							}
 							break
 						}
 						delivered = true
@@ -621,11 +802,11 @@ func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[pac
 				}
 			}
 			c.pool.Put(outBuf)
-			if c.cfg.TLS.Enabled && firstByte == crypto.TLSRecordAppData {
+			if c.cfg.TLS.Enabled {
 				endSeq := pkt.Seq + payloadLen
 				c.stateMu.Lock()
 				isTrailingCert := !c.establishedAt.IsZero() && time.Since(c.establishedAt) < 3*time.Second &&
-					(pkt.Seq-c.serverAuthEndSeq) < 12288
+					uint32(pkt.Seq-c.serverAuthEndSeq) < 16384
 				c.stateMu.Unlock()
 				if isTrailingCert {
 					advanceSeqAtomic(&c.rcvNxtAtomic, endSeq)
@@ -703,10 +884,23 @@ func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[pac
 		var sessCipher *crypto.SessionCipher
 		var err error
 		matched := false
+		endSeq := pkt.Seq + uint32(len(pkt.Payload))
 		if c.cfg.TLS.Enabled {
-			if len(pkt.Payload) > 5 && pkt.Payload[0] == crypto.TLSRecordHandshake && tlsHS != nil {
+			if tlsHS != nil {
+				c.stateMu.Lock()
+				fullSH, reasmEnd, needACK, ackNum := c.ingestServerHelloLocked(pkt.Seq, pkt.Payload)
+				authSeq := c.sndNxt
+				c.stateMu.Unlock()
+				if needACK {
+					_ = c.sendACK(authSeq, ackNum)
+					return
+				}
+				if fullSH == nil {
+					return
+				}
+				endSeq = reasmEnd
 				matched = true
-				sessCipher, err = tlsHS.Complete(pkt.Payload, c.cfg.Cipher)
+				sessCipher, err = tlsHS.Complete(fullSH, c.cfg.Cipher)
 			}
 		} else {
 			if len(pkt.Payload) == crypto.AuthFrameLen && pkt.Payload[0] == crypto.FrameServerAuth && hs != nil {
@@ -716,6 +910,11 @@ func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[pac
 		}
 		if matched {
 			if err != nil {
+				if c.cfg.TLS.Enabled {
+					c.stateMu.Lock()
+					c.resetServerHelloReasmLocked()
+					c.stateMu.Unlock()
+				}
 				if c.cfg.Hooks.OnAuthDrop != nil {
 					c.cfg.Hooks.OnAuthDrop()
 				}
@@ -725,13 +924,17 @@ func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[pac
 			if c.phase == clientPhaseAuthSent {
 				if tlsHS != nil {
 					c.wireCipherSuite = tlsHS.WireCipherSuite()
+					c.protoVer.Store(uint32(tlsHS.ProtocolVersion()))
+					c.usedPQ.Store(tlsHS.UsedPQ())
+				} else {
+					c.protoVer.Store(1)
 				}
+				c.resetServerHelloReasmLocked()
 				c.cipher = sessCipher
 				c.cipherAtomic.Store(sessCipher)
 				c.handshake = nil
 				c.tlsHandshake = nil
 				c.sndNxt = c.isnC + 1 + c.authPayloadLen
-				endSeq := pkt.Seq + uint32(len(pkt.Payload))
 				advanceSeqAtomic(&c.rcvNxtAtomic, endSeq)
 				c.serverAuthEndSeq = endSeq
 				c.establishedAt = time.Now()
@@ -750,7 +953,13 @@ func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[pac
 
 func (c *ClientConn) keepaliveLoop() {
 	base := c.cfg.KeepaliveInterval
+	isV2 := c.protoVer.Load() >= 2
 	nextWait := func() time.Duration {
+		if isV2 {
+			// Variable-interval keepalive in [5s, 12s) to keep NAT/idle liveness
+			// safely below slotSilentDeadNoRx (25s) without periodic spikes.
+			return 5*time.Second + time.Duration(cryptoRandUint32()%7000)*time.Millisecond
+		}
 		// Randomize heartbeat interval in [0.75x, 1.50x] to eliminate fixed periodic spikes.
 		jitterPct := 75 + int(cryptoRandUint32()%76)
 		d := time.Duration(int64(base) * int64(jitterPct) / 100)
@@ -766,12 +975,23 @@ func (c *ClientConn) keepaliveLoop() {
 		case <-c.doneCh:
 			return
 		case <-timer.C:
-			lastTx := time.Unix(0, c.lastTxNano.Load())
-			if time.Since(lastTx) >= base {
-				c.stateMu.Lock()
-				s := c.sndNxt
-				c.stateMu.Unlock()
-				_ = c.sendACK(s, c.rcvNxtAtomic.Load())
+			if isV2 {
+				sinceRx := time.Since(time.Unix(0, c.lastRxNano.Load()))
+				if sinceRx >= 4*time.Second {
+					c.sendV2Keepalive(false)
+				}
+				if sinceRx >= 14*time.Second {
+					timer.Reset(2*time.Second + time.Duration(cryptoRandUint32()%2000)*time.Millisecond)
+					continue
+				}
+			} else {
+				lastTx := time.Unix(0, c.lastTxNano.Load())
+				if time.Since(lastTx) >= base {
+					c.stateMu.Lock()
+					s := c.sndNxt
+					c.stateMu.Unlock()
+					_ = c.sendACK(s, c.rcvNxtAtomic.Load())
+				}
 			}
 			timer.Reset(nextWait())
 		}
@@ -806,6 +1026,16 @@ func (c *ClientConn) NegotiatedCipher() string {
 		return sc.Name()
 	}
 	return c.cfg.Cipher
+}
+
+// ProtocolVersion returns the negotiated framing protocol version (1 or 2).
+func (c *ClientConn) ProtocolVersion() uint8 {
+	return uint8(c.protoVer.Load())
+}
+
+// UsedPQ reports whether the TLS handshake completed with X25519MLKEM768.
+func (c *ClientConn) UsedPQ() bool {
+	return c.usedPQ.Load()
 }
 
 func (c *ClientConn) ReadFrom(p []byte) (int, net.Addr, error) {
@@ -940,6 +1170,9 @@ func (c *ClientConn) SafeKCPMTU(fecEnabled bool) int {
 	overhead := packet.AEADHeaderLen + packet.AEADTagLen
 	if c.cfg.TLS.Enabled {
 		overhead = packet.TLSDataHeaderLen + packet.AEADTagLen
+		if c.protoVer.Load() >= 2 {
+			overhead++
+		}
 	}
 	if fecEnabled {
 		overhead += 10

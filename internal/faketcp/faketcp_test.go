@@ -1116,13 +1116,14 @@ func TestIPv6ClientServerTLSAndBatch(t *testing.T) {
 		t.Errorf("RemoteAddr = %q, want [2001:db8:2::20]:443", cli.RemoteAddr().String())
 	}
 
-	// Single-packet WriteTo/ReadFrom up to MaxTLSPlaintextV6 (1411B)
-	payload := bytes.Repeat([]byte{0x6B}, packet.MaxTLSPlaintextV6)
+	// Single-packet WriteTo/ReadFrom up to v2 MaxTLSPlaintextV6 - 1 (1410B)
+	maxV2V6 := packet.MaxTLSPlaintextV6 - 1
+	payload := bytes.Repeat([]byte{0x6B}, maxV2V6)
 	if _, err := cli.WriteTo(payload, cli.RemoteAddr()); err != nil {
-		t.Fatalf("cli.WriteTo(v6 1411B): %v", err)
+		t.Fatalf("cli.WriteTo(v6 %dB): %v", maxV2V6, err)
 	}
-	// Oversized IPv6 TLS plaintext (1412B) must be rejected cleanly.
-	if _, err := cli.WriteTo(make([]byte, packet.MaxTLSPlaintextV6+1), cli.RemoteAddr()); err == nil {
+	// Oversized IPv6 TLS v2 plaintext (1411B) must be rejected cleanly.
+	if _, err := cli.WriteTo(make([]byte, maxV2V6+1), cli.RemoteAddr()); err == nil {
 		t.Fatalf("expected error for oversized IPv6 TLS plaintext")
 	}
 

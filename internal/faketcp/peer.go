@@ -115,6 +115,9 @@ func (a *PeerAddr) Key() PeerKey {
 func maxPlaintextForTemplate(tpl *packet.HeaderTemplate, cipher *crypto.SessionCipher) int {
 	if tpl != nil && tpl.IsIPv6() {
 		if cipher.IsTLSMode() {
+			if cipher.ProtocolVersion() >= 2 {
+				return packet.MaxTLSPlaintextV6 - 1
+			}
 			return packet.MaxTLSPlaintextV6
 		}
 		return packet.MaxPlaintextLenV6
