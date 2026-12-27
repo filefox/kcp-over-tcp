@@ -43,10 +43,11 @@ type ServerConfig struct {
 }
 
 const (
-	maxPendingTLSClientHello = 4096
-	maxPendingTLSOOO         = 4
-	maxShareNFQHeld          = 16
-	shareNFQTimeout          = 1500 * time.Millisecond
+	maxPendingTLSClientHello   = 4096
+	maxPendingTLSOOO           = 4
+	maxShareNFQHeld            = 16
+	shareNFQTimeout            = 1500 * time.Millisecond
+	cachedAuthRetryMinInterval = 100 * time.Millisecond
 )
 
 type nfqHeldPkt struct {
@@ -92,6 +93,7 @@ type activePeer struct {
 	hasCachedAuth    atomic.Bool
 	lastSeen         atomic.Int64
 	lastAuthRx       atomic.Int64
+	lastAuthReplyNs  atomic.Int64
 	lastTxNano       atomic.Int64
 	ipID             atomic.Uint32
 	peerMSS          uint16
@@ -663,6 +665,7 @@ func (s *ServerConn) HandleSharePacket(nfqID uint32, rawIP []byte) {
 	peer.ipID.Store(initIPID)
 	peer.lastSeen.Store(now.UnixNano())
 	peer.lastAuthRx.Store(now.UnixNano())
+	peer.lastAuthReplyNs.Store(now.UnixNano())
 	peer.lastTxNano.Store(now.UnixNano())
 	localScale := serverProfileLinux.wscale
 	if kernelWScale >= 0 {
@@ -791,7 +794,12 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 		peerMSS := ap.peerMSS
 		ap.mu.Unlock()
 		if len(cached) > 0 {
-			ap.lastSeen.Store(now.UnixNano())
+			nowNs := now.UnixNano()
+			prevReplyNs := ap.lastAuthReplyNs.Load()
+			if nowNs-prevReplyNs < int64(cachedAuthRetryMinInterval) || !ap.lastAuthReplyNs.CompareAndSwap(prevReplyNs, nowNs) {
+				return
+			}
+			ap.lastSeen.Store(nowNs)
 			segMax := effectiveSegMSSWithLocal(&tpl, peerMSS, ap.localMSS)
 			if segMax > 1200 {
 				segMax = 1200
@@ -913,6 +921,7 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 	peer.ipID.Store(pe.ipID.Load())
 	peer.lastSeen.Store(now.UnixNano())
 	peer.lastAuthRx.Store(now.UnixNano())
+	peer.lastAuthReplyNs.Store(now.UnixNano())
 	peer.lastTxNano.Store(now.UnixNano())
 	peer.winTrack.init(serverProfileLinux.initWindow(pe.tpl.IsIPv6()), serverProfileLinux.maxWin, serverProfileLinux.wscale)
 	peer.winTrack.setNegotiatedScale(serverProfileLinux.wscale, pe.peerOffer.Scale)

@@ -371,7 +371,7 @@ func TestV2SharePortLowKernelMSSAndCachedServerHelloRetry(t *testing.T) {
 		t.Fatal("expected initial ServerHello flight")
 	}
 
-	// Simulate dropped initial ServerHello: client retransmits ClientHello seg1 at isnC+1 into handleFrame.
+	// Simulate immediate rawlink/NFQUEUE race duplicate: MUST be suppressed (no double ServerHello).
 	var retryPkt packet.ParsedFrame
 	retryPkt.SrcIP = cliEnv.LocalIP
 	retryPkt.DstIP = srvEnv.LocalIP
@@ -381,6 +381,18 @@ func TestV2SharePortLowKernelMSSAndCachedServerHelloRetry(t *testing.T) {
 	retryPkt.Ack = isnS + 1
 	retryPkt.Flags = packet.FlagACK
 	retryPkt.Payload = seg1[:1200]
+	srv.handleFrame(&retryPkt, time.Now().UnixNano())
+	select {
+	case raw := <-txCh:
+		var pf packet.ParsedFrame
+		if packet.ParseFrame(raw, true, &pf) == nil && len(pf.Payload) > 0 {
+			t.Fatalf("expected immediate duplicate ClientHello to be suppressed, got %dB payload", len(pf.Payload))
+		}
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// Simulate dropped initial ServerHello: client retransmits ClientHello seg1 after retry cooldown.
+	time.Sleep(cachedAuthRetryMinInterval + 20*time.Millisecond)
 	srv.handleFrame(&retryPkt, time.Now().UnixNano())
 
 	// Assert cached ServerHello was retransmitted in share_port mode with every segment <= 1200B.

@@ -91,7 +91,7 @@ func nextSlotRotateAfter(minAge time.Duration) time.Duration {
 var (
 	slotStallNoRx      = 3 * time.Second
 	slotDeadNoRx       = 8 * time.Second
-	slotSilentDeadNoRx = 25 * time.Second
+	slotSilentDeadNoRx = 35 * time.Second
 )
 
 func (s *poolSlot) isHealthyLocked() bool {

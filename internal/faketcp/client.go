@@ -958,9 +958,10 @@ func (c *ClientConn) keepaliveLoop() {
 	isTLS := c.cfg.TLS.Enabled
 	nextWait := func() time.Duration {
 		if isTLS {
-			// Variable-interval keepalive in [5s, 12s) to keep NAT/idle liveness
-			// safely below slotSilentDeadNoRx (25s) without periodic spikes.
-			return 5*time.Second + time.Duration(cryptoRandUint32()%7000)*time.Millisecond
+			// Variable-interval keepalive in [5s, 10s) to keep NAT/idle liveness
+			// safely below serverDeadNoRx (25s) and slotSilentDeadNoRx (35s)
+			// without periodic spikes.
+			return 5*time.Second + time.Duration(cryptoRandUint32()%5000)*time.Millisecond
 		}
 		// Randomize heartbeat interval in [0.75x, 1.50x] to eliminate fixed periodic spikes.
 		jitterPct := 75 + int(cryptoRandUint32()%76)
@@ -979,10 +980,14 @@ func (c *ClientConn) keepaliveLoop() {
 		case <-timer.C:
 			if isTLS {
 				sinceRx := time.Since(time.Unix(0, c.lastRxNano.Load()))
-				if sinceRx >= 4*time.Second {
-					c.sendV2Keepalive(false)
+				if sinceRx < 4*time.Second {
+					// Avoid a long blind sleep right after skipping a keepalive so
+					// idle gap stays bounded under ~10s with 0% loss.
+					timer.Reset(3*time.Second + time.Duration(cryptoRandUint32()%3000)*time.Millisecond)
+					continue
 				}
-				if sinceRx >= 14*time.Second {
+				c.sendV2Keepalive(false)
+				if sinceRx >= 10*time.Second {
 					timer.Reset(2*time.Second + time.Duration(cryptoRandUint32()%2000)*time.Millisecond)
 					continue
 				}

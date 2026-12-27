@@ -16,8 +16,8 @@ import (
 )
 
 var (
-	serverDeadNoRx       = 12 * time.Second
-	serverSilentDeadNoRx = 35 * time.Second
+	serverDeadNoRx       = 25 * time.Second
+	serverSilentDeadNoRx = 55 * time.Second
 )
 
 type Server struct {
