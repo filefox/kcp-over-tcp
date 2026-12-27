@@ -403,3 +403,49 @@ func TestV2KeepaliveAndCloseNotify(t *testing.T) {
 		t.Fatal("VerifyV2CloseNotify accepted tampered record")
 	}
 }
+
+func TestV2BuiltInServerHelloFlightHasFourHandshakeRecords(t *testing.T) {
+	psk := []byte("v2-sh-4rec-psk")
+	for _, tc := range []struct {
+		cipher    string
+		wantFinSz int
+	}{
+		{CipherAES128GCM, 53},
+		{CipherChaCha20Poly1305, 53},
+		{CipherAES256GCM, 69},
+	} {
+		t.Run(tc.cipher, func(t *testing.T) {
+			opts := TLSOptions{Enabled: true, SNI: "www.example.com", Fingerprint: "chrome", Cipher: tc.cipher}
+			_, chBytes, err := NewTLSClientHandshake(psk, 111, 222, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			flight, _, err := ServerHandleTLSClientHello(psk, 111, 222, chBytes, tc.cipher, TLSOptions{
+				Enabled:     true,
+				ServerNames: []string{"www.example.com"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var appLens []int
+			cur := flight
+			for len(cur) >= 5 {
+				rt := cur[0]
+				rl := int(cur[3])<<8 | int(cur[4])
+				if 5+rl > len(cur) {
+					t.Fatalf("truncated TLS record in flight")
+				}
+				if rt == TLSRecordAppData {
+					appLens = append(appLens, rl)
+				}
+				cur = cur[5+rl:]
+			}
+			if len(appLens) != 4 {
+				t.Fatalf("built-in ServerHello flight AppData record count = %d (%v), want 4 (EE, Cert, CertVerify, Finished)", len(appLens), appLens)
+			}
+			if appLens[3] != tc.wantFinSz {
+				t.Fatalf("ServerFinished record len = %d, want %d", appLens[3], tc.wantFinSz)
+			}
+		})
+	}
+}

@@ -23,16 +23,15 @@ type tcpStackProfile struct {
 
 var (
 	// Windows desktop profile matching Chrome/Firefox desktop TLS ClientHello fingerprints.
-	// Initial post-handshake window is sized for high-BDP Brutal bursts (8 MiB per pipe,
-	// auto-tuning to ~16 MiB) so strict stateful nf_conntrack / cloud firewalls never drop
-	// initial full-rate flights as out-of-window.
+	// Starts at an OS-realistic 256 KiB receive window (scaled 1024 with WScale=8) and
+	// auto-tunes rapidly up to ~16 MiB as bulk data arrives.
 	clientProfileWindows = tcpStackProfile{
 		ttl:       128,
 		wscale:    8,
 		synWinV4:  packet.LinuxSYNWindowV4, // 64240
 		synWinV6:  packet.LinuxSYNWindowV6, // 64800
-		initWinV4: 8 << 20,                 // 8 MiB (scaled 32768)
-		initWinV6: 8 << 20,                 // 8 MiB (scaled 32768)
+		initWinV4: 256 << 10,               // 256 KiB (scaled 1024)
+		initWinV6: 256 << 10,               // 256 KiB (scaled 1024)
 		maxWin:    65535 << 8,              // ~16 MiB
 	}
 	// macOS desktop profile matching Safari TLS ClientHello fingerprints.
@@ -42,18 +41,18 @@ var (
 		zeroIPID:  true,
 		synWinV4:  65535,
 		synWinV6:  65535,
-		initWinV4: 2 << 20,    // 2 MiB (scaled 32768)
-		initWinV6: 2 << 20,    // 2 MiB (scaled 32768)
+		initWinV4: 128 << 10,  // 128 KiB (scaled 2048)
+		initWinV6: 128 << 10,  // 128 KiB (scaled 2048)
 		maxWin:    65535 << 6, // ~4 MiB
 	}
-	// Linux server profile (WScale=7, SYN-ACK IP ID=0, 4 MiB -> 8 MiB high-BDP auto-tuning).
+	// Linux server profile (WScale=7, SYN-ACK IP ID=0, 128 KiB -> 8 MiB auto-tuning).
 	serverProfileLinux = tcpStackProfile{
 		ttl:       64,
 		wscale:    7,
 		synWinV4:  packet.LinuxSYNWindowV4, // 64240
 		synWinV6:  packet.LinuxSYNWindowV6, // 64800
-		initWinV4: 4 << 20,                 // 4 MiB (scaled 32768)
-		initWinV6: 4 << 20,                 // 4 MiB (scaled 32768)
+		initWinV4: 128 << 10,               // 128 KiB (scaled 1024)
+		initWinV6: 128 << 10,               // 128 KiB (scaled 1024)
 		maxWin:    65535 << 7,              // ~8 MiB
 	}
 )
@@ -163,7 +162,8 @@ func (w *tcpWindowTracker) setNegotiatedScale(localScale uint8, peerScale int8) 
 }
 
 // onRecv records n received payload bytes and grows the receive buffer smoothly
-// up to maxWin once half the current window has been received (OS auto-tuning).
+// up to maxWin as data arrives (ramping quickly past small initial OS windows so
+// high-BDP transfers never stall behind stateful firewalls).
 func (w *tcpWindowTracker) onRecv(n uint32) {
 	if n == 0 {
 		return
@@ -174,8 +174,18 @@ func (w *tcpWindowTracker) onRecv(n uint32) {
 	if curWin == 0 || curWin >= maxWin {
 		return
 	}
-	if w.tuned.Add(n) >= curWin/2 {
+	threshold := curWin / 2
+	if curWin < (1 << 20) {
+		threshold = curWin / 4
+	}
+	if threshold == 0 {
+		threshold = 1
+	}
+	if w.tuned.Add(n) >= threshold {
 		next := curWin * 2
+		if curWin < (1 << 20) {
+			next = curWin * 4
+		}
 		if next > maxWin || next < curWin {
 			next = maxWin
 		}

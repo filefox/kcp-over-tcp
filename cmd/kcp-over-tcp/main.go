@@ -513,7 +513,14 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 	cancelResolve()
 
 	fwState := newClientFirewallState(fwTargets, autoFW, fwBackend, logger)
-	defer fwState.cleanup()
+	defer func() {
+		// Briefly keep client RST-suppression rules active after pools emit close_notify+FIN
+		// so server FIN|ACK replies arriving ~1 RTT later do not trigger a kernel RST leak.
+		if autoFW {
+			time.Sleep(250 * time.Millisecond)
+		}
+		fwState.cleanup()
+	}()
 
 	var clashSrv *clash.ProviderServer
 	if cfg.ClashProvider.Listen != "" {
@@ -1032,11 +1039,7 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 	defer link.Close()
 
 	fallbackAddr := ""
-	if useSharePort {
-		// In share_port mode, unauthenticated flows pass natively through the kernel
-		// to the existing service listening on listenPort (e.g. Caddy on :443).
-		fallbackAddr = ""
-	} else if cfg.TLS.Enabled {
+	if cfg.TLS.Enabled && (!useSharePort || len(dedicatedPorts) > 0) {
 		fb := strings.TrimSpace(cfg.TLS.FallbackAddr)
 		switch strings.ToLower(fb) {
 		case "none", "off", "false":
@@ -1120,29 +1123,66 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 
 	// Sample real fallback site's TLS 1.3 ServerHello cipher suite and encrypted
 	// record length profile in the background (non-blocking startup).
-	probeAddr := fallbackAddr
-	if probeAddr == "" && useSharePort && cfg.TLS.Enabled {
-		probeAddr = net.JoinHostPort("127.0.0.1", fmt.Sprintf("%d", listenPort))
-	}
-	if cfg.TLS.Enabled && probeAddr != "" {
-		probeSNI := ""
-		if len(cfg.TLS.ServerNames) > 0 {
-			probeSNI = strings.TrimSpace(cfg.TLS.ServerNames[0])
+	if cfg.TLS.Enabled {
+		type probeTarget struct {
+			addr string
+			sni  string
 		}
-		alpn := append([]string(nil), cfg.TLS.ALPN...)
-		go func() {
-			probeCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
-			defer cancel()
-			dialer := netbind.NewDialer(2500*time.Millisecond, cfg.OutboundInterface)
-			profiles, err := crypto.ProbeSiteTLSWithDialer(probeCtx, dialer.DialContext, probeAddr, probeSNI, alpn, 3)
-			if err != nil {
-				logger.Printf("TLS ServerHello profile probe skipped (%s): %v", probeAddr, err)
-				return
+		var targets []probeTarget
+		if useSharePort && len(sharedPorts) > 0 {
+			localAddr := net.JoinHostPort("127.0.0.1", fmt.Sprintf("%d", sharedPorts[0]))
+			if len(cfg.TLS.ServerNames) > 0 {
+				for _, sn := range cfg.TLS.ServerNames {
+					sn = strings.TrimSpace(sn)
+					if sn != "" {
+						targets = append(targets, probeTarget{addr: localAddr, sni: sn})
+					}
+				}
+			} else {
+				targets = append(targets, probeTarget{addr: localAddr})
 			}
-			srvConn.SetTLSFlights(profiles)
-			logger.Printf("TLS ServerHello profile sampled from %s (%d samples, cipher=0x%04x, group=0x%04x, ccs=%v, records=%v)",
-				probeAddr, len(profiles), profiles[0].CipherSuite, profiles[0].KeyShareGroup, profiles[0].HasCCS, profiles[0].RecordSizes)
-		}()
+		}
+		if fallbackAddr != "" {
+			probeSNI := ""
+			if len(cfg.TLS.ServerNames) > 0 {
+				probeSNI = strings.TrimSpace(cfg.TLS.ServerNames[0])
+			}
+			targets = append(targets, probeTarget{addr: fallbackAddr, sni: probeSNI})
+		} else if useSharePort && !strings.EqualFold(strings.TrimSpace(cfg.TLS.FallbackAddr), "none") &&
+			!strings.EqualFold(strings.TrimSpace(cfg.TLS.FallbackAddr), "off") &&
+			!strings.EqualFold(strings.TrimSpace(cfg.TLS.FallbackAddr), "false") &&
+			len(cfg.TLS.ServerNames) > 0 && strings.TrimSpace(cfg.TLS.ServerNames[0]) != "" {
+			sn := strings.TrimSpace(cfg.TLS.ServerNames[0])
+			targets = append(targets, probeTarget{addr: net.JoinHostPort(sn, "443"), sni: sn})
+		}
+		if len(targets) > 0 {
+			alpn := append([]string(nil), cfg.TLS.ALPN...)
+			go func() {
+				dialer := netbind.NewDialer(2500*time.Millisecond, cfg.OutboundInterface)
+				var lastErr error
+				var lastAddr string
+				for _, t := range targets {
+					if ctx.Err() != nil {
+						return
+					}
+					probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+					profiles, err := crypto.ProbeSiteTLSWithDialer(probeCtx, dialer.DialContext, t.addr, t.sni, alpn, 3)
+					cancel()
+					if err != nil {
+						lastErr = err
+						lastAddr = t.addr
+						continue
+					}
+					srvConn.SetTLSFlights(profiles)
+					logger.Printf("TLS ServerHello profile sampled from %s (sni=%s, %d samples, cipher=0x%04x, group=0x%04x, ccs=%v, records=%v)",
+						t.addr, t.sni, len(profiles), profiles[0].CipherSuite, profiles[0].KeyShareGroup, profiles[0].HasCCS, profiles[0].RecordSizes)
+					return
+				}
+				if lastErr != nil {
+					logger.Printf("TLS ServerHello profile probe skipped (%s): %v", lastAddr, lastErr)
+				}
+			}()
+		}
 	}
 
 	tunSrv, err := tunnel.NewServer(srvConn, cfg, func(stream net.Conn) {

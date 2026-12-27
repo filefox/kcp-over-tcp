@@ -46,7 +46,8 @@ const (
 	maxPendingTLSClientHello   = 4096
 	maxPendingTLSOOO           = 4
 	maxShareNFQHeld            = 16
-	shareNFQTimeout            = 1500 * time.Millisecond
+	shareNFQTimeout            = 350 * time.Millisecond
+	minShareTLSSeg1Bytes       = 512
 	cachedAuthRetryMinInterval = 100 * time.Millisecond
 )
 
@@ -568,9 +569,14 @@ func (s *ServerConn) HandleSharePacket(nfqID uint32, rawIP []byte) {
 	}
 
 	isNativeCandidate := !chStarted && heldCount == 0 && !hasOOO && pkt.Seq == isnC+1 && len(pkt.Payload) == crypto.AuthFrameLen && pkt.Payload[0] == crypto.FrameClientAuth
-	_, isTLSStart := isTLSClientHelloStart(pkt.Payload)
+	tlsTotal, isTLSStart := isTLSClientHelloStart(pkt.Payload)
 	isOOOAfterISN := !chStarted && SeqAfter(pkt.Seq, isnC+1)
-	if !chStarted && !isTLSStart && !isNativeCandidate && !isOOOAfterISN && heldCount == 0 && !hasOOO {
+	// Real kcp-over-tcp ClientHellos always segment at >= 536B (MSS floor). Tiny
+	// partial ClientHello probes (<512B declaring a larger record) are passed straight
+	// to the kernel service with zero NFQUEUE hold delay to prevent slow-split timing oracles.
+	isTinySplitTLSProbe := !chStarted && heldCount == 0 && !hasOOO && pkt.Seq == isnC+1 &&
+		isTLSStart && len(pkt.Payload) < tlsTotal && len(pkt.Payload) < minShareTLSSeg1Bytes
+	if isTinySplitTLSProbe || (!chStarted && !isTLSStart && !isNativeCandidate && !isOOOAfterISN && heldCount == 0 && !hasOOO) {
 		if pkt.Seq == isnC+1 {
 			s.mu.Lock()
 			delete(s.pending, key)
@@ -853,8 +859,16 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 			// Immediately ACK contiguous received bytes like real Linux TCP,
 			// advancing the flow's IPv4 ID sequentially into the promoted session.
 			buf := s.pool.Get()
-			win := serverProfileLinux.initWindow(pe.tpl.IsIPv6()) >> serverProfileLinux.wscale
-			n := pe.tpl.BuildACKWithWindow(buf[:], pe.isnS+1, ackNum, uint16(win), uint16(pe.ipID.Add(1)))
+			initWin := serverProfileLinux.initWindow(pe.tpl.IsIPv6())
+			var win uint16
+			if pe.peerOffer.Scale >= 0 {
+				win = uint16(initWin >> serverProfileLinux.wscale)
+			} else if initWin > 0xFFFF {
+				win = 0xFFFF
+			} else {
+				win = uint16(initWin)
+			}
+			n := pe.tpl.BuildACKWithWindow(buf[:], pe.isnS+1, ackNum, win, uint16(pe.ipID.Add(1)))
 			_ = s.link.WritePacketData(buf[:n])
 			s.pool.Put(buf)
 			return
@@ -882,6 +896,14 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 						}
 					}
 				}
+			} else {
+				// Evict failed pending entry so client retransmissions of seg2 cannot
+				// re-enter ingestTLSClientHello and emit backward ACKs (ack=isnC+1).
+				s.mu.Lock()
+				if cur, ok := s.pending[key]; ok && cur == pe {
+					delete(s.pending, key)
+				}
+				s.mu.Unlock()
 			}
 			return
 		}
@@ -891,6 +913,12 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 		}
 		if s.cfg.TLS.Enabled && s.cfg.FallbackAddr != "" {
 			s.startFallback(key, pe, pkt)
+		} else {
+			s.mu.Lock()
+			if cur, ok := s.pending[key]; ok && cur == pe {
+				delete(s.pending, key)
+			}
+			s.mu.Unlock()
 		}
 		return
 	}
@@ -1133,13 +1161,32 @@ func (s *ServerConn) handleAuthenticatedClose(peer *activePeer, endSeq uint32) {
 	}
 	s.mu.Unlock()
 	if removed {
+		if peer.cipher != nil && peer.cipher.IsTLSMode() {
+			cnBuf := s.pool.Get()
+			hdrLen := peer.tpl.HeaderLen()
+			peer.mu.Lock()
+			cnSeq := peer.sndNxt
+			cnLen := peer.cipher.BuildV2CloseNotify(cnBuf[hdrLen:], cnSeq)
+			if cnLen > 0 {
+				peer.sndNxt += uint32(cnLen)
+			}
+			peer.mu.Unlock()
+			if cnLen > 0 {
+				cnWin := peer.winTrack.advertise(len(s.rxCh), cap(s.rxCh), cnSeq)
+				if frameLen, err := peer.tpl.BuildDataFrameWithOpts(cnBuf[:], cnLen, cnSeq, endSeq, packet.FlagPSH|packet.FlagACK, cnWin, uint16(peer.ipID.Add(1))); err == nil {
+					_ = s.link.WritePacketData(cnBuf[:frameLen])
+				}
+			}
+			s.pool.Put(cnBuf)
+		}
 		peer.mu.Lock()
 		finSeq := peer.sndNxt
 		peer.sndNxt++
 		peer.mu.Unlock()
+		finAck := endSeq + 1 // account for client's accompanying FIN
 		finWin := peer.winTrack.advertise(len(s.rxCh), cap(s.rxCh), finSeq)
 		finBuf := s.pool.Get()
-		if finLen, err := peer.tpl.BuildDataFrameWithOpts(finBuf[:], 0, finSeq, endSeq, packet.FlagFIN|packet.FlagACK, finWin, uint16(peer.ipID.Add(1))); err == nil {
+		if finLen, err := peer.tpl.BuildDataFrameWithOpts(finBuf[:], 0, finSeq, finAck, packet.FlagFIN|packet.FlagACK, finWin, uint16(peer.ipID.Add(1))); err == nil {
 			_ = s.link.WritePacketData(finBuf[:finLen])
 		}
 		s.pool.Put(finBuf)
@@ -1371,6 +1418,9 @@ func (s *ServerConn) handleDataPeer(key PeerKey, peer *activePeer, pkt *packet.P
 
 func (s *ServerConn) gcLoop() {
 	interval := s.cfg.PendingTimeout / 2
+	if s.cfg.SharePort && interval > 100*time.Millisecond {
+		interval = 100 * time.Millisecond
+	}
 	if interval < 20*time.Millisecond {
 		interval = 20 * time.Millisecond
 	}

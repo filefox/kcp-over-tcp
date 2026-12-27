@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"kcp-over-tcp/internal/crypto"
+	"kcp-over-tcp/internal/firewall"
+	"kcp-over-tcp/internal/nfqueue"
 	"kcp-over-tcp/internal/packet"
 	"kcp-over-tcp/internal/rawlink"
 )
@@ -24,18 +26,41 @@ func TestV2LowMSSPQServerHelloReassemblyAndCloseNotify(t *testing.T) {
 
 	var authDrops atomic.Int32
 	var srvFIN atomic.Bool
+	var srvCloseNotify atomic.Bool
+	var srvFINAck atomic.Uint32
+	var srvFirstWin atomic.Uint32
 	srvLinkRaw.SetOnWrite(func(raw []byte) {
 		var pf packet.ParsedFrame
-		if packet.ParseFrame(raw, false, &pf) == nil && (pf.Flags&packet.FlagFIN) != 0 {
+		if packet.ParseFrame(raw, false, &pf) != nil {
+			return
+		}
+		if (pf.Flags&packet.FlagSYN) == 0 && len(pf.Payload) > 0 {
+			srvFirstWin.CompareAndSwap(0, uint32(pf.Window))
+		}
+		if len(pf.Payload) == crypto.V2CloseNotifyLen &&
+			pf.Payload[0] == crypto.TLSRecordAppData && pf.Payload[3] == 0x00 && pf.Payload[4] == 0x13 {
+			srvCloseNotify.Store(true)
+		}
+		if (pf.Flags & packet.FlagFIN) != 0 {
 			srvFIN.Store(true)
+			srvFINAck.Store(pf.Ack)
 		}
 	})
 
 	var cliCloseLen atomic.Int32
+	var cliCloseEnd atomic.Uint32
+	var cliFirstWin atomic.Uint32
 	cliLinkRaw.SetOnWrite(func(raw []byte) {
 		var pf packet.ParsedFrame
-		if packet.ParseFrame(raw, false, &pf) == nil && len(pf.Payload) == crypto.V2CloseNotifyLen {
+		if packet.ParseFrame(raw, false, &pf) != nil {
+			return
+		}
+		if (pf.Flags & packet.FlagSYN) == 0 {
+			cliFirstWin.CompareAndSwap(0, uint32(pf.Window))
+		}
+		if len(pf.Payload) == crypto.V2CloseNotifyLen {
 			cliCloseLen.Store(int32(len(pf.Payload)))
+			cliCloseEnd.Store(pf.Seq + uint32(len(pf.Payload)))
 		}
 	})
 
@@ -156,6 +181,18 @@ func TestV2LowMSSPQServerHelloReassemblyAndCloseNotify(t *testing.T) {
 	}
 	if !srvFIN.Load() {
 		t.Fatal("server did not reply FIN|ACK after v2 close_notify")
+	}
+	if !srvCloseNotify.Load() {
+		t.Fatal("server did not emit 24B close_notify before FIN|ACK")
+	}
+	if wantAck := cliCloseEnd.Load() + 1; srvFINAck.Load() != wantAck {
+		t.Fatalf("server FIN|ACK ack=%d, want %d (client close_notify end + 1 for FIN)", srvFINAck.Load(), wantAck)
+	}
+	if cw := cliFirstWin.Load(); cw == 0 || cw > 2048 {
+		t.Fatalf("client initial post-SYN window=%d, want realistic OS value in (0, 2048]", cw)
+	}
+	if sw := srvFirstWin.Load(); sw == 0 || sw > 2048 {
+		t.Fatalf("server initial post-SYN-ACK window=%d, want realistic OS value in (0, 2048]", sw)
 	}
 }
 
@@ -422,5 +459,144 @@ func TestV2SharePortLowKernelMSSAndCachedServerHelloRetry(t *testing.T) {
 	}
 	if _, err := cliHS.Complete(shRetry); err != nil {
 		t.Fatalf("cliHS.Complete on cached share_port retry failed: %v", err)
+	}
+}
+
+func TestV2NoFallbackAuthFailureNoBackwardACK(t *testing.T) {
+	cliLink, srvLink := rawlink.NewMockPair()
+	defer cliLink.Close()
+	defer srvLink.Close()
+	cliEnv, srvEnv := testEnvs()
+
+	txCh := make(chan packet.ParsedFrame, 16)
+	srvLink.SetOnWrite(func(raw []byte) {
+		var pf packet.ParsedFrame
+		if packet.ParseFrame(raw, true, &pf) == nil {
+			txCh <- pf
+		}
+	})
+
+	srv, err := ListenServer(srvLink, ServerConfig{
+		Env:            srvEnv,
+		ListenPort:     40443,
+		PSK:            []byte("server-secret-psk"),
+		Cipher:         "auto",
+		TLS:            crypto.TLSOptions{Enabled: true, ServerNames: []string{"www.example.com"}},
+		FallbackAddr:   "",
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("ListenServer: %v", err)
+	}
+	defer srv.Close()
+
+	const cliPort, isnC = uint16(54322), uint32(10000)
+	cliTpl := packet.NewHeaderTemplate(cliEnv.LocalMAC[:], srvEnv.LocalMAC[:], cliEnv.LocalIP, srvEnv.LocalIP, cliPort, 40443)
+	var buf [packet.MaxFrameSize]byte
+	nSYN := cliTpl.BuildSYN(buf[:], isnC, 1)
+	_ = cliLink.WritePacketData(buf[:nSYN])
+
+	var synAck packet.ParsedFrame
+	select {
+	case synAck = <-txCh:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for SYN-ACK")
+	}
+	isnS := synAck.Seq
+
+	// Send an unauthenticated 2-segment ClientHello (wrong PSK).
+	_, badCH, err := crypto.NewTLSClientHandshake([]byte("wrong-psk"), isnC, isnS, crypto.TLSOptions{
+		Enabled: true, SNI: "www.example.com", Fingerprint: "chrome",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seg1, seg2 := badCH[:1400], badCH[1400:]
+	copy(buf[packet.FixedHeaderLen:], seg1)
+	n1, _ := cliTpl.BuildDataFrameWithOpts(buf[:], len(seg1), isnC+1, isnS+1, packet.FlagACK, 1024, 2)
+	_ = cliLink.WritePacketData(buf[:n1])
+
+	// Server ACKs seg1 while reassembling.
+	select {
+	case ack1 := <-txCh:
+		if ack1.Ack != isnC+1+uint32(len(seg1)) {
+			t.Fatalf("seg1 ACK = %d, want %d", ack1.Ack, isnC+1+uint32(len(seg1)))
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for seg1 ACK")
+	}
+
+	copy(buf[packet.FixedHeaderLen:], seg2)
+	n2, _ := cliTpl.BuildDataFrameWithOpts(buf[:], len(seg2), isnC+1+uint32(len(seg1)), isnS+1, packet.FlagPSH|packet.FlagACK, 1024, 3)
+	_ = cliLink.WritePacketData(buf[:n2])
+	time.Sleep(30 * time.Millisecond)
+
+	// Retransmit seg2: server must NOT emit a backward ACK (ack == isnC+1).
+	_ = cliLink.WritePacketData(buf[:n2])
+	select {
+	case p := <-txCh:
+		t.Fatalf("unexpected server reply on retransmitted failed seg2: flags=0x%x ack=%d", p.Flags, p.Ack)
+	case <-time.After(60 * time.Millisecond):
+	}
+	if srv.PendingCount() != 0 {
+		t.Fatalf("failed pending entry not evicted: PendingCount=%d", srv.PendingCount())
+	}
+}
+
+func TestV2SharePortTinySplitProbeFastPass(t *testing.T) {
+	cliLink, srvLink := rawlink.NewMockPair()
+	defer cliLink.Close()
+	defer srvLink.Close()
+	cliEnv, srvEnv := testEnvs()
+
+	verdicts := make(chan struct{ id, verdict, mark uint32 }, 4)
+	srv, err := ListenServer(srvLink, ServerConfig{
+		Env:        srvEnv,
+		ListenPort: 443,
+		SharePort:  true,
+		ShareVerdict: func(id, verdict, mark uint32) {
+			verdicts <- struct{ id, verdict, mark uint32 }{id, verdict, mark}
+		},
+		PSK:            []byte("share-fastpass-psk"),
+		Cipher:         "auto",
+		TLS:            crypto.TLSOptions{Enabled: true, ServerNames: []string{"www.example.com"}},
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("ListenServer: %v", err)
+	}
+	defer srv.Close()
+
+	const cliPort, isnC, isnS = uint16(54323), uint32(7000), uint32(8000)
+	cliTpl := packet.NewHeaderTemplate(cliEnv.LocalMAC[:], srvEnv.LocalMAC[:], cliEnv.LocalIP, srvEnv.LocalIP, cliPort, 443)
+	srvTpl := packet.NewHeaderTemplate(srvEnv.LocalMAC[:], cliEnv.LocalMAC[:], srvEnv.LocalIP, cliEnv.LocalIP, 443, cliPort)
+	var buf [packet.MaxFrameSize]byte
+	nSYN := cliTpl.BuildSYN(buf[:], isnC, 1)
+	_ = cliLink.WritePacketData(buf[:nSYN])
+	time.Sleep(15 * time.Millisecond)
+	nSA := srvTpl.BuildSYNACKWithOpts(buf[:], isnS, isnC+1, 64240, nil, 0)
+	var parsedSA packet.ParsedFrame
+	if err := packet.ParseFrame(buf[:nSA], true, &parsedSA); err != nil {
+		t.Fatal(err)
+	}
+	srv.recordKernelSYNACK(&parsedSA)
+
+	// Send a 20-byte partial ClientHello declaring a 1900B TLS record (slow-split probe).
+	tinyProbe := append([]byte{0x16, 0x03, 0x01, 0x07, 0x6c, 0x01, 0x00, 0x07, 0x68, 0x03, 0x03}, make([]byte, 9)...)
+	copy(buf[packet.FixedHeaderLen:], tinyProbe)
+	nf, err := cliTpl.BuildDataFrame(buf[:], len(tinyProbe), isnC+1, isnS+1, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.HandleSharePacket(99, buf[packet.EthHeaderLen:nf])
+
+	// Must be passed immediately without holding in NFQUEUE.
+	select {
+	case v := <-verdicts:
+		if v.id != 99 || v.verdict != nfqueue.NFRepeat || v.mark != firewall.MarkSharePass {
+			t.Fatalf("tiny split probe verdict = %+v, want id=99 NFRepeat MarkSharePass", v)
+		}
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("tiny split TLS probe was held in NFQUEUE instead of fast-passed")
 	}
 }

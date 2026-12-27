@@ -913,11 +913,21 @@ func buildServerHelloFlight(serverRandom [32]byte, echoedSessionID [32]byte, kem
 	shBody = append(shBody, exts...)
 
 	if len(recSizes) == 0 {
-		var rnd [3]byte
+		// Mirror a realistic 4-record TLS 1.3 handshake flight (Go crypto/tls / OpenSSL):
+		// EncryptedExtensions, Certificate, CertificateVerify, Finished (53B SHA-256 / 69B SHA-384).
+		var rnd [5]byte
 		_, _ = rand.Read(rnd[:])
 		eeLen := 27 + int(rnd[0]%19)
-		certLen := 2200 + int(binary.BigEndian.Uint16(rnd[1:3])%1301)
-		recSizes = []int{eeLen, certLen}
+		certLen := 2100 + int(binary.BigEndian.Uint16(rnd[1:3])%1201)
+		cvLen := 90 + int(rnd[3]%16) // ECDSA P-256 CertificateVerify (~90..105B)
+		if (rnd[4] & 0x03) == 0 {
+			cvLen = 274 + int(rnd[3]%12) // RSA-2048 CertificateVerify (~274..285B)
+		}
+		finLen := 53
+		if selectedCipher == tlsCipherAES256GCM {
+			finLen = 69
+		}
+		recSizes = []int{eeLen, certLen, cvLen, finLen}
 	}
 
 	hsLen := 4 + len(shBody)

@@ -1,6 +1,7 @@
 package packet
 
 import (
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -218,10 +219,15 @@ func newHeaderTemplateV6(srcMAC, dstMAC net.HardwareAddr, srcIP, dstIP [16]byte,
 	binary.BigEndian.PutUint16(t.hdr[12:14], EtherTypeIPv6)
 
 	// IPv6 header [14:54] (40 bytes)
-	// Version=6 (4b), TrafficClass=0 (8b), stable per-flow 20-bit FlowLabel.
-	flowLabel := ((uint32(srcPort) << 4) ^ uint32(dstPort) ^ uint32(srcIP[15]) ^ (uint32(dstIP[15]) << 8)) & 0x000FFFFF
+	// Version=6 (4b), TrafficClass=0 (8b), random per-flow 20-bit FlowLabel (RFC 6437).
+	var flBytes [4]byte
+	_, _ = rand.Read(flBytes[:])
+	flowLabel := binary.BigEndian.Uint32(flBytes[:]) & 0x000FFFFF
 	if flowLabel == 0 {
-		flowLabel = 1
+		flowLabel = ((uint32(srcPort) << 4) ^ uint32(dstPort) ^ uint32(srcIP[15]) ^ (uint32(dstIP[15]) << 8)) & 0x000FFFFF
+		if flowLabel == 0 {
+			flowLabel = 1
+		}
 	}
 	binary.BigEndian.PutUint32(t.hdr[14:18], (6<<28)|flowLabel)
 	binary.BigEndian.PutUint16(t.hdr[18:20], TCPHeaderLen) // PayloadLength (patched per packet)

@@ -66,9 +66,11 @@ type ClientConn struct {
 	cipher           *crypto.SessionCipher
 	cipherAtomic     atomic.Pointer[crypto.SessionCipher]
 
-	synAckCh     chan uint32
-	authDoneCh   chan struct{}
-	authDoneOnce sync.Once
+	synAckCh         chan uint32
+	authDoneCh       chan struct{}
+	authDoneOnce     sync.Once
+	shFlightDoneCh   chan struct{}
+	shFlightDoneOnce sync.Once
 
 	ipID               atomic.Uint32
 	lastTxNano         atomic.Int64
@@ -245,10 +247,11 @@ func dialClientInternal(ctx context.Context, link rawlink.RawLink, mux *ClientMu
 		mux:        mux,
 		remoteAddr: NewPeerAddr(cfg.ServerIP, cfg.ServerPort),
 		pool:       pool,
-		isnC:       isnC,
-		synAckCh:   make(chan uint32, 1),
-		authDoneCh: make(chan struct{}),
-		rxCh:       make(chan rxItem, 4096),
+		isnC:           isnC,
+		synAckCh:       make(chan uint32, 1),
+		authDoneCh:     make(chan struct{}),
+		shFlightDoneCh: make(chan struct{}),
+		rxCh:           make(chan rxItem, 4096),
 		readDL:     newDeadlineSignal(),
 		doneCh:     make(chan struct{}),
 	}
@@ -445,8 +448,18 @@ synDone:
 		select {
 		case <-c.authDoneCh:
 			timer.Stop()
-			// ACK ServerAuth and (in TLS mode) send RFC 8446-compliant CCS + Finished flight.
+			// ACK ServerAuth and (in TLS mode) wait briefly for trailing Certificate/Finished
+			// segments (signaled immediately on PSH) before sending RFC 8446 CCS + Finished.
 			if c.cfg.TLS.Enabled {
+				waitTimer := time.NewTimer(15 * time.Millisecond)
+				select {
+				case <-c.shFlightDoneCh:
+					waitTimer.Stop()
+				case <-waitTimer.C:
+				case <-c.doneCh:
+					waitTimer.Stop()
+					return ErrConnClosed
+				}
 				c.stateMu.Lock()
 				suite := c.wireCipherSuite
 				s := c.sndNxt
@@ -633,6 +646,9 @@ func (c *ClientConn) sendFIN() {
 	c.stateMu.Lock()
 	s := c.sndNxt
 	phase := c.phase
+	if phase != clientPhaseSynSent {
+		c.sndNxt++
+	}
 	c.stateMu.Unlock()
 	if phase == clientPhaseSynSent {
 		return
@@ -720,7 +736,10 @@ func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[pac
 		if c.cfg.TLS.Enabled {
 			if pkt.Payload[0] == crypto.TLSRecordChangeCipherSpec {
 				c.winTrack.onRecv(uint32(len(pkt.Payload)))
-		advanceSeqAtomic(&c.rcvNxtAtomic, pkt.Seq+uint32(len(pkt.Payload)))
+				advanceSeqAtomic(&c.rcvNxtAtomic, pkt.Seq+uint32(len(pkt.Payload)))
+				if (pkt.Flags & packet.FlagPSH) != 0 {
+					c.shFlightDoneOnce.Do(func() { close(c.shFlightDoneCh) })
+				}
 				if ownedBuf != nil {
 					c.pool.Put(ownedBuf)
 				}
@@ -815,6 +834,9 @@ func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[pac
 				c.stateMu.Unlock()
 				if isTrailingCert {
 					advanceSeqAtomic(&c.rcvNxtAtomic, endSeq)
+					if (pkt.Flags & packet.FlagPSH) != 0 {
+						c.shFlightDoneOnce.Do(func() { close(c.shFlightDoneCh) })
+					}
 					return
 				}
 			}
@@ -946,6 +968,9 @@ func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[pac
 			c.stateMu.Unlock()
 			if c.cfg.Hooks.OnCipher != nil {
 				c.cfg.Hooks.OnCipher(c.cfg.Cipher, sessCipher.Name())
+			}
+			if (pkt.Flags & packet.FlagPSH) != 0 {
+				c.shFlightDoneOnce.Do(func() { close(c.shFlightDoneCh) })
 			}
 			c.authDoneOnce.Do(func() { close(c.authDoneCh) })
 		}
