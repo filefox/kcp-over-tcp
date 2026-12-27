@@ -122,14 +122,14 @@ sudo ./install-macos.sh uninstall
 
 | 参数 | 适用端 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `tls.enabled` | 双端 | 示例与脚本为 `true`（YAML 省略时为 `false`） | **设为 `false` 可关闭 TLS 1.3 伪装**，直接发送原生 Fake-TCP 加密帧并减少 4 字节记录开销；`v1.7.2+` 服务端按握手自动识别 TLS 1.3 与原生帧（仅兼容旧版服务端或控制服务端探测回落行为时需两端保持一致） |
+| `tls.enabled` | 双端 | 示例与脚本为 `true`（YAML 省略时为 `false`） | **设为 `false` 可关闭 TLS 1.3 伪装**，直接发送原生 Fake-TCP 加密帧并减少 4 字节记录开销；`v2.0.0+` 服务端按握手自动识别 TLS 1.3 与原生帧（仅控制独占端口主动探测回落行为时才需同步设置服务端） |
 | `tls.sni` | 客户端 | `www.microsoft.com` | TLS `ClientHello` 中的 SNI 域名 |
 | `tls.server_names` | 服务端 | 空 | 允许的 SNI 白名单，留空则允许任意合法 SNI |
 | `tls.fallback_addr` | 服务端 | 空 | 主动探测回落目标；留空默认 `server_names[0]:443`，设为 `"none"` 关闭回落 |
 | `tls.fingerprint` | 客户端 | `chrome` | 浏览器指纹预设：`chrome`（Chrome 155）、`firefox`（Firefox 148）、`safari`（Safari 26.3） |
 | `tls.alpn` | 客户端 | `["h2", "http/1.1"]` | TLS ALPN 列表 |
 
-关闭 TLS 1.3 伪装（`v1.7.2+` 服务端自动识别；兼容旧版服务端或调整探测回落时可同步设置服务端）：
+关闭 TLS 1.3 伪装（`v2.0.0+` 服务端自动识别；如需关闭独占端口探测回落可同步设置服务端）：
 
 ```yaml
 tls:
@@ -180,7 +180,7 @@ tls:
 - **传输与封装**：[KCP](https://github.com/xtaci/kcp-go)（`third_party/kcp-go`）、[smux](https://github.com/xtaci/smux)、[Hysteria Brutal](https://v2.hysteria.network/)、RFC 1982（序列号回绕）、RFC 1071（增量校验和）、RFC 6479（滑动窗口防重放）。
 - **前向纠错（FEC）**：**Tetrys（RFC 9407）**（在线滑窗编码）、**[Tsubasa](https://github.com/AFK-in-RL/tsubasa)**（滚动 XOR/Cauchy 与低 CPU 自适应思想）、**WebRTC FlexFEC/ULPFEC** 与 **Tambur（NSDI '23）**（残余丢包求解与突发感知）、[`klauspost/reedsolomon`](https://github.com/klauspost/reedsolomon)（旧版块 RS 与 GF(2⁸) SIMD）、Type-II HARQ。
 - **丢包检测、拥塞控制与 MTU**：**TCP RACK-TLP（RFC 8985）**（自适应乱序等待窗口）、**QUIC 丢包恢复（RFC 9002）** 与 **DPLPMTUD（RFC 8899）**（黑洞 MTU 降钳）、**BBRv2/v3** 与 **Careful Resume**、**PCC Vivace（NSDI '18）**、**WebRTC GCC**（Trendline 斜率与 OWD 排队滤波）、**LEDBAT++（RFC 6817）**（单向时延基线）。
-- **伪装与入站协议**：**uTLS / Xray-core**（后量子 TLS 1.3 `X25519MLKEM768` 浏览器指纹）、**VLESS**、SOCKS5（RFC 1928）、HTTP `CONNECT`。
+- **伪装与入站协议**：**uTLS / Xray-core**（后量子 TLS 1.3 `X25519MLKEM768` 浏览器指纹与 RFC 8446 4-record ServerHello）、**RFC 2018 / RFC 7323**（2-block SACK 与按需 TCP Timestamps）、**VLESS**、SOCKS5（RFC 1928）、HTTP `CONNECT`。
 
 ---
 

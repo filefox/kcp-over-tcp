@@ -1,9 +1,9 @@
 # Multi-Endpoint OpenClash Gateway Example (VLESS + Auto Proxy-Provider)
 mode: client
 psk: "change-this-to-a-strong-random-pre-shared-key"
-cipher: aes-256-gcm
+cipher: auto
 conn_num: 1
-# Adaptive single-stream multi-pipe striping (defaults to "auto": 1..3 pipes by live loss/capacity; override per-endpoint with 1..8)
+# Adaptive single-stream multi-pipe striping (defaults to "auto": 1..8 pipes by live loss/RTT/utilization; override per-endpoint with 1..8)
 stripe_conns: auto
 
 tls:

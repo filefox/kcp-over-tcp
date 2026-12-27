@@ -2,24 +2,24 @@
 mode: server
 psk: "change-this-to-a-strong-random-pre-shared-key"
 
-# Must match client cipher: "aes-128-gcm" (recommended for low-CPU AES-NI hosts), "aes-256-gcm" (default), or "chacha20-poly1305"
-cipher: aes-256-gcm
+# AEAD cipher: "auto" (recommended, negotiates fastest shared suite), "aes-128-gcm", "aes-256-gcm", or "chacha20-poly1305"
+cipher: auto
 
 # Listen address and Fake-TCP port:
 #   "[::]:443" (default, dual-stack IPv4 + IPv6 on the interface)
 #   "0.0.0.0:443" (IPv4 only) or specific IP like "203.0.113.10:443" / "[2001:db8::1]:443"
 listen_addr: "[::]:443"
 
-# Optional additional Fake-TCP listen ports (single-process multi-port, v1.6.2+).
+# Optional additional Fake-TCP listen ports (single-process multi-port).
 # Ports with an existing listener auto-use share_port NFQUEUE; free ports auto-use dedicated RST-drop.
 # listen_ports:
 #   - 40443
 
 # Kernel-native port sharing (default true on Linux for stealth & coexistence with Caddy/Nginx/Xray on :443).
-# Uses pure-Go NFQUEUE (fail-open bypass) + conntrack mark, and nftables dynamic hijack_v4/hijack_v6 sets (v1.7.2+)
-# with automatic legacy nftables/iptables fallback on older Linux kernels (< 5.3). Unauthenticated traffic reaches
-# the existing service natively in the kernel while authenticated kcp-over-tcp flows are hijacked transparently.
-# Set share_port: false if using a dedicated port with legacy raw-table RST suppression.
+# Uses pure-Go NFQUEUE (fail-open bypass) + conntrack mark, nftables dynamic hijack_v4/hijack_v6 sets
+# (automatic legacy nftables/iptables fallback on Linux < 5.3), and cookie-verified safe SOCK_DESTROY (v2.0.0+).
+# Unauthenticated traffic reaches the existing service natively in the kernel while authenticated kcp-over-tcp
+# flows are hijacked transparently. Set share_port: false for a dedicated port with raw-table RST suppression.
 share_port: true
 share_queue_num: 4430
 
@@ -37,7 +37,7 @@ pending_limit: 4096
 pending_timeout: 5s
 session_timeout: 90s
 
-# Xray-style TLS 1.3 camouflage (v1.7.2+ servers auto-detect TLS 1.3 vs native frames per handshake)
+# Post-quantum hybrid TLS 1.3 (X25519MLKEM768) camouflage (v2.0.0+ servers auto-detect TLS 1.3 vs native frames per handshake; v1.x clients are not supported)
 tls:
   enabled: true
   # Allowed SNI allowlist (like Xray REALITY serverNames; empty allows any valid SNI)
@@ -52,8 +52,8 @@ kcp:
   mtu: 1350
   sndwnd: 4096
   rcvwnd: 4096
-  # Dynamic multi-tier auto_fec (0% zero-compute skip <-> 10/3 <-> 20/8 [40%] <-> 20/12 [60%]):
-  # Negotiates initial FEC from client memory on connect and adapts automatically; omit data_shards/parity_shards or set 0/0 to disable.
+  # Adaptive sliding-window StreamFEC (0% <-> 4% XOR guard <-> Extended Cauchy up to 95%, with Type-II HARQ):
+  # Negotiates initial FEC from client memory via ctrlOpInitV2 and adapts automatically; omit data_shards/parity_shards or set 0/0 to disable.
   auto_fec: true
   # Optional Brutal Ethernet wire-rate budget in Mbps (framing + FEC + retransmits; 0 disables wire pacing)
   bandwidth_mbps: 250

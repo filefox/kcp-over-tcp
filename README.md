@@ -122,14 +122,14 @@ sudo ./install-macos.sh uninstall
 
 | Parameter | Side | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `tls.enabled` | Both | `true` in examples/scripts (`false` if omitted in YAML) | **Set `false` to disable TLS 1.3 camouflage** and send native encrypted Fake-TCP frames (saves 4 bytes of record overhead); `v1.7.2+` servers auto-detect TLS 1.3 vs native frames per handshake (aligning both sides is only needed for pre-`v1.7.2` servers or server-side probe fallback behavior) |
+| `tls.enabled` | Both | `true` in examples/scripts (`false` if omitted in YAML) | **Set `false` to disable TLS 1.3 camouflage** and send native encrypted Fake-TCP frames (saves 4 bytes of record overhead); `v2.0.0+` servers auto-detect TLS 1.3 vs native frames per handshake (matching on the server is only needed to control standalone active-probe fallback behavior) |
 | `tls.sni` | Client | `www.microsoft.com` | SNI sent in TLS `ClientHello` |
 | `tls.server_names` | Server | empty | Allowed SNI allowlist; leave empty to allow any valid SNI |
 | `tls.fallback_addr` | Server | empty | Active-probe fallback target; defaults to `server_names[0]:443`, set `"none"` to disable |
 | `tls.fingerprint` | Client | `chrome` | Browser fingerprint preset: `chrome` (Chrome 155), `firefox` (Firefox 148), or `safari` (Safari 26.3) |
 | `tls.alpn` | Client | `["h2", "http/1.1"]` | TLS ALPN list |
 
-Disable TLS 1.3 camouflage (auto-detected by `v1.7.2+` servers; also set on pre-`v1.7.2` servers or to align probe fallback behavior):
+Disable TLS 1.3 camouflage (auto-detected by `v2.0.0+` servers; set on the server as well if you want to disable standalone probe fallback):
 
 ```yaml
 tls:
@@ -180,7 +180,7 @@ tls:
 - **Transport & Framing**: [KCP](https://github.com/xtaci/kcp-go) (`third_party/kcp-go`), [smux](https://github.com/xtaci/smux), [Hysteria Brutal](https://v2.hysteria.network/), RFC 1982 (serial number arithmetic), RFC 1071 (incremental checksum), RFC 6479 (anti-replay bitmap).
 - **Forward Error Correction**: **Tetrys (RFC 9407)** (on-the-fly sliding-window coding), **[Tsubasa](https://github.com/AFK-in-RL/tsubasa)** (rolling XOR/Cauchy ideas & low-CPU adaptive sizing), **WebRTC FlexFEC/ULPFEC** & **Tambur (NSDI '23)** (residual-loss sizing & burst-aware coding), [`klauspost/reedsolomon`](https://github.com/klauspost/reedsolomon) (legacy block RS & GF(2⁸) SIMD), Type-II Hybrid ARQ.
 - **Loss Detection, Congestion Control & MTU**: **TCP RACK-TLP (RFC 8985)** (adaptive reorder holdback), **QUIC Recovery (RFC 9002)** & **DPLPMTUD (RFC 8899)** (MTU blackhole clamp), **BBRv2/v3** & **Careful Resume**, **PCC Vivace (NSDI '18)**, **WebRTC GCC** (Trendline slope & OWD queue filter), **LEDBAT++ (RFC 6817)** (one-way delay baseline).
-- **Camouflage & Inbounds**: **uTLS / Xray-core** (post-quantum TLS 1.3 `X25519MLKEM768` ClientHello fingerprints), **VLESS**, SOCKS5 (RFC 1928), HTTP `CONNECT`.
+- **Camouflage & Inbounds**: **uTLS / Xray-core** (post-quantum TLS 1.3 `X25519MLKEM768` ClientHello fingerprints & RFC 8446 4-record ServerHello), **RFC 2018 / RFC 7323** (2-block SACK & on-demand TCP Timestamps), **VLESS**, SOCKS5 (RFC 1928), HTTP `CONNECT`.
 
 ---
 

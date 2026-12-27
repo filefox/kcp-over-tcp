@@ -8,7 +8,7 @@
 
 - **`kcp.auto_tune`（默认 `true`，仅 `brutal` 模式）**：根据实时交付速率、RTT 与丢包变化自动调节发包速率，覆盖白天/晚高峰波动与线路限速，日常无需手动改 `bandwidth_mbps`。
 - **`kcp.max_bandwidth_mbps`（建议两端显式配置）**：设置真实物理端口或国际出口上限（如 `200`、`300`、`1000`、`2500`）。两端建连会自动取较小值生效；未设置时默认上探至 `min(2500, max(1000, 2 × bandwidth_mbps))`。在客户端多节点配置中，顶层值作为**本地环境总上限**对所有节点取 `min(全局, 节点)`。
-- **`kcp.max_down_bandwidth_mbps` / `kcp.max_up_bandwidth_mbps`（可选，非对称宽带）**：分别设置入站（RX）与出站（TX）探测上限（Mbps，例如家宽下行 `1000`、上行 `100`）。各方向先受 `max_bandwidth_mbps`（以及客户端顶层全局值）钳制，再分方向与对端协商（`min(server_tx, client_rx)`、`min(server_rx, client_tx)`），避免大口子服务端超发打爆本地宽带上限导致丢包降速。
+- **`kcp.max_down_bandwidth_mbps` / `kcp.max_up_bandwidth_mbps`（可选，非对称家宽强烈推荐）**：分别设置入站（RX）与出站（TX）探测上限（Mbps，例如 1000M 下行 / 50M 上行家宽可设 `max_down: 1000`、`max_up: 60`）。各方向先受 `max_bandwidth_mbps`（以及客户端顶层全局值）钳制，再在 `ctrlOpInitV2` 中分方向与对端协商（`min(server_tx, client_rx)`、`min(server_rx, client_tx)`），既避免大口子服务端超发打爆本地下行，也避免客户端上传打爆窄上行限速器。`v2.0.0` 同时内置了非对称硬限速器防 FEC 死循环保护与上下行双向 Express 快车道隔离，即使未手动配 `max_up` 也能快速收敛并维持极低并发延迟。
 - **`kcp.bandwidth_mbps`（默认 `250`）**：开启 `auto_tune` 时仅作初始提示值；关闭 `auto_tune` 时作固定目标线速。切勿直接填写机房本地 Speedtest 网卡速率，应对齐 `min(VPS 上行口, 本地宽带下行, 跨境出口可用带宽)`。
 - **`kcp.auto_fec`（默认 `true`）与 `stripe_conns`（默认 `auto`）**：低丢包时自动减少 FEC 校验分片以省流，高丢包时自动提升冗余；多管道默认按延迟、丢包与带宽利用率自动扩缩（仅 `≤50M` 窄带宽建议固定 `stripe_conns: 1`）。
 
@@ -39,7 +39,7 @@ kcp:
 | **20M–50M 小带宽 / 按流量计费** | `15–35` | `20–50` | `1`；建议 `sndwnd/rcvwnd: 1024`、`brutal_burst_kb: 16`、`brutal_max_loss: 0.30`；严格按流量计费可设 `data_shards: 0` 与 `parity_shards: 0` 关闭 FEC |
 | **200M–300M 端口** | `200` | `200` 或 `300` | `auto`，`auto_fec: true` |
 | **1G / 2.5G 大口子** | `250–600` | `1000` 或 `2500` | `auto`，`auto_fec: true`，`sndwnd/rcvwnd: 8192` |
-| **非对称家宽（客户端）** | `250` | `max_down: 1000`、`max_up: 100` | 建议写在多节点客户端顶层，自动对所有节点按方向取 `min(全局, 节点)` |
+| **非对称家宽（客户端）** | `250` | `max_down: 1000`、`max_up: 60–100` | 建议写在多节点客户端顶层（`max_up` 略高于实际物理上行即可，如 50M 上行设 `60`），自动按方向对所有节点取 `min(全局, 节点)` 且不影响满速下行 |
 
 ---
 

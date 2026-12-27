@@ -91,7 +91,7 @@ endpoints:
 
 自 `v1.5.4` 起，程序**默认内置自动防火墙**（`--auto-firewall=true --firewall-backend=auto`），启动时自动探测并幂等下发防 `RST` 规则（Linux 下优先 `nftables`，失败自动回退 `iptables`/`ip6tables`；`iptables` 采用 `-C || -I` 防重复），并在收到 `SIGINT`/`SIGTERM` 优雅退出时自动清理；传 `--auto-firewall=false` 可手动关闭。
 
-自 `v1.7.2` 起，Linux `share_port` 在 `nftables` 模式下使用内核态 `hijack_v4` / `hijack_v6` 动态超时集合（`5m` 自动续期），并在 `SYN ct mark set 0 accept` 之前配置独立的 `SYN` 清理规则，在客户端复用临时端口时自动清除陈旧条目（升级或旧版客户端重连均无需手动清理防火墙，且可消除 `conntrack` 过期引发的 `NFQUEUE` 泛洪）。在不支持动态超时集合的低版本 Linux 内核（`< 5.3`）上，`Manager.Apply()` 会自动按三级链回退：`nftables` 动态集合 → 旧版纯 `ct mark` `nftables`（Linux 3.13+）→ `iptables`/`ip6tables`。也可手动打印各平台规则：
+在 `v2.0.0` 中，Linux `share_port` 在 `nftables` 模式下结合内核态 `hijack_v4` / `hijack_v6` 动态超时集合（`5m` 自动续期，并在 `SYN ct mark set 0 accept` 前设独立 `SYN` 清理规则，在客户端复用临时端口时自动清除陈旧条目并消除 `conntrack` 过期引发的 `NFQUEUE` 泛洪）与两阶段 cookie 校验的安全 `SOCK_DESTROY`（先通过 `SOCK_DIAG_BY_FAMILY` 校验非 `TCP_LISTEN` 状态与精确四元组，再携带精确 64-bit `idiag_cookie` 销毁被劫持的内核孤儿套接字，绝不影响同端口共存的 Caddy / Nginx / Xray 监听进程）。在不支持动态超时集合的低版本 Linux 内核（`< 5.3`）上，`Manager.Apply()` 会自动按三级链回退：`nftables` 动态集合 → 旧版纯 `ct mark` `nftables`（Linux 3.13+）→ `iptables`/`ip6tables`。也可手动打印各平台规则：
 
 ```bash
 ./kcp-over-tcp firewall-rules -c configs/server.example.yaml --os linux --backend nftables
