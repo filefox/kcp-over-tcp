@@ -90,7 +90,7 @@ func nextSlotRotateAfter(minAge time.Duration) time.Duration {
 
 var (
 	slotStallNoRx      = 3 * time.Second
-	slotDeadNoRx       = 8 * time.Second
+	slotDeadNoRx       = 12 * time.Second
 	slotSilentDeadNoRx = 35 * time.Second
 )
 

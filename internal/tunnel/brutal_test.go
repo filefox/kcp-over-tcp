@@ -6425,4 +6425,168 @@ func TestHighRTTVarPadAndStartupJitterFloor(t *testing.T) {
 	}
 }
 
+func TestColdBulkResumeProtectsFromMildBloatSlashAndIdleRouteRebase(t *testing.T) {
+	const mbps = 1_000_000.0 / 8.0
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 198), Port: 443}
+	mc := newFakeAckPacketConn(peer)
+	defer mc.Close()
+	autoTune := true
+	cfg := config.KCPConfig{
+		Mode:             "brutal",
+		MTU:              1350,
+		DataShards:       10,
+		ParityShards:     3,
+		BandwidthMbps:    600,
+		MaxBandwidthMbps: 1000,
+		AutoTune:         &autoTune,
+	}
+	pacer := WrapBrutalPacketConn(mc, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+	sess, err := kcp.NewConn2(peer, nil, 10, 3, mc)
+	if err != nil {
+		t.Fatalf("NewConn2: %v", err)
+	}
+	defer sess.Close()
+	pacer.RegisterKCPSession(peer, sess)
+	seedSessionSRTT(t, sess, mc, 123)
+	hp := pacer.getPeer(peer).host
+
+	// (a) After a 20s bulk-idle gap (bwFilter expired while staying in bbrProbeBW),
+	//     mild RTT jump on the first 2 cold-resume windows must NOT slash 980->320 Mbps or pin cap.
+	now := time.Now()
+	hp.mu.Lock()
+	hp.bbrStarted = true
+	hp.bbrState = bbrProbeBW
+	hp.probeSubState = probeCruise
+	hp.ceilingTargetBps = 1000 * mbps
+	hp.probeMaxBps = 1000 * mbps
+	hp.effectiveTargetBps = 980 * mbps
+	hp.knownWireCapBps = 0
+	hp.peakDelivWireBps = 0
+	hp.bwFilter.Reset(time.Time{}, 0)
+	hp.minSRTTMs = 85
+	hp.minSRTTMsAtomic.Store(85)
+	hp.minSRTTAt = now
+	hp.lastFlowAt = now.Add(-1 * time.Second)
+	hp.lastBulkFlowAt = now.Add(-20 * time.Second)
+	hp.bulkResumedAt = time.Time{}
+	hp.rttBloatStreak = 1
+	hp.peerRawLossValid = true
+	hp.peerRawLoss = 0.09
+	hp.peerRawLastAt = now
+	hp.sessTelemetry[sess] = sess.GetTelemetry()
+	hp.winNew = 8000
+	hp.winRetrans = 720
+	hp.winWireBytes = uint64(900 * mbps * 0.25)
+	hp.winAckedSegs.Store(uint64((212 * mbps * 0.25) / pacer.segPayloadB))
+	hp.winStart = now.Add(-250 * time.Millisecond)
+	pacer.updateWireBpsLocked(hp)
+	hp.mu.Unlock()
+
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, 1, 1200), peer)
+	hp.mu.Lock()
+	stA := hp.bbrState
+	tgtA := hp.effectiveTargetBps / mbps
+	capA := hp.knownWireCapBps / mbps
+	resumedA := hp.bulkResumedAt
+	hp.mu.Unlock()
+	if stA != bbrProbeBW || tgtA < 900.0 || capA != 0 || resumedA.IsZero() {
+		t.Fatalf("(a) cold bulk resume prematurely slashed on mild bloat: state=%d target=%.1f cap=%.1f resumed=%v",
+			stA, tgtA, capA, !resumedA.IsZero())
+	}
+
+	// (b) If mild bloat persists through 4 windows during coldBulkResume with expired bwFilter,
+	//     enterDrain floors target >= 0.45*980*0.98 (~432 Mbps) without pinning knownWireCapBps.
+	hp.mu.Lock()
+	hp.rttBloatStreak = 3
+	hp.peakDelivWireBps = 0
+	hp.bwFilter.Reset(time.Time{}, 0)
+	hp.sessTelemetry[sess] = sess.GetTelemetry()
+	hp.winNew = 8000
+	hp.winRetrans = 720
+	hp.winWireBytes = uint64(900 * mbps * 0.25)
+	hp.winAckedSegs.Store(uint64((212 * mbps * 0.25) / pacer.segPayloadB))
+	hp.winStart = time.Now().Add(-250 * time.Millisecond)
+	hp.mu.Unlock()
+
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, 2, 1200), peer)
+	hp.mu.Lock()
+	stB := hp.bbrState
+	tgtB := hp.effectiveTargetBps / mbps
+	capB := hp.knownWireCapBps / mbps
+	hp.mu.Unlock()
+	wantFloor := 980.0 * 0.45 * 0.98
+	if stB != bbrDrain || tgtB < wantFloor-1.0 || capB != 0 {
+		t.Fatalf("(b) cold bulk resume drain expected floor >=%.1fM cap=0, got state=%d target=%.1f cap=%.1f",
+			wantFloor, stB, tgtB, capB)
+	}
+
+	// (c) Severe queue explosion (srttSevere=true, e.g. 123ms vs minSRTT=50ms -> 50*1.5+35=110ms)
+	//     during coldBulkResume MUST still drain immediately and adapt to bottleneck.
+	hp.mu.Lock()
+	hp.bbrState = bbrProbeBW
+	hp.probeSubState = probeCruise
+	hp.drainUntil = time.Time{}
+	hp.drainGain = 1.0
+	hp.congested = false
+	hp.effectiveTargetBps = 980 * mbps
+	hp.knownWireCapBps = 0
+	hp.peakDelivWireBps = 0
+	hp.bwFilter.Reset(time.Time{}, 0)
+	hp.minSRTTMs = 50
+	hp.minSRTTMsAtomic.Store(50)
+	hp.minSRTTAt = time.Now()
+	hp.bulkResumedAt = time.Now()
+	hp.rttBloatStreak = 0
+	hp.sessTelemetry[sess] = sess.GetTelemetry()
+	hp.winNew = 8000
+	hp.winRetrans = 720
+	hp.winWireBytes = uint64(900 * mbps * 0.25)
+	hp.winAckedSegs.Store(uint64((150 * mbps * 0.25) / pacer.segPayloadB))
+	hp.winStart = time.Now().Add(-250 * time.Millisecond)
+	pacer.updateWireBpsLocked(hp)
+	hp.mu.Unlock()
+
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, 3, 1200), peer)
+	hp.mu.Lock()
+	stC := hp.bbrState
+	tgtC := hp.effectiveTargetBps / mbps
+	hp.mu.Unlock()
+	if stC != bbrDrain || tgtC > 400.0 {
+		t.Fatalf("(c) srttSevere during coldBulkResume must still drain immediately, got state=%d target=%.1f", stC, tgtC)
+	}
+
+	// (d) Sparse non-bulk / reverse-only idle window (deliv=0, winNew=20) must NOT trigger fastRTTCheck (route-rtt-rebase).
+	hp.mu.Lock()
+	hp.bbrState = bbrProbeBW
+	hp.probeSubState = probeCruise
+	hp.drainUntil = time.Time{}
+	hp.drainGain = 1.0
+	hp.congested = false
+	hp.effectiveTargetBps = 980 * mbps
+	hp.minSRTTMs = 85
+	hp.minSRTTMsAtomic.Store(85)
+	hp.minSRTTAt = time.Now()
+	hp.srttElevatedSince = time.Now().Add(-3 * time.Second)
+	hp.srttElevatedMinMs = 123
+	hp.lastProbeRTTAt = time.Time{}
+	hp.rttTrend.Reset()
+	hp.sessTelemetry[sess] = sess.GetTelemetry()
+	hp.winNew = 20
+	hp.winRetrans = 0
+	hp.winWireBytes = 24000
+	hp.winAckedSegs.Store(0)
+	hp.winStart = time.Now().Add(-250 * time.Millisecond)
+	pacer.updateWireBpsLocked(hp)
+	hp.mu.Unlock()
+
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, 4, 64), peer)
+	hp.mu.Lock()
+	subD := hp.probeSubState
+	hp.mu.Unlock()
+	if subD == probeRTT {
+		t.Fatalf("(d) sparse non-bulk window must NOT enter probeRTT/route-rtt-rebase")
+	}
+}
+
 var _ = kcp.DefaultSnmp

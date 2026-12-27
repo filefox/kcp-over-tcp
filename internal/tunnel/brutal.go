@@ -179,6 +179,7 @@ type hostPacer struct {
 	policerCapActive     bool      // true while enforcing knownWireCapBps after a cold-start policer rollback
 	lastFlowAt           time.Time
 	lastBulkFlowAt       time.Time
+	bulkResumedAt        time.Time
 	lastFlowNs           atomic.Int64
 	rxFECData            atomic.Uint64
 	rxFECParity          atomic.Uint64
@@ -3087,6 +3088,7 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 		if p.autoTune && hp.bbrStarted && hp.ceilingTargetBps > 0 &&
 			(idleGap >= 30*time.Second || (!hp.lastBulkFlowAt.IsZero() && now.Sub(hp.lastBulkFlowAt) >= 30*time.Second)) {
 			hp.lastBulkFlowAt = time.Time{}
+			hp.bulkResumedAt = time.Time{}
 			hp.knownWireCapBps = 0
 			hp.capConfirmCount = 0
 			hp.prevProbeDelivBps = 0
@@ -3771,6 +3773,9 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 			if continuousFlow {
 				hp.lastFlowAt = now
 				if isBulkWindow && (curSentWireBps >= floorBps || estBottleWireBps >= floorBps) {
+					if !hp.lastBulkFlowAt.IsZero() && now.Sub(hp.lastBulkFlowAt) >= 5*time.Second {
+						hp.bulkResumedAt = now
+					}
 					hp.lastBulkFlowAt = now
 				}
 				hp.lastFlowNs.Store(nowNs)
@@ -3911,10 +3916,24 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 						estBottleSendBps = curSentWireBps * 1.05
 					}
 
+					warmDur := 1200 * time.Millisecond
+					if hp.minSRTTMs > 0 {
+						if d := time.Duration(hp.minSRTTMs) * 8 * time.Millisecond; d > warmDur {
+							warmDur = d
+						}
+					}
+					if warmDur > 2500*time.Millisecond {
+						warmDur = 2500 * time.Millisecond
+					}
+					coldBulkResume := !hp.bulkResumedAt.IsZero() && now.Sub(hp.bulkResumedAt) < warmDur
+
 					enterDrain := func(reason string, bottle float64, allowPeakFallback bool) {
 						queueBackedOff = true
 						fromStartup := hp.bbrState == bbrStartup
 						wasIdleResetStartup := hp.idleResetStartup
+						wasColdBulkResume := !fromStartup && coldBulkResume && reason == "queue-bloat" &&
+							!srttSevere && !rtoDominated && hp.effectiveTargetBps > floorBps &&
+							hp.peakDelivWireBps < hp.effectiveTargetBps*0.45
 						hp.idleResetStartup = false
 						hp.bbrState = bbrDrain
 						hp.probeSubState = probeCruise
@@ -3961,8 +3980,15 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 									bottle = startFloor
 								}
 							}
+						} else if wasColdBulkResume {
+							// Cold bulk resumption after a >=5s bulk-idle gap (where txBWFilterWindow may
+							// have expired while staying in bbrProbeBW): guard against a half-ramped first-RTT
+							// delivery sample collapsing target and pinning knownWireCapBps for 16s.
+							if startFloor := hp.effectiveTargetBps * 0.45; bottle < startFloor {
+								bottle = startFloor
+							}
 						}
-						pinCap := validBottle && !(fromStartup && hp.ceilingTargetBps > 0 && bottle < hp.ceilingTargetBps*0.25)
+						pinCap := validBottle && !wasColdBulkResume && !(fromStartup && hp.ceilingTargetBps > 0 && bottle < hp.ceilingTargetBps*0.25)
 						if pinCap {
 							if hp.knownWireCapBps > 0 && bottle >= hp.knownWireCapBps*0.85 && bottle <= hp.knownWireCapBps*1.15 {
 								if hp.capConfirmCount < 4 {
@@ -3971,7 +3997,7 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 							} else if hp.capConfirmCount == 0 {
 								hp.capConfirmCount = 1
 							}
-						} else if fromStartup && validBottle {
+						} else if (fromStartup || wasColdBulkResume) && validBottle {
 							hp.capConfirmCount = 0
 						}
 						newTarget := bottle * 0.98
@@ -4070,7 +4096,7 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 						hp.backoffUntil = hp.drainUntil
 						hp.backoffSRTTMs = netSRTT
 						cruiseDur := drainDur + time.Duration(hp.capConfirmCount)*4*time.Second
-						if fromStartup {
+						if fromStartup || wasColdBulkResume {
 							cruiseDur = drainDur + 2500*time.Millisecond
 							if cruiseDur < 3*time.Second {
 								cruiseDur = 3 * time.Second
@@ -4380,7 +4406,7 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 						coldNoAckBurst := (estBottleWireBps < floorBps || (curSentWireBps > 0 && estBottleWireBps < curSentWireBps*0.15)) && sampleLoss < 0.05 && !rtoDominated
 						lossyExtLink := hp.extFEC.Load() && peerLossFresh && hp.peerRawLoss >= 0.15
 						mildBloatTrigger := hp.rttBloatStreak >= 2 && (estBottleWireBps == 0 || curSentWireBps > estBottleSendBps*1.04)
-						if lossyExtLink {
+						if lossyExtLink || coldBulkResume {
 							mildBloatTrigger = hp.rttBloatStreak >= 4 && (estBottleWireBps == 0 || curSentWireBps > estBottleSendBps*1.25 || (hasTrend && rttSlope > 8.0))
 						}
 						if !losslessRate && hp.probeSubState != probeRTT && hp.probeSubState != probeDown &&
@@ -4420,7 +4446,8 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 							if losslessRate {
 								fastWait = 4 * time.Second
 							}
-							fastRTTCheck := srttInflated && (!srttSevere || losslessRate) && !hp.srttElevatedSince.IsZero() &&
+							fastRTTCheck := isBulkWindow && continuousFlow && !reverseOnlyRTT &&
+								srttInflated && (!srttSevere || losslessRate) && !hp.srttElevatedSince.IsZero() &&
 								now.Sub(hp.srttElevatedSince) >= fastWait &&
 								(!hasTrend || math.Abs(rttSlope) < 4.0) &&
 								(hp.lastProbeRTTAt.IsZero() || now.Sub(hp.lastProbeRTTAt) >= 12*time.Second)
@@ -7170,6 +7197,10 @@ func (t *HostPacerTable) AutoStripeMetrics(serverAddr string) HostAutoStripeMetr
 	if hasRate {
 		liveRateMbps = maxRate * 8.0 / 1_000_000.0
 	}
+	stripeCongested := hp.congested
+	if rxDominant {
+		stripeCongested = false
+	}
 	return HostAutoStripeMetrics{
 		HasSample:        hp.rxLossHasSample.Load(),
 		RawLoss:          hp.rxRawLossEWMA,
@@ -7179,7 +7210,7 @@ func (t *HostPacerTable) AutoStripeMetrics(serverAddr string) HostAutoStripeMetr
 		LiveRateMbps:     liveRateMbps,
 		ExplicitMax:      hp.explicitMax,
 		SRTTMs:           srttMs,
-		Congested:        hp.congested,
+		Congested:        stripeCongested,
 		Interactive:      interactive,
 		SharedBottleneck: hp.sharedBottleneckLocked(now.UnixNano()),
 	}

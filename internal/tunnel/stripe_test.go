@@ -1861,3 +1861,76 @@ kcp:
 		t.Fatalf("165ms 16%% loss 120M expected 3 pipes, got %d", got)
 	}
 }
+
+func TestAutoStripeAsymmetricUploadCongestionDoesNotCollapseDownlink(t *testing.T) {
+	const mbps = 1_000_000.0 / 8.0
+	cliCfg, err := config.Parse([]byte(`
+mode: client
+psk: "test-psk-auto-stripe-asym-cong"
+cipher: aes-128-gcm
+server_addr: "203.0.113.61:443"
+stripe_conns: auto
+kcp:
+  mode: brutal
+  bandwidth_mbps: 600
+  max_bandwidth_mbps: 1000
+  data_shards: 10
+  parity_shards: 3
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	pool, err := NewClientPool(func(ctx context.Context) (*faketcp.ClientConn, error) {
+		return nil, context.Canceled
+	}, cliCfg, nil)
+	if err != nil {
+		t.Fatalf("NewClientPool: %v", err)
+	}
+	defer pool.Close()
+
+	pacer := WrapBrutalPacketConnShared(&stubPacketConn{}, cliCfg.KCP, pool.hostPacers).(*PacedPacketConn)
+	defer pacer.Close()
+	addr := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 61), Port: 443}
+	hp := pacer.getPeer(addr).host
+	now := time.Now()
+
+	// Asymmetric home broadband: downlink active at 300 Mbps while client upload TX hits policer (congested=true).
+	hp.mu.Lock()
+	hp.bbrStarted = true
+	hp.bbrState = bbrProbeBW
+	hp.ceilingTargetBps = 1000 * mbps
+	hp.probeMaxBps = 1000 * mbps
+	hp.downMaxBps = 1000 * mbps
+	hp.effectiveTargetBps = 80 * mbps
+	hp.knownWireCapBps = 80 * mbps
+	hp.lastRxBps = 300 * mbps
+	hp.rxRateEWMA = 300 * mbps
+	hp.lastRxAt = now
+	hp.lastTxBps = 25 * mbps
+	hp.lastTxAt = now
+	hp.rxRawLossEWMA = 0.20
+	hp.rxLossHasSample.Store(true)
+	hp.bulkRateStreak = 2
+	hp.lastSRTTMs = 120
+	hp.congested = true
+	hp.mu.Unlock()
+
+	m := pool.hostPacers.AutoStripeMetrics(cliCfg.ServerAddr)
+	if m.Congested {
+		t.Fatalf("rxDominant asymmetric downlink must not expose TX hp.congested as stripe congestion")
+	}
+	if got := pool.activeStripeConns(); got != 8 {
+		t.Fatalf("rxDominant 300M/20%% loss with upload TX congestion expected 8 pipes, got %d", got)
+	}
+
+	// Upload-dominant congestion (no active downlink) still collapses to 1 pipe.
+	hp.mu.Lock()
+	hp.lastRxBps = 0
+	hp.rxRateEWMA = 0
+	hp.lastTxBps = 40 * mbps
+	hp.congested = true
+	hp.mu.Unlock()
+	if got := pool.activeStripeConns(); got != 1 {
+		t.Fatalf("upload-dominant TX congestion expected collapse to 1 pipe, got %d", got)
+	}
+}

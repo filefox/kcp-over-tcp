@@ -449,3 +449,34 @@ func TestSetMtuRetainsBufferForQueuedOldMssSegment(t *testing.T) {
 		})
 	}
 }
+
+func TestDeadLinkHealsOnAckRecovery(t *testing.T) {
+	k := NewKCP(1, func(buf []byte, size int) {})
+	k.snd_buf.Push(segment{sn: 0, xmit: k.dead_link, data: make([]byte, 32)})
+	k.snd_buf.Push(segment{sn: 1, xmit: 1, data: make([]byte, 32)})
+	k.snd_una = 0
+	k.snd_nxt = 2
+	k.state = 0xFFFFFFFF
+
+	// Stale UNA that advances nothing must keep state dead.
+	if got := k.parse_una(0); got != 0 || k.state != 0xFFFFFFFF {
+		t.Fatalf("parse_una(0): count=%d state=%#x, want count=0 state=0xffffffff", got, k.state)
+	}
+
+	// Advancing UNA past the dead segment when the next segment has xmit < dead_link heals state.
+	if got := k.parse_una(1); got != 1 || k.state != 0 {
+		t.Fatalf("parse_una(1): count=%d state=%#x, want count=1 state=0", got, k.state)
+	}
+
+	// If another dead segment remains at head of snd_buf, state must remain dead until cleared.
+	k.snd_buf.Push(segment{sn: 2, xmit: k.dead_link, data: make([]byte, 32)})
+	k.snd_nxt = 3
+	k.state = 0xFFFFFFFF
+	if got := k.parse_una(2); got != 1 || k.state != 0xFFFFFFFF {
+		t.Fatalf("parse_una(2) with dead head remaining: count=%d state=%#x, want count=1 state=0xffffffff", got, k.state)
+	}
+	// Draining snd_buf completely heals state back to 0.
+	if got := k.parse_una(3); got != 1 || k.state != 0 {
+		t.Fatalf("parse_una(3) draining snd_buf: count=%d state=%#x, want count=1 state=0", got, k.state)
+	}
+}

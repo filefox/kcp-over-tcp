@@ -820,6 +820,11 @@ func (kcp *KCP) parse_una(una uint32) int {
 		}
 	}
 	kcp.snd_buf.Discard(count)
+	if count > 0 && kcp.state == 0xFFFFFFFF {
+		if kcp.snd_buf.Len() == 0 || kcp.snd_buf.At(0).xmit < kcp.dead_link {
+			kcp.state = 0
+		}
+	}
 	return count
 }
 
