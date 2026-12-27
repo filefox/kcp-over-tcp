@@ -938,8 +938,12 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 	var sharedPorts, dedicatedPorts []uint16
 	if useSharePort && len(listenPorts) > 1 {
 		listeners := detectKernelTCPListeners(listenPorts)
+		explicitShare := cfg.SharePort != nil && *cfg.SharePort
 		for _, p := range listenPorts {
-			if listeners[p] {
+			if listeners[p] || (explicitShare && p == listenPort) {
+				if !listeners[p] {
+					logger.Printf("WARNING: share_port=true kept primary port %d in NFQUEUE share mode even though no kernel TCP listener was found yet (protecting co-hosted web service during restarts)", p)
+				}
 				sharedPorts = append(sharedPorts, p)
 			} else {
 				dedicatedPorts = append(dedicatedPorts, p)
@@ -1130,16 +1134,22 @@ func runServer(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 		}
 		var targets []probeTarget
 		if useSharePort && len(sharedPorts) > 0 {
-			localAddr := net.JoinHostPort("127.0.0.1", fmt.Sprintf("%d", sharedPorts[0]))
-			if len(cfg.TLS.ServerNames) > 0 {
-				for _, sn := range cfg.TLS.ServerNames {
-					sn = strings.TrimSpace(sn)
-					if sn != "" {
-						targets = append(targets, probeTarget{addr: localAddr, sni: sn})
+			probeHosts := []string{"127.0.0.1"}
+			if env.LocalIP.IsValid() && !env.LocalIP.IsUnspecified() && !env.LocalIP.IsLoopback() {
+				probeHosts = append(probeHosts, env.LocalIP.String())
+			}
+			for _, h := range probeHosts {
+				localAddr := net.JoinHostPort(h, fmt.Sprintf("%d", sharedPorts[0]))
+				if len(cfg.TLS.ServerNames) > 0 {
+					for _, sn := range cfg.TLS.ServerNames {
+						sn = strings.TrimSpace(sn)
+						if sn != "" {
+							targets = append(targets, probeTarget{addr: localAddr, sni: sn})
+						}
 					}
+				} else {
+					targets = append(targets, probeTarget{addr: localAddr})
 				}
-			} else {
-				targets = append(targets, probeTarget{addr: localAddr})
 			}
 		}
 		if fallbackAddr != "" {

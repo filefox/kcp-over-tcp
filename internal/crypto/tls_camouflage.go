@@ -476,19 +476,16 @@ func buildP256KeyShare() []byte {
 }
 
 func randomGreaseValues() (gCipher, gExt1, gExt2, gGroup, gVer, gSig uint16) {
+	// Partial Fisher-Yates over the 16 RFC 8701 GREASE codepoints so all 6 slots
+	// receive distinct values per handshake.
+	pool := greaseValues
 	var b [6]byte
 	_, _ = rand.Read(b[:])
-	pick := func(v byte) uint16 { return greaseValues[int(v)%len(greaseValues)] }
-	gCipher = pick(b[0])
-	gExt1 = pick(b[1])
-	gExt2 = pick(b[2])
-	if gExt2 == gExt1 {
-		gExt2 = greaseValues[(int(b[2])+1)%len(greaseValues)]
+	for i := 0; i < 6; i++ {
+		j := i + int(b[i])%(len(pool)-i)
+		pool[i], pool[j] = pool[j], pool[i]
 	}
-	gGroup = pick(b[3])
-	gVer = pick(b[4])
-	gSig = pick(b[5])
-	return gCipher, gExt1, gExt2, gGroup, gVer, gSig
+	return pool[0], pool[1], pool[2], pool[3], pool[4], pool[5]
 }
 
 func buildClientHelloRecord(clientRandom [32]byte, sessionID [32]byte, clientPub [32]byte, opts TLSOptions, mlkemEK []byte, hybridX25519 *[PubKeyLen]byte) []byte {

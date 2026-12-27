@@ -167,10 +167,9 @@ func (s *SessionCipher) nextPadRandLocked() uint64 {
 	return x
 }
 
-func (s *SessionCipher) wrapV2Locked(pt []byte) ([]byte, bool) {
-	padLen := 0
-	if len(pt) < 256 {
-		padLen = 1 + int(s.nextPadRandLocked()%v2EnvMaxPad)
+func (s *SessionCipher) wrapV2WithPadLocked(pt []byte, padLen int) ([]byte, bool) {
+	if padLen < 0 || padLen > v2EnvMaxPad {
+		return nil, false
 	}
 	envLen := 1 + len(pt) + padLen
 	if envLen > len(s.txScratch) {
@@ -182,6 +181,19 @@ func (s *SessionCipher) wrapV2Locked(pt []byte) ([]byte, bool) {
 		clear(s.txScratch[1+len(pt) : envLen])
 	}
 	return s.txScratch[:envLen], true
+}
+
+func (s *SessionCipher) wrapV2Locked(pt []byte) ([]byte, bool) {
+	padLen := 0
+	if len(pt) < 256 {
+		padLen = 1 + int(s.nextPadRandLocked()%v2EnvMaxPad)
+	} else if len(pt) <= 1340 {
+		// Lightweight 1..16B jitter on standalone medium packets (e.g. 32KB smux
+		// remainder tails ~1176-1184B) dissolves fixed record-length spikes while
+		// keeping full-MTU bulk packets (>1340B) at 0B extra overhead.
+		padLen = 1 + int(s.nextPadRandLocked()%16)
+	}
+	return s.wrapV2WithPadLocked(pt, padLen)
 }
 
 func unwrapV2Envelope(plain []byte) ([]byte, error) {
@@ -237,6 +249,22 @@ func isValidTLSAppDataAt(b []byte) (int, bool) {
 		return 0, false
 	}
 	return recLen, true
+}
+
+// IsMultiTLSAppData reports in O(1) whether payload begins with a complete
+// standalone TLS 1.3 Application Data record immediately followed by another
+// valid TLS 1.3 Application Data record (from NIC GRO or small-batch coalescing).
+func IsMultiTLSAppData(payload []byte) bool {
+	recLen, ok := isValidTLSAppDataAt(payload)
+	if !ok {
+		return false
+	}
+	full := 5 + recLen
+	if full+29 > len(payload) {
+		return false
+	}
+	_, ok2 := isValidTLSAppDataAt(payload[full:])
+	return ok2
 }
 
 func tlsTailValid(rem []byte, seg int) bool {
@@ -617,10 +645,72 @@ func (s *SessionCipher) SealBatchInto(dsts [][]byte, plaintexts [][]byte, outLen
 	var hdrOffs [64]int
 	var counters [64]uint64
 	for i := 0; i < k; {
-		pt := plaintexts[i]
-		origLen := len(pt)
+		origLen := len(plaintexts[i])
+		// Look ahead for a contiguous run of bulk (>=1000B) payloads within this
+		// batch whose lengths stay within v2EnvMaxPad (48B) of each other (e.g.
+		// 1350B KCP data + 1354B StreamFEC repair packets). Pad them to a common
+		// target segment length so they coalesce into a realistic multi-segment
+		// TLS 1.3 record (~2.8KB..15.8KB) and also stay GSO-aligned on TX.
+		run := 1
+		targetPlainLen := origLen
+		if origLen >= 1000 {
+			minL, maxL := origLen, origLen
+			nextCounter := s.txCounter + 1
+			maxRun := 7 + int(((nextCounter*2654435761)>>28)%5) // 7..11 segments (~10..15.8KB)
+			for i+run < k && run < maxRun {
+				nl := len(plaintexts[i+run])
+				if nl < 1000 {
+					break
+				}
+				nMin, nMax := minL, maxL
+				if nl < nMin {
+					nMin = nl
+				}
+				if nl > nMax {
+					nMax = nl
+				}
+				if nMax-nMin > v2EnvMaxPad {
+					break
+				}
+				candSegLen := 8 + 1 + nMax + packet.AEADTagLen
+				if (run+1)*candSegLen > 16000 || packet.TLSRecordHeaderLen+candSegLen > len(dsts[i]) {
+					break
+				}
+				minL, maxL = nMin, nMax
+				run++
+			}
+			if run >= 2 {
+				targetPlainLen = maxL
+				// Gently diversify virtual record segment sizes when below conservative
+				// IPv6-safe ceiling (1368B plaintext -> 1398B wire <= 1440B MSS) to avoid
+				// rigid single-value record-length spikes while keeping overhead <1%.
+				slack := v2EnvMaxPad - (maxL - minL)
+				const safeJitterFloor = 1300
+				const safeJitterCeiling = 1368
+				if slack > 0 && targetPlainLen >= safeJitterFloor && targetPlainLen < safeJitterCeiling {
+					extraMax := safeJitterCeiling - targetPlainLen
+					if extraMax > slack {
+						extraMax = slack
+					}
+					if extraMax > 16 {
+						extraMax = 16
+					}
+					extra := int(s.nextPadRandLocked() % uint64(extraMax+1))
+					candSegLen := 8 + 1 + targetPlainLen + extra + packet.AEADTagLen
+					if run*candSegLen <= 16000 && packet.TLSRecordHeaderLen+candSegLen <= len(dsts[i]) {
+						targetPlainLen += extra
+					}
+				}
+			}
+		}
+
+		var pt []byte
 		var ok bool
-		pt, ok = s.wrapV2Locked(pt)
+		if run >= 2 {
+			pt, ok = s.wrapV2WithPadLocked(plaintexts[i], targetPlainLen-origLen)
+		} else {
+			pt, ok = s.wrapV2Locked(plaintexts[i])
+		}
 		if !ok {
 			s.txMu.Unlock()
 			return i, ErrDstTooSmall
@@ -630,21 +720,6 @@ func (s *SessionCipher) SealBatchInto(dsts [][]byte, plaintexts [][]byte, outLen
 		if segLen > 0xFFFF {
 			s.txMu.Unlock()
 			return i, ErrDstTooSmall
-		}
-
-		// Look ahead for a contiguous run of equal-sized full-MTU payloads within
-		// this batch so the virtual multi-segment TLS record length matches the exact
-		// bytes emitted (never truncated by interleaved ACKs/FEC packets).
-		run := 1
-		if origLen >= 1000 && segLen*4 <= 16000 {
-			nextCounter := s.txCounter + 1
-			maxRun := 8 + int(((nextCounter*2654435761)>>28)%3) // 8..10 segments
-			for i+run < k && run < maxRun && len(plaintexts[i+run]) == origLen && (run+1)*segLen <= 16000 {
-				run++
-			}
-			if run < 4 {
-				run = 1
-			}
 		}
 
 		// Pre-check destination buffers for the entire run before writing the header.
@@ -685,7 +760,7 @@ func (s *SessionCipher) SealBatchInto(dsts [][]byte, plaintexts [][]byte, outLen
 
 		for r := 1; r < run; r++ {
 			idx := i + r
-			rpt, ok := s.wrapV2Locked(plaintexts[idx])
+			rpt, ok := s.wrapV2WithPadLocked(plaintexts[idx], targetPlainLen-len(plaintexts[idx]))
 			if !ok {
 				s.txMu.Unlock()
 				return idx, ErrDstTooSmall

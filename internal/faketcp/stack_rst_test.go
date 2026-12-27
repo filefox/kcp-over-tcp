@@ -195,10 +195,11 @@ func TestOSStackHeaderRealismV4AndV6(t *testing.T) {
 		wantTTL     uint8
 		wantScale   int8
 		wantSYNWin  uint16
+		wantTS      bool
 	}{
-		{"v4-chrome-windows", false, "chrome", 128, 8, packet.LinuxSYNWindowV4},
-		{"v4-safari-darwin", false, "safari", 64, 6, 65535},
-		{"v6-chrome-windows", true, "chrome", 128, 8, packet.LinuxSYNWindowV6},
+		{"v4-chrome-windows", false, "chrome", 128, 8, packet.LinuxSYNWindowV4, false},
+		{"v4-safari-darwin", false, "safari", 64, 6, 65535, true},
+		{"v6-chrome-windows", true, "chrome", 128, 8, packet.LinuxSYNWindowV6, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cliLink, srvLink := rawlink.NewMockPair()
@@ -281,8 +282,8 @@ func TestOSStackHeaderRealismV4AndV6(t *testing.T) {
 				t.Errorf("client SYN Window = %d, want %d", cParsed.Window, tc.wantSYNWin)
 			}
 			cOffer := packet.ParseTCPOptions(cParsed.Options)
-			if cOffer.Scale != tc.wantScale || !cOffer.SACK {
-				t.Errorf("client SYN offer = %+v, want Scale=%d SACK=true", cOffer, tc.wantScale)
+			if cOffer.Scale != tc.wantScale || !cOffer.SACK || cOffer.TS != tc.wantTS {
+				t.Errorf("client SYN offer = %+v, want Scale=%d SACK=true TS=%v", cOffer, tc.wantScale, tc.wantTS)
 			}
 
 			// Verify server SYN-ACK Linux fingerprint: TTL=64, IPv4 ID=0, Linux window & option order.
@@ -309,12 +310,22 @@ func TestOSStackHeaderRealismV4AndV6(t *testing.T) {
 				t.Errorf("server SYN-ACK TTL = %d, want 64", gotSrvTTL)
 			}
 			sOffer := packet.ParseTCPOptions(sParsed.Options)
-			if sOffer.Scale != 7 || !sOffer.SACK {
-				t.Errorf("server SYN-ACK offer = %+v, want Scale=7 SACK=true", sOffer)
+			if sOffer.Scale != 7 || !sOffer.SACK || sOffer.TS != tc.wantTS {
+				t.Errorf("server SYN-ACK offer = %+v, want Scale=7 SACK=true TS=%v", sOffer, tc.wantTS)
 			}
-			// Verify Linux SYN-ACK options order: MSS (4B), NOP,NOP,SACKPerm (4B), NOP,WScale (4B)
-			if len(sParsed.Options) != 12 || sParsed.Options[0] != 2 || sParsed.Options[6] != 4 || sParsed.Options[9] != 3 {
-				t.Errorf("server SYN-ACK options not in Linux order: %x", sParsed.Options)
+			if tc.wantTS {
+				// Verify Linux TS SYN-ACK options order (20B): MSS(4B), SACKPerm(2B), TS(10B), NOP,WScale(4B)
+				if len(sParsed.Options) != 20 || sParsed.Options[0] != 2 || sParsed.Options[4] != 4 || sParsed.Options[6] != 8 || sParsed.Options[17] != 3 {
+					t.Errorf("server TS SYN-ACK options not in Linux order: %x", sParsed.Options)
+				}
+				if sOffer.TSEcr != cOffer.TSVal {
+					t.Errorf("server SYN-ACK TSecr=%d, want client TSval=%d", sOffer.TSEcr, cOffer.TSVal)
+				}
+			} else {
+				// Verify Linux SYN-ACK options order (12B): MSS (4B), NOP,NOP,SACKPerm (4B), NOP,WScale (4B)
+				if len(sParsed.Options) != 12 || sParsed.Options[0] != 2 || sParsed.Options[6] != 4 || sParsed.Options[9] != 3 {
+					t.Errorf("server SYN-ACK options not in Linux order: %x", sParsed.Options)
+				}
 			}
 		})
 	}
@@ -639,9 +650,10 @@ func TestEphemeralPortSafariZeroIPIDMSSAndServerIPIDContinuity(t *testing.T) {
 			firstCHSegLen = len(pf.Payload)
 		}
 	}
-	// 3. ClientHello first segment must use negotiated MSS=1460 (not hardcoded 1360).
-	if firstCHSegLen != packet.MaxTCPPayload {
-		t.Fatalf("ClientHello first segment len = %d, want %d (MSS)", firstCHSegLen, packet.MaxTCPPayload)
+	// 3. Safari negotiates 12-byte RFC 7323 Timestamps, so ClientHello first segment uses MSS-12=1448 (1500B wire MTU).
+	wantFirstSeg := packet.MaxTCPPayload - 12
+	if firstCHSegLen != wantFirstSeg {
+		t.Fatalf("ClientHello first segment len = %d, want %d (MSS-12 with TS)", firstCHSegLen, wantFirstSeg)
 	}
 
 	// 4. Server mid-flight ACK IP ID -> ServerHello IP ID must advance sequentially by +1.

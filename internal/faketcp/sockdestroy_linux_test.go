@@ -4,9 +4,12 @@ package faketcp
 
 import (
 	"encoding/binary"
+	"net"
 	"net/netip"
+	"os"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func TestEncodeSockDestroyReqLayout(t *testing.T) {
@@ -37,11 +40,86 @@ func TestEncodeSockDestroyReqLayout(t *testing.T) {
 		}
 	}
 
-	reqMapped := encodeSockDestroyReq(l4, 443, r4, 54321, true)
+	cookie := [8]byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88}
+	reqMapped := encodeSockDestroyReqWithCookie(l4, 443, r4, 54321, true, cookie)
 	if reqMapped[16] != syscall.AF_INET6 {
 		t.Fatalf("mapped family = %d, want AF_INET6", reqMapped[16])
 	}
 	if netip.AddrFrom16([16]byte(reqMapped[28:44])) != netip.AddrFrom16(l4.As16()) {
 		t.Fatalf("mapped local addr mismatch")
+	}
+	if [8]byte(reqMapped[64:72]) != cookie {
+		t.Fatalf("cookie mismatch: got %x, want %x", reqMapped[64:72], cookie)
+	}
+	if isDestroyableTCPState(10) {
+		t.Fatalf("TCP_LISTEN (10) must never be destroyable")
+	}
+	if !isDestroyableTCPState(1) {
+		t.Fatalf("TCP_ESTABLISHED (1) must be destroyable")
+	}
+}
+
+func TestDestroyKernelTCPSocketNeverKillsListener(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root/CAP_NET_ADMIN for SOCK_DESTROY verification")
+	}
+	// Dual-stack wildcard listener identical to Caddy/Go ":443".
+	ln, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	port := uint16(ln.Addr().(*net.TCPAddr).Port)
+
+	// 1. Calling destroyKernelTCPSocket for a non-existent peer MUST NOT kill the listener.
+	_ = destroyKernelTCPSocket(netip.MustParseAddr("127.0.0.1"), port, netip.MustParseAddr("198.51.100.2"), 54321)
+	_ = destroyKernelTCPSocket(netip.MustParseAddr("::1"), port, netip.MustParseAddr("2001:db8::2"), 54321)
+
+	// Verify listener still accepts new connections.
+	acceptCh := make(chan net.Conn, 2)
+	errCh := make(chan error, 2)
+	go func() {
+		for i := 0; i < 2; i++ {
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				errCh <- aerr
+				return
+			}
+			acceptCh <- c
+		}
+	}()
+
+	c1, err := net.DialTimeout("tcp4", (&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(port)}).String(), time.Second)
+	if err != nil {
+		t.Fatalf("listener killed by non-existent peer SOCK_DESTROY: %v", err)
+	}
+	defer c1.Close()
+	var s1 net.Conn
+	select {
+	case s1 = <-acceptCh:
+		defer s1.Close()
+	case aerr := <-errCh:
+		t.Fatalf("listener accept failed: %v", aerr)
+	case <-time.After(time.Second):
+		t.Fatalf("listener accept timed out")
+	}
+
+	// 2. Destroy ONLY the established server-side socket for c1, and verify listener STILL survives.
+	c1Addr := c1.LocalAddr().(*net.TCPAddr)
+	_ = destroyKernelTCPSocket(netip.MustParseAddr("127.0.0.1"), port, netip.MustParseAddr("127.0.0.1"), uint16(c1Addr.Port))
+
+	// Dial a second connection to prove the dual-stack listener is still healthy.
+	c2, err := net.DialTimeout("tcp4", (&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(port)}).String(), time.Second)
+	if err != nil {
+		t.Fatalf("listener killed after destroying established peer socket: %v", err)
+	}
+	defer c2.Close()
+	select {
+	case s2 := <-acceptCh:
+		_ = s2.Close()
+	case aerr := <-errCh:
+		t.Fatalf("listener accept #2 failed: %v", aerr)
+	case <-time.After(time.Second):
+		t.Fatalf("listener accept #2 timed out")
 	}
 }

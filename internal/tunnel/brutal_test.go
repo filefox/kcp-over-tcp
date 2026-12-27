@@ -6589,4 +6589,135 @@ func TestColdBulkResumeProtectsFromMildBloatSlashAndIdleRouteRebase(t *testing.T
 	}
 }
 
+func TestAsymmetricHardPolicerUploadNoFECDeathSpiral(t *testing.T) {
+	const mbps = 1_000_000.0 / 8.0
+	mc := &stubPacketConn{}
+	peer := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 99), Port: 443}
+	autoFEC := true
+	autoTune := true
+	cfg := config.KCPConfig{
+		Mode:             "brutal",
+		MTU:              1350,
+		DataShards:       10,
+		ParityShards:     3,
+		AutoFEC:          &autoFEC,
+		AutoTune:         &autoTune,
+		BandwidthMbps:    600,
+		MaxBandwidthMbps: 2500,
+	}
+	pacer := WrapBrutalPacketConn(mc, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+	sess, err := kcp.NewConn2(peer, nil, 10, 3, mc)
+	if err != nil {
+		t.Fatalf("NewConn2: %v", err)
+	}
+	defer sess.Close()
+	pacer.RegisterKCPSession(peer, sess)
+	hp := pacer.getPeer(peer).host
+
+	// Simulate an asymmetric 600M-configured host blasting 510 Mbps into a 40 Mbps
+	// hard ISP uplink policer (flat RTT, stale 300M 1-RTT ONT burst in peakDelivWireBps,
+	// 65% policer drop that previously drove FEC to 95% and left target stuck at 297 Mbps).
+	now := time.Now()
+	hp.mu.Lock()
+	hp.extFEC.Store(true)
+	hp.activeFECPct.Store(95)
+	hp.fecExtUpAt = now.Add(-200 * time.Millisecond)
+	hp.bbrStarted = true
+	hp.bbrState = bbrStartup
+	hp.startupCapBps = 510 * mbps
+	hp.effectiveTargetBps = 510 * mbps
+	hp.ceilingTargetBps = 600 * mbps
+	hp.probeMaxBps = 2500 * mbps
+	hp.startupBestDeliv = 45 * mbps
+	hp.peakDelivWireBps = 300 * mbps // stale 1-RTT ONT burst peak
+	hp.startupOverrunRounds = 1
+	hp.startupFullRounds = 0
+	hp.knownWireCapBps = 0
+	hp.capConfirmCount = 0
+	hp.minSRTTMs = 100
+	hp.minSRTTMsAtomic.Store(100)
+	hp.minSRTTAt = now
+	hp.lastSRTTMs = 103
+	hp.srttSeeded.Store(true)
+	hp.peerRawLossValid = true
+	hp.peerRawLoss = 0.68
+	hp.peerRawLastAt = now
+	hp.peerWinInit = true
+	hp.peerWinExp = 100
+	hp.peerWinLost = 0
+	hp.peerRawExp = 200
+	hp.peerRawLost = 68
+	hp.sessTelemetry[sess] = sess.GetTelemetry()
+	hp.winNew = 2000
+	hp.winRetrans = 4000
+	hp.winWireBytes = uint64(510 * mbps * 0.25)
+	hp.winAckedSegs.Store(uint64((22 * mbps * 0.25) / pacer.segPayloadB))
+	hp.winStart = now.Add(-250 * time.Millisecond)
+	pacer.updateWireBpsLocked(hp)
+	hp.mu.Unlock()
+
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, 1, 1200), peer)
+	hp.mu.Lock()
+	st := hp.bbrState
+	tgtMbps := hp.effectiveTargetBps / mbps
+	capMbps := hp.knownWireCapBps / mbps
+	fecPct := int(hp.activeFECPct.Load())
+	policerOn := hp.policerCapActive
+	hp.mu.Unlock()
+
+	if st != bbrDrain {
+		t.Fatalf("expected bbrDrain on asymmetric hard policer overrun, got state=%d", st)
+	}
+	if tgtMbps > 90.0 {
+		t.Fatalf("policer-overrun must drop target near true ~45M delivery (not stale 300M peak), got %.1f Mbps", tgtMbps)
+	}
+	if capMbps <= 0 || capMbps > 90.0 {
+		t.Fatalf("policer-overrun must pin knownWireCapBps even below 25%% of ceiling, got %.1f Mbps", capMbps)
+	}
+	if !policerOn || fecPct > 25 {
+		t.Fatalf("policer-overrun must cap FEC out of 95%% death spiral: policerCapActive=%v fecPct=%d", policerOn, fecPct)
+	}
+
+	// Also verify probeCruise escapes severe policer overdrive (>2.2x delivery gap + >=25% loss)
+	// even while cruiseUntil is still active and RTT is moderately inflated.
+	now = time.Now()
+	hp.mu.Lock()
+	hp.bbrState = bbrProbeBW
+	hp.probeSubState = probeCruise
+	hp.drainUntil = now.Add(-100 * time.Millisecond)
+	hp.cruiseUntil = now.Add(4 * time.Second) // still inside 5s cruise hold
+	hp.congested = false
+	hp.policerCapActive = false
+	hp.fecProbeActive = false
+	hp.effectiveTargetBps = 276 * mbps
+	hp.minSRTTMs = 94
+	hp.minSRTTMsAtomic.Store(94)
+	hp.minSRTTAt = now
+	hp.lastSRTTMs = 146 // inflated but not srttSevere
+	hp.cruiseOverloadStreak = 1
+	hp.peerRawLossValid = true
+	hp.peerRawLoss = 0.53
+	hp.peerRawLastAt = now
+	hp.peerSteadyHasSample = true
+	hp.peerSteadyLoss = 0.53
+	hp.sessTelemetry[sess] = sess.GetTelemetry()
+	hp.winNew = 2000
+	hp.winRetrans = 2000
+	hp.winWireBytes = uint64(276 * mbps * 0.25)
+	hp.winAckedSegs.Store(uint64((25 * mbps * 0.25) / pacer.segPayloadB))
+	hp.winStart = now.Add(-250 * time.Millisecond)
+	pacer.updateWireBpsLocked(hp)
+	hp.mu.Unlock()
+
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, 2, 1200), peer)
+	hp.mu.Lock()
+	sub := hp.probeSubState
+	urgent := hp.probeDownUrgent
+	hp.mu.Unlock()
+	if sub != probeDown || !urgent {
+		t.Fatalf("severeCruiseOverdrive must immediately trigger urgent probeDown even during cruiseUntil/mild RTT bloat: sub=%d urgent=%v", sub, urgent)
+	}
+}
+
 var _ = kcp.DefaultSnmp

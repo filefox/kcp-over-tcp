@@ -116,6 +116,10 @@ type peerSession struct {
 	lastRxRateNs        atomic.Int64
 	rxBpsAtomic         atomic.Int64
 	lastBulkRxNs        atomic.Int64
+	txBytesWin          atomic.Uint64
+	lastTxRateNs        atomic.Int64
+	txBpsAtomic         atomic.Int64
+	lastBulkTxNs        atomic.Int64
 	lastActiveNs        atomic.Int64
 	host         *hostPacer
 }
@@ -218,6 +222,7 @@ type hostPacer struct {
 	lowACKStreak         int
 	bulkRateStreak       int
 	lastTxBps            float64
+	txRateEWMAAtomic     atomic.Int64
 	lastTxAt             time.Time
 	lastRxBps            float64
 	rxRateEWMA           float64
@@ -1186,7 +1191,8 @@ func (p *PacedPacketConn) verifyFECProbeLocked(hp *hostPacer, now time.Time, sam
 		hp.randomLossEst >= 0.15 && sampleLoss <= hp.randomLossEst*1.15 &&
 		deliveredBps >= hp.fecProbeBaseDeliv*0.75
 	provenCapacity := !hp.burstLearnedAt.IsZero() && now.Sub(hp.burstLearnedAt) <= 5*time.Minute && hp.burstLearnedBps >= hp.wireBps*0.90
-	extremeExtLoss := hp.fecProbePrevPct >= 40 && hp.peerRawLossValid && !hp.peerRawLastAt.IsZero() && now.Sub(hp.peerRawLastAt) <= 5*time.Second && hp.peerRawLoss >= 0.30
+	extremeExtLoss := hp.fecProbePrevPct >= 40 && hp.peerRawLossValid && !hp.peerRawLastAt.IsZero() && now.Sub(hp.peerRawLastAt) <= 5*time.Second && hp.peerRawLoss >= 0.30 &&
+		(hp.randomLossProven || hp.wireBps <= deliveredBps*2.5)
 	if delivStalled && lossUnimproved && wireOverdriven && !provenHighRandom && !provenCapacity && !extremeExtLoss {
 		hp.fecProbeBadWindows++
 		if hp.fecProbeBadWindows < 2 {
@@ -3053,6 +3059,22 @@ func (p *PacedPacketConn) paceWait(ps *peerSession, pktLen int, isPush bool, sn 
 func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalBytes int, pacedPkts, pushCount, newCount, retransCount int) time.Duration {
 	nowNs := now.UnixNano()
 	ps.lastActiveNs.Store(nowNs)
+	if totalBytes > 0 {
+		ps.txBytesWin.Add(uint64(totalBytes))
+		prevTxNs := ps.lastTxRateNs.Load()
+		if prevTxNs == 0 {
+			ps.lastTxRateNs.CompareAndSwap(0, nowNs)
+		} else if dtNs := nowNs - prevTxNs; dtNs >= 100_000_000 {
+			if ps.lastTxRateNs.CompareAndSwap(prevTxNs, nowNs) {
+				tb := ps.txBytesWin.Swap(0)
+				txBps := int64(float64(tb) * 1e9 / float64(dtNs))
+				ps.txBpsAtomic.Store(txBps)
+				if txBps >= 256*1024 {
+					ps.lastBulkTxNs.Store(nowNs)
+				}
+			}
+		}
+	}
 
 	hp := ps.host
 	hp.lastActiveNs.Store(nowNs)
@@ -3087,6 +3109,10 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 		fecChg = p.resetIdleFECLocked(hp, now)
 		if p.autoTune && hp.bbrStarted && hp.ceilingTargetBps > 0 &&
 			(idleGap >= 30*time.Second || (!hp.lastBulkFlowAt.IsZero() && now.Sub(hp.lastBulkFlowAt) >= 30*time.Second)) {
+			prevConfirmedCap := float64(0)
+			if hp.capConfirmCount > 0 && hp.knownWireCapBps > 0 {
+				prevConfirmedCap = hp.knownWireCapBps
+			}
 			hp.lastBulkFlowAt = time.Time{}
 			hp.bulkResumedAt = time.Time{}
 			hp.knownWireCapBps = 0
@@ -3103,9 +3129,15 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 				initFloor = hp.ceilingTargetBps
 			}
 			resumeStart := hp.effectiveTargetBps * 0.85
+			if prevConfirmedCap > 0 && resumeStart > prevConfirmedCap {
+				resumeStart = prevConfirmedCap
+			}
 			if hp.burstLearnedBps > 0 && !hp.burstLearnedAt.IsZero() {
 				if idleAge := now.Sub(hp.burstLearnedAt).Seconds(); idleAge >= 0 {
 					decayed := hp.burstLearnedBps * math.Exp2(-idleAge/300.0)
+					if prevConfirmedCap > 0 && decayed > prevConfirmedCap {
+						decayed = prevConfirmedCap
+					}
 					if floorLearned := decayed * 0.85; floorLearned > resumeStart {
 						resumeStart = floorLearned
 					}
@@ -3327,6 +3359,12 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 		elapsedSec := elapsedWin.Seconds()
 		if elapsedSec > 0 {
 			curTxBps = float64(total) * p.segPayloadB / elapsedSec
+			prevEWMA := hp.txRateEWMAAtomic.Load()
+			if prevEWMA <= 0 {
+				hp.txRateEWMAAtomic.Store(int64(curTxBps))
+			} else {
+				hp.txRateEWMAAtomic.Store(int64(0.6*float64(prevEWMA) + 0.4*curTxBps))
+			}
 		}
 		hasSessTelemetry := nSess > 0
 		healthySessCount := 0
@@ -3988,7 +4026,7 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 								bottle = startFloor
 							}
 						}
-						pinCap := validBottle && !wasColdBulkResume && !(fromStartup && hp.ceilingTargetBps > 0 && bottle < hp.ceilingTargetBps*0.25)
+						pinCap := validBottle && !wasColdBulkResume && (reason == "policer-overrun" || !(fromStartup && hp.ceilingTargetBps > 0 && bottle < hp.ceilingTargetBps*0.25))
 						if pinCap {
 							if hp.knownWireCapBps > 0 && bottle >= hp.knownWireCapBps*0.85 && bottle <= hp.knownWireCapBps*1.15 {
 								if hp.capConfirmCount < 4 {
@@ -4216,16 +4254,20 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 						if obsSamples > 0 {
 							obsLossFrac = float64(obsLost) / float64(obsSamples)
 						}
-						overrunThresh := hp.randomLossEst + 0.15
-						if overrunThresh < 0.25 {
-							overrunThresh = 0.25
+						overrunThresh := 0.25
+						if hp.randomLossProven && hp.randomLossEst+0.15 > overrunThresh {
+							overrunThresh = hp.randomLossEst + 0.15
 						}
 						kcpOverrun := isBulkWindow && (rtoDominated || (sampleLoss >= 0.18 && deltaLost >= 8)) &&
 							hp.startupBestDeliv > 0 && (estBottleWireBps <= hp.startupBestDeliv*1.10 || hp.startupCapBps > hp.startupBestDeliv*1.8)
 						rawOverrun := isBulkWindow && obsSamples >= 16 && obsLossFrac > overrunThresh &&
 							(sampleLoss >= 0.05 || rtoDominated) &&
 							hp.startupBestDeliv > 0 && estBottleWireBps <= hp.startupBestDeliv*1.10
-						if fecStartupSettling {
+						severeStartupOverdrive := !hp.randomLossProven && hp.startupBestDeliv >= floorBps &&
+							hp.startupCapBps > hp.startupBestDeliv*2.5 &&
+							estBottleWireBps >= floorBps && estBottleWireBps <= hp.startupBestDeliv*1.10 &&
+							curSentWireBps > estBottleWireBps*2.2
+						if fecStartupSettling && !severeStartupOverdrive {
 							hp.startupOverrunRounds = 0
 						} else if rawOverrun || kcpOverrun {
 							hp.startupOverrunRounds++
@@ -4261,35 +4303,54 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 							hp.probeGain = 1.0
 							p.updateWireBpsLocked(hp)
 						} else if hystartExit || overrunExit || plateauExit {
-							bottle := estBottleWireBps
-							if (!srttInflated || bottle < floorBps) && hp.peakDelivWireBps > bottle {
-								bottle = hp.peakDelivWireBps
-							}
 							reason := "startup-exit"
 							if hystartExit {
 								reason = "queue-bloat"
 							} else if overrunExit {
 								reason = "policer-overrun"
-								if !(hp.peerRawLossValid && !hp.peerRawLastAt.IsZero() && now.Sub(hp.peerRawLastAt) <= 5*time.Second && hp.peerRawLoss >= 0.20) {
+							}
+							bottle := estBottleWireBps
+							// On policer-overrun with a valid current delivery sample, never inflate
+							// bottle back up to a stale 1-RTT ONT burst peak (peakDelivWireBps) just
+							// because a hard policer drops packets without bloating RTT.
+							if (reason != "policer-overrun" || bottle < floorBps) && (!srttInflated || bottle < floorBps) && hp.peakDelivWireBps > bottle {
+								bottle = hp.peakDelivWireBps
+							}
+							severePolicerOverdrive := overrunExit && !hp.randomLossProven && bottle >= floorBps && curSentWireBps > bottle*2.0
+							if overrunExit {
+								if severePolicerOverdrive || !(hp.peerRawLossValid && !hp.peerRawLastAt.IsZero() && now.Sub(hp.peerRawLastAt) <= 5*time.Second && hp.peerRawLoss >= 0.20) {
 									hp.policerCapActive = true
 									hp.fecPolicerCapUntil = now.Add(15 * time.Second)
-									hp.fecPolicerCapPct = policerFECCapPctLocked(hp)
+									capPct := policerFECCapPctLocked(hp)
+									hp.fecPolicerCapPct = capPct
+									if curPct := int(hp.activeFECPct.Load()); curPct > capPct {
+										p.setActiveFECLocked(hp, capPct)
+										fecChg = fecChange{oldPct: curPct, newPct: capPct, reason: "policer-cap", loss: sampleLoss}
+									}
 								}
 							}
-							transientLossStorm := hp.extFEC.Load() && peerLossFresh && hp.peerRawLoss >= 0.35 && hp.burstLearnedBps > bottle*1.35 && !hp.burstLearnedAt.IsZero() && now.Sub(hp.burstLearnedAt) <= 5*time.Minute
-							enterDrain(reason, bottle, true)
+							transientLossStorm := !severePolicerOverdrive && hp.extFEC.Load() && peerLossFresh && hp.peerRawLoss >= 0.35 && hp.burstLearnedBps > bottle*1.35 && !hp.burstLearnedAt.IsZero() && now.Sub(hp.burstLearnedAt) <= 5*time.Minute
+							enterDrain(reason, bottle, reason != "policer-overrun")
 							if reason == "policer-overrun" && transientLossStorm {
 								hp.knownWireCapBps = 0
 								hp.capConfirmCount = 0
 							}
 						} else if isBulkWindow && hp.startupOverrunRounds == 0 && sampleLoss < 0.12 && !rtoDominated && (curSentWireBps >= hp.wireBps*0.60 || deliveredBps > 0) {
 							oldMbps := hp.startupCapBps * 8.0 / 1_000_000.0
-							nextCap := hp.startupCapBps * 2.0
+							growMult := 2.0
+							if sampleLoss >= 0.04 && !hp.randomLossProven {
+								// Already seeing >=4% loss during unverified startup: step up gently
+								// instead of doubling deep into an asymmetric ISP uplink policer.
+								growMult = 1.25
+							}
+							nextCap := hp.startupCapBps * growMult
 							if hp.startupFullRounds > 0 && estBottleWireBps > 0 && hp.startupCapBps > estBottleWireBps*1.5 && curSentWireBps > estBottleSendBps*1.15 {
 								// Delivery stopped doubling (lag-free plateau): stop multiplying past bottleneck.
 								nextCap = hp.startupCapBps
-							} else if dCap := estBottleWireBps * 2.0; dCap > nextCap {
-								nextCap = dCap
+							} else if growMult >= 2.0 {
+								if dCap := estBottleWireBps * 2.0; dCap > nextCap {
+									nextCap = dCap
+								}
 							}
 							// Anchor Startup growth to <= 2.6x observed peak wire delivery (with 32 Mbps floor
 							// and never shrinking below current startupCapBps) so shaped 20M-100M links never
@@ -4488,8 +4549,11 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 							liveLossHigh := obsLoss >= 0.15 && (sampleLoss >= 0.08 || hp.lossEWMA >= 0.08 || (peerFresh && hp.peerRawLoss >= 0.15))
 							pushed := hp.wireBps > 0 && curSentWireBps >= hp.wireBps*0.65
 							delivGap := estBottleWireBps > 0 && curSentWireBps > estBottleWireBps*1.45
-							if now.After(hp.cruiseUntil) && hp.effectiveTargetBps > 16.0*1_000_000.0/8.0 &&
-								isBulkWindow && continuousFlow && pushed && delivGap && liveLossHigh && !srttInflated && !hp.fecProbeActive {
+							severeCruiseOverdrive := !hp.randomLossProven && delivGap && curSentWireBps > estBottleWireBps*2.2 &&
+								obsLoss >= 0.25 && sampleLoss >= 0.15 && (hp.drainUntil.IsZero() || now.After(hp.drainUntil))
+							cruiseReady := now.After(hp.cruiseUntil) || severeCruiseOverdrive
+							if cruiseReady && hp.effectiveTargetBps > 16.0*1_000_000.0/8.0 &&
+								isBulkWindow && continuousFlow && pushed && delivGap && liveLossHigh && (!srttInflated || severeCruiseOverdrive) && !hp.fecProbeActive {
 								hp.cruiseOverloadStreak++
 								if hp.cruiseOverloadStreak >= 2 {
 									hp.cruiseOverloadStreak = 0
@@ -4498,8 +4562,12 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 									if hp.effectiveTargetBps > 0 {
 										gain = targetDown / hp.effectiveTargetBps
 									}
-									if gain < 0.35 {
-										gain = 0.35
+									minGain := 0.35
+									if severeCruiseOverdrive {
+										minGain = 0.20
+									}
+									if gain < minGain {
+										gain = minGain
 									}
 									if gain > 0.80 {
 										gain = 0.80
@@ -4624,10 +4692,15 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 									if bottle < floorBps {
 										bottle = floorBps
 									}
-									if !hasDownRate || pDown < 0.12 {
+									if !hasDownRate || pDown < 0.12 || (!hp.randomLossProven && hp.effectiveTargetBps > bottle*2.0) {
 										hp.policerCapActive = true
 										hp.fecPolicerCapUntil = now.Add(15 * time.Second)
-										hp.fecPolicerCapPct = policerFECCapPctLocked(hp)
+										capPct := policerFECCapPctLocked(hp)
+										hp.fecPolicerCapPct = capPct
+										if curPct := int(hp.activeFECPct.Load()); curPct > capPct {
+											p.setActiveFECLocked(hp, capPct)
+											fecChg = fecChange{oldPct: curPct, newPct: capPct, reason: "policer-cap", loss: sampleLoss}
+										}
 									}
 									enterDrain("policer-down", bottle, true)
 									if minCruise := now.Add(8 * time.Second); hp.cruiseUntil.Before(minCruise) {
@@ -6691,20 +6764,20 @@ func (p *PacedPacketConn) recordIncomingPacketWithTSForPeer(ps *peerSession, una
 	}
 	if pktBytes > 0 {
 		ps.rxBytesWin.Add(uint64(pktBytes))
-		if ps.rxRatePkts.Add(1)&15 == 0 {
+		if ps.rxRatePkts.Add(1)&7 == 0 {
 			if nowNs == 0 {
 				nowNs = time.Now().UnixNano()
 			}
 			prevRateNs := ps.lastRxRateNs.Load()
 			if prevRateNs == 0 {
 				ps.lastRxRateNs.CompareAndSwap(0, nowNs)
-			} else if nowNs-prevRateNs >= 250_000_000 && ps.lastRxRateNs.CompareAndSwap(prevRateNs, nowNs) {
+			} else if nowNs-prevRateNs >= 80_000_000 && ps.lastRxRateNs.CompareAndSwap(prevRateNs, nowNs) {
 				rxB := ps.rxBytesWin.Swap(0)
 				dtSec := float64(nowNs-prevRateNs) / 1e9
 				if dtSec > 0 {
 					rxBps := float64(rxB) / dtSec
 					ps.rxBpsAtomic.Store(int64(rxBps))
-					if rxBps >= 512*1024 || (rxBps >= 256*1024 && ps.host != nil && ps.host.rxRateEWMAAtomic.Load() >= 2*1024*1024) {
+					if rxBps >= 256*1024 || (rxBps >= 128*1024 && ps.host != nil && ps.host.rxRateEWMAAtomic.Load() >= 2*1024*1024) {
 						ps.lastBulkRxNs.Store(nowNs)
 					}
 				}
@@ -6713,7 +6786,7 @@ func (p *PacedPacketConn) recordIncomingPacketWithTSForPeer(ps *peerSession, una
 	}
 	if p.autoTune && pktBytes > 0 {
 		ps.host.rxBytesWin.Add(uint64(pktBytes))
-		if ps.host.rxPktsWin.Add(1)&63 == 0 {
+		if ps.host.rxPktsWin.Add(1)&15 == 0 {
 			if nowNs == 0 {
 				nowNs = time.Now().UnixNano()
 			}
@@ -6722,7 +6795,7 @@ func (p *PacedPacketConn) recordIncomingPacketWithTSForPeer(ps *peerSession, una
 				ps.host.lastRxTuneNs.CompareAndSwap(0, nowNs)
 				return
 			}
-			if nowNs-prevNs >= 250_000_000 && ps.host.lastRxTuneNs.CompareAndSwap(prevNs, nowNs) {
+			if nowNs-prevNs >= 80_000_000 && ps.host.lastRxTuneNs.CompareAndSwap(prevNs, nowNs) {
 				rxB := ps.host.rxBytesWin.Swap(0)
 				rxBps := float64(rxB) / (float64(nowNs-prevNs) / 1e9)
 				ps.host.mu.Lock()
@@ -6766,12 +6839,12 @@ func (p *PacedPacketConn) recordIncomingPacketWithTSForPeer(ps *peerSession, una
 					if !ps.host.lastTxAt.IsZero() && rxNow.Sub(ps.host.lastTxAt) <= 1500*time.Millisecond {
 						recentTxBps = ps.host.lastTxBps
 					}
-					if rxBps >= 512*1024 || ps.host.appliedInterval > 10 {
+					if rxBps >= 256*1024 || ps.host.appliedInterval > 10 {
 						ps.host.lowACKStreak = 0
 						wantRxACK = false
 					} else if rxBps < 128*1024 && recentTxBps < 128*1024 {
 						ps.host.lowACKStreak++
-						if ps.host.lowACKStreak >= 2 {
+						if ps.host.lowACKStreak >= 4 {
 							wantRxACK = true
 							ps.host.lowACKStreak = 0
 						}
@@ -6799,7 +6872,7 @@ func (p *PacedPacketConn) recordIncomingPacketWithTSForPeer(ps *peerSession, una
 					} else {
 						for s := range ps.host.sessions {
 							peerRx := peerRxBpsFromPS(ps.host.sessPeer[s], rxNowNs)
-							sBulk := peerRx >= 512*1024 || ps.host.sessTxBps[s] >= 512*1024
+							sBulk := peerRx >= 256*1024 || ps.host.sessTxBps[s] >= 256*1024 || (rxBps >= 2*1024*1024 && peerRx >= 64*1024)
 							sACK := true
 							if sBulk {
 								sACK = wantRxACK
@@ -6853,20 +6926,44 @@ func (p *PacedPacketConn) PeerRxBps(addr string) float64 {
 	return peerRxBpsFromPS(ps, time.Now().UnixNano())
 }
 
-// PeerBusyScore returns a bidirectional pipe load score combining TX in-flight segments
-// and recent RX throughput so StripedConn avoids both TX-stalled and RX-saturated pipes.
+func peerTxBpsFromPS(ps *peerSession, nowNs int64) float64 {
+	if ps == nil {
+		return 0
+	}
+	lastNs := ps.lastTxRateNs.Load()
+	if lastNs == 0 || nowNs-lastNs > 2_000_000_000 {
+		return 0
+	}
+	bps := ps.txBpsAtomic.Load()
+	if bps <= 0 {
+		return 0
+	}
+	return float64(bps)
+}
+
+// PeerTxBps returns the recent per-peer transmit throughput (bytes/sec) or 0 if stale (>2s).
+func (p *PacedPacketConn) PeerTxBps(addr string) float64 {
+	p.peersMu.RLock()
+	ps := p.peers[addr]
+	p.peersMu.RUnlock()
+	return peerTxBpsFromPS(ps, time.Now().UnixNano())
+}
+
+// PeerBusyScore returns a bidirectional pipe load score combining TX in-flight segments,
+// recent TX throughput, and recent RX throughput so StripedConn avoids both TX-stalled
+// and RX-saturated pipes.
 func (p *PacedPacketConn) PeerBusyScore(addr string) int {
-	return p.InFlight(addr) + int(p.PeerRxBps(addr)/16384.0)
+	return p.InFlight(addr) + int(p.PeerRxBps(addr)/16384.0) + int(p.PeerTxBps(addr)/16384.0)
 }
 
 // IsPeerBulk reports whether peer addr is currently carrying sustained bulk traffic
-// (>=128 TX segments in flight or >=2 MiB/s RX).
+// (>=128 TX segments in flight, >=1 MiB/s TX, or >=2 MiB/s RX).
 func (p *PacedPacketConn) IsPeerBulk(addr string) bool {
-	return p.InFlight(addr) >= 128 || p.PeerRxBps(addr) >= 2*1024*1024
+	return p.InFlight(addr) >= 128 || p.PeerRxBps(addr) >= 2*1024*1024 || p.PeerTxBps(addr) >= 1*1024*1024
 }
 
 // IsPeerStripeBulk detects both direct per-pipe bulk load and split/pulsed bulk load
-// (e.g. a 4-6 MiB/s video stream spread across 4-8 striped pipes or pausing briefly between chunks).
+// (e.g. a 4-6 MiB/s download or 3-6 MiB/s upload spread across 4-8 striped pipes).
 func (p *PacedPacketConn) IsPeerStripeBulk(addr string, hasActiveStreams bool) bool {
 	if p.IsPeerBulk(addr) {
 		return true
@@ -6881,8 +6978,16 @@ func (p *PacedPacketConn) IsPeerStripeBulk(addr string, hasActiveStreams bool) b
 	if peerRx := peerRxBpsFromPS(ps, nowNs); peerRx >= 256*1024 && ps.host != nil && ps.host.rxRateEWMAAtomic.Load() >= 2*1024*1024 {
 		return true
 	}
+	if peerTx := peerTxBpsFromPS(ps, nowNs); peerTx >= 192*1024 && (p.InFlight(addr) >= 16 || (ps.host != nil && ps.host.txRateEWMAAtomic.Load() >= 1*1024*1024)) {
+		return true
+	}
 	if hasActiveStreams && ps.lastRxRateNs.Load() > 0 {
 		if lastBulk := ps.lastBulkRxNs.Load(); lastBulk > 0 && nowNs-lastBulk <= int64(4*time.Second) {
+			return true
+		}
+	}
+	if hasActiveStreams && ps.lastTxRateNs.Load() > 0 {
+		if lastBulkTx := ps.lastBulkTxNs.Load(); lastBulkTx > 0 && nowNs-lastBulkTx <= int64(2*time.Second) {
 			return true
 		}
 	}

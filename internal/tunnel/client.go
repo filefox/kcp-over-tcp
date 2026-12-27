@@ -91,7 +91,7 @@ func nextSlotRotateAfter(minAge time.Duration) time.Duration {
 var (
 	slotStallNoRx      = 3 * time.Second
 	slotDeadNoRx       = 12 * time.Second
-	slotSilentDeadNoRx = 35 * time.Second
+	slotSilentDeadNoRx = 50 * time.Second
 )
 
 func (s *poolSlot) isHealthyLocked() bool {
@@ -598,7 +598,9 @@ func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isRecon
 				}
 				if resp.AgreedCaps&capWarmStream != 0 {
 					p.warmStreamCap.Store(true)
-					p.kickWarm()
+					// Defer background warm-stream opening slightly so it does not pile
+					// onto the post-ClientFinished initial packet burst.
+					time.AfterFunc(80*time.Millisecond, p.kickWarm)
 				}
 			})
 			if p.cfg.AutoStripeEnabled() {
@@ -1554,6 +1556,13 @@ func (p *ClientPool) OpenStream(ctx context.Context) (net.Conn, error) {
 			p.kickDialSlots(stripeN)
 		}
 		if len(busyIdxs) > 0 && len(cleanIdxs) > 0 {
+			// Proactively warm expressSlot while bulk traffic is active so concurrent
+			// interactive requests stay off busy bulk pipes if all striped slots saturate.
+			if stripeN >= len(p.slots) && p.expressSlot != nil {
+				if eh, _, _ := p.expressSlot.inspect(); !eh {
+					p.kickDialExpress()
+				}
+			}
 			if !(stripeN >= 4 && len(cleanIdxs) == 1 && streamCounts[cleanIdxs[0]] >= 2) {
 				sortSlotIdxsByScore(cleanIdxs, scores)
 				if st, ok := p.openStreamsOnSlots(cleanIdxs); ok {

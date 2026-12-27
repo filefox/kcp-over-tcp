@@ -350,6 +350,108 @@ func (t *HeaderTemplate) BuildACKWithWindow(buf []byte, seq, ack uint32, window 
 	return t.finishHeader(buf, TCPHeaderLen, 5, seq, ack, FlagACK, window, ipID)
 }
 
+// BuildACKWithSACK writes a pure ACK frame carrying a single RFC 2018 12-byte
+// SACK option block [NOP, NOP, SACK(5), len=10, left, right] into buf.
+func (t *HeaderTemplate) BuildACKWithSACK(buf []byte, seq, ack uint32, window uint16, sackLeft, sackRight uint32, ipID uint16) int {
+	return t.BuildACKWithSACK2(buf, seq, ack, window, 1, sackLeft, sackRight, 0, 0, ipID)
+}
+
+// BuildACKWithSACK2 writes a pure ACK frame carrying 1 (12B) or 2 (20B) RFC 2018
+// SACK option blocks into buf.
+func (t *HeaderTemplate) BuildACKWithSACK2(buf []byte, seq, ack uint32, window uint16, sackCount int, s1L, s1R, s2L, s2R uint32, ipID uint16) int {
+	if sackCount <= 0 {
+		return t.BuildACKWithWindow(buf, seq, ack, window, ipID)
+	}
+	h := t.HeaderLen()
+	copy(buf[:h], t.hdr[:h])
+	buf[h] = 0x01   // NOP
+	buf[h+1] = 0x01 // NOP
+	buf[h+2] = 0x05 // SACK
+	if sackCount >= 2 {
+		buf[h+3] = 0x12 // length = 18 (2 + 2*8)
+		binary.BigEndian.PutUint32(buf[h+4:h+8], s1L)
+		binary.BigEndian.PutUint32(buf[h+8:h+12], s1R)
+		binary.BigEndian.PutUint32(buf[h+12:h+16], s2L)
+		binary.BigEndian.PutUint32(buf[h+16:h+20], s2R)
+		return t.finishHeader(buf, TCPHeaderLen+20, 10, seq, ack, FlagACK, window, ipID)
+	}
+	buf[h+3] = 0x0A // length = 10
+	binary.BigEndian.PutUint32(buf[h+4:h+8], s1L)
+	binary.BigEndian.PutUint32(buf[h+8:h+12], s1R)
+	return t.finishHeader(buf, TCPHeaderLen+12, 8, seq, ack, FlagACK, window, ipID)
+}
+
+// BuildACKWithTS writes a pure ACK frame carrying 12-byte RFC 7323 Timestamps
+// [NOP, NOP, TS(8), len=10, tsVal, tsEcr] into buf.
+func (t *HeaderTemplate) BuildACKWithTS(buf []byte, seq, ack uint32, window uint16, tsVal, tsEcr uint32, ipID uint16) int {
+	h := t.HeaderLen()
+	copy(buf[:h], t.hdr[:h])
+	buf[h] = 0x01
+	buf[h+1] = 0x01
+	buf[h+2] = 0x08
+	buf[h+3] = 0x0A
+	binary.BigEndian.PutUint32(buf[h+4:h+8], tsVal)
+	binary.BigEndian.PutUint32(buf[h+8:h+12], tsEcr)
+	return t.finishHeader(buf, TCPHeaderLen+12, 8, seq, ack, FlagACK, window, ipID)
+}
+
+// BuildACKWithTSSACK writes a pure ACK frame carrying 12B RFC 7323 Timestamps
+// plus 1 or 2 RFC 2018 SACK blocks into buf.
+func (t *HeaderTemplate) BuildACKWithTSSACK(buf []byte, seq, ack uint32, window uint16, tsVal, tsEcr uint32, sackCount int, s1L, s1R, s2L, s2R uint32, ipID uint16) int {
+	if sackCount <= 0 {
+		return t.BuildACKWithTS(buf, seq, ack, window, tsVal, tsEcr, ipID)
+	}
+	h := t.HeaderLen()
+	copy(buf[:h], t.hdr[:h])
+	// 12B Timestamps
+	buf[h] = 0x01
+	buf[h+1] = 0x01
+	buf[h+2] = 0x08
+	buf[h+3] = 0x0A
+	binary.BigEndian.PutUint32(buf[h+4:h+8], tsVal)
+	binary.BigEndian.PutUint32(buf[h+8:h+12], tsEcr)
+	// SACK block(s)
+	buf[h+12] = 0x01
+	buf[h+13] = 0x01
+	buf[h+14] = 0x05
+	if sackCount >= 2 {
+		buf[h+15] = 0x12
+		binary.BigEndian.PutUint32(buf[h+16:h+20], s1L)
+		binary.BigEndian.PutUint32(buf[h+20:h+24], s1R)
+		binary.BigEndian.PutUint32(buf[h+24:h+28], s2L)
+		binary.BigEndian.PutUint32(buf[h+28:h+32], s2R)
+		return t.finishHeader(buf, TCPHeaderLen+32, 13, seq, ack, FlagACK, window, ipID)
+	}
+	buf[h+15] = 0x0A
+	binary.BigEndian.PutUint32(buf[h+16:h+20], s1L)
+	binary.BigEndian.PutUint32(buf[h+20:h+24], s1R)
+	return t.finishHeader(buf, TCPHeaderLen+24, 11, seq, ack, FlagACK, window, ipID)
+}
+
+// BuildDataFrameWithTS patches L2/L3/L4 headers with a 12-byte RFC 7323 Timestamps
+// option, shifting payload already written at buf[h:h+payloadLen] forward by 12 bytes.
+func (t *HeaderTemplate) BuildDataFrameWithTS(buf []byte, payloadLen int, seq, ack uint32, flags uint8, window uint16, tsVal, tsEcr uint32, ipID uint16) (int, error) {
+	maxPay := t.MaxTCPPayload() - 12
+	if payloadLen < 0 || payloadLen > maxPay {
+		return 0, fmt.Errorf("%w: got %d (max %d with TS)", ErrPayloadTooLarge, payloadLen, maxPay)
+	}
+	h := t.HeaderLen()
+	if len(buf) < h+12+payloadLen {
+		return 0, ErrBufferTooSmall
+	}
+	if payloadLen > 0 {
+		copy(buf[h+12:h+12+payloadLen], buf[h:h+payloadLen])
+	}
+	copy(buf[:h], t.hdr[:h])
+	buf[h] = 0x01
+	buf[h+1] = 0x01
+	buf[h+2] = 0x08
+	buf[h+3] = 0x0A
+	binary.BigEndian.PutUint32(buf[h+4:h+8], tsVal)
+	binary.BigEndian.PutUint32(buf[h+8:h+12], tsEcr)
+	return t.finishHeader(buf, TCPHeaderLen+12+payloadLen, 8, seq, ack, flags, window, ipID), nil
+}
+
 // BuildFINACK writes a FIN|ACK frame for graceful TCP connection teardown.
 func (t *HeaderTemplate) BuildFINACK(buf []byte, seq, ack uint32, ipID uint16) int {
 	h := t.HeaderLen()
@@ -446,6 +548,8 @@ type TCPOffer struct {
 	Scale int8 // window scale shift [0..14], or -1 if not offered
 	SACK  bool
 	TS    bool
+	TSVal uint32
+	TSEcr uint32
 }
 
 // ParseTCPOptions decodes standard TCP header options (MSS, WScale, SACKPerm, Timestamps).
@@ -480,6 +584,8 @@ func ParseTCPOptions(opts []byte) TCPOffer {
 			o.SACK = true
 		case kind == 8 && n == 10:
 			o.TS = true
+			o.TSVal = binary.BigEndian.Uint32(opts[i+2 : i+6])
+			o.TSEcr = binary.BigEndian.Uint32(opts[i+6 : i+10])
 		}
 		i += n
 	}

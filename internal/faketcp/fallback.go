@@ -24,22 +24,25 @@ const (
 // returning genuine TLS certificates and HTTP responses instead of acting as a blackhole.
 // Authenticated proxy traffic never touches this path (zero hot-path overhead).
 type fallbackPeer struct {
-	mu      sync.Mutex
-	key     PeerKey
-	tpl     packet.HeaderTemplate
-	sndNxt  uint32
-	rcvNxt  uint32
-	ooo     map[uint32][]byte
-	finSeen bool
-	finSeq  uint32
+	mu       sync.Mutex
+	key      PeerKey
+	tpl      packet.HeaderTemplate
+	sndNxt   uint32
+	rcvNxt   uint32
+	ooo      map[uint32][]byte
+	finSeen  bool
+	finSeq   uint32
 	ipID     atomic.Uint32
 	peerMSS  uint16
+	tsOn     bool
+	tsOffset uint32
+	peerTS   atomic.Uint32
 	winTrack tcpWindowTracker
 	inCh     chan []byte
-	finCh   chan struct{}
-	finOnce sync.Once
-	doneCh  chan struct{}
-	closed  atomic.Bool
+	finCh    chan struct{}
+	finOnce  sync.Once
+	doneCh   chan struct{}
+	closed   atomic.Bool
 }
 
 func (fp *fallbackPeer) close() {
@@ -110,15 +113,23 @@ func (s *ServerConn) startFallback(key PeerKey, pe *pendingEntry, pkt *packet.Pa
 	}
 	delete(s.pending, key)
 	fp := &fallbackPeer{
-		key:     key,
-		tpl:     pe.tpl,
-		sndNxt:  pe.isnS + 1,
-		rcvNxt:  pe.isnC + 1,
-		ooo:     make(map[uint32][]byte, 4),
-		peerMSS: pe.peerOffer.MSS,
-		inCh:    make(chan []byte, 32),
-		finCh:   make(chan struct{}),
-		doneCh:  make(chan struct{}),
+		key:      key,
+		tpl:      pe.tpl,
+		sndNxt:   pe.isnS + 1,
+		rcvNxt:   pe.isnC + 1,
+		ooo:      make(map[uint32][]byte, 4),
+		peerMSS:  pe.peerOffer.MSS,
+		tsOn:     pe.peerOffer.TS,
+		tsOffset: pe.tsOffset,
+		inCh:     make(chan []byte, 32),
+		finCh:    make(chan struct{}),
+		doneCh:   make(chan struct{}),
+	}
+	fp.peerTS.Store(pe.peerOffer.TSVal)
+	if fp.tsOn && len(pkt.Options) > 0 {
+		if opt := packet.ParseTCPOptions(pkt.Options); opt.TS {
+			fp.peerTS.Store(opt.TSVal)
+		}
 	}
 	fp.ipID.Store(pe.ipID.Load())
 	fp.winTrack.init(serverProfileLinux.initWindow(pe.tpl.IsIPv6()), serverProfileLinux.maxWin, serverProfileLinux.wscale)
@@ -146,6 +157,11 @@ func (s *ServerConn) handleFallbackFrame(fp *fallbackPeer, pkt *packet.ParsedFra
 	if (pkt.Flags & packet.FlagRST) != 0 {
 		fp.close()
 		return
+	}
+	if fp.tsOn && len(pkt.Options) > 0 {
+		if opt := packet.ParseTCPOptions(pkt.Options); opt.TS {
+			fp.peerTS.Store(opt.TSVal)
+		}
 	}
 	hasFIN := (pkt.Flags & packet.FlagFIN) != 0
 	if len(pkt.Payload) == 0 && !hasFIN {
@@ -178,7 +194,12 @@ func (s *ServerConn) sendFallbackACK(fp *fallbackPeer) {
 	fp.mu.Unlock()
 	buf := s.pool.Get()
 	win := fp.winTrack.advertise(0, 0, seq)
-	n := fp.tpl.BuildACKWithWindow(buf[:], seq, ack, win, uint16(fp.ipID.Add(1)))
+	var n int
+	if fp.tsOn {
+		n = fp.tpl.BuildACKWithTS(buf[:], seq, ack, win, tcpTimestampMs(fp.tsOffset), fp.peerTS.Load(), uint16(fp.ipID.Add(1)))
+	} else {
+		n = fp.tpl.BuildACKWithWindow(buf[:], seq, ack, win, uint16(fp.ipID.Add(1)))
+	}
 	_ = s.link.WritePacketData(buf[:n])
 	s.pool.Put(buf)
 }
@@ -190,7 +211,13 @@ func (s *ServerConn) sendFallbackFIN(fp *fallbackPeer) {
 	fp.mu.Unlock()
 	buf := s.pool.Get()
 	win := fp.winTrack.advertise(0, 0, seq)
-	n, err := fp.tpl.BuildDataFrameWithOpts(buf[:], 0, seq, ack, packet.FlagFIN|packet.FlagACK, win, uint16(fp.ipID.Add(1)))
+	var n int
+	var err error
+	if fp.tsOn {
+		n, err = fp.tpl.BuildDataFrameWithTS(buf[:], 0, seq, ack, packet.FlagFIN|packet.FlagACK, win, tcpTimestampMs(fp.tsOffset), fp.peerTS.Load(), uint16(fp.ipID.Add(1)))
+	} else {
+		n, err = fp.tpl.BuildDataFrameWithOpts(buf[:], 0, seq, ack, packet.FlagFIN|packet.FlagACK, win, uint16(fp.ipID.Add(1)))
+	}
 	if err == nil {
 		_ = s.link.WritePacketData(buf[:n])
 	}
@@ -199,6 +226,9 @@ func (s *ServerConn) sendFallbackFIN(fp *fallbackPeer) {
 
 func (s *ServerConn) sendFallbackData(fp *fallbackPeer, data []byte) {
 	segMax := effectiveSegMSSWithLocal(&fp.tpl, fp.peerMSS, s.effectiveLocalMSS(fp.tpl.IsIPv6(), 0))
+	if fp.tsOn && segMax > 12 {
+		segMax -= 12
+	}
 	for len(data) > 0 {
 		n := len(data)
 		if n > segMax {
@@ -220,7 +250,13 @@ func (s *ServerConn) sendFallbackData(fp *fallbackPeer, data []byte) {
 		hdrLen := fp.tpl.HeaderLen()
 		copy(buf[hdrLen:], seg)
 		win := fp.winTrack.advertise(0, 0, seq)
-		frameLen, err := fp.tpl.BuildDataFrameWithOpts(buf[:], n, seq, ack, flags, win, uint16(fp.ipID.Add(1)))
+		var frameLen int
+		var err error
+		if fp.tsOn {
+			frameLen, err = fp.tpl.BuildDataFrameWithTS(buf[:], n, seq, ack, flags, win, tcpTimestampMs(fp.tsOffset), fp.peerTS.Load(), uint16(fp.ipID.Add(1)))
+		} else {
+			frameLen, err = fp.tpl.BuildDataFrameWithOpts(buf[:], n, seq, ack, flags, win, uint16(fp.ipID.Add(1)))
+		}
 		if err == nil {
 			_ = s.link.WritePacketData(buf[:frameLen])
 		}

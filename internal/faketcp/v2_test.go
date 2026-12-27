@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/net/ipv4"
+
 	"kcp-over-tcp/internal/crypto"
 	"kcp-over-tcp/internal/firewall"
 	"kcp-over-tcp/internal/nfqueue"
@@ -598,5 +600,148 @@ func TestV2SharePortTinySplitProbeFastPass(t *testing.T) {
 		}
 	case <-time.After(100 * time.Millisecond):
 		t.Fatal("tiny split TLS probe was held in NFQUEUE instead of fast-passed")
+	}
+}
+
+func TestRxSeqTrackerNoGhostACKAndWrapAround(t *testing.T) {
+	var tr tcpRxSeqTracker
+	start := uint32(0xFFFF_F800) // near 32-bit wrap-around
+	tr.init(start)
+	now := int64(1_000_000_000)
+
+	// 1. In-order segment advances contiguous ACK cleanly.
+	ack, sc, _, _, _, _, changed := tr.onData(start, 1000, now, 1<<20)
+	if ack != start+1000 || sc != 0 || changed {
+		t.Fatalf("in-order: ack=%d sc=%d changed=%v, want %d/0/false", ack, sc, changed, start+1000)
+	}
+
+	// 2. Out-of-order segment across wrap-around creates gap [start+1000, start+2000);
+	// ACK MUST stay at start+1000 (zero Ghost ACK) and report SACK block.
+	ack, sc, s1L, s1R, _, _, changed := tr.onData(start+2000, 1000, now+1_000_000, 1<<20)
+	if ack != start+1000 || sc != 1 || s1L != start+2000 || s1R != start+3000 || !changed {
+		t.Fatalf("ooo1: ack=%d sc=%d sack=[%d,%d) changed=%v", ack, sc, s1L, s1R, changed)
+	}
+	tr.markSACKSent(ack, s1L, s1R)
+
+	// Duplicate arrival with identical SACK state must suppress re-advertising (changed=false).
+	ack, sc, s1L, s1R, _, _, changed = tr.onData(start+2000, 1000, now+1_500_000, 1<<20)
+	if ack != start+1000 || sc != 1 || changed {
+		t.Fatalf("dup ooo1: ack=%d sc=%d changed=%v, want changed=false", ack, sc, changed)
+	}
+
+	// Second disjoint OOO block: RFC 2018 puts newest block first, oldest second.
+	ack, sc, s1L, s1R, s2L, s2R, changed := tr.onData(start+4000, 1000, now+1_800_000, 1<<20)
+	if ack != start+1000 || sc != 2 || s1L != start+4000 || s1R != start+5000 || s2L != start+2000 || s2R != start+3000 || !changed {
+		t.Fatalf("ooo2: ack=%d sc=%d s1=[%d,%d) s2=[%d,%d) changed=%v", ack, sc, s1L, s1R, s2L, s2R, changed)
+	}
+
+	// 3. Missing segments arrive -> fill gaps and collapse OOO spans seamlessly.
+	ack, sc, _, _, _, _, _ = tr.onData(start+1000, 1000, now+2_000_000, 1<<20)
+	if ack != start+3000 || sc != 1 {
+		t.Fatalf("fill1: ack=%d sc=%d, want %d/1", ack, sc, start+3000)
+	}
+	ack, sc, _, _, _, _, _ = tr.onData(start+3000, 1000, now+2_500_000, 1<<20)
+	if ack != start+5000 || sc != 0 {
+		t.Fatalf("fill2: ack=%d sc=%d, want %d/0", ack, sc, start+5000)
+	}
+
+	// 4. Permanent gap ages out after rxSeqGapHoldMaxNs so middlebox window never stalls.
+	ack, sc, _, _, _, _, _ = tr.onData(start+6000, 1000, now+10_000_000, 1<<20)
+	if ack != start+5000 || sc != 1 {
+		t.Fatalf("perm gap initial: ack=%d sc=%d", ack, sc)
+	}
+	ack, sc, _, _, _, _, _ = tr.onData(start+7000, 1000, now+10_000_000+rxSeqGapHoldMaxNs+1, 1<<20)
+	if ack != start+8000 || sc != 0 {
+		t.Fatalf("perm gap skip: ack=%d sc=%d, want %d/0", ack, sc, start+8000)
+	}
+}
+
+func TestV2SmallBatchCoalescingAndMultiRecordDelivery(t *testing.T) {
+	cliLink, srvLink := rawlink.NewMockPair()
+	defer cliLink.Close()
+	defer srvLink.Close()
+	cliEnv, srvEnv := testEnvs()
+
+	var cliTxSegs atomic.Int32
+	cliLink.SetOnWrite(func(raw []byte) {
+		var pf packet.ParsedFrame
+		if packet.ParseFrame(raw, false, &pf) == nil && len(pf.Payload) > 0 && crypto.IsMultiTLSAppData(pf.Payload) {
+			cliTxSegs.Add(1)
+		}
+	})
+
+	srv, err := ListenServer(srvLink, ServerConfig{
+		Env: srvEnv, ListenPort: 443, PSK: []byte("v2-coalesce-psk"), Cipher: "auto",
+		TLS:            crypto.TLSOptions{Enabled: true, ServerNames: []string{"www.microsoft.com"}},
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cli, err := DialClient(ctx, cliLink, ClientConfig{
+		Env: cliEnv, ServerIP: srvEnv.LocalIP, ServerPort: 443, PSK: []byte("v2-coalesce-psk"), Cipher: "auto",
+		TLS:            crypto.TLSOptions{Enabled: true, SNI: "www.microsoft.com", Fingerprint: "chrome"},
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	// Send 3 distinct small payloads + 2 identical duplicate ACKs in one WriteBatch:
+	// the 3 distinct small records should coalesce into 1 multi-record TCP segment,
+	// while the duplicate 4th/5th must NOT be merged into the same segment.
+	msgs := []ipv4.Message{
+		{Buffers: [][]byte{[]byte("small-ack-packet-number-0001")}},
+		{Buffers: [][]byte{[]byte("small-ack-packet-number-0002")}},
+		{Buffers: [][]byte{[]byte("small-ack-packet-number-0003")}},
+		{Buffers: [][]byte{[]byte("dup-ack-same-bytes-000000004")}},
+		{Buffers: [][]byte{[]byte("dup-ack-same-bytes-000000004")}},
+	}
+	nSent, err := cli.WriteBatch(msgs, 0)
+	if err != nil || nSent != len(msgs) {
+		t.Fatalf("cli.WriteBatch: n=%d err=%v", nSent, err)
+	}
+	if cliTxSegs.Load() == 0 {
+		t.Fatal("expected at least one coalesced multi-record TLS TCP segment")
+	}
+
+	// Verify server receives all 5 plaintexts intact in exact order.
+	buf := make([]byte, 1600)
+	_ = srv.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var from net.Addr
+	for i, want := range msgs {
+		n, addr, err := srv.ReadFrom(buf)
+		if err != nil {
+			t.Fatalf("srv.ReadFrom[%d]: %v", i, err)
+		}
+		from = addr
+		if !bytes.Equal(buf[:n], want.Buffers[0]) {
+			t.Fatalf("srv.ReadFrom[%d] = %q, want %q", i, buf[:n], want.Buffers[0])
+		}
+	}
+
+	// Reverse direction: Server WriteBatch -> Client RX multi-record delivery.
+	srvMsgs := []ipv4.Message{
+		{Buffers: [][]byte{[]byte("srv-small-01-aaaaaaaaaaaa")}, Addr: from},
+		{Buffers: [][]byte{[]byte("srv-small-02-bbbbbbbbbbbb")}, Addr: from},
+		{Buffers: [][]byte{[]byte("srv-small-03-cccccccccccc")}, Addr: from},
+	}
+	if nSent, err := srv.WriteBatch(srvMsgs, 0); err != nil || nSent != len(srvMsgs) {
+		t.Fatalf("srv.WriteBatch: n=%d err=%v", nSent, err)
+	}
+	_ = cli.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for i, want := range srvMsgs {
+		n, _, err := cli.ReadFrom(buf)
+		if err != nil {
+			t.Fatalf("cli.ReadFrom[%d]: %v", i, err)
+		}
+		if !bytes.Equal(buf[:n], want.Buffers[0]) {
+			t.Fatalf("cli.ReadFrom[%d] = %q, want %q", i, buf[:n], want.Buffers[0])
+		}
 	}
 }

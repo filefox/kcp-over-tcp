@@ -52,6 +52,7 @@ type ClientConn struct {
 	isnS             uint32
 	sndNxt           uint32
 	rcvNxtAtomic     atomic.Uint32
+	rxSeq            tcpRxSeqTracker
 	authPayloadLen   uint32
 	serverAuthEndSeq uint32
 	establishedAt    time.Time
@@ -76,7 +77,16 @@ type ClientConn struct {
 	lastTxNano         atomic.Int64
 	lastRxNano         atomic.Int64
 	lastChallengeAckNs atomic.Int64
+	lastPureAckNs      atomic.Int64
+	coarseNowNs        atomic.Int64
+	rxUnackedPkts      atomic.Uint32
+	txInFlight         atomic.Int32
+	pshCounter         atomic.Uint32
 	peerMSS            atomic.Uint32
+	peerSACK           atomic.Bool
+	tsEnabled          atomic.Bool
+	tsOffset           uint32
+	peerTSVal          atomic.Uint32
 	localMTU           int
 	stackProfile       tcpStackProfile
 	winTrack           tcpWindowTracker
@@ -85,6 +95,9 @@ type ClientConn struct {
 	readDL          *deadlineSignal
 	closeMu         sync.Mutex
 	closeNoticeSent atomic.Bool
+	closing         atomic.Bool
+	peerFinCh       chan struct{}
+	peerFinOnce     sync.Once
 	closed          bool
 	closeErr        error
 	doneCh          chan struct{}
@@ -251,9 +264,11 @@ func dialClientInternal(ctx context.Context, link rawlink.RawLink, mux *ClientMu
 		synAckCh:       make(chan uint32, 1),
 		authDoneCh:     make(chan struct{}),
 		shFlightDoneCh: make(chan struct{}),
+		peerFinCh:      make(chan struct{}),
 		rxCh:           make(chan rxItem, 4096),
 		readDL:     newDeadlineSignal(),
 		doneCh:     make(chan struct{}),
+		tsOffset:   cryptoRandUint32(),
 	}
 	c.ipID.Store(cryptoRandUint32() & 0xFFFF)
 
@@ -311,6 +326,7 @@ func dialClientInternal(ctx context.Context, link rawlink.RawLink, mux *ClientMu
 	}
 
 	now := time.Now().UnixNano()
+	c.coarseNowNs.Store(now)
 	c.lastTxNano.Store(now)
 	c.lastRxNano.Store(now)
 	go c.keepaliveLoop()
@@ -325,15 +341,32 @@ func (c *ClientConn) cipherHint() (tlsMode bool, hintSegLen int) {
 	return sc.IsTLSMode(), sc.LastRxContLen()
 }
 
+func (c *ClientConn) rxNowNs() int64 {
+	if c.mux != nil {
+		if ns := c.mux.coarseNowNs.Load(); ns != 0 {
+			return ns
+		}
+	}
+	if ns := c.coarseNowNs.Load(); ns != 0 {
+		return ns
+	}
+	return time.Now().UnixNano()
+}
+
 func (c *ClientConn) directReadLoop() {
 	var parsed packet.ParsedFrame
 	var subBuf [64][]byte
+	var pktCount uint32
 	for {
 		raw, err := c.link.ZeroCopyReadPacketData()
 		if err != nil {
 			c.fail(err)
 			return
 		}
+		if (pktCount & 31) == 0 {
+			c.coarseNowNs.Store(time.Now().UnixNano())
+		}
+		pktCount++
 		if err := packet.ParseFrameDataFast(raw, c.cfg.VerifyChecksum, &parsed); err != nil {
 			continue
 		}
@@ -410,6 +443,7 @@ synDone:
 	c.stateMu.Lock()
 	c.isnS = isnS
 	c.sndNxt = c.isnC + 1
+	c.rxSeq.init(isnS + 1)
 	c.rcvNxtAtomic.Store(isnS + 1)
 	c.authPayloadLen = uint32(len(clientAuth))
 	c.handshake = ch
@@ -499,8 +533,9 @@ func (c *ClientConn) nextIPID() uint16 {
 
 func (c *ClientConn) sendSYN() error {
 	buf := c.pool.Get()
-	opts := buildClientSYNOptions(c.stackProfile, c.tpl.IsIPv6())
-	n := c.tpl.BuildSYNWithOpts(buf[:], c.isnC, c.stackProfile.synWindow(c.tpl.IsIPv6()), opts[:], c.nextIPID())
+	var optBuf [24]byte
+	opts := buildClientSYNOptions(optBuf[:], c.stackProfile, c.tpl.IsIPv6(), tcpTimestampMs(c.tsOffset))
+	n := c.tpl.BuildSYNWithOpts(buf[:], c.isnC, c.stackProfile.synWindow(c.tpl.IsIPv6()), opts, c.nextIPID())
 	err := c.writer(buf[:n])
 	c.pool.Put(buf)
 	if err == nil {
@@ -526,18 +561,96 @@ func dynamicTCPWindow(rxLen, rxCap int, seq uint32) uint16 {
 	return uint16(base)
 }
 
-const challengeAckMinInterval = 20 * time.Millisecond
+const (
+	challengeAckMinInterval = 20 * time.Millisecond
+	pureAckMinInterval      = 2 * time.Millisecond
+	pureAckDataThreshold    = 6
+	pureAckGapInterval      = 12 * time.Millisecond
+)
+
+func (c *ClientConn) buildDataFrame(buf []byte, payloadLen int, seq, ack uint32, flags uint8, win uint16) (int, error) {
+	if c.tsEnabled.Load() {
+		return c.tpl.BuildDataFrameWithTS(buf, payloadLen, seq, ack, flags, win, tcpTimestampMs(c.tsOffset), c.peerTSVal.Load(), c.nextIPID())
+	}
+	return c.tpl.BuildDataFrameWithOpts(buf, payloadLen, seq, ack, flags, win, c.nextIPID())
+}
 
 func (c *ClientConn) sendACK(seq, ack uint32) error {
 	buf := c.pool.Get()
 	win := c.winTrack.advertise(len(c.rxCh), cap(c.rxCh), seq)
-	n := c.tpl.BuildACKWithWindow(buf[:], seq, ack, win, c.nextIPID())
+	var n int
+	if c.tsEnabled.Load() {
+		n = c.tpl.BuildACKWithTS(buf[:], seq, ack, win, tcpTimestampMs(c.tsOffset), c.peerTSVal.Load(), c.nextIPID())
+	} else {
+		n = c.tpl.BuildACKWithWindow(buf[:], seq, ack, win, c.nextIPID())
+	}
 	err := c.writer(buf[:n])
 	c.pool.Put(buf)
 	if err == nil {
 		c.lastTxNano.Store(time.Now().UnixNano())
 	}
 	return err
+}
+
+func (c *ClientConn) sendPureACKWithOptionalSACK(ack uint32, sackCount int, s1L, s1R, s2L, s2R uint32, nowNs int64) {
+	if c.txInFlight.Load() > 0 {
+		return
+	}
+	c.stateMu.Lock()
+	seq := c.sndNxt
+	c.stateMu.Unlock()
+	buf := c.pool.Get()
+	win := c.winTrack.advertise(len(c.rxCh), cap(c.rxCh), seq)
+	var n int
+	tsOn := c.tsEnabled.Load()
+	useSACK := sackCount > 0 && c.peerSACK.Load()
+	if tsOn && useSACK {
+		n = c.tpl.BuildACKWithTSSACK(buf[:], seq, ack, win, tcpTimestampMs(c.tsOffset), c.peerTSVal.Load(), sackCount, s1L, s1R, s2L, s2R, c.nextIPID())
+	} else if tsOn {
+		n = c.tpl.BuildACKWithTS(buf[:], seq, ack, win, tcpTimestampMs(c.tsOffset), c.peerTSVal.Load(), c.nextIPID())
+	} else if useSACK {
+		n = c.tpl.BuildACKWithSACK2(buf[:], seq, ack, win, sackCount, s1L, s1R, s2L, s2R, c.nextIPID())
+	} else {
+		n = c.tpl.BuildACKWithWindow(buf[:], seq, ack, win, c.nextIPID())
+	}
+	err := c.writer(buf[:n])
+	c.pool.Put(buf)
+	if err == nil {
+		c.lastTxNano.Store(nowNs)
+		if useSACK {
+			c.rxSeq.markSACKSent(ack, s1L, s1R)
+		}
+	}
+}
+
+func (c *ClientConn) recordRxData(seq, payloadLen uint32, nowNs int64) {
+	c.winTrack.onRecv(payloadLen)
+	ackNum, sackCount, s1L, s1R, s2L, s2R, sackChanged := c.rxSeq.onData(seq, payloadLen, nowNs, c.winTrack.windowBytes())
+	c.rcvNxtAtomic.Store(ackNum)
+	if (payloadLen < 500 && sackCount == 0) || c.txInFlight.Load() > 0 {
+		return
+	}
+	unacked := c.rxUnackedPkts.Add(1)
+	prevAckNs := c.lastPureAckNs.Load()
+	due := false
+	emitSACK := sackCount
+	if sackCount > 0 && sackChanged && nowNs-prevAckNs >= int64(pureAckGapInterval) {
+		due = true
+	} else if unacked >= pureAckDataThreshold && nowNs-prevAckNs >= int64(pureAckMinInterval) {
+		due = true
+		if sackCount > 0 && !sackChanged {
+			emitSACK = 0
+		}
+	}
+	if due && c.lastPureAckNs.CompareAndSwap(prevAckNs, nowNs) {
+		c.rxUnackedPkts.Store(0)
+		c.sendPureACKWithOptionalSACK(ackNum, emitSACK, s1L, s1R, s2L, s2R, nowNs)
+	}
+}
+
+func (c *ClientConn) advanceRcvNxtDirect(endSeq uint32) {
+	c.rxSeq.advanceDirect(endSeq)
+	c.rcvNxtAtomic.Store(c.rxSeq.load())
 }
 
 // sendChallengeACK emits a rate-limited RFC 5961 Section 3.2/7 Challenge ACK
@@ -587,7 +700,7 @@ func (c *ClientConn) sendCloseNotice() {
 		c.stateMu.Unlock()
 		ack := c.rcvNxtAtomic.Load()
 		win := c.winTrack.advertise(len(c.rxCh), cap(c.rxCh), seq)
-		frameLen, err := c.tpl.BuildDataFrameWithOpts(frame[:], sealedLen, seq, ack, packet.FlagPSH|packet.FlagACK, win, c.nextIPID())
+		frameLen, err := c.buildDataFrame(frame[:], sealedLen, seq, ack, packet.FlagPSH|packet.FlagACK, win)
 		if err == nil {
 			_ = c.writer(frame[:frameLen])
 		}
@@ -605,7 +718,7 @@ func (c *ClientConn) sendCloseNotice() {
 	c.stateMu.Unlock()
 	ack := c.rcvNxtAtomic.Load()
 	win := c.winTrack.advertise(len(c.rxCh), cap(c.rxCh), seq)
-	frameLen, err := c.tpl.BuildDataFrameWithOpts(frame[:], sealedLen, seq, ack, packet.FlagPSH|packet.FlagACK, win, c.nextIPID())
+	frameLen, err := c.buildDataFrame(frame[:], sealedLen, seq, ack, packet.FlagPSH|packet.FlagACK, win)
 	if err == nil {
 		_ = c.writer(frame[:frameLen])
 	}
@@ -633,7 +746,7 @@ func (c *ClientConn) sendV2Keepalive(isPong bool) {
 	c.stateMu.Unlock()
 	ack := c.rcvNxtAtomic.Load()
 	win := c.winTrack.advertise(len(c.rxCh), cap(c.rxCh), seq)
-	frameLen, err := c.tpl.BuildDataFrameWithOpts(frame[:], sealedLen, seq, ack, packet.FlagPSH|packet.FlagACK, win, c.nextIPID())
+	frameLen, err := c.buildDataFrame(frame[:], sealedLen, seq, ack, packet.FlagPSH|packet.FlagACK, win)
 	if err == nil {
 		if c.writer(frame[:frameLen]) == nil {
 			c.lastTxNano.Store(time.Now().UnixNano())
@@ -655,7 +768,7 @@ func (c *ClientConn) sendFIN() {
 	}
 	buf := c.pool.Get()
 	win := c.winTrack.advertise(len(c.rxCh), cap(c.rxCh), s)
-	n, err := c.tpl.BuildDataFrameWithOpts(buf[:], 0, s, c.rcvNxtAtomic.Load(), packet.FlagFIN|packet.FlagACK, win, c.nextIPID())
+	n, err := c.buildDataFrame(buf[:], 0, s, c.rcvNxtAtomic.Load(), packet.FlagFIN|packet.FlagACK, win)
 	if err == nil {
 		_ = c.writer(buf[:n])
 	}
@@ -665,6 +778,9 @@ func (c *ClientConn) sendFIN() {
 func (c *ClientConn) sendRawPayload(payload []byte, seq, ack uint32, maxSeg int) error {
 	if maxSeg <= 0 {
 		maxSeg = effectiveSegMSSWithLocal(&c.tpl, uint16(c.peerMSS.Load()), localMTUtoMSS(c.localMTU, c.tpl.IsIPv6()))
+	}
+	if c.tsEnabled.Load() && maxSeg > 12 {
+		maxSeg -= 12
 	}
 	hdrLen := c.tpl.HeaderLen()
 	for off := 0; off < len(payload) || (len(payload) == 0 && off == 0); {
@@ -680,7 +796,7 @@ func (c *ClientConn) sendRawPayload(payload []byte, seq, ack uint32, maxSeg int)
 		buf := c.pool.Get()
 		copy(buf[hdrLen:], seg)
 		win := c.winTrack.advertise(len(c.rxCh), cap(c.rxCh), seq+uint32(off))
-		n, err := c.tpl.BuildDataFrameWithOpts(buf[:], len(seg), seq+uint32(off), ack, flags, win, c.nextIPID())
+		n, err := c.buildDataFrame(buf[:], len(seg), seq+uint32(off), ack, flags, win)
 		if err != nil {
 			c.pool.Put(buf)
 			return err
@@ -717,6 +833,30 @@ func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[pac
 
 	// Lock-free hot path for established data frames (no stateMu, in-place AEAD decrypt when ownedBuf != nil).
 	if c.phaseAtomic.Load() == clientPhaseEstablished && (pkt.Flags&packet.FlagRST) == 0 {
+		if c.tsEnabled.Load() && len(pkt.Options) >= 10 {
+			if opt := packet.ParseTCPOptions(pkt.Options); opt.TS {
+				c.peerTSVal.Store(opt.TSVal)
+			}
+		}
+		// Graceful 4-way FIN completion when closing: acknowledge server's FIN|ACK.
+		if c.closing.Load() {
+			if len(pkt.Payload) > 0 {
+				c.advanceRcvNxtDirect(pkt.Seq + uint32(len(pkt.Payload)))
+			}
+			if (pkt.Flags & packet.FlagFIN) != 0 {
+				finEnd := pkt.Seq + uint32(len(pkt.Payload)) + 1
+				c.advanceRcvNxtDirect(finEnd)
+				c.stateMu.Lock()
+				s := c.sndNxt
+				c.stateMu.Unlock()
+				_ = c.sendACK(s, c.rcvNxtAtomic.Load())
+				c.peerFinOnce.Do(func() { close(c.peerFinCh) })
+			}
+			if ownedBuf != nil {
+				c.pool.Put(ownedBuf)
+			}
+			return
+		}
 		if len(pkt.Payload) == 0 {
 			if ownedBuf != nil {
 				c.pool.Put(ownedBuf)
@@ -736,7 +876,7 @@ func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[pac
 		if c.cfg.TLS.Enabled {
 			if pkt.Payload[0] == crypto.TLSRecordChangeCipherSpec {
 				c.winTrack.onRecv(uint32(len(pkt.Payload)))
-				advanceSeqAtomic(&c.rcvNxtAtomic, pkt.Seq+uint32(len(pkt.Payload)))
+				c.advanceRcvNxtDirect(pkt.Seq + uint32(len(pkt.Payload)))
 				if (pkt.Flags & packet.FlagPSH) != 0 {
 					c.shFlightDoneOnce.Do(func() { close(c.shFlightDoneCh) })
 				}
@@ -755,6 +895,53 @@ func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[pac
 			return
 		}
 
+		if c.cfg.TLS.Enabled && crypto.IsMultiTLSAppData(pkt.Payload) {
+			var subBuf [64][]byte
+			if subs, ok := crypto.SplitCoalescedFrames(pkt.Payload, true, cipher.LastRxContLen(), subBuf[:]); ok {
+				nowNs := c.rxNowNs()
+				delivered := false
+				for _, sub := range subs {
+					if len(sub) > packet.MaxFrameSize {
+						break
+					}
+					sb := c.pool.Get()
+					pl, serr := cipher.OpenInto(sb[:], sub)
+					if serr != nil {
+						c.pool.Put(sb)
+						if errors.Is(serr, crypto.ErrV2KeepalivePing) || errors.Is(serr, crypto.ErrV2KeepalivePong) {
+							delivered = true
+							if errors.Is(serr, crypto.ErrV2KeepalivePing) {
+								go c.sendV2Keepalive(true)
+							}
+							continue
+						}
+						break
+					}
+					delivered = true
+					if c.cfg.Hooks.OnRx != nil {
+						c.cfg.Hooks.OnRx(len(pl))
+					}
+					select {
+					case c.rxCh <- rxItem{buf: sb, off: 0, n: len(pl), addr: c.remoteAddr}:
+					default:
+						c.pool.Put(sb)
+					}
+				}
+				if ownedBuf != nil {
+					c.pool.Put(ownedBuf)
+				}
+				if delivered {
+					c.recordRxData(pkt.Seq, uint32(len(pkt.Payload)), nowNs)
+					c.lastRxNano.Store(nowNs)
+					return
+				}
+				if c.cfg.Hooks.OnAuthDrop != nil {
+					c.cfg.Hooks.OnAuthDrop()
+				}
+				return
+			}
+		}
+
 		var outBuf *[packet.MaxFrameSize]byte
 		var outOff, outLen int
 		var err error
@@ -769,9 +956,9 @@ func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[pac
 		}
 		if err != nil {
 			if errors.Is(err, crypto.ErrV2KeepalivePing) || errors.Is(err, crypto.ErrV2KeepalivePong) {
-				c.winTrack.onRecv(uint32(len(pkt.Payload)))
-				advanceSeqAtomic(&c.rcvNxtAtomic, pkt.Seq+uint32(len(pkt.Payload)))
-				c.lastRxNano.Store(time.Now().UnixNano())
+				nowNs := c.rxNowNs()
+				c.recordRxData(pkt.Seq, uint32(len(pkt.Payload)), nowNs)
+				c.lastRxNano.Store(nowNs)
 				c.pool.Put(outBuf)
 				if errors.Is(err, crypto.ErrV2KeepalivePing) {
 					go c.sendV2Keepalive(true)
@@ -781,10 +968,10 @@ func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[pac
 			payloadLen := uint32(len(pkt.Payload))
 			// Fallback: small-packet GRO coalescing (<= maxTCPPayload) — split and decrypt each sub-frame.
 			if ownedBuf == nil && payloadLen >= 48 {
-				var subBuf [16][]byte
+				var subBuf [64][]byte
 				if subs, ok := crypto.SplitCoalescedFrames(pkt.Payload, cipher.IsTLSMode(), cipher.LastRxContLen(), subBuf[:]); ok {
 					delivered := false
-					subSeq := pkt.Seq
+					nowNs := c.rxNowNs()
 					for _, sub := range subs {
 						if len(sub) > packet.MaxFrameSize {
 							break
@@ -795,19 +982,14 @@ func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[pac
 							c.pool.Put(sb)
 							if errors.Is(serr, crypto.ErrV2KeepalivePing) || errors.Is(serr, crypto.ErrV2KeepalivePong) {
 								delivered = true
-								c.winTrack.onRecv(uint32(len(sub)))
-								advanceSeqAtomic(&c.rcvNxtAtomic, subSeq+uint32(len(sub)))
 								if errors.Is(serr, crypto.ErrV2KeepalivePing) {
 									go c.sendV2Keepalive(true)
 								}
-								subSeq += uint32(len(sub))
 								continue
 							}
 							break
 						}
 						delivered = true
-						c.winTrack.onRecv(uint32(len(sub)))
-						advanceSeqAtomic(&c.rcvNxtAtomic, subSeq+uint32(len(sub)))
 						if c.cfg.Hooks.OnRx != nil {
 							c.cfg.Hooks.OnRx(len(pl))
 						}
@@ -816,10 +998,10 @@ func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[pac
 						default:
 							c.pool.Put(sb)
 						}
-						subSeq += uint32(len(sub))
 					}
 					if delivered {
-						c.lastRxNano.Store(time.Now().UnixNano())
+						c.recordRxData(pkt.Seq, payloadLen, nowNs)
+						c.lastRxNano.Store(nowNs)
 						c.pool.Put(outBuf)
 						return
 					}
@@ -833,7 +1015,7 @@ func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[pac
 					uint32(pkt.Seq-c.serverAuthEndSeq) < 16384
 				c.stateMu.Unlock()
 				if isTrailingCert {
-					advanceSeqAtomic(&c.rcvNxtAtomic, endSeq)
+					c.advanceRcvNxtDirect(endSeq)
 					if (pkt.Flags & packet.FlagPSH) != 0 {
 						c.shFlightDoneOnce.Do(func() { close(c.shFlightDoneCh) })
 					}
@@ -846,9 +1028,9 @@ func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[pac
 			return
 		}
 
-		c.winTrack.onRecv(uint32(len(pkt.Payload)))
-		advanceSeqAtomic(&c.rcvNxtAtomic, pkt.Seq+uint32(len(pkt.Payload)))
-		c.lastRxNano.Store(time.Now().UnixNano())
+		nowNs := c.rxNowNs()
+		c.recordRxData(pkt.Seq, uint32(len(pkt.Payload)), nowNs)
+		c.lastRxNano.Store(nowNs)
 		if c.cfg.Hooks.OnRx != nil {
 			c.cfg.Hooks.OnRx(outLen)
 		}
@@ -883,6 +1065,13 @@ func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[pac
 			offer := packet.ParseTCPOptions(pkt.Options)
 			if offer.MSS > 0 {
 				c.peerMSS.Store(uint32(offer.MSS))
+			}
+			if offer.SACK {
+				c.peerSACK.Store(true)
+			}
+			if c.stackProfile.useTS && offer.TS {
+				c.tsEnabled.Store(true)
+				c.peerTSVal.Store(offer.TSVal)
 			}
 			c.winTrack.setNegotiatedScale(c.stackProfile.wscale, offer.Scale)
 			select {
@@ -959,7 +1148,7 @@ func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[pac
 				c.handshake = nil
 				c.tlsHandshake = nil
 				c.sndNxt = c.isnC + 1 + c.authPayloadLen
-				advanceSeqAtomic(&c.rcvNxtAtomic, endSeq)
+				c.advanceRcvNxtDirect(endSeq)
 				c.serverAuthEndSeq = endSeq
 				c.establishedAt = time.Now()
 				c.phase = clientPhaseEstablished
@@ -983,10 +1172,10 @@ func (c *ClientConn) keepaliveLoop() {
 	isTLS := c.cfg.TLS.Enabled
 	nextWait := func() time.Duration {
 		if isTLS {
-			// Variable-interval keepalive in [5s, 10s) to keep NAT/idle liveness
-			// safely below serverDeadNoRx (25s) and slotSilentDeadNoRx (35s)
-			// without periodic spikes.
-			return 5*time.Second + time.Duration(cryptoRandUint32()%5000)*time.Millisecond
+			// Variable-interval keepalive in [12s, 22s) so idle flows avoid
+			// conspicuous 5-10s Ping-Pong bursts while staying well below
+			// serverDeadNoRx (35s), slotSilentDeadNoRx (50s), and NAT timeouts.
+			return 12*time.Second + time.Duration(cryptoRandUint32()%10000)*time.Millisecond
 		}
 		// Randomize heartbeat interval in [0.75x, 1.50x] to eliminate fixed periodic spikes.
 		jitterPct := 75 + int(cryptoRandUint32()%76)
@@ -1005,15 +1194,13 @@ func (c *ClientConn) keepaliveLoop() {
 		case <-timer.C:
 			if isTLS {
 				sinceRx := time.Since(time.Unix(0, c.lastRxNano.Load()))
-				if sinceRx < 4*time.Second {
-					// Avoid a long blind sleep right after skipping a keepalive so
-					// idle gap stays bounded under ~10s with 0% loss.
-					timer.Reset(3*time.Second + time.Duration(cryptoRandUint32()%3000)*time.Millisecond)
+				if sinceRx < 10*time.Second {
+					timer.Reset(5*time.Second + time.Duration(cryptoRandUint32()%5000)*time.Millisecond)
 					continue
 				}
 				c.sendV2Keepalive(false)
-				if sinceRx >= 10*time.Second {
-					timer.Reset(2*time.Second + time.Duration(cryptoRandUint32()%2000)*time.Millisecond)
+				if sinceRx >= 20*time.Second {
+					timer.Reset(3*time.Second + time.Duration(cryptoRandUint32()%3000)*time.Millisecond)
 					continue
 				}
 			} else {
@@ -1116,7 +1303,11 @@ func (c *ClientConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 	if cipher == nil {
 		return 0, ErrConnClosed
 	}
-	if len(p) > maxPlaintextForTemplate(&c.tpl, cipher) {
+	maxPlain := maxPlaintextForTemplate(&c.tpl, cipher)
+	if c.tsEnabled.Load() && maxPlain > 12 {
+		maxPlain -= 12
+	}
+	if len(p) > maxPlain {
 		return 0, packet.ErrPayloadTooLarge
 	}
 
@@ -1131,6 +1322,7 @@ func (c *ClientConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 		return 0, err
 	}
 
+	c.txInFlight.Add(1)
 	c.stateMu.Lock()
 	seq := c.sndNxt
 	c.sndNxt += uint32(sealedLen)
@@ -1140,21 +1332,24 @@ func (c *ClientConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 	nowNs := time.Now().UnixNano()
 	prevTx := c.lastTxNano.Load()
 	flags := packet.FlagACK
-	if sealedLen < 1200 || nowNs-prevTx > int64(2*time.Millisecond) {
+	if sealedLen < 1200 || nowNs-prevTx > int64(5*time.Millisecond) || c.pshCounter.Add(1)%5 == 0 {
 		flags = packet.FlagPSH | packet.FlagACK
 	}
 	win := c.winTrack.advertise(len(c.rxCh), cap(c.rxCh), seq)
-	frameLen, err := c.tpl.BuildDataFrameWithOpts(frame[:], sealedLen, seq, ack, flags, win, c.nextIPID())
+	frameLen, err := c.buildDataFrame(frame[:], sealedLen, seq, ack, flags, win)
 	if err != nil {
+		c.txInFlight.Add(-1)
 		c.pool.Put(frame)
 		return 0, err
 	}
 	err = c.writer(frame[:frameLen])
+	c.txInFlight.Add(-1)
 	c.pool.Put(frame)
 	if err != nil {
 		return 0, err
 	}
 	c.lastTxNano.Store(nowNs)
+	c.rxUnackedPkts.Store(0)
 	if c.cfg.Hooks.OnTx != nil {
 		c.cfg.Hooks.OnTx(len(p))
 	}
@@ -1162,8 +1357,24 @@ func (c *ClientConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 }
 
 func (c *ClientConn) Close() error {
+	wasEstablished := c.phaseAtomic.Load() == clientPhaseEstablished
+	if wasEstablished {
+		c.closing.Store(true)
+	}
 	c.sendCloseNotice()
 	c.sendFIN()
+	if wasEstablished {
+		// Briefly wait (<=120ms) for server's close_notify + FIN|ACK so we reply
+		// with the final TCP ACK and complete a standard 4-way teardown.
+		t := time.NewTimer(120 * time.Millisecond)
+		select {
+		case <-c.peerFinCh:
+			t.Stop()
+		case <-c.doneCh:
+			t.Stop()
+		case <-t.C:
+		}
+	}
 	c.fail(ErrConnClosed)
 	// Drain any pooled buffers waiting in rxCh.
 	for {
@@ -1197,6 +1408,9 @@ func (c *ClientConn) SafeKCPMTU(fecEnabled bool) int {
 		return 0
 	}
 	eff := effectiveSegMSSWithLocal(&c.tpl, uint16(pmss), localMSS)
+	if c.tsEnabled.Load() && eff > 12 {
+		eff -= 12
+	}
 	overhead := packet.AEADHeaderLen + packet.AEADTagLen
 	if c.cfg.TLS.Enabled {
 		overhead = packet.TLSDataHeaderLen + packet.AEADTagLen + 1

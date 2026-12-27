@@ -449,3 +449,77 @@ func TestV2BuiltInServerHelloFlightHasFourHandshakeRecords(t *testing.T) {
 		})
 	}
 }
+
+func TestV2MixedStreamFECBatchCoalescesVirtualTLSRecord(t *testing.T) {
+	var k, hp [32]byte
+	var iv [12]byte
+	for i := range k {
+		k[i] = byte(i + 21)
+		hp[i] = byte(230 - i)
+	}
+	tx, err := NewTLSSessionCipher(CipherAES128GCM, k, iv, hp, k, iv, hp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rx, err := NewTLSSessionCipher(CipherAES128GCM, k, iv, hp, k, iv, hp)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate interleaved 1350B KCP data + 1354B StreamFEC repair packets (4B delta).
+	sizes := []int{1350, 1354, 1350, 1354, 1350, 1354, 1350, 1354}
+	plains := make([][]byte, len(sizes))
+	dsts := make([][]byte, len(sizes))
+	lens := make([]int, len(sizes))
+	for i, sz := range sizes {
+		plains[i] = bytes.Repeat([]byte{byte(i + 0x30)}, sz)
+		dsts[i] = make([]byte, 1546)
+	}
+	if _, err := tx.SealBatchInto(dsts, plains, lens); err != nil {
+		t.Fatalf("SealBatchInto mixed: %v", err)
+	}
+
+	hdrCount := 0
+	var stream []byte
+	for i := range sizes {
+		wire := dsts[i][:lens[i]]
+		if len(wire) >= 5 && wire[0] == TLSRecordAppData && wire[1] == 0x03 && wire[2] == 0x03 {
+			hdrCount++
+		}
+		stream = append(stream, wire...)
+	}
+	if hdrCount > 2 {
+		t.Fatalf("expected interleaved 1350B/1354B batch to coalesce into 1-2 virtual TLS records, got %d headers", hdrCount)
+	}
+	// Continuation segments (index 1..run-1) must be equal-length for GSO alignment.
+	if lens[1] != lens[2] || lens[2] != lens[3] {
+		t.Fatalf("expected GSO-aligned continuation segment lengths, got %v", lens)
+	}
+	// Entire coalesced byte stream must parse as valid RFC 8446 TLS records.
+	pos := 0
+	for pos < len(stream) {
+		if pos+5 > len(stream) || stream[pos] != TLSRecordAppData {
+			t.Fatalf("TLS record desync at %d/%d", pos, len(stream))
+		}
+		rl := int(binary.BigEndian.Uint16(stream[pos+3 : pos+5]))
+		if rl <= 0 || pos+5+rl > len(stream) {
+			t.Fatalf("invalid TLS record len=%d at %d/%d", rl, pos, len(stream))
+		}
+		pos += 5 + rl
+	}
+	// Drop segment 0 and verify all remaining segments decrypt independently (zero HoL).
+	var plain [1600]byte
+	for i := 1; i < len(sizes); i++ {
+		got, err := rx.OpenInto(plain[:], dsts[i][:lens[i]])
+		if err != nil || !bytes.Equal(got, plains[i]) {
+			t.Fatalf("OpenInto seg %d failed after dropping seg 0: err=%v len=%d want=%d", i, err, len(got), len(plains[i]))
+		}
+	}
+	// Zero heap allocations on mixed batch path.
+	allocs := testing.AllocsPerRun(100, func() {
+		_, _ = tx.SealBatchInto(dsts, plains, lens)
+	})
+	if allocs != 0 {
+		t.Fatalf("SealBatchInto mixed allocs = %v, want 0", allocs)
+	}
+}

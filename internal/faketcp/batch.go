@@ -1,8 +1,11 @@
 package faketcp
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/ipv4"
@@ -13,11 +16,117 @@ import (
 )
 
 const (
-	maxFakeTCPBatch   = 64
-	gsoMinSegLen      = 1000
-	gsoMaxSegsPerItem = 8
-	gsoMaxSuperBytes  = 12000
+	maxFakeTCPBatch     = 64
+	gsoMinSegLen        = 1000
+	gsoMaxSegsPerItem   = 8
+	gsoMaxSuperBytes    = 12000
+	smallCoalesceMaxSeg     = 512
+	smallCoalesceCap        = 1200
+	smallCoalesceMaxRecords = 12
 )
+
+func isStandaloneTLSAppData(b []byte) bool {
+	if len(b) < 29 || b[0] != crypto.TLSRecordAppData || b[1] != 0x03 || b[2] != 0x03 {
+		return false
+	}
+	return 5+int(binary.BigEndian.Uint16(b[3:5])) == len(b)
+}
+
+// coalesceSmallTLSBatch packs adjacent non-duplicate standalone small TLS records
+// in st.frames[start:end] into single TCP segments (<= capBytes), reducing syscall
+// overhead and eliminating back-to-back tiny [PSH,ACK] bursts while preserving
+// ackDupCount redundancy by never coalescing identical consecutive plaintexts.
+func coalesceSmallTLSBatch(st *fakeTCPBatchState, pool *packet.FramePool, hdrLen, start, end, capBytes int) int {
+	if end-start < 2 {
+		return end
+	}
+	if capBytes > smallCoalesceCap {
+		capBytes = smallCoalesceCap
+	}
+	w := start
+	for r := start; r < end; {
+		sl := st.sealedLens[r]
+		frame := st.frames[r]
+		if sl <= smallCoalesceMaxSeg && isStandaloneTLSAppData(frame[hdrLen:hdrLen+sl]) {
+			mergedLen := sl
+			lastPlain := st.plainSlice[r]
+			j := r + 1
+			for j < end && j-r < smallCoalesceMaxRecords {
+				nsl := st.sealedLens[j]
+				if nsl > smallCoalesceMaxSeg || mergedLen+nsl > capBytes {
+					break
+				}
+				nframe := st.frames[j]
+				if !isStandaloneTLSAppData(nframe[hdrLen : hdrLen+nsl]) {
+					break
+				}
+				// Never coalesce duplicate copies (e.g. ackDupCount loss-redundancy ACKs)
+				// into the same TCP segment so they remain independent on the wire.
+				curPlain := st.plainSlice[j]
+				if len(curPlain) == len(lastPlain) && bytes.Equal(curPlain, lastPlain) {
+					break
+				}
+				copy(frame[hdrLen+mergedLen:hdrLen+mergedLen+nsl], nframe[hdrLen:hdrLen+nsl])
+				mergedLen += nsl
+				lastPlain = curPlain
+				pool.Put(nframe)
+				st.frames[j] = nil
+				j++
+			}
+			st.frames[w] = frame
+			st.sealedLens[w] = mergedLen
+			st.plainSlice[w] = st.plainSlice[r]
+			w++
+			r = j
+			continue
+		}
+		st.frames[w] = frame
+		st.sealedLens[w] = sl
+		st.plainSlice[w] = st.plainSlice[r]
+		w++
+		r++
+	}
+	for i := w; i < end; i++ {
+		st.frames[i] = nil
+		st.sealedLens[i] = 0
+		st.plainSlice[i] = nil
+	}
+	return w
+}
+
+// realisticDataFlags chooses TCP PSH|ACK vs ACK to mirror real Linux/Windows TCP:
+// virtual multi-segment TLS records assert PSH ONLY on their final segment (never
+// on the header or interior continuations, preserving full receiver NIC GRO), while
+// small packets (<1200B) and periodic/idle-start standalone large segments assert PSH.
+func realisticDataFlags(st *fakeTCPBatchState, startIdx, idx, endIdx, hdrLen, sl int, nowNs, prevTx int64, pshCounter *atomic.Uint32) uint8 {
+	if sl < 1200 {
+		return packet.FlagPSH | packet.FlagACK
+	}
+	b := st.frames[idx][hdrLen : hdrLen+sl]
+	hasHdr := len(b) >= 5 && b[0] == crypto.TLSRecordAppData && b[1] == 0x03 && b[2] == 0x03
+	if !hasHdr {
+		// Continuation segment of a virtual multi-segment TLS record:
+		// set PSH only on the final segment of this virtual record.
+		if idx+1 >= endIdx {
+			return packet.FlagPSH | packet.FlagACK
+		}
+		nb := st.frames[idx+1][hdrLen : hdrLen+st.sealedLens[idx+1]]
+		if len(nb) >= 5 && nb[0] == crypto.TLSRecordAppData && nb[1] == 0x03 && nb[2] == 0x03 {
+			return packet.FlagPSH | packet.FlagACK
+		}
+		return packet.FlagACK
+	}
+	// First segment of a virtual multi-segment record (declaredLen > sl-5): never PSH.
+	recLen := int(binary.BigEndian.Uint16(b[3:5]))
+	if recLen > sl-5 {
+		return packet.FlagACK
+	}
+	// Standalone large segment: PSH only on idle-gap first segment or periodically (~1 in 5).
+	if (idx == startIdx && nowNs-prevTx > int64(5*time.Millisecond)) || (pshCounter != nil && pshCounter.Add(1)%5 == 0) {
+		return packet.FlagPSH | packet.FlagACK
+	}
+	return packet.FlagACK
+}
 
 type fakeTCPBatchState struct {
 	frames     [maxFakeTCPBatch]*[packet.MaxFrameSize]byte
@@ -73,12 +182,15 @@ func flushRunWithGSO(
 	baseSeq, ack uint32,
 	baseIPID uint32,
 	zeroIPID bool,
+	tsOn bool,
+	tsVal, tsEcr uint32,
 	nowNs, prevTx int64,
 	rxLen, rxCap int,
 	winTrack *tcpWindowTracker,
+	pshCounter *atomic.Uint32,
 ) error {
 	maxTCPPay := tpl.MaxTCPPayload()
-	useGSO := gso != nil && gso.GSOEnabled() && k >= 2
+	useGSO := !tsOn && gso != nil && gso.GSOEnabled() && k >= 2
 	if useGSO {
 		nItems := 0
 		segCursor := 0
@@ -96,10 +208,7 @@ func flushRunWithGSO(
 				}
 			}
 			runN := gEnd - gStart
-			flags := packet.FlagACK
-			if gEnd == k || sl < 1200 || nowNs-prevTx > int64(2*time.Millisecond) {
-				flags = packet.FlagPSH | packet.FlagACK
-			}
+			flags := realisticDataFlags(st, 0, gEnd-1, k, hdrLen, sl, nowNs, prevTx, pshCounter)
 			win := winTrack.advertise(rxLen, rxCap, seq)
 			st.gsoSpan[nItems] = [2]int{gStart, gEnd}
 			st.gsoSeq[nItems] = seq
@@ -201,16 +310,19 @@ func flushRunWithGSO(
 	seq := baseSeq
 	for i := 0; i < k; i++ {
 		sl := st.sealedLens[i]
-		flags := packet.FlagACK
-		if i == k-1 || sl < 1200 || nowNs-prevTx > int64(2*time.Millisecond) {
-			flags = packet.FlagPSH | packet.FlagACK
-		}
+		flags := realisticDataFlags(st, 0, i, k, hdrLen, sl, nowNs, prevTx, pshCounter)
 		win := winTrack.advertise(rxLen, rxCap, seq)
 		ipID := uint16(0)
 		if !zeroIPID {
 			ipID = uint16(baseIPID + uint32(i))
 		}
-		frameLen, err := tpl.BuildDataFrameWithOpts(st.frames[i][:], sl, seq, ack, flags, win, ipID)
+		var frameLen int
+		var err error
+		if tsOn {
+			frameLen, err = tpl.BuildDataFrameWithTS(st.frames[i][:], sl, seq, ack, flags, win, tsVal, tsEcr, ipID)
+		} else {
+			frameLen, err = tpl.BuildDataFrameWithOpts(st.frames[i][:], sl, seq, ack, flags, win, ipID)
+		}
 		if err != nil {
 			return err
 		}
@@ -341,6 +453,10 @@ func (c *ClientConn) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 	defer func() { putBatchState(st, maxUsed) }()
 
 	maxPlain := maxPlaintextForTemplate(&c.tpl, cipher)
+	tsOn := c.tsEnabled.Load()
+	if tsOn && maxPlain > 12 {
+		maxPlain -= 12
+	}
 	hdrLen := c.tpl.HeaderLen()
 	sentTotal := 0
 	for off := 0; off < len(ms); {
@@ -385,10 +501,20 @@ func (c *ClientConn) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 			return sentTotal, err
 		}
 
+		outK := k
+		if cipher.IsTLSMode() && k >= 2 {
+			capBytes := c.tpl.MaxTCPPayload()
+			if tsOn && capBytes > 12 {
+				capBytes -= 12
+			}
+			outK = coalesceSmallTLSBatch(st, c.pool, hdrLen, 0, k, capBytes)
+		}
+
 		var sumSealed uint32
-		for i := 0; i < k; i++ {
+		for i := 0; i < outK; i++ {
 			sumSealed += uint32(st.sealedLens[i])
 		}
+		c.txInFlight.Add(1)
 		c.stateMu.Lock()
 		baseSeq := c.sndNxt
 		c.sndNxt += sumSealed
@@ -400,17 +526,25 @@ func (c *ClientConn) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 		rxLen, rxCap := len(c.rxCh), cap(c.rxCh)
 		var baseIPID uint32
 		if !c.stackProfile.zeroIPID {
-			baseIPID = c.ipID.Add(uint32(k)) - uint32(k) + 1
+			baseIPID = c.ipID.Add(uint32(outK)) - uint32(outK) + 1
+		}
+		var tsVal, tsEcr uint32
+		if tsOn {
+			tsVal = tcpTimestampMs(c.tsOffset)
+			tsEcr = c.peerTSVal.Load()
 		}
 		writeErr := flushRunWithGSO(
 			st, &c.tpl, c.gsoWriter, c.batchWriter, c.writer,
-			hdrLen, k, baseSeq, ack, baseIPID, c.stackProfile.zeroIPID, nowNs, prevTx, rxLen, rxCap, &c.winTrack,
+			hdrLen, outK, baseSeq, ack, baseIPID, c.stackProfile.zeroIPID,
+			tsOn, tsVal, tsEcr, nowNs, prevTx, rxLen, rxCap, &c.winTrack, &c.pshCounter,
 		)
+		c.txInFlight.Add(-1)
 		releaseFrames(k)
 		if writeErr != nil {
 			return sentTotal, writeErr
 		}
 		c.lastTxNano.Store(nowNs)
+		c.rxUnackedPkts.Store(0)
 		if c.cfg.Hooks.OnTx != nil && totalPlain > 0 {
 			c.cfg.Hooks.OnTx(totalPlain)
 		}
@@ -488,6 +622,9 @@ func (s *ServerConn) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 			}
 			runLen := runEnd - runStart
 			maxPlain := maxPlaintextForTemplate(&peer.tpl, peer.cipher)
+			if peer.tsOn && maxPlain > 12 {
+				maxPlain -= 12
+			}
 			hdrLen := peer.tpl.HeaderLen()
 
 			for i := runStart; i < runEnd; i++ {
@@ -518,39 +655,59 @@ func (s *ServerConn) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 				return sentTotal, err
 			}
 
+			outEnd := runEnd
+			if peer.cipher.IsTLSMode() && runLen >= 2 {
+				capBytes := peer.tpl.MaxTCPPayload()
+				if peer.tsOn && capBytes > 12 {
+					capBytes -= 12
+				}
+				outEnd = coalesceSmallTLSBatch(st, s.pool, hdrLen, runStart, runEnd, capBytes)
+			}
+			outLen := outEnd - runStart
+
 			var sumSealed uint32
-			for i := runStart; i < runEnd; i++ {
+			for i := runStart; i < outEnd; i++ {
 				sumSealed += uint32(st.sealedLens[i])
 			}
+			peer.txInFlight.Add(1)
 			peer.mu.Lock()
 			seq := peer.sndNxt
 			peer.sndNxt += sumSealed
 			peer.mu.Unlock()
 			ack := peer.rcvNxtAtomic.Load()
 			prevTx := peer.lastTxNano.Load()
-			baseIPID := peer.ipID.Add(uint32(runLen)) - uint32(runLen) + 1
+			baseIPID := peer.ipID.Add(uint32(outLen)) - uint32(outLen) + 1
 
 			var writeErr error
-			if s.linkGSO != nil && s.linkGSO.GSOEnabled() && runLen >= 2 {
-				// Copy run slices into index 0..runLen-1 view when runStart == 0 (common case)
-				// or reuse flushRunWithGSO directly via a local batch helper.
+			if !peer.tsOn && s.linkGSO != nil && s.linkGSO.GSOEnabled() && outLen >= 2 {
 				writeErr = flushServerRunWithGSO(
 					st, &peer.tpl, s.linkGSO, s.linkBatch, s.link.WritePacketData,
-					hdrLen, runStart, runEnd, seq, ack, baseIPID, nowNs, prevTx, rxLen, rxCap, &peer.winTrack,
+					hdrLen, runStart, outEnd, seq, ack, baseIPID, nowNs, prevTx, rxLen, rxCap, &peer.winTrack, &peer.pshCounter,
 				)
 			} else {
+				var tsVal, tsEcr uint32
+				if peer.tsOn {
+					tsVal = tcpTimestampMs(peer.tsOffset)
+					tsEcr = peer.peerTSVal.Load()
+				}
 				curSeq := seq
-				for i := runStart; i < runEnd; i++ {
+				for i := runStart; i < outEnd; i++ {
 					sl := st.sealedLens[i]
-					flags := packet.FlagACK
-					if i == runEnd-1 || sl < 1200 || nowNs-prevTx > int64(2*time.Millisecond) {
-						flags = packet.FlagPSH | packet.FlagACK
-					}
+					flags := realisticDataFlags(st, runStart, i, outEnd, hdrLen, sl, nowNs, prevTx, &peer.pshCounter)
 					win := peer.winTrack.advertise(rxLen, rxCap, curSeq)
-					frameLen, err := peer.tpl.BuildDataFrameWithOpts(
-						st.frames[i][:], sl, curSeq, ack, flags, win, uint16(baseIPID+uint32(i-runStart)),
-					)
+					var frameLen int
+					var err error
+					if peer.tsOn {
+						frameLen, err = peer.tpl.BuildDataFrameWithTS(
+							st.frames[i][:], sl, curSeq, ack, flags, win, tsVal, tsEcr, uint16(baseIPID+uint32(i-runStart)),
+						)
+					} else {
+						frameLen, err = peer.tpl.BuildDataFrameWithOpts(
+							st.frames[i][:], sl, curSeq, ack, flags, win, uint16(baseIPID+uint32(i-runStart)),
+						)
+					}
 					if err != nil {
+						peer.txInFlight.Add(-1)
 						releaseFrames(runEnd)
 						return sentTotal, err
 					}
@@ -558,16 +715,18 @@ func (s *ServerConn) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 					curSeq += uint32(sl)
 				}
 				if s.linkBatch != nil {
-					_, writeErr = s.linkBatch.WritePacketBatch(st.wireSlices[runStart:runEnd])
+					_, writeErr = s.linkBatch.WritePacketBatch(st.wireSlices[runStart:outEnd])
 				} else {
-					for i := runStart; i < runEnd; i++ {
+					for i := runStart; i < outEnd; i++ {
 						if writeErr = s.link.WritePacketData(st.wireSlices[i]); writeErr != nil {
 							break
 						}
 					}
 				}
 			}
+			peer.txInFlight.Add(-1)
 			peer.lastTxNano.Store(nowNs)
+			peer.rxUnackedPkts.Store(0)
 			if writeErr != nil {
 				releaseFrames(runEnd)
 				return sentTotal, writeErr
@@ -596,6 +755,7 @@ func flushServerRunWithGSO(
 	nowNs, prevTx int64,
 	rxLen, rxCap int,
 	winTrack *tcpWindowTracker,
+	pshCounter *atomic.Uint32,
 ) error {
 	maxTCPPay := tpl.MaxTCPPayload()
 	nItems := 0
@@ -614,10 +774,7 @@ func flushServerRunWithGSO(
 			}
 		}
 		runN := gEnd - gStart
-		flags := packet.FlagACK
-		if gEnd == runEnd || sl < 1200 || nowNs-prevTx > int64(2*time.Millisecond) {
-			flags = packet.FlagPSH | packet.FlagACK
-		}
+		flags := realisticDataFlags(st, runStart, gEnd-1, runEnd, hdrLen, sl, nowNs, prevTx, pshCounter)
 		win := winTrack.advertise(rxLen, rxCap, seq)
 		st.gsoSpan[nItems] = [2]int{gStart, gEnd}
 		st.gsoSeq[nItems] = seq

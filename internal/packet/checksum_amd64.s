@@ -9,7 +9,7 @@ GLOBL ·csumSwap16(SB), RODATA|NOPTR, $16
 // func sumBytesAVX2(b *byte, n int) uint32
 // Accumulates big-endian 16-bit words from b[0:n] (n must be a positive multiple of 32,
 // and n <= 65536 so 32-bit lane accumulators cannot overflow).
-TEXT ·sumBytesAVX2(SB), NOSPLIT, $0-24
+TEXT ·sumBytesAVX2(SB), NOSPLIT, $0-20
 	MOVQ b+0(FP), SI
 	MOVQ n+8(FP), CX
 

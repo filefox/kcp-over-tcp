@@ -4,6 +4,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"kcp-over-tcp/internal/crypto"
 	"kcp-over-tcp/internal/packet"
@@ -36,6 +37,8 @@ type ClientMux struct {
 	verifyChecksum bool
 	pool           *packet.FramePool
 	rxWorkers      []chan muxRXJob
+	rxInFlight     []atomic.Int32
+	coarseNowNs    atomic.Int64
 	workerWG       sync.WaitGroup
 
 	mu           sync.Mutex
@@ -53,8 +56,10 @@ func NewClientMux(link rawlink.RawLink, verifyChecksum bool) *ClientMux {
 		nWorkers = 4
 	}
 	var workers []chan muxRXJob
+	var inFlight []atomic.Int32
 	if nWorkers > 0 {
 		workers = make([]chan muxRXJob, nWorkers)
+		inFlight = make([]atomic.Int32, nWorkers)
 		for i := range workers {
 			workers[i] = make(chan muxRXJob, 4096)
 		}
@@ -70,13 +75,15 @@ func NewClientMux(link rawlink.RawLink, verifyChecksum bool) *ClientMux {
 		verifyChecksum: verifyChecksum,
 		pool:           packet.NewFramePool(),
 		rxWorkers:      workers,
+		rxInFlight:     inFlight,
 		handlers:       make(map[uint16]muxPortHandler),
 		done:           make(chan struct{}),
 	}
+	m.coarseNowNs.Store(time.Now().UnixNano())
 	m.handlersSnap.Store(&initMap)
-	for _, ch := range m.rxWorkers {
+	for i, ch := range m.rxWorkers {
 		m.workerWG.Add(1)
-		go m.rxWorkerLoop(ch)
+		go m.rxWorkerLoop(i, ch)
 	}
 	go m.readLoop()
 	return m
@@ -90,7 +97,7 @@ func (m *ClientMux) publishHandlersLocked() {
 	m.handlersSnap.Store(&snap)
 }
 
-func (m *ClientMux) rxWorkerLoop(ch chan muxRXJob) {
+func (m *ClientMux) rxWorkerLoop(shard int, ch chan muxRXJob) {
 	defer m.workerWG.Done()
 	var parsed packet.ParsedFrame
 	for job := range ch {
@@ -101,6 +108,7 @@ func (m *ClientMux) rxWorkerLoop(ch chan muxRXJob) {
 			job.onFrame(&parsed)
 			m.pool.Put(job.buf)
 		}
+		m.rxInFlight[shard].Add(-1)
 	}
 }
 
@@ -113,11 +121,16 @@ func (m *ClientMux) readLoop() {
 		close(m.done)
 	}()
 	var parsed packet.ParsedFrame
+	var pktCount uint32
 	for {
 		raw, err := m.link.ZeroCopyReadPacketData()
 		if err != nil {
 			return
 		}
+		if (pktCount & 31) == 0 {
+			m.coarseNowNs.Store(time.Now().UnixNano())
+		}
+		pktCount++
 		if err := packet.ParseFrameDataFast(raw, m.verifyChecksum, &parsed); err != nil {
 			continue
 		}
@@ -170,9 +183,11 @@ func (m *ClientMux) readLoop() {
 							parsed:  subParsed,
 							buf:     buf,
 						}
+						m.rxInFlight[shard].Add(1)
 						select {
 						case ch <- job:
 						default:
+							m.rxInFlight[shard].Add(-1)
 							m.pool.Put(buf)
 						}
 					} else {
@@ -189,7 +204,7 @@ func (m *ClientMux) readLoop() {
 			if nWorkers := len(m.rxWorkers); nWorkers > 0 && len(parsed.Payload) <= packet.MaxFrameSize {
 				shard := int(parsed.DstPort) % nWorkers
 				ch := m.rxWorkers[shard]
-				if len(parsed.Payload) <= rxInlineFastPathMaxBytes && len(ch) == 0 {
+				if len(parsed.Payload) <= rxInlineFastPathMaxBytes && m.rxInFlight[shard].Load() == 0 {
 					h.onFrame(&parsed)
 					continue
 				}
@@ -202,9 +217,11 @@ func (m *ClientMux) readLoop() {
 					buf:     buf,
 				}
 				job.parsed.Payload = buf[:n]
+				m.rxInFlight[shard].Add(1)
 				select {
 				case ch <- job:
 				default:
+					m.rxInFlight[shard].Add(-1)
 					m.pool.Put(buf)
 				}
 				continue
