@@ -61,7 +61,7 @@ type pendingEntry struct {
 	localPort     uint16
 	srcMAC        [6]byte
 	tpl           packet.HeaderTemplate
-	peerOffer     packet.TCPOffer
+	peerOffer     packet.TCPOptions
 	kernelWScale  int8   // -1 until observed on kernel SYN-ACK in share_port mode
 	kernelMSS     uint16 // observed on kernel SYN-ACK in share_port mode
 	kernelTS      bool   // observed on kernel SYN-ACK in share_port mode

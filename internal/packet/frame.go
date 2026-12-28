@@ -542,8 +542,8 @@ func (t *HeaderTemplate) BuildGSOSuperHeader(hdrDst []byte, vnetDst *[10]byte, s
 	return h, nil
 }
 
-// TCPOffer holds parsed TCP SYN/SYN-ACK options offered by a peer.
-type TCPOffer struct {
+// TCPOptions holds parsed TCP SYN/SYN-ACK header options from a peer.
+type TCPOptions struct {
 	MSS   uint16
 	Scale int8 // window scale shift [0..14], or -1 if not offered
 	SACK  bool
@@ -553,8 +553,8 @@ type TCPOffer struct {
 }
 
 // ParseTCPOptions decodes standard TCP header options (MSS, WScale, SACKPerm, Timestamps).
-func ParseTCPOptions(opts []byte) TCPOffer {
-	o := TCPOffer{Scale: -1}
+func ParseTCPOptions(opts []byte) TCPOptions {
+	o := TCPOptions{Scale: -1}
 	for i := 0; i < len(opts); {
 		kind := opts[i]
 		if kind == 0 { // EOL

@@ -21,8 +21,6 @@ const (
 	owdMinFilterWindow      = 30 * time.Second
 	owdBucketDuration       = 200 * time.Millisecond
 	owdGradRingSize         = 8
-
-	binomLossAlarm = 5e-4
 )
 
 var owdRefTime = time.Now()
@@ -31,141 +29,8 @@ func owdNowMs() uint32 {
 	return uint32(time.Since(owdRefTime) / time.Millisecond)
 }
 
-var logFactorials [1200]float64
-
-func init() {
-	for i := range logFactorials {
-		logFactorials[i], _ = math.Lgamma(float64(i) + 1.0)
-	}
-}
-
-func logFact(x int) float64 {
-	if x >= 0 && x < len(logFactorials) {
-		return logFactorials[x]
-	}
-	v, _ := math.Lgamma(float64(x) + 1.0)
-	return v
-}
-
-func binomTailUpper(n, k int, q float64) float64 {
-	if k <= 0 {
-		return 1.0
-	}
-	if k > n || q <= 0 {
-		return 0.0
-	}
-	if q >= 1 {
-		return 1.0
-	}
-	t := math.Exp(logFact(n) - logFact(k) - logFact(n-k) + float64(k)*math.Log(q) + float64(n-k)*math.Log1p(-q))
-	sum, odds := t, q/(1-q)
-	for i := k; i < n && sum < binomLossAlarm && t > sum*1e-17; i++ {
-		t *= float64(n-i) / float64(i+1) * odds
-		sum += t
-	}
-	return sum
-}
-
-func binomTooMany(n, k int, q float64) bool {
-	if n <= 0 || k <= 0 {
-		return false
-	}
-	if q <= 0 {
-		return k >= 3
-	}
-	if q >= 1 {
-		return false
-	}
-	d := float64(k) - float64(n)*q
-	if d <= 0 || d*d <= 4*float64(n)*q*(1-q) {
-		return false
-	}
-	return binomTailUpper(n, k, q) < binomLossAlarm
-}
-
-func binomTooFew(n, k int, q float64) bool {
-	if n <= 0 || k >= n || q <= 0 {
-		return false
-	}
-	if q >= 1 {
-		return k <= n-3
-	}
-	return binomTooMany(n, n-k, 1-q)
-}
-
-func binomChanged(n, k int, q float64) bool {
-	qLo := q
-	if qLo < 0.002 {
-		qLo = 0.002
-	}
-	return binomTooMany(n, k, qLo) || binomTooFew(n, k, q)
-}
-
-func fisherMoreThan(n1, k1, n2, k2 int) float64 {
-	if n1 <= 0 || n2 <= 0 {
-		return 1.0
-	}
-	if k1 < 0 {
-		k1 = 0
-	} else if k1 > n1 {
-		k1 = n1
-	}
-	if k2 < 0 {
-		k2 = 0
-	} else if k2 > n2 {
-		k2 = n2
-	}
-	if k1 <= 0 {
-		return 1.0
-	}
-	n, k := n1+n2, k1+k2
-	lc := func(a, b int) float64 { return logFact(a) - logFact(b) - logFact(a-b) }
-	all := lc(n, n1)
-	maxX := k
-	if n1 < maxX {
-		maxX = n1
-	}
-	sum := 0.0
-	for x := k1; x <= maxX; x++ {
-		if k-x > n2 {
-			continue
-		}
-		t := math.Exp(lc(k, x) + lc(n-k, n1-x) - all)
-		sum += t
-		if t < sum*1e-12 {
-			break
-		}
-	}
-	if sum > 1.0 {
-		return 1.0
-	}
-	return sum
-}
-
-func wilsonUpperLoss(p float64, seen int, z float64) float64 {
-	if p <= 0 || seen <= 0 || z <= 0 {
-		return p
-	}
-	if p >= 0.75 {
-		return 0.75
-	}
-	n := float64(seen)
-	z2 := z * z
-	denom := 1.0 + z2/n
-	center := p + z2/(2*n)
-	rad := z * math.Sqrt(p*(1-p)/n+z2/(4*n*n))
-	u := (center + rad) / denom
-	if u < p {
-		return p
-	}
-	if u > 0.75 {
-		return 0.75
-	}
-	return u
-}
-
 // lossTracker maintains a 64-packet sliding-window loss estimator with
-// exact binomial tail changepoint detection and unbiased bootstrap.
+// 3-sigma step-change detection and unbiased bootstrap.
 // Callers must synchronize access externally (e.g. via hostPacer.mu).
 type lossTracker struct {
 	totalExp   uint64
@@ -281,12 +146,13 @@ func (lt *lossTracker) Observe(delivered, lost uint64) {
 		lt.lastPubExp = lt.totalExp
 		return
 	}
-	qLo := lt.slowLoss
-	if qLo < 0.002 {
-		qLo = 0.002
+	pVar := lt.slowLoss
+	if pVar < 0.015 {
+		pVar = 0.015
 	}
-	up := binomTooMany(lossRingSize, lt.ringLost, qLo)
-	dn := binomTooFew(lossRingSize, lt.ringLost, lt.slowLoss)
+	sigma := math.Sqrt(pVar * (1.0 - pVar) / float64(lossRingSize))
+	up := recentP-lt.slowLoss > 3.0*sigma && lt.ringLost >= 3
+	dn := lt.slowLoss-recentP > 3.0*sigma
 	if up || dn {
 		lt.slowLoss = recentP
 		lt.sinceBlend = 0
@@ -429,10 +295,11 @@ func (lt *lossTracker) BurstLevel() uint8 {
 	if q < 0.05 {
 		q = 0.05
 	}
-	if !binomTooMany(lt.ringLost-1, bothLost, q) {
+	nPairs := float64(lt.ringLost - 1)
+	p11 := float64(bothLost) / nPairs
+	if bothLost < 2 || p11 <= q+3.0*math.Sqrt(q*(1.0-q)/nPairs) {
 		return 0
 	}
-	p11 := float64(bothLost) / float64(lt.ringLost-1)
 	if p11 >= 0.55 {
 		return 2
 	}
@@ -481,29 +348,29 @@ func (b *phaseBucket) rate() float64 {
 	return b.lost / b.samples
 }
 
-func bucketCounts(b *phaseBucket) (n, k int) {
-	n = int(math.Round(b.samples))
-	if n < 0 {
-		n = 0
+func twoPropSE(s1, l1, s2, l2 float64) float64 {
+	if s1 <= 0 || s2 <= 0 {
+		return 1.0
 	}
-	k = int(math.Round(b.lost))
-	if k < 0 {
-		k = 0
-	} else if k > n {
-		k = n
+	p := (l1 + l2) / (s1 + s2)
+	if p < 0.015 {
+		p = 0.015
 	}
-	return n, k
+	if p > 0.985 {
+		p = 0.985
+	}
+	return math.Sqrt(p * (1.0 - p) * (1.0/s1 + 1.0/s2))
 }
 
-// phaseFate buckets observed loss by pacing-gain phase (down / cruise / up) to
+// pacePhaseStats buckets observed loss by pacing-gain phase (down / cruise / up) to
 // distinguish genuine random link loss from congestion or policer drops.
-type phaseFate struct {
+type pacePhaseStats struct {
 	down   phaseBucket
 	cruise phaseBucket
 	up     phaseBucket
 }
 
-func (pf *phaseFate) bucket(phase pacePhase) *phaseBucket {
+func (pf *pacePhaseStats) bucket(phase pacePhase) *phaseBucket {
 	switch phase {
 	case phaseDown:
 		return &pf.down
@@ -514,24 +381,24 @@ func (pf *phaseFate) bucket(phase pacePhase) *phaseBucket {
 	}
 }
 
-func (pf *phaseFate) Record(phase pacePhase, samples, lost uint64, now time.Time) {
+func (pf *pacePhaseStats) Record(phase pacePhase, samples, lost uint64, now time.Time) {
 	if samples == 0 {
 		return
 	}
 	pf.bucket(phase).add(samples, lost, now)
 }
 
-func (pf *phaseFate) ResetDown() {
+func (pf *pacePhaseStats) ResetDown() {
 	pf.down = phaseBucket{}
 }
 
-func (pf *phaseFate) ResetProbe() {
+func (pf *pacePhaseStats) ResetProbe() {
 	pf.up = phaseBucket{}
 }
 
 // JudgeDown evaluates a completed ProbeDown window against pre-down baseline
 // delivery and loss to distinguish bufferless policers from constant random loss.
-func (pf *phaseFate) JudgeDown(downGain, downDeliv, baseDeliv, baseLoss float64, now time.Time) (policerConfirmed bool, randomConfirmed bool) {
+func (pf *pacePhaseStats) JudgeDown(downGain, downDeliv, baseDeliv, baseLoss float64, now time.Time) (policerConfirmed bool, randomConfirmed bool) {
 	if downGain <= 0 || downGain >= 0.95 {
 		return false, false
 	}
@@ -557,9 +424,7 @@ func (pf *phaseFate) JudgeDown(downGain, downDeliv, baseDeliv, baseLoss float64,
 		if margin < 0.08 {
 			margin = 0.08
 		}
-		nDown, kDown := bucketCounts(&pf.down)
-		if ((baseLoss > 0 && pDown+0.06 < baseLoss && binomTooFew(nDown, kDown, baseLoss)) ||
-			(baseLoss > 0 && pDown+margin < baseLoss)) && (baseDeliv <= 0 || downDeliv >= baseDeliv*0.78) {
+		if baseLoss > 0 && pDown+margin < baseLoss && (baseDeliv <= 0 || downDeliv >= baseDeliv*0.78) {
 			return true, false
 		}
 		if pf.down.samples >= phaseMinSamples && pDown >= baseLoss-0.06 && (baseDeliv <= 0 || downDeliv <= baseDeliv*(downGain+0.14)) {
@@ -569,22 +434,25 @@ func (pf *phaseFate) JudgeDown(downGain, downDeliv, baseDeliv, baseLoss float64,
 	return false, false
 }
 
-func (pf *phaseFate) HasDown(now time.Time) bool {
+func (pf *pacePhaseStats) HasDown(now time.Time) bool {
 	return pf.down.fresh(now)
 }
 
 // RandomLoss returns the estimated random (non-congestion) loss floor.
 // proven is true when a fresh low-rate (phaseDown) baseline exists.
-func (pf *phaseFate) RandomLoss(now time.Time) (loss float64, proven bool) {
+func (pf *pacePhaseStats) RandomLoss(now time.Time) (loss float64, proven bool) {
 	if !pf.down.fresh(now) {
 		return 0, false
 	}
 	pDown := pf.down.rate()
 	if pf.cruise.fresh(now) {
 		pCruise := pf.cruise.rate()
-		nCruise, kCruise := bucketCounts(&pf.cruise)
-		nDown, kDown := bucketCounts(&pf.down)
-		if pCruise <= pDown+0.03 || fisherMoreThan(nCruise, kCruise, nDown, kDown) >= 0.01 {
+		se := twoPropSE(pf.down.samples, pf.down.lost, pf.cruise.samples, pf.cruise.lost)
+		margin := 2.0 * se
+		if margin < 0.03 {
+			margin = 0.03
+		}
+		if pCruise <= pDown+margin {
 			if pCruise < pDown {
 				return pCruise, true
 			}
@@ -596,7 +464,7 @@ func (pf *phaseFate) RandomLoss(now time.Time) (loss float64, proven bool) {
 
 // JudgeProbe decides whether a completed ProbeUp cycle increased delivered rate
 // cleanly without triggering queue bloat or 2-sigma excess (policer/congestion) loss.
-func (pf *phaseFate) JudgeProbe(probeGain, upDeliv, cruiseDeliv float64, srttInflated bool, now time.Time) (accepted bool, isPolicer bool) {
+func (pf *pacePhaseStats) JudgeProbe(probeGain, upDeliv, cruiseDeliv float64, srttInflated bool, now time.Time) (accepted bool, isPolicer bool) {
 	if srttInflated {
 		return false, false
 	}
@@ -613,13 +481,19 @@ func (pf *phaseFate) JudgeProbe(probeGain, upDeliv, cruiseDeliv float64, srttInf
 	if base != nil && pf.up.fresh(now) {
 		pUp := pf.up.rate()
 		pBase := base.rate()
-		nUp, kUp := bucketCounts(&pf.up)
-		nBase, kBase := bucketCounts(base)
-		pMore := fisherMoreThan(nUp, kUp, nBase, kBase)
-		if pUp > pBase+0.03 && pMore < 0.01 && (cruiseDeliv <= 0 || upDeliv < cruiseDeliv*(1.0+0.5*gainDelta)) {
+		se := twoPropSE(pf.up.samples, pf.up.lost, base.samples, base.lost)
+		margin := 2.0 * se
+		if margin < 0.03 {
+			margin = 0.03
+		}
+		if pUp > pBase+margin && (cruiseDeliv <= 0 || upDeliv < cruiseDeliv*(1.0+0.5*gainDelta)) {
 			return false, true
 		}
-		if pUp > pBase+0.10 && (pUp-pBase) > gainDelta && pMore < binomLossAlarm {
+		severeMargin := 3.0 * se
+		if severeMargin < 0.10 {
+			severeMargin = 0.10
+		}
+		if pUp > pBase+severeMargin && (pUp-pBase) > gainDelta {
 			return false, true
 		}
 	}

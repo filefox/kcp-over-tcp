@@ -99,7 +99,7 @@
 ### 4. 混合 `auto_tune`、动态 FEC / Type-II RS-HARQ 与 `auto-stripe`
 - **混合 `auto_tune`（`brutal` 模式下默认开启）**：按远端 IP 共享令牌桶与 KCP 准入桶，纯 ACK 帧零延迟直通，在 `bbrStartup → bbrDrain → bbrProbeBW (Cruise / ProbeDown / ProbeUp / ProbeRTT)` 状态机中融合多套机制：
   - **BBRv2/v3**：`winMaxFilter` 三采样滑窗最大值滤波（发送 `10s` / 接收 `10min`）、微队列免砍半 `PROBE_RTT`（持续观测到近 `minRTT` 样本即跳过 `30s` `0.5×` 周期探底）、`600–1200ms` 快速路由跃升 `0.7×` 基线重定、短流突发速率记忆（`burstLearnedBps`，`5min` 半衰期）、RTT 节拍 `bbrStartup` 与应用受限（app-limited）`probeUp` 防误降速保护。
-  - **PCC Vivace + `phaseFate`**：基于接收端 OOB 物理丢包报告与 64 包滑窗 3-sigma 阶跃检测（`lossTracker`），按 `down/cruise/up` 分相位区分随机链路丢包与硬限速拥塞；平坦 RTT 过载时发起交付速率锚定 `ProbeDown`（`0.35–0.80×`）。
+  - **PCC Vivace + `pacePhaseStats`**：基于接收端 OOB 物理丢包报告与 64 包滑窗 3-sigma 阶跃检测（`lossTracker`），按 `down/cruise/up` 分相位区分随机链路丢包与硬限速拥塞；平坦 RTT 过载时发起交付速率锚定 `ProbeDown`（`0.35–0.80×`）。
   - **WebRTC GCC Trendline 与低残余丢包 RTT 免疫**：`rttTrendEstimator`（8 样本 OLS 斜率）配合 `4s` 快速 `PROBE_RTT` 与 `3s` `drain-rtt-rebase` 区分基线 RTT 跃升与驻留队列；严格无丢包（`retrans < 1%`、`lossEWMA < 1.5%`、非 RTO、新鲜 OOB `< 2%`）用于 `auto_fec` 降冗，降速免疫 `losslessRate` 放宽至 KCP 残余丢包 `< 3%`、非 RTO、新鲜 OOB `< 15%`，跳过 `queue-bloat` / `rtt-bloat` / `standing-queue` 误降速，KCP BDP 发送窗口仅在 `lossEWMA >= 4%` 时才按 `2×minSRTT` 钳制（否则 `refSRTT` 最高放开至 `500ms`）。
   - **空闲防反弹、昼夜 Careful Resume 与静态回退**：`<30s` 短空闲保留已学上限，`≥30s` 长空闲以 `0.85×` 重启 `bbrStartup`；客户端 `fec-memory.json` 维护 **6 个 4 小时时段**跨天 EWMA 先验并结合 Safe Retreat 校验 RTT 偏差。`auto_tune: false` 时回退至静态 Brutal 公式并保留过载自保护。
   - **非对称硬限速器防护、高 RTT 稳定性与 `dead_link` 自愈（`v2.0.0`）**：
@@ -111,7 +111,7 @@
   - **Gilbert-Elliott 条件突发丢包定容与首包双发**：`lossTracker.ConditionalBurstLoss()` 跟踪丢包后 3 包突发窗与 `4×16` 子窗峰值并融合进 `tailLossPermilleLocked`；有损多管道下 `<16 KiB` 新流首块（`seq=0`）自动在空闲兄弟管道冗余投递。
   - **零池化 64 槽平面解码器与元数据快筛**：`streamDecRingSlots = 64` 内联槽消除 `sync.Pool` 开销（接收热路径 `0 allocs/op`）；无缺包时快筛直接跳过矩阵/GF 运算（`23–61 ns/op`）。保留全部 64 槽解耦 `harqStart`/`harqLen`，零额外内存扩大 HARQ 覆盖 `2.3×–3×`。
   - **多指令集 GF(2⁸) 内核（纯 Go 零 CGO）**：运行期自动调度 `AVX2+GFNI`（`VGF2P8AFFINEQB`）、`AVX2`、`SSSE3`、`ARM64 NEON+EOR3`（`VEOR3`）、`NEON` 与纯 `Scalar`，按 CPU 能力选择窗口档位（`Scalar=24 / LowCPU=36 / Fast=44 / RS=40`）。
-  - **统计定容与防震荡**：结合精确单侧二项/Fisher 检验（`lossTracker` + `phaseFate`）、Wilson 上界（`z=0.35`）+ `MinFECParityForResidual(targetResidual=0.020)`、突发感知有效 `K`，并在 `ext-clean`、`clean-fast`、`cold-converge` 与 `stable` 全部 4 条降冗路径统一强制 **`4%` 纯 XOR 保护下限**（其中 `ext-clean` 仅在 `trueZeroLoss < 0.2%` 时才放行）及指数退避（连续 `600<<backoff` 干净包后才放行 `4% → 0%`）。
+  - **统计定容与防震荡**：结合 3-sigma 阶跃检测与两比例相位检验（`lossTracker` + `pacePhaseStats`）、`MinFECParityForConfidence(conf=0.95)`、突发感知有效 `K`，并在 `ext-clean`、`clean-fast`、`cold-converge` 与 `stable` 全部 4 条降冗路径统一强制 **`4%` 纯 XOR 保护下限**（其中 `ext-clean` 仅在 `trueZeroLoss < 0.2%` 时才放行）及指数退避（连续 `600<<backoff` 干净包后才放行 `4% → 0%`）。
   - **256-bit RACK 自适应乱序窗口、18 字节 OWD v2 报告与被动 MSS/黑洞降钳**：`rxSeenWindow`（`rxMaxReorderDist = 240`）按 `clamp(0.75×minSRTT, 15ms, 80ms)` 等待乱序包并联动 `SetStreamFECHARQWaitMs`；18 字节 `lossReportOOB` 采用单调累积丢包计数（发送端同步防护乱序扣减导致的无符号下溢）并携带前向 KCP `ts` OWD 排队时延与 GCC 斜率，对仅反向 RTT 膨胀场景免除误拦截；Fake-TCP 被动记录对端 SYN/SYN-ACK `MSS`（`SafeKCPMTU`）并在连续 2 个零 ACK 重传窗口后触发 RFC 8899 黑洞钳制（`1200`）。
   - **Type-II RS-HARQ 支持**：保留 10 字节 OOB NACK `typeHARQParity` / `typeHARQTailParity` 补发机制，关闭 `StreamFEC` 时支持块 RS 分档（`0% → 10/3 → 20/8 → 20/12 → 40/x`，最高 `95%`）。
 - **双向利用率与高 RTT 感知 `auto-stripe` 及 Express 交互快车道（`v2.0.0`）**：透明将单条 TCP 流拆分至 `N` 条独立 Fake-TCP + KCP 管道并避让高在途包数（`txMaxSN - rxUNA`）的卡顿管道。交互低流量保持 `1` 管道；`SRTT ≥ 100ms` 且 `cap ≥ 300 Mbps` 的大流量线路即使 `0%` 丢包也保持 `≥3` 管道；`liveRate ≥ 16 Mbps` 且低于方向上限 `55%` 时按 `{1,2,3,4,6,8}` 渐进扩管，并经 **`+15%` 边际收益验证**（无增益立即回退并锁 `60s` 上限）及 `90s` `shrinkHold`。`perPipeBDP` 与 `senderQueueCap` 仅按活跃传输会话数（`2s` 进度窗口）计算，避免空闲备用槽位稀释活跃窗口。并发大下载或大上传下进一步启用多层隔离与快速恢复：
@@ -140,13 +140,13 @@
 | :--- | :--- | :--- |
 | **[KCP](https://github.com/xtaci/kcp-go)** 与 **[smux](https://github.com/xtaci/smux)** | 低延迟可靠 ARQ（`fast2`/`fast3`/`brutal`）与多路复用 | `third_party/kcp-go`, `internal/tunnel` |
 | **Tetrys（RFC 9407）** | 在线滑动窗口纠删编码与增量矩阵消元 | `third_party/kcp-go/stream_fec.go` |
-| **[Tsubasa](https://github.com/AFK-in-RL/tsubasa)** | 滚动 XOR / Cauchy 滑窗编码与低 CPU 自适应思想 | `third_party/kcp-go/stream_fec.go`, `internal/tunnel/brutal.go` |
-| **WebRTC FlexFEC/ULPFEC & Tambur（NSDI '23）** | 突发感知有效窗口与残余丢包率约束的最小冗余求解 | `third_party/kcp-go/fec.go`, `internal/tunnel/brutal.go` |
+| **[Tsubasa](https://github.com/AFK-in-RL/tsubasa)** | 仅思路参考，无代码关联（滚动 XOR / Cauchy 滑窗编码与低 CPU 自适应思想） | `third_party/kcp-go/stream_fec.go`, `internal/tunnel/brutal.go` |
+| **WebRTC FlexFEC/ULPFEC & Tambur（NSDI '23）** | 突发感知有效窗口与二项置信度最小冗余求解 | `third_party/kcp-go/fec.go`, `internal/tunnel/brutal.go` |
 | **[`klauspost/reedsolomon`](https://github.com/klauspost/reedsolomon)** | GF(2⁸) 分表 SIMD 加速与旧版块 RS 分档（`10/3`..`40/x`） | `third_party/kcp-go/gf256*.{go,s}`, `fec.go` |
 | **TCP RACK-TLP（RFC 8985）** | 基于时间的自适应乱序等待窗口（256-bit `rxSeenWindow`，`15–80ms`） | `internal/tunnel/loss_est.go`, `internal/tunnel/brutal.go` |
 | **QUIC（RFC 9002）与 DPLPMTUD（RFC 8899）** | 丢包窗口控速保护与零 ACK 黑洞 MTU 钳制（`1200`） | `internal/tunnel/brutal.go`, `internal/faketcp/` |
 | **BBRv2/v3 与 IETF Careful Resume** | `Startup/Drain/ProbeBW/ProbeRTT`、`winMaxFilter` 与昼夜先验校验 | `internal/tunnel/brutal.go`, `loss_est.go` |
-| **PCC Vivace（NSDI '18）** | 分相位效用探测（`phaseFate`：精确二项与 Fisher 检验） | `internal/tunnel/loss_est.go` |
+| **PCC Vivace（NSDI '18）** | 分相位效用探测（`pacePhaseStats`：两比例相位检验） | `internal/tunnel/loss_est.go` |
 | **WebRTC GCC 与 LEDBAT++（RFC 6817）** | Trendline OLS 斜率与单向时延基线交叉校验（`lossReportOOB`） | `internal/tunnel/loss_est.go`, `internal/tunnel/brutal.go` |
 | **[Hysteria Brutal](https://v2.hysteria.network/)** | 丢包补偿线速令牌桶平滑与纯 ACK 零延迟直通 | `internal/tunnel/brutal.go` |
 | **uTLS / Xray-core 与 VLESS** | 后量子 TLS 1.3 `X25519MLKEM768` 指纹（Chrome/Firefox/Safari）与 VLESS 入站 | `internal/crypto/tls_camouflage.go`, `internal/vless/` |

@@ -178,7 +178,7 @@ tls:
 `kcp-over-tcp` 在传输、纠错、拥塞控制与伪装各层吸收并改进了以下开源协议、项目与 RFC（完整模块映射见 [docs/architecture.zh-CN.md](docs/architecture.zh-CN.md#参考的开源协议与研究)）：
 
 - **传输与封装**：[KCP](https://github.com/xtaci/kcp-go)（`third_party/kcp-go`）、[smux](https://github.com/xtaci/smux)、[Hysteria Brutal](https://v2.hysteria.network/)、RFC 1982（序列号回绕）、RFC 1071（增量校验和）、RFC 6479（滑动窗口防重放）。
-- **前向纠错（FEC）**：**Tetrys（RFC 9407）**（在线滑窗编码）、**[Tsubasa](https://github.com/AFK-in-RL/tsubasa)**（滚动 XOR/Cauchy 与低 CPU 自适应思想）、**WebRTC FlexFEC/ULPFEC** 与 **Tambur（NSDI '23）**（残余丢包求解与突发感知）、[`klauspost/reedsolomon`](https://github.com/klauspost/reedsolomon)（旧版块 RS 与 GF(2⁸) SIMD）、Type-II HARQ。
+- **前向纠错（FEC）**：**Tetrys（RFC 9407）**（在线滑窗编码）、**[Tsubasa](https://github.com/AFK-in-RL/tsubasa)**（仅思路参考，无代码关联：滚动 XOR/Cauchy 与低 CPU 自适应思想）、**WebRTC FlexFEC/ULPFEC** 与 **Tambur（NSDI '23）**（置信度冗余求解与突发感知）、[`klauspost/reedsolomon`](https://github.com/klauspost/reedsolomon)（旧版块 RS 与 GF(2⁸) SIMD）、Type-II HARQ。
 - **丢包检测、拥塞控制与 MTU**：**TCP RACK-TLP（RFC 8985）**（自适应乱序等待窗口）、**QUIC 丢包恢复（RFC 9002）** 与 **DPLPMTUD（RFC 8899）**（黑洞 MTU 降钳）、**BBRv2/v3** 与 **Careful Resume**、**PCC Vivace（NSDI '18）**、**WebRTC GCC**（Trendline 斜率与 OWD 排队滤波）、**LEDBAT++（RFC 6817）**（单向时延基线）。
 - **伪装与入站协议**：**uTLS / Xray-core**（后量子 TLS 1.3 `X25519MLKEM768` 浏览器指纹与 RFC 8446 4-record ServerHello）、**RFC 2018 / RFC 7323**（2-block SACK 与按需 TCP Timestamps）、**VLESS**、SOCKS5（RFC 1928）、HTTP `CONNECT`。
 

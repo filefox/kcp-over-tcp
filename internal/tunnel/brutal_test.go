@@ -3790,7 +3790,7 @@ func TestExtFECHysteresisPreventsRapidDownFlapping(t *testing.T) {
 	hp.policerCapActive = false
 	hp.fecProbeActive = false
 
-	// 1. Trigger ext-loss escalation (15% -> >=25% with extTargetResidualLoss=0.020, z=0.35).
+	// 1. Trigger ext-loss escalation (15% -> >=25% with extTargetFECConfidence=0.95).
 	esc := pacer.updateAutoFECLocked(hp, t0, 0.14, true, false, true)
 	if esc.reason == "" {
 		esc = pacer.updateAutoFECLocked(hp, t0.Add(250*time.Millisecond), 0.14, true, false, true)
@@ -3994,7 +3994,7 @@ func TestExtCleanAntiOscillationBackoffAndXORGuard(t *testing.T) {
 	hp.randomLossProven = true
 	hp.winNew = 128
 
-	// 1. Trigger ext-loss escalation -> >=28% (StreamFEC extTargetResidualLoss=0.020, z=0.35).
+	// 1. Trigger ext-loss escalation -> >=28% (StreamFEC extTargetFECConfidence=0.95).
 	esc := pacer.updateAutoFECLocked(hp, t0, 0.14, true, false, true)
 	if esc.reason == "" {
 		esc = pacer.updateAutoFECLocked(hp, t0.Add(250*time.Millisecond), 0.14, true, false, true)
@@ -4091,7 +4091,7 @@ func TestExtCleanAntiOscillationBackoffAndXORGuard(t *testing.T) {
 	hp.mu.Unlock()
 }
 
-func TestExtDesiredFECWilsonAndBurstSizing(t *testing.T) {
+func TestExtDesiredFECBurstSizing(t *testing.T) {
 	stub := &stubPacketConn{}
 	autoFEC := true
 	cfg := config.KCPConfig{
@@ -4113,16 +4113,6 @@ func TestExtDesiredFECWilsonAndBurstSizing(t *testing.T) {
 	hp.extFEC.Store(true)
 	hp.streamFEC.Store(true)
 	hp.peerSteadyHasSample = true
-	hp.peerBurstLevel = 0
-
-	hp.peerSteadySeen = 48
-	smallPct := pacer.extDesiredFECPctLocked(hp, 0.05, 0.0, 95)
-	hp.peerSteadySeen = 512
-	largePct := pacer.extDesiredFECPctLocked(hp, 0.05, 0.0, 95)
-	if smallPct <= largePct {
-		t.Fatalf("expected Wilson upper bound smallSeen(48)=%d%% > largeSeen(512)=%d%%", smallPct, largePct)
-	}
-
 	hp.peerBurstLevel = 0
 	noBurstPct := pacer.extDesiredFECPctLocked(hp, 0.10, 0.0, 95)
 	hp.peerBurstLevel = 2
@@ -5032,7 +5022,7 @@ func TestBBRStartupAndProbeUpRejectHighLoss(t *testing.T) {
 	hp.drainGain = 1.0
 	hp.congested = false
 	hp.policerCapActive = false
-	hp.fate = phaseFate{}
+	hp.fate = pacePhaseStats{}
 	hp.effectiveTargetBps = 300 * mbps
 	hp.knownWireCapBps = 0
 	hp.probeMaxBps = 1000 * mbps
@@ -5257,7 +5247,7 @@ func TestBBRColdBurstQueueBloatAndAppLimitedProbeLossGuard(t *testing.T) {
 	hp.fecPolicerCapPct = 0
 	hp.fecPolicerCapUntil = time.Time{}
 	hp.knownWireCapBps = 0
-	hp.fate = phaseFate{}
+	hp.fate = pacePhaseStats{}
 	hp.effectiveTargetBps = 477 * mbps
 	hp.probeMaxBps = 2500 * mbps
 	hp.probeStartAt = time.Now().Add(-1100 * time.Millisecond)
@@ -5513,7 +5503,7 @@ func TestBBRProbeLossBadSuppressedOnHighPhysLossOrRecentFECDown(t *testing.T) {
 		hp.policerCapActive = false
 		hp.fecPolicerCapPct = 0
 		hp.fecPolicerCapUntil = time.Time{}
-		hp.fate = phaseFate{}
+		hp.fate = pacePhaseStats{}
 		hp.minSRTTMs = 100
 		hp.minSRTTMsAtomic.Store(100)
 		hp.minSRTTAt = now
@@ -5657,7 +5647,7 @@ func TestBBRFixedWireSkipsFECProbeAndHoldCruiseOnHighPhysLoss(t *testing.T) {
 	hp.peakDelivWireBps = 0
 	hp.policerCapActive = false
 	hp.fecPolicerCapUntil = time.Time{}
-	hp.fate = phaseFate{}
+	hp.fate = pacePhaseStats{}
 	hp.fate.Record(phaseCruise, 100, 5, now)
 	hp.fate.Record(phaseUp, 100, 45, now)
 	hp.minSRTTMs = 110
@@ -5702,7 +5692,7 @@ func TestBBRFixedWireSkipsFECProbeAndHoldCruiseOnHighPhysLoss(t *testing.T) {
 	hp.peakDelivWireBps = 0
 	hp.policerCapActive = false
 	hp.fecPolicerCapUntil = time.Time{}
-	hp.fate = phaseFate{}
+	hp.fate = pacePhaseStats{}
 	hp.peerRawLossValid = true
 	hp.peerRawLoss = 0.25
 	hp.peerRawLastAt = time.Now()

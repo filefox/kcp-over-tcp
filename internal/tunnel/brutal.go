@@ -278,7 +278,7 @@ type hostPacer struct {
 	rxLossHasSample         atomic.Bool
 	rxLossSeeded            bool
 	rxLossTracker           lossTracker
-	fate                    phaseFate
+	fate                    pacePhaseStats
 	randomLossEst           float64
 	randomLossProven        bool
 	peerRawLoss             float64
@@ -1312,7 +1312,7 @@ func (p *PacedPacketConn) verifyFECProbeLocked(hp *hostPacer, now time.Time, sam
 }
 
 const (
-	extTargetResidualLoss          = 0.020
+	extTargetFECConfidence         = 0.95
 	streamFECCleanXORGuardPct      = 4
 	extCleanBaseZeroPkts    uint64 = 600
 )
@@ -1348,14 +1348,6 @@ func (p *PacedPacketConn) extDesiredFECPctLocked(hp *hostPacer, pPhys, sampleLos
 	if pPhys < 0.005 || maxPct <= 0 {
 		return 0
 	}
-	seen := hp.peerSteadySeen
-	if !hp.peerSteadyHasSample && hp.peerRawExp > 0 {
-		seen = int(hp.peerRawExp)
-		if seen > 128 {
-			seen = 128
-		}
-	}
-	pSized := wilsonUpperLoss(pPhys, seen, 0.35)
 	kEff := p.extEffectiveBlockKLocked(hp)
 	maxP := (kEff*maxPct + 99) / 100
 	if maxP > kEff {
@@ -1364,7 +1356,7 @@ func (p *PacedPacketConn) extDesiredFECPctLocked(hp *hostPacer, pPhys, sampleLos
 	if maxP < 1 {
 		maxP = 1
 	}
-	nP := kcp.MinFECParityForResidual(kEff, pSized, extTargetResidualLoss, maxP)
+	nP := kcp.MinFECParityForConfidence(kEff, pPhys, extTargetFECConfidence, maxP)
 	wantPct := (nP*100 + kEff - 1) / kEff
 	if wantPct < 5 && pPhys >= 0.005 {
 		wantPct = 5
@@ -1588,7 +1580,7 @@ func (p *PacedPacketConn) updateAutoFECLocked(hp *hostPacer, now time.Time, samp
 	//  - we are in a real sustained bulk transfer (isBulkWindow && winNew >= 32, NOT an EOF tail-drain
 	//    or connection-reset window where winNew == 0 yields artificial 99%-100% retrans ratios), AND
 	//  - queueing delay / policer overload is absent (congested ports need rate backoff, not 60% parity),
-	//    unless random physical loss >= 12% is proven by phaseFate.
+	//    unless random physical loss >= 12% is proven by pacePhaseStats.
 	provenLossy := hp.randomLossProven && hp.randomLossEst >= 0.12 && hp.bbrState != bbrDrain && !hp.probingUp && !hp.policerCapActive && !hp.fecProbeActive
 	if maxPct > p.maxFECPct && (((srttInflated || hp.overloadStreak > 0 || hp.kneeStreak > 0) && !provenLossy) || !isBulkWindow || hp.winNew < 32) {
 		maxPct = p.maxFECPct
@@ -3857,7 +3849,16 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 						dLost = dExp
 					}
 					winObsLoss := float64(dLost) / float64(dExp)
-					if !hp.peerSteadyHasSample || binomChanged(int(dExp), int(dLost), hp.peerSteadyLoss) {
+					stepChanged := !hp.peerSteadyHasSample
+					if !stepChanged {
+						pVar := hp.peerSteadyLoss
+						if pVar < 0.015 {
+							pVar = 0.015
+						}
+						sigma := math.Sqrt(pVar * (1.0 - pVar) / float64(dExp))
+						stepChanged = math.Abs(winObsLoss-hp.peerSteadyLoss) > 3.0*sigma
+					}
+					if stepChanged {
 						hp.peerSteadyLoss = winObsLoss
 						hp.peerSteadyHasSample = true
 						if dExp >= 512 {
@@ -3914,7 +3915,7 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 				cleanCond := !inDrain && continuousFlow && deliveredBps > 0 && sampleLoss < 0.005 && hp.lossEWMA < 0.006 && (!srttInflated || losslessRate)
 
 				if p.autoTune && hasSessTelemetry && hp.bbrStarted {
-					// Record physical loss sample into pacing-gain phase bucket (phaseFate).
+					// Record physical loss sample into pacing-gain phase bucket (pacePhaseStats).
 					var obsSamples, obsLost uint64
 					if hp.peerRawLossValid && hp.peerWinInit {
 						dExp := hp.peerRawExp - hp.peerWinExp
@@ -6711,7 +6712,7 @@ func (p *PacedPacketConn) recordIncomingPacketWithTSForPeer(ps *peerSession, una
 					var wantAckFEC int
 					if ps.host.extFEC.Load() {
 						kEff := p.extEffectiveBlockKLocked(ps.host)
-						nP := kcp.MinFECParityForResidual(kEff, ps.host.rxRawLossEWMA, extTargetResidualLoss, kEff)
+						nP := kcp.MinFECParityForConfidence(kEff, ps.host.rxRawLossEWMA, extTargetFECConfidence, kEff)
 						wantAckFEC = (nP*100 + kEff - 1) / kEff
 						if wantAckFEC > maxPct {
 							wantAckFEC = maxPct

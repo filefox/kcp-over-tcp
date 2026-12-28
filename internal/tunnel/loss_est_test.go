@@ -75,7 +75,7 @@ func TestLossTrackerBootstrapAnd3SigmaSnap(t *testing.T) {
 
 func TestPhaseFateRandomProofAndJudgeProbe(t *testing.T) {
 	now := time.Now()
-	var pf phaseFate
+	var pf pacePhaseStats
 
 	// Random 20% loss in both down (low rate) and cruise phases -> proven random loss ~20%.
 	pf.Record(phaseDown, 100, 20, now)
@@ -447,7 +447,7 @@ func TestWinMaxFilterAndRTTTrend(t *testing.T) {
 
 func TestPhaseFateJudgeDownAndVivaceProbe(t *testing.T) {
 	now := time.Now()
-	var pf phaseFate
+	var pf pacePhaseStats
 
 	// 1. Delivery-invariance policer test: cutting rate to 0.50x keeps >=88% delivery.
 	pol, rnd := pf.JudgeDown(0.50, 95, 100, 0.50, now)
@@ -545,42 +545,6 @@ func TestDiurnalPathMemoryDayNightSeparation(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
-}
-
-func TestExactBinomialAndFisherPrimitives(t *testing.T) {
-	// Fixes old 3-sigma false positive: 5/64 at 2% has tail ~0.0092 > 5e-4.
-	if binomTooMany(64, 5, 0.02) {
-		t.Fatal("binomTooMany(64, 5, 0.02) must be false")
-	}
-	if !binomTooMany(64, 7, 0.02) {
-		t.Fatal("binomTooMany(64, 7, 0.02) must be true")
-	}
-	if binomChanged(64, 1, 0) || binomChanged(64, 2, 0) {
-		t.Fatal("binomChanged(64, 1|2, 0) must be false")
-	}
-	if !binomChanged(64, 3, 0) {
-		t.Fatal("binomChanged(64, 3, 0) must be true")
-	}
-	if p := fisherMoreThan(100, 42, 100, 20); p >= 0.01 {
-		t.Fatalf("fisherMoreThan(100,42,100,20) = %.6f, want < 0.01", p)
-	}
-	if p := fisherMoreThan(100, 20, 100, 20); p <= 0.4 {
-		t.Fatalf("fisherMoreThan(100,20,100,20) = %.6f, want > 0.4", p)
-	}
-	if got := wilsonUpperLoss(0.05, 0, 0.80); got != 0.05 {
-		t.Fatalf("wilsonUpperLoss(seen=0) = %.4f, want 0.05", got)
-	}
-	if got := wilsonUpperLoss(0, 64, 0.80); got != 0 {
-		t.Fatalf("wilsonUpperLoss(p=0) = %.4f, want 0", got)
-	}
-	uSmall := wilsonUpperLoss(0.05, 48, 0.80)
-	uLarge := wilsonUpperLoss(0.05, 512, 0.80)
-	if !(uSmall > uLarge && uLarge > 0.05) {
-		t.Fatalf("expected uSmall(%.4f) > uLarge(%.4f) > 0.05", uSmall, uLarge)
-	}
-	if got := wilsonUpperLoss(0.74, 16, 2.0); got > 0.75 {
-		t.Fatalf("wilsonUpperLoss exceeded 0.75 cap: %.4f", got)
-	}
 }
 
 func TestLossTrackerBurstLevel(t *testing.T) {

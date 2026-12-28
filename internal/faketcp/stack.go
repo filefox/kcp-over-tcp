@@ -129,7 +129,7 @@ func buildClientSYNOptions(dst []byte, p tcpStackProfile, isV6 bool, tsVal uint3
 //   - With TS (20B):    MSS -> [SACKPerm | NOP,NOP] -> TS(tsVal, peer.TSVal) -> [NOP, WScale(7)]
 //   - Without TS (<=12B): MSS -> [NOP, NOP, SACKPerm] -> [NOP, WScale(7)]
 // Always returns a 4-byte-aligned slice of dst (length 4..20).
-func buildServerSYNACKOptions(dst []byte, peer packet.TCPOffer, isV6 bool, tsVal uint32) []byte {
+func buildServerSYNACKOptions(dst []byte, peer packet.TCPOptions, isV6 bool, tsVal uint32) []byte {
 	mss := mssForFamily(isV6)
 	out := dst[:0]
 	out = append(out, 0x02, 0x04, byte(mss>>8), byte(mss))
