@@ -4,7 +4,7 @@
 
 ---
 
-All results below are **single-thread (`1-stream`)** HTTP/HTTPS transfers on **`v2.0.1`** (`x86_64` Debian 13, Linux `6.12`, `Intel Core i7-1280P`, `performance` governor with Turbo Boost enabled for controlled `netns` and micro-benchmarks, `aes-128-gcm`, post-quantum hybrid **X25519MLKEM768** TLS 1.3 camouflage + `v2` record envelope, `mtu=1350`, `mode: brutal`, `auto_fec: true`, `StreamFEC` enabled, `stripe_conns: auto` unless noted). Controlled `netns` tests use a 3-hop `client ↔ router ↔ server` topology with `tc netem` on both router egress interfaces.
+All results below are **single-thread (`1-stream`)** HTTP/HTTPS transfers on **`v2.0.3`** (`x86_64` Debian 13, Linux `6.12`, `Intel Core i7-1280P`, `performance` governor with Turbo Boost enabled for controlled `netns` and micro-benchmarks, `aes-128-gcm`, post-quantum hybrid **X25519MLKEM768** TLS 1.3 camouflage + `v2` record envelope, `mtu=1350`, `mode: brutal`, `auto_fec: true`, `StreamFEC` enabled, `stripe_conns: auto` unless noted). Controlled `netns` tests use a 3-hop `client ↔ router ↔ server` topology with `tc netem` on both router egress interfaces.
 
 - **Wire cost (`×N`)**: server `veth` `tx_bytes` ÷ delivered HTTP payload bytes.
 - **`64 KiB` latency**: mean / median of 10 sequential `64 KiB` HTTP responses (`max` shown where measured).
@@ -16,13 +16,13 @@ All results below are **single-thread (`1-stream`)** HTTP/HTTPS transfers on **`
 
 | Loss (each way) | Throughput (`bw=100`) | Wire Cost | `64 KiB` (Avg / Med / Max) | CPU (`srv / cli`) | RSS (`srv / cli`) |
 | :---: | :---: | :---: | :---: | :---: | :---: |
-| **0%** | **`83.1 Mbit/s`** | `×1.17` | `156.0 / 144.7 / 277.8 ms` | `7.5 / 4.6%` | `40.8 / 46.3 MiB` |
-| **1%** | **`76.6 Mbit/s`** | `×1.27` | `139.8 / 138.0 / 147.2 ms` | `7.1 / 4.9%` | `40.5 / 42.7 MiB` |
-| **5%** | **`72.0 Mbit/s`** | `×1.34` | `167.1 / 141.0 / 405.4 ms` | `6.7 / 5.0%` | `43.1 / 43.5 MiB` |
-| **10%** | **`66.5 Mbit/s`** | `×1.44` | `145.5 / 145.4 / 153.8 ms` | `6.5 / 4.5%` | `43.6 / 44.8 MiB` |
-| **20%** | **`58.2 Mbit/s`** | `×1.66` | `146.7 / 148.5 / 153.4 ms` | `6.4 / 4.5%` | `43.8 / 43.3 MiB` |
-| **30%** | **`50.1 Mbit/s`** | `×1.90` | `154.5 / 152.4 / 173.8 ms` | `6.2 / 4.2%` | `41.0 / 44.0 MiB` |
-| **40%** | **`41.4 Mbit/s`** | `×2.27` | `167.1 / 150.5 / 319.7 ms` | `6.2 / 4.7%` | `41.5 / 50.1 MiB` |
+| **0%** | **`83.2 Mbit/s`** | `×1.17` | `169.4 / 147.8 / 259.6 ms` | `7.7 / 4.6%` | `40.6 / 44.1 MiB` |
+| **1%** | **`76.4 Mbit/s`** | `×1.27` | `140.8 / 140.9 / 148.4 ms` | `7.3 / 5.1%` | `41.3 / 41.3 MiB` |
+| **5%** | **`72.0 Mbit/s`** | `×1.34` | `165.7 / 141.0 / 393.0 ms` | `7.2 / 5.2%` | `40.5 / 44.5 MiB` |
+| **10%** | **`67.2 Mbit/s`** | `×1.44` | `145.3 / 145.1 / 152.8 ms` | `7.2 / 4.6%` | `41.8 / 42.5 MiB` |
+| **20%** | **`59.5 Mbit/s`** | `×1.62` | `151.3 / 149.2 / 169.2 ms` | `6.7 / 5.1%` | `40.4 / 47.0 MiB` |
+| **30%** | **`47.6 Mbit/s`** | `×1.99` | `152.0 / 151.0 / 181.2 ms` | `6.4 / 4.3%` | `39.3 / 45.6 MiB` |
+| **40%** | **`42.7 Mbit/s`** | `×2.23` | `204.4 / 156.9 / 425.0 ms` | `6.2 / 4.6%` | `42.1 / 48.1 MiB` |
 
 ---
 
@@ -30,17 +30,17 @@ All results below are **single-thread (`1-stream`)** HTTP/HTTPS transfers on **`
 
 | Scenario | Config | Throughput | Wire Cost | `64 KiB` (Avg / Med) | CPU (`srv / cli`) | RSS (`srv / cli`) |
 | :--- | :--- | ---: | :---: | :---: | :---: | :---: |
-| **`0 ms`, `0%`** | `stripe=3` unpaced (`static`) | **`3,733.7 Mbit/s`** | `×1.89` | `18.6 / 16.3 ms` | `326.5 / 207.6%` | `140.2 / 235.3 MiB` |
-| **`0 ms`, `0%`** | `stripe=3` unpaced (`fastcgo`) | **`3,876.4 Mbit/s`** | `×1.79` | `24.6 / 13.0 ms` | `326.5 / 208.8%` | `148.7 / 214.9 MiB` |
-| **`0 ms`, `0%`** | `auto` (`fastcgo`, `auto_tune`) | **`2,089.5 Mbit/s`** | `×1.15` | `10.1 / 9.2 ms` | `95.2 / 65.2%` | `55.9 / 54.1 MiB` |
-| **`40 ms`, `0%`** | `auto` (`fastcgo`, `auto_tune`) | **`1,611.9 Mbit/s`** | `×1.17` | `63.9 / 57.4 ms` | `89.5 / 54.1%` | `79.9 / 83.6 MiB` |
-| **`40 ms`, `10%`** | `auto` (`bw=600`) | **`1,528.4 Mbit/s`** | `×1.44` | `50.2 / 50.2 ms` | `102.6 / 57.0%` | `82.1 / 74.3 MiB` |
-| **`120 ms`, `0%`** | `auto` (`fastcgo`, `auto_tune`) | **`553.3 Mbit/s`** | `×1.28` | `144.4 / 134.1 ms` | `28.9 / 19.4%` | `96.3 / 87.2 MiB` |
-| **`120 ms`, `10%`** | `auto` (`bw=600`, `15 s`) | **`576.4 Mbit/s`** | `×1.57` | `133.0 / 133.3 ms` | `36.0 / 22.8%` | `100.5 / 84.5 MiB` |
-| **`120 ms`, `20%`** | `auto` (`bw=500`) | **`544.4 Mbit/s`** | `×1.71` | `133.6 / 133.2 ms` | `37.1 / 22.9%` | `90.9 / 98.1 MiB` |
-| **`200 ms`, `0%`** | `auto` (`fastcgo`, `auto_tune`, `15 s`) | **`335.5 Mbit/s`** | `×1.23` | `231.5 / 211.4 ms` | `18.7 / 12.5%` | `89.8 / 100.0 MiB` |
-| **`200 ms`, `10%`** | `auto` (`bw=600`, `15 s`) | **`289.8 Mbit/s`** | `×1.66` | `237.3 / 213.6 ms` | `19.2 / 12.5%` | `85.5 / 82.8 MiB` |
-| **`200 ms`, `20%`** | `auto` (`bw=500`, `15 s`) | **`253.8 Mbit/s`** | `×2.22` | `255.3 / 213.2 ms` | `20.4 / 12.3%` | `88.7 / 98.5 MiB` |
+| **`0 ms`, `0%`** | `stripe=3` unpaced (`static`) | **`3,763.6 Mbit/s`** | `×1.88` | `18.7 / 12.5 ms` | `328.5 / 210.7%` | `143.9 / 188.4 MiB` |
+| **`0 ms`, `0%`** | `stripe=3` unpaced (`fastcgo`) | **`3,740.1 Mbit/s`** | `×1.94` | `19.1 / 12.8 ms` | `330.4 / 212.4%` | `147.5 / 191.7 MiB` |
+| **`0 ms`, `0%`** | `auto` (`fastcgo`, `auto_tune`) | **`2,055.0 Mbit/s`** | `×1.15` | `9.9 / 9.2 ms` | `98.7 / 62.6%` | `62.2 / 65.0 MiB` |
+| **`40 ms`, `0%`** | `auto` (`fastcgo`, `auto_tune`) | **`1,610.0 Mbit/s`** | `×1.17` | `50.2 / 49.6 ms` | `89.4 / 52.7%` | `82.4 / 85.6 MiB` |
+| **`40 ms`, `10%`** | `auto` (`bw=600`) | **`1,552.3 Mbit/s`** | `×1.43` | `52.2 / 50.0 ms` | `104.9 / 58.4%` | `80.4 / 74.9 MiB` |
+| **`120 ms`, `0%`** | `auto` (`fastcgo`, `auto_tune`) | **`553.2 Mbit/s`** | `×1.46` | `129.8 / 129.2 ms` | `32.7 / 21.0%` | `92.0 / 76.1 MiB` |
+| **`120 ms`, `10%`** | `auto` (`bw=600`, `15 s`) | **`603.2 Mbit/s`** | `×1.53` | `131.8 / 132.3 ms` | `38.6 / 24.5%` | `102.9 / 88.9 MiB` |
+| **`120 ms`, `20%`** | `auto` (`bw=500`) | **`562.0 Mbit/s`** | `×1.80` | `157.3 / 130.4 ms` | `40.1 / 24.6%` | `97.9 / 89.4 MiB` |
+| **`200 ms`, `0%`** | `auto` (`fastcgo`, `auto_tune`, `15 s`) | **`382.1 Mbit/s`** | `×1.17` | `211.2 / 210.8 ms` | `19.9 / 13.4%` | `89.6 / 90.9 MiB` |
+| **`200 ms`, `10%`** | `auto` (`bw=600`, `15 s`) | **`293.7 Mbit/s`** | `×1.79` | `214.9 / 212.9 ms` | `20.2 / 13.1%` | `86.7 / 94.4 MiB` |
+| **`200 ms`, `20%`** | `auto` (`bw=500`, `15 s`) | **`280.4 Mbit/s`** | `×1.92` | `213.6 / 213.6 ms` | `20.3 / 12.8%` | `89.6 / 92.2 MiB` |
 
 ---
 
@@ -50,62 +50,62 @@ All results below are **single-thread (`1-stream`)** HTTP/HTTPS transfers on **`
 
 | Rate / Loss | `bw=rate` (`max_bandwidth_mbps=rate`) | Default `bw=250` (unset ceiling) |
 | :---: | :---: | :---: |
-| **20M / 0%** | **`16.5 Mbit/s`** (`×1.18`) | `11.3 Mbit/s` (`×1.55`) |
-| **50M / 0%** | **`41.2 Mbit/s`** (`×1.18`) | `35.9 Mbit/s` (`×1.40`) |
-| **100M / 0%** | **`81.4 Mbit/s`** (`×1.17`) | `73.5 Mbit/s` (`×1.29`) |
-| **200M / 0%** | **`160.4 Mbit/s`** (`×1.17`) | `140.0 Mbit/s` (`×1.19`) |
-| **500M / 0%** | **`383.7 Mbit/s`** (`×1.16`) | `248.0 Mbit/s` (`×1.68`) |
-| **20M / 10%** | **`13.8 Mbit/s`** (`×1.44`) | `10.3 Mbit/s` (`×1.88`) |
-| **50M / 10%** | **`33.9 Mbit/s`** (`×1.44`) | `28.6 Mbit/s` (`×1.57`) |
-| **100M / 10%** | **`66.2 Mbit/s`** (`×1.44`) | `66.3 Mbit/s` (`×1.48`) |
-| **200M / 10%** | **`131.1 Mbit/s`** (`×1.44`) | `117.9 Mbit/s` (`×1.49`) |
-| **500M / 10%** | **`290.7 Mbit/s`** (`×1.44`) | `233.7 Mbit/s` (`×2.02`) |
+| **20M / 0%** | **`16.6 Mbit/s`** (`×1.18`) | `11.5 Mbit/s` (`×1.53`) |
+| **50M / 0%** | **`41.6 Mbit/s`** (`×1.18`) | `35.8 Mbit/s` (`×1.40`) |
+| **100M / 0%** | **`81.9 Mbit/s`** (`×1.17`) | `64.8 Mbit/s` (`×1.28`) |
+| **200M / 0%** | **`161.6 Mbit/s`** (`×1.17`) | `151.2 Mbit/s` (`×1.19`) |
+| **500M / 0%** | **`384.4 Mbit/s`** (`×1.18`) | `254.6 Mbit/s` (`×1.56`) |
+| **20M / 10%** | **`13.7 Mbit/s`** (`×1.44`) | `12.2 Mbit/s` (`×2.76`) |
+| **50M / 10%** | **`34.0 Mbit/s`** (`×1.44`) | `32.6 Mbit/s` (`×1.72`) |
+| **100M / 10%** | **`67.0 Mbit/s`** (`×1.44`) | `69.4 Mbit/s` (`×1.67`) |
+| **200M / 10%** | **`131.2 Mbit/s`** (`×1.44`) | `123.6 Mbit/s` (`×1.45`) |
+| **500M / 10%** | **`320.6 Mbit/s`** (`×1.44`) | `274.0 Mbit/s` (`×1.62`) |
 
 ### Cold / Warm / Wait `30 s` Lifecycle (`1 GiB / 30 s` Avg, `10× 64 KiB`, `200 Mbit/s` Cap, `120 ms` RTT)
 
 | Loss | Phase | `1 GiB (30 s)` Avg | Wire Cost | `64 KiB` (Avg / Med) | CPU (`srv / cli`) | RSS (`srv / cli`) |
 | :---: | :--- | :---: | :---: | :---: | :---: | :---: |
-| **0%** | Cold | **`170.3 Mbit/s`** (`20.30 MiB/s`) | `×1.15` | `130.6 / 129.5 ms` | `11.0 / 6.7%` | `47.8 / 54.6 MiB` |
-| **0%** | Warm | **`174.7 Mbit/s`** (`20.82 MiB/s`) | `×1.14` | `143.6 / 144.7 ms` | `12.3 / 7.8%` | `58.1 / 66.8 MiB` |
-| **0%** | Wait `30 s` | **`173.3 Mbit/s`** (`20.66 MiB/s`) | `×1.15` | `132.1 / 129.8 ms` | `11.0 / 7.1%` | `62.2 / 67.0 MiB` |
-| **10%** | Cold | **`136.0 Mbit/s`** (`16.21 MiB/s`) | `×1.43` | `134.8 / 136.5 ms` | `10.4 / 6.5%` | `51.3 / 47.2 MiB` |
-| **10%** | Warm | **`138.2 Mbit/s`** (`16.47 MiB/s`) | `×1.44` | `149.6 / 151.2 ms` | `11.9 / 7.7%` | `58.0 / 55.2 MiB` |
-| **10%** | Wait `30 s` | **`138.8 Mbit/s`** (`16.55 MiB/s`) | `×1.43` | `137.6 / 137.3 ms` | `10.8 / 6.6%` | `62.1 / 61.3 MiB` |
+| **0%** | Cold | **`169.8 Mbit/s`** (`20.24 MiB/s`) | `×1.15` | `146.7 / 130.2 ms` | `11.0 / 7.1%` | `48.1 / 50.4 MiB` |
+| **0%** | Warm | **`174.8 Mbit/s`** (`20.84 MiB/s`) | `×1.14` | `159.0 / 144.9 ms` | `12.2 / 8.5%` | `58.3 / 63.7 MiB` |
+| **0%** | Wait `30 s` | **`173.3 Mbit/s`** (`20.66 MiB/s`) | `×1.15` | `129.7 / 129.5 ms` | `11.0 / 7.2%` | `64.4 / 67.2 MiB` |
+| **10%** | Cold | **`135.7 Mbit/s`** (`16.17 MiB/s`) | `×1.43` | `137.0 / 137.0 ms` | `10.7 / 7.0%` | `49.6 / 50.8 MiB` |
+| **10%** | Warm | **`138.9 Mbit/s`** (`16.55 MiB/s`) | `×1.44` | `152.5 / 153.1 ms` | `11.9 / 8.0%` | `52.1 / 58.8 MiB` |
+| **10%** | Wait `30 s` | **`139.3 Mbit/s`** (`16.60 MiB/s`) | `×1.43` | `153.0 / 153.1 ms` | `12.1 / 8.5%` | `61.6 / 62.9 MiB` |
 
 > Tip: Set `kcp.max_bandwidth_mbps` (and `max_down_bandwidth_mbps` / `max_up_bandwidth_mbps` on asymmetric home lines) to your real port ceiling; see [bandwidth-tuning.md](bandwidth-tuning.md).
 
 ---
 
-## 4. Live WAN (`v2.0.1`, Daytime `1-stream` HTTPS vs Direct TCP+TLS)
+## 4. Live WAN (`v2.0.3`, Midday `1-stream` HTTPS vs Direct TCP+TLS, Nearby Regional Origins)
 
-All 8 VPS nodes run `v2.0.1` on `:443` (`share_port: true` with Caddy, PQ `X25519MLKEM768` + `v2` envelope, `cipher: auto` negotiating `aes-128-gcm`, `StreamFEC` enabled). The 8-endpoint Linux gateway sets top-level `kcp.max_bandwidth_mbps: 1000` and `kcp.max_up_bandwidth_mbps: 60` (matching the local ~50 Mbps asymmetric ISP uplink while preserving full 1000 Mbps downlink).
+All 8 VPS nodes run `v2.0.3` on `:443` (`share_port: true` with Caddy, PQ `X25519MLKEM768` + `v2` envelope, `cipher: auto` negotiating `aes-128-gcm`, `StreamFEC` enabled, adaptive dual-stack Happy Eyeballs outbound dialing, bulk-only `fec-memory` sampling, and origin-limited `queue-bloat` protection). The 8-endpoint Linux gateway sets top-level `kcp.max_bandwidth_mbps: 1000` and `kcp.max_up_bandwidth_mbps: 60` (matching the local ~50 Mbps asymmetric ISP uplink while preserving full 1000 Mbps downlink). Each node is tested against nearby regional origins (Cloudflare Anycast `50 MiB` first, then regional `1 GB` Vultr Tokyo / US-West without Europe detours, followed by `10× 64 KiB` CF).
 
-**Direct TCP+TLS baseline (no proxy, `1-stream`, 10:45 local daytime)**:
-- `1 GiB (20 s)` OVH EU average: **`10.31 MiB/s`**
-- `CF 50 MiB`: **`9.63 MiB/s`** (`5.19 s`)
-- `10× 64 KiB` CF (`n=9`): **`746.8 ms` avg / `639.1 ms` med / `1,083.8 ms` max**
+**Direct TCP+TLS baseline (no proxy, `1-stream`, 12:44 local midday)**:
+- `CF 50 MiB` (Anycast): **`9.99 MiB/s`** (`5.00 s`)
+- Nearby regional `1 GB (20 s)`: **`18.01 MiB/s`** (US-West) / **`0.25 MiB/s`** (Tokyo)
+- `10× 64 KiB` CF (`n=10`): **`995.7 ms` avg / `990.1 ms` med / `1,503.0 ms` max**
 
-### IPv4 Nodes (`1 GiB / 20 s` Avg, `CF 50 MiB`, `10× 64 KiB`, Gateway CPU & RSS)
+### IPv4 Nodes (`CF 50 MiB`, Nearby `1 GB`, `10× 64 KiB`, Gateway CPU & RSS)
 
-| Anonymized Node | `1 GiB (20 s)` Avg (vs Direct `10.31`) | `CF 50 MiB` T1 / T2 (vs Direct `9.63`) | `64 KiB` Avg / Med / Max (vs Direct `639.1`) | Gateway CPU (`20 s`, `1.8 GHz`) | Gateway RSS |
+| Anonymized Node | Nearby `1 GB (15–20 s)` Avg | `CF 50 MiB` T1 / T2 (vs Direct `9.99`) | `64 KiB` Avg / Med / Max (vs Direct `990.1`) | Gateway CPU (`1.8 GHz`) | Gateway RSS |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **JP VPS B** (`2500M`, `fastcgo`) | **`24.42 MiB/s`** (**`2.4×`**) | `31.61 /` **`42.56 MiB/s`** (**`4.4×`**) | `352.0 /` **`341.0`** `/ 492.6 ms` | `27.4%` | `104.9 MiB` |
-| **US VPS A** (`1000M`, `fastcgo`) | **`21.43 MiB/s`** (**`2.1×`**) | `16.62 /` **`41.59 MiB/s`** (**`4.3×`**) | `459.2 /` **`430.7`** `/ 607.6 ms` | `17.5%` | `87.6 MiB` |
-| **HK VPS A** (`1000M`, `fastcgo`) | **`20.93 MiB/s`** (**`2.0×`**) | `3.75 /` **`31.47 MiB/s`** (**`3.3×`**) | `458.4 /` **`448.1`** `/ 490.7 ms` | `25.4%` | `165.4 MiB` |
-| **HK VPS C** (`200M`, `fastcgo`) | **`15.90 MiB/s`** (**`1.5×`**) | `14.17 /` **`17.95 MiB/s`** (**`1.9×`**) | `126.6 /` **`119.8`** `/ 208.4 ms` | `22.0%` | `150.2 MiB` |
-| **US VPS B** (`200M`, `static`) | **`8.28 MiB/s`** | **`7.16`** `/ 6.85 MiB/s` | `432.9 /` **`431.2`** `/ 455.8 ms` | `13.8%` | `155.9 MiB` |
-| **JP VPS A** (`1000M`, `fastcgo`) | **`7.70 MiB/s`** | `8.97 /` **`12.87 MiB/s`** (**`1.3×`**) | `838.6 /` **`793.5`** `/ 1,225.2 ms` | `13.4%` | `148.2 MiB` |
-| **JP VPS C** (`1000M`, `fastcgo`) | **`6.28 MiB/s`** | `7.07 /` **`8.24 MiB/s`** | `964.3 /` **`907.9`** `/ 1,513.6 ms` | `12.6%` | `119.1 MiB` |
-| **HK VPS B** (`300M`, `fastcgo`)* | `0.13 MiB/s` | `0.32 / 0.21 MiB/s` | `1,868.0 / 670.1 / 4,663.9 ms` | `4.3%` | `152.3 MiB` |
+| **US VPS A** (`1000M`, `fastcgo`, US-West) | **`43.53 MiB/s`** (**`2.4×`** vs Direct `18.01`) | `33.94 /` **`48.51 MiB/s`** (**`4.9×`**) | `422.3 /` **`417.5`** `/ 452.0 ms` | `33.6%` | `187.8 MiB` |
+| **JP VPS A** (`1000M`, `fastcgo`, Tokyo) | **`36.08 MiB/s`** | `22.70 /` **`37.88 MiB/s`** (**`3.8×`**) | `276.2 /` **`262.9`** `/ 356.8 ms` | `28.4%` | `189.6 MiB` |
+| **JP VPS B** (`5000M`, `fastcgo`, Tokyo) | **`31.24 MiB/s`** | `26.04 /` **`33.28 MiB/s`** (**`3.3×`**) | `337.5 /` **`346.6`** `/ 366.6 ms` | `27.4%` | `163.0 MiB` |
+| **JP VPS C** (`1000M`, `fastcgo`, Tokyo) | **`25.42 MiB/s`** | `28.72 /` **`29.07 MiB/s`** (**`2.9×`**) | `303.1 /` **`293.1`** `/ 350.5 ms` | `23.6%` | `207.0 MiB` |
+| **HK VPS A** (`1000M`, `fastcgo`, Tokyo) | **`7.69 MiB/s`** | **`28.10`** `/ 27.64 MiB/s` (**`2.8×`**) | `483.8 /` **`452.5`** `/ 672.0 ms` | `12.1%` | `208.6 MiB` |
+| **HK VPS C** (`200M`, `fastcgo`, Tokyo) | **`7.87 MiB/s`** | **`15.56`** `/ 14.81 MiB/s` (**`1.6×`**) | `203.6 /` **`171.0`** `/ 319.0 ms` | `17.6%` | `208.7 MiB` |
+| **HK VPS B** (`300M`, `fastcgo`, Tokyo) | **`7.36 MiB/s`** | `9.48 /` **`10.73 MiB/s`** (**`1.1×`**) | `293.7 /` **`249.5`** `/ 472.0 ms` | `19.6%` | `208.7 MiB` |
+| **US VPS B** (`200M`, `static`, US-West) | **`7.70 MiB/s`** | `6.88 /` **`7.22 MiB/s`** | `463.0 /` **`445.4`** `/ 670.5 ms` | `14.6%` | `166.7 MiB` |
 
-*Note: Gateway CPU in the table above was sampled under default `turbo = auto` (`1.8 GHz` base clock). Final 8-endpoint Linux gateway RSS (16 VLESS/HTTP listeners sharing one `RawLink` + `ClientMux`): **`165.8 MiB`**. During this run, **HK VPS B** experienced severe ~40–60% ISP QoS policer drops on `:443`.*
+*Note: Gateway CPU in the table above was sampled under default `turbo = auto` (`1.8 GHz` base clock). Final 8-endpoint Linux gateway RSS (16 VLESS/HTTP listeners sharing one `RawLink` + `ClientMux`): **`208.7 MiB`** (`166.9 MiB` after idle trim). Every node outperformed Direct TCP+TLS on `64 KiB` median latency (`171.0–452.5 ms` vs Direct `990.1 ms`), and 7 of 8 nodes beat Direct `CF 50 MiB` (`1.1×–4.9×`, up to `48.51 MiB/s` / `407 Mbps` single-stream).*
 
-### Asymmetric Home-Fiber Upload & Concurrent Loaded Latency (`v2.0.1`, `JP VPS B`, ~50M ISP Uplink)
+### Asymmetric Home-Fiber Upload & Concurrent Loaded Latency (`v2.0.3`, `JP VPS B`, ~50M ISP Uplink)
 
-| Metric | Direct TCP+TLS (No Proxy) | `v2.0.1` (`max_up: 60`, Bidirectional Express Lane) |
+| Metric | Direct TCP+TLS (No Proxy) | `v2.0.3` (`max_up: 60`, Bidirectional Express Lane) |
 | :--- | :---: | :---: |
-| **`20 MiB` Single-Stream HTTPS Upload** | `5.66 MB/s` (`~45.3 Mbps`) | **`3.38–3.87 MB/s`** (`~27.0–31.0 Mbps`) |
-| **Concurrent `generate_204` Latency During Full Upload (`n=14`)** | — | **`189.5 ms` med / `501.3 ms` max** (`min 142.7 ms`) |
+| **`20 MiB` Single-Stream HTTPS Upload** | `4.89 MB/s` (`~39.1 Mbps`) | **`4.41–4.49 MB/s`** (`~35.3–35.9 Mbps`, `92%` of Direct) |
+| **Concurrent `generate_204` Latency During Full Upload (`n=10`)** | — | **`607.5 ms` med / `1,157.4 ms` max** (`min 319.3 ms`) |
 
 ### Native IPv6 Tunnels (reference baseline, 25 MB HTTPS, `stripe: 3`, `FEC 10/3`)
 
@@ -116,18 +116,18 @@ All 8 VPS nodes run `v2.0.1` on `:443` (`share_port: true` with Caddy, PQ `X2551
 
 ---
 
-## 5. Zero-Allocation Micro-Benchmarks (`v2.0.1`, `1350B`, `x86_64`)
+## 5. Zero-Allocation Micro-Benchmarks (`v2.0.3`, `1350B`, `x86_64`)
 
 | Operation | Latency | Allocs |
 | :--- | :---: | :---: |
-| `BenchmarkBuildDataFrame` (Eth+IP+TCP + AVX2 Checksum) | **`45.90 ns/op`** | `0 B/op`, `0 allocs/op` |
-| `BenchmarkParseFrame` (Zero-copy parser + VLAN) | **`49.21 ns/op`** | `0 B/op`, `0 allocs/op` |
-| `BenchmarkTCPChecksum64` (`1460B`, AVX2) | **`35.36 ns/op`** | `0 B/op`, `0 allocs/op` |
-| `BenchmarkTLSSessionAES256vsAES128` (`aes-128-gcm` / `aes-256-gcm`, `v2` envelope + VAES+VPCLMULQDQ) | **`459.1 / 511.3 ns/op`** | `0 B/op`, `0 allocs/op` |
-| `BenchmarkFastCGO` (vs std CGO `23.00 ns/op`) | **`3.149 ns/op`** | `0 B/op`, `0 allocs/op` |
-| `BenchmarkGF256Kernels/MulAdd_GFNI` (`1350B`) | **`26.70 ns/op`** | `0 B/op`, `0 allocs/op` |
-| `BenchmarkGF256Kernels/MulAdd1to2_Native` (dual-output) | **`38.07 ns/op`** | `0 B/op`, `0 allocs/op` |
-| `BenchmarkGF256Cauchy28` (`Cauchy4_GFNI` / `Cauchy4_AVX2`, 1-to-4 fused Cauchy) | **`1,548 / 2,760 ns/op`** | `0 B/op`, `0 allocs/op` |
-| `BenchmarkStreamFECDecodeZeroLossRepair` (metadata fast-path) | **`22.94 ns/op`** | `0 B/op`, `0 allocs/op` |
-| `BenchmarkFECCompare/Encode_Stream_70pct_AVX2` (fused Cauchy) | **`413.6 ns/op`** | `0 B/op`, `0 allocs/op` |
-| `BenchmarkFECCompare/Encode_Stream_95pct_AVX2` (fused Cauchy) | **`522.1 ns/op`** | `0 B/op`, `0 allocs/op` |
+| `BenchmarkBuildDataFrame` (Eth+IP+TCP + AVX2 Checksum) | **`46.24 ns/op`** | `0 B/op`, `0 allocs/op` |
+| `BenchmarkParseFrame` (Zero-copy parser + VLAN) | **`48.86 ns/op`** | `0 B/op`, `0 allocs/op` |
+| `BenchmarkTCPChecksum64` (`1460B`, AVX2) | **`34.93 ns/op`** | `0 B/op`, `0 allocs/op` |
+| `BenchmarkTLSSessionAES256vsAES128` (`aes-128-gcm` / `aes-256-gcm`, `v2` envelope + VAES+VPCLMULQDQ) | **`465.4 / 526.3 ns/op`** | `0 B/op`, `0 allocs/op` |
+| `BenchmarkFastCGO` (vs std CGO `23.90 ns/op`) | **`3.108 ns/op`** | `0 B/op`, `0 allocs/op` |
+| `BenchmarkGF256Kernels/MulAdd_GFNI` (`1350B`) | **`26.67 ns/op`** | `0 B/op`, `0 allocs/op` |
+| `BenchmarkGF256Kernels/MulAdd1to2_Native` (dual-output) | **`39.24 ns/op`** | `0 B/op`, `0 allocs/op` |
+| `BenchmarkGF256Cauchy28` (`Cauchy4_GFNI` / `Cauchy4_AVX2`, 1-to-4 fused Cauchy) | **`1,598 / 2,797 ns/op`** | `0 B/op`, `0 allocs/op` |
+| `BenchmarkStreamFECDecodeZeroLossRepair` (metadata fast-path) | **`22.63 ns/op`** | `0 B/op`, `0 allocs/op` |
+| `BenchmarkFECCompare/Encode_Stream_70pct_AVX2` (fused Cauchy) | **`415.0 ns/op`** | `0 B/op`, `0 allocs/op` |
+| `BenchmarkFECCompare/Encode_Stream_95pct_AVX2` (fused Cauchy) | **`511.5 ns/op`** | `0 B/op`, `0 allocs/op` |
