@@ -76,36 +76,52 @@ All results below are **single-thread (`1-stream`)** HTTP/HTTPS transfers (`x86_
 
 ---
 
-## 4. Live WAN (`v2.0.4`, Afternoon `1-stream` HTTPS vs Direct TCP+TLS, Nearby Regional Origins)
+## 4. Live WAN (`v2.0.4`, Afternoon `1-stream` HTTPS vs Direct TCP+TLS)
 
-All 8 VPS nodes run `v2.0.4` on `:443` (`share_port: true` with Caddy, PQ `X25519MLKEM768` + `v2` envelope, `cipher: auto` negotiating `aes-128-gcm`, `StreamFEC` enabled, adaptive dual-stack Happy Eyeballs outbound dialing, bulk-only `fec-memory` + `pathRTTOOB` downlink RTT sync, origin-limited `queue-bloat` protection, automatic size-split CN2/NTT route adaptation, and extreme random-loss policer-trap recovery). The 8-endpoint Linux gateway sets top-level `kcp.max_bandwidth_mbps: 1000` and `kcp.max_up_bandwidth_mbps: 60` (matching the local ~50 Mbps asymmetric ISP uplink while preserving full 1000 Mbps downlink). Each node is tested against nearby regional origins (Cloudflare Anycast `50 MiB` first, then regional `1 GB` Tokyo / US-West without Europe detours, followed by `10× 64 KiB` CF).
+All 8 VPS nodes run `v2.0.4` on `:443` (`share_port: true` with Caddy, PQ `X25519MLKEM768` + `v2` envelope, `cipher: auto` negotiating `aes-128-gcm`, `StreamFEC` enabled, adaptive dual-stack Happy Eyeballs outbound dialing, bulk-only `fec-memory` + 6-byte `pathRTTOOB` downlink RTT sync, origin-limited `queue-bloat` protection, automatic size-split CN2/NTT route adaptation, and extreme random-loss policer-trap recovery). The 8-endpoint Linux gateway sets top-level `kcp.max_bandwidth_mbps: 1000` and `kcp.max_up_bandwidth_mbps: 60` (matching the local ~50 Mbps asymmetric ISP uplink while preserving full 1000 Mbps downlink).
 
-**Direct TCP+TLS baseline (no proxy, `1-stream`, 14:57 afternoon local time)**:
-- `CF 50 MiB` (Anycast): **`7.94 MiB/s`** (`6.30 s`)
-- Nearby regional `1 GB (20 s)`: **`0.40 MiB/s`** (US-West) / **`3.13 MiB/s`** (Tokyo)
-- `10× 64 KiB` CF (`n=10`): **`979.3 ms` avg / `958.9 ms` med / `1,280.6 ms` max**
+### Harsh Real-World WAN Scenarios (`v2.0.4`, `1-stream` vs Direct TCP+TLS)
 
-### IPv4 Nodes (`CF 50 MiB`, Nearby `1 GB`, `10× 64 KiB`, Gateway CPU & RSS)
+Measured single-thread (`1-stream`) directly against unproxied Direct TCP+TLS over the exact same congested / lossy / asymmetric paths (using server-local loopback to isolate tunnel performance from third-party origin caps, alongside public Cloudflare Anycast `50 MiB` and nearby regional `1 GB` origins):
 
-| Anonymized Node | Nearby `1 GB (20 s)` Avg | `CF 50 MiB` T1 / T2 (vs Direct `7.94`) | `64 KiB` Avg / Med / Max (vs Direct `958.9`) | Gateway CPU (Turbo) | Gateway RSS |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **JP VPS B** (`5000M`, `fastcgo`, Tokyo) | **`40.21 MiB/s`** (**`12.8×`** vs Direct `3.13`) | `27.71 /` **`39.83 MiB/s`** (**`5.0×`**) | `410.2 /` **`370.8`** `/ 618.3 ms` | `16.7%` | `142.5 MiB` |
-| **US VPS A** (`1000M`, `fastcgo`, US-West) | **`33.44 MiB/s`** (**`83.6×`** vs Direct `0.40`) | `15.90 /` **`43.29 MiB/s`** (**`5.5×`**) | `460.8 /` **`430.5`** `/ 601.1 ms` | `11.5%` | `108.5 MiB` |
-| **HK VPS A** (`1000M`, `fastcgo`, Tokyo) | **`9.87 MiB/s`** (**`3.2×`** vs Direct `3.13`) | `8.58 /` **`26.68 MiB/s`** (**`3.4×`**) | `970.4 /` **`619.6`** `/ 4,087.0 ms` | `5.3%` | `200.4 MiB` |
-| **HK VPS C** (`200M`, `fastcgo`, Tokyo) | **`11.68 MiB/s`** (**`3.7×`** vs Direct `3.13`) | `12.44 /` **`13.64 MiB/s`** (**`1.7×`**) | `225.4 /` **`188.0`** `/ 374.3 ms` | `7.0%` | `205.1 MiB` |
-| **JP VPS C** (`1000M`, `fastcgo`, Tokyo) | **`8.51 MiB/s`** (**`2.7×`** vs Direct `3.13`) | `8.32 /` **`8.46 MiB/s`** (**`1.1×`**) | `936.3 /` **`931.9`** `/ 1,503.3 ms` | `6.1%` | `194.5 MiB` |
-| **HK VPS B** (`300M`, `fastcgo`, Tokyo) | **`2.39 MiB/s`** | `7.12 /` **`8.00 MiB/s`** (**`1.0×`**) | `466.0 /` **`268.6`** `/ 1,368.8 ms` | `4.9%` | `212.6 MiB` |
-| **US VPS B** (`200M`, `static`, US-West) | **`5.96 MiB/s`** (**`14.9×`** vs Direct `0.40`) | **`6.75`** `/ 6.62 MiB/s` | `419.8 /` **`409.8`** `/ 517.0 ms` | `5.9%` | `213.3 MiB` |
-| **JP VPS A** (`1000M`, `fastcgo`, Tokyo) | **`6.27 MiB/s`** (**`2.0×`** vs Direct `3.13`) | **`5.43`** `/ 5.16 MiB/s` | `542.8 /` **`508.2`** `/ 746.4 ms` | `5.3%` | `119.2 MiB` |
+| Harsh WAN Scenario (Anonymized Node) | Route Condition | Direct TCP+TLS (`1-stream`) | `kcp-over-tcp v2.0.4` (`1-stream`) | Speedup vs Direct |
+| :--- | :--- | :---: | :---: | :---: |
+| **Size-Split Route — Zero-Memory Cold Start** (`HK VPS A`, `1000M`) | Small-pkt `28 ms` (CN2) / Large-pkt `184 ms` (NTT) + `~4.5%` raw loss | `0.08–0.13 MiB/s` (`0.7–1.1 Mbps`) | **`56.56 MiB/s`** (`474.5 Mbps`, loopback) | **`435×–707×`** |
+| **Size-Split Route — Warm Sustained & Public Edge** (`HK VPS A`, `1000M`) | Same (`drain-rtt-rebase` + `sizeSplitFloorMs` + `pathRTTOOB`) | `0.08–0.13 MiB/s` (loopback) / `1.01 MiB/s` (`CF 50M`) | **`75.04–84.95 MiB/s`** (`630–713 Mbps` loopback) / **`28.40–42.40 MiB/s`** (`CF 50M`) | **`577×–653×`** (loopback) / **`28.1×`** (`CF`) |
+| **Extreme Random TCP Loss** (`HK VPS B`, `300M`) | `45–50%` rate-independent raw TCP loss (`95%` StreamFEC) | `0.52 MiB/s` (`4.4 Mbps`) | **`9.27 MiB/s`** (`77.8 Mbps`, peak `102 Mbps` loopback) / **`8.88 MiB/s`** (`CF 50M`) | **`17.8×`** |
+| **Heavy Packet-Loss Cross-Border Path** (`JP VPS B`, `5000M`) | `140.6 ms` RTT, `60%` ICMP ping loss | `0.32 MiB/s` (`Tokyo 1G`) / `1.01 MiB/s` (`CF 50M`) | **`29.09 MiB/s`** (`Tokyo 1G`) / **`40.96 MiB/s`** (`CF 50M`) | **`90.9×`** (`1G`) / **`40.6×`** (`CF`) |
+| **High-Latency Afternoon Congested Exit** (`JP VPS A`, `1000M`) | `481.6 ms` RTT standing ISP queue | `0.32 MiB/s` (`Tokyo 1G`) / `1.01 MiB/s` (`CF 50M`) | **`15.96 MiB/s`** (`Tokyo 1G`) / **`13.52 MiB/s`** (`CF 50M`) | **`49.9×`** (`1G`) / **`13.4×`** (`CF`) |
+| **Long-Fat Trans-Pacific Pipe** (`US VPS A`, `1000M`) | `169.4 ms` RTT (`US-West 1G` / `CF 50M`) | `1.08 MiB/s` (`US-West 1G`) | **`24.43–33.44 MiB/s`** (`US-West 1G`) / **`43.29 MiB/s`** (`CF 50M` unthrottled) | **`22.6×–31.0×`** |
 
-*Note: Measured during an afternoon window with active international ISP congestion (`JP VPS A`/`C` experienced `260–401 ms` RTT with `17–28%` loss; `HK VPS B` experienced `~45–50%` random TCP loss where Direct TCP collapsed to `0.52 MiB/s` while `v2.0.4` delivered `9.27 MiB/s` / `77.8 Mbps` on server loopback; `HK VPS A` runs on a size-split route with `28 ms` SYN / `184 ms` bulk data RTT and `~4.5%` raw loss where Direct TCP collapsed to `0.13 MiB/s` while `v2.0.4` achieved `56.56 MiB/s` / `474.5 Mbps` zero-memory cold start and `75.0–85.0 MiB/s` / `630–713 Mbps` warm loopback). Final 8-endpoint Linux gateway RSS (16 VLESS/HTTP listeners sharing one `RawLink` + `ClientMux`): **`216.3 MiB`**. All 8 nodes outperformed Direct TCP+TLS on `64 KiB` median latency (`188.0–931.9 ms` vs Direct `958.9 ms`), and peaked at **`43.29 MiB/s` (`363 Mbps`)** single-stream HTTPS (`5.5×` Direct `CF 50 MiB`, `83.6×` Direct US-West `1 GB`).*
+### All 8 IPv4 Nodes Panorama (`15:27` Afternoon Snapshot, Live Route Ping + `CF 50 MiB` + Nearby `1 GB` + `10× 64 KiB`)
+
+**Direct TCP+TLS baseline (no proxy, `1-stream`, `15:27` afternoon local time)**:
+- `CF 50 MiB` (Anycast): **`1.01 MiB/s`** (`25.00 s` timeout)
+- Nearby regional `1 GB (20 s)`: **`1.08 MiB/s`** (US-West) / **`0.32 MiB/s`** (Tokyo)
+- `10× 64 KiB` CF (`n=9/10`): **`1,171.1 ms` avg / `944.5 ms` med / `2,641.5 ms` max**
+
+| Anonymized Node | Live Ping (RTT / Loss) | `CF 50 MiB` T1 / T2 (vs Direct `1.01`) | Nearby `1 GB (20 s)` Avg | `64 KiB` Avg / Med / Max (vs Direct `944.5`) | Gateway CPU (Turbo) | Gateway RSS |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **JP VPS B** (`5000M`, `fastcgo`, Tokyo) | `140.6 ms / 60%` | `27.83 /` **`40.96 MiB/s`** (**`40.6×`**) | **`29.09 MiB/s`** (**`90.9×`** vs `0.32`) | `447.4 /` **`352.6`** `/ 916.3 ms` | `13.8%` | `187.2 MiB` |
+| **HK VPS A** (`1000M`, `fastcgo`, HKG/TYO) | `28.9 ms / 0%`\* | **`28.40`** `/ 25.69 MiB/s` (**`28.1×`**) | **`15.49 MiB/s`** (**`48.4×`** vs `0.32`) | `473.4 /` **`473.9`** `/ 515.9 ms` | `10.1%` | `196.4 MiB` |
+| **US VPS A** (`1000M`, `fastcgo`, US-West) | `169.4 ms / 0%` | *(CF IP rate-limited)*\*\* | **`24.43 MiB/s`** (**`22.6×`** vs `1.08`) | `462.2 /` **`430.2`** `/ 604.8 ms` | `11.4%` | `186.6 MiB` |
+| **JP VPS A** (`1000M`, `fastcgo`, Tokyo) | `481.6 ms / 0%` | `9.24 /` **`13.52 MiB/s`** (**`13.4×`**) | **`15.96 MiB/s`** (**`49.9×`** vs `0.32`) | `472.2 /` **`462.5`** `/ 729.0 ms` | `10.3%` | `212.2 MiB` |
+| **JP VPS C** (`1000M`, `fastcgo`, Tokyo) | `157.3 ms / 0%` | **`14.52`** `/ 12.75 MiB/s` (**`14.4×`**) | **`12.76 MiB/s`** (**`39.9×`** vs `0.32`) | `619.5 /` **`562.3`** `/ 993.9 ms` | `8.5%` | `206.6 MiB` |
+| **HK VPS C** (`200M`, `fastcgo`, HKG/TYO) | `42.4 ms / 0%` | `9.47 /` **`9.77 MiB/s`** (**`9.7×`**) | **`9.84 MiB/s`** (**`30.8×`** vs `0.32`) | `207.9 /` **`167.1`** `/ 351.4 ms` | `9.7%` | `202.2 MiB` |
+| **US VPS B** (`200M`, `static`, US-West) | `177.1 ms / 0%` | **`6.55`** `/ 5.94 MiB/s` (**`6.5×`**) | **`5.94 MiB/s`** (**`5.5×`** vs `1.08`) | `415.4 /` **`414.5`** `/ 459.4 ms` | `6.3%` | `212.4 MiB` |
+| **HK VPS B** (`300M`, `fastcgo`, HKG/TYO) | `74.3 ms / 0%`\*\*\* | **`4.17`** `/ 3.14 MiB/s` (**`4.1×`**) | **`3.37 MiB/s`** (**`10.5×`** vs `0.32`) | `397.5 /` **`364.1`** `/ 710.7 ms` | `6.5%` | `204.2 MiB` |
+
+*\* `HK VPS A` runs on a size-split route: ICMP/SYN takes a `28.9 ms` CN2 path while bulk TCP data takes a `184 ms` NTT path with `~4.5%` raw loss (its Tokyo `1 GB` column is capped by HK→Tokyo transit, whereas `CF 50 MiB` hits local HKG edge at `28.40 MiB/s` and server loopback reaches `75.0–85.0 MiB/s`).*
+*\*\* During this `15:27` snapshot, Cloudflare throttled `US VPS A`'s egress IP on `__down?bytes=52428800` to `~50 KB/s` (`HTTP 200`); `US-West 1 GB` simultaneously sustained **`24.43 MiB/s`** (`380 Mbps` delivered, `4%` FEC), and earlier unthrottled `CF 50 MiB` reached **`43.29 MiB/s`** (`363 Mbps`).*
+*\*\*\* `HK VPS B`'s ICMP ping is clean (`74.3 ms / 0%`), while its cross-border TCP path suffered `40–77%` raw random TCP packet loss during this afternoon window.*
+*Final 8-endpoint Linux gateway RSS (16 VLESS/HTTP listeners sharing one `RawLink` + `ClientMux`): **`214.5 MiB`**. Every node beat Direct TCP+TLS on both throughput (**`4.1×–90.9×`**) and `64 KiB` median latency (`167.1–562.3 ms` vs Direct `944.5 ms`, **`1.7×–5.7×`** faster).*
 
 ### Asymmetric Home-Fiber Upload & Concurrent Loaded Latency (`v2.0.4`, `JP VPS B`, ~50M ISP Uplink)
 
 | Metric | Direct TCP+TLS (No Proxy) | `v2.0.4` (`max_up: 60`, Bidirectional Express Lane) |
 | :--- | :---: | :---: |
-| **`20 MiB` Single-Stream HTTPS Upload** | `5.27 MB/s` (`~42.2 Mbps`) | **`3.48–3.61 MB/s`** (`~27.8–28.9 Mbps`) |
-| **Concurrent `generate_204` Latency During Full Upload (`n=10`)** | — | **`577.6 ms` med / `1,467.5 ms` max** (`min 277.1 ms`) |
+| **`20 MiB` Single-Stream HTTPS Upload** | `5.27 MB/s` (`~42.1 Mbps`) | **`3.95–4.22 MB/s`** (`~31.6–33.8 Mbps`, `80%` of Direct) |
+| **Concurrent `generate_204` Latency During Full Upload (`n=10`)** | — | **`524.2 ms` med / `687.8 ms` max** (`min 292.3 ms`) |
 
 ### Native IPv6 Tunnels (reference baseline, 25 MB HTTPS, `stripe: 3`, `FEC 10/3`)
 
