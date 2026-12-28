@@ -230,5 +230,9 @@ func ResolveUDPAddr(ctx context.Context, target, ifaceName, family string) (*net
 	if len(ips) == 0 {
 		return nil, errors.New("no IP address found for UDP target")
 	}
-	return &net.UDPAddr{IP: ips[0], Port: port}, nil
+	chosen := ips[0]
+	if family == "ip" && len(ips) > 1 {
+		chosen = getDualStackHealth(ifaceName).preferHealthyIP(ips, time.Now())
+	}
+	return &net.UDPAddr{IP: chosen, Port: port}, nil
 }

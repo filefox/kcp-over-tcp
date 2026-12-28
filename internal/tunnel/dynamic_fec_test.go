@@ -75,6 +75,96 @@ func TestFECMemoryStorePersistenceAndDecay(t *testing.T) {
 	if SharedFECMemoryStore("none") != nil {
 		t.Fatal("expected nil store for path='none'")
 	}
+
+	// 6. Legacy poisoned entries (high down_fec_pct with 0-2% observed loss) are sanity-bounded.
+	st.Update("203.0.113.30:443", 88, 95, true, true, now)
+	st.UpdateLoss("203.0.113.30:443", 0, now)
+	d, _, ok = st.ResolveInitial("203.0.113.30:443", now.Add(5*time.Minute), 60)
+	if !ok || d > 20 {
+		t.Fatalf("loss=0%% poisoned entry should be bounded <=20%%, got (%d, %v)", d, ok)
+	}
+	st.Update("203.0.113.31:443", 81, 95, true, true, now)
+	st.UpdateLoss("203.0.113.31:443", 1, now)
+	d, _, ok = st.ResolveInitial("203.0.113.31:443", now.Add(5*time.Minute), 60)
+	if !ok || d > 30 {
+		t.Fatalf("loss=1%% poisoned entry should be bounded <=30%%, got (%d, %v)", d, ok)
+	}
+}
+
+func TestFECMemoryIgnoresIdleTailFlushAndAckOnlyPollution(t *testing.T) {
+	stub := &stubPacketConn{}
+	autoTuneOff := false
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		BandwidthMbps: 100,
+		DataShards:    10,
+		ParityShards:  3,
+		AutoTune:      &autoTuneOff,
+	}
+	pacer := WrapBrutalPacketConn(stub, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 77), Port: 443}
+	ps := pacer.getPeer(peer)
+	hp := ps.host
+
+	// 1. Small idle/keepalive packets (pktBytes=120) with 1:1 tail-flush parity (100%)
+	//    must NOT set rxObservedFECPct.
+	for i := uint32(1); i <= 256; i++ {
+		pacer.recordIncomingPacketWithTSForPeer(ps, i, 120, true, true, false, false, true, i, 0)
+		pacer.recordIncomingPacketWithTSForPeer(ps, 0, 120, false, false, true, false, false, 0, 0)
+	}
+	if _, downPct, hasUp, hasDown := pacer.HostFECMemorySample(peer); hasDown || hasUp {
+		t.Fatalf("idle small packets must not populate FEC memory: hasUp=%v hasDown=%v downPct=%d", hasUp, hasDown, downPct)
+	}
+
+	// 2. Real sustained bulk burst (256 full 1200B PUSH packets at ~20% parity within <600ms)
+	//    must accurately record downPct=20%.
+	hp.rxLastFECSampleNs.Store(time.Now().Add(-100 * time.Millisecond).UnixNano())
+	for i := uint32(257); i <= 512; i++ {
+		pacer.recordIncomingPacketWithTSForPeer(ps, i, 1200, true, true, false, false, true, i, 0)
+		if (i-257)%5 == 0 {
+			pacer.recordIncomingPacketWithTSForPeer(ps, 0, 1200, false, false, true, false, false, 0, 0)
+		}
+	}
+	_, downPct, _, hasDown := pacer.HostFECMemorySample(peer)
+	if !hasDown || downPct < 18 || downPct > 22 {
+		t.Fatalf("bulk 20%% burst should record ~20%%, got hasDown=%v downPct=%d", hasDown, downPct)
+	}
+
+	// 3. Subsequent idle/64KiB tail-flushes (small packets at 100% parity OR slow >600ms arrival)
+	//    must NOT overwrite the recorded bulk 20% with 64-95%.
+	for i := uint32(513); i <= 768; i++ {
+		pacer.recordIncomingPacketWithTSForPeer(ps, i, 96, true, true, false, false, true, i, 0)
+		pacer.recordIncomingPacketWithTSForPeer(ps, 0, 96, false, false, true, false, false, 0, 0)
+	}
+	// Also simulate slow full-sized 64KiB sequential requests (>1s for 256 pkts) with heavy tail repairs.
+	hp.rxLastFECSampleNs.Store(time.Now().Add(-2 * time.Second).UnixNano())
+	for i := uint32(769); i <= 1024; i++ {
+		pacer.recordIncomingPacketWithTSForPeer(ps, i, 1200, true, true, false, false, true, i, 0)
+		pacer.recordIncomingPacketWithTSForPeer(ps, 0, 1200, false, false, true, false, false, 0, 0)
+	}
+	_, downPctAfter, _, hasDownAfter := pacer.HostFECMemorySample(peer)
+	if !hasDownAfter || downPctAfter != downPct {
+		t.Fatalf("idle tail-flush polluted rxObservedFECPct: before=%d%% after=%d%%", downPct, downPctAfter)
+	}
+
+	// 4. Non-bulk ACK-only activeFECPct changes must NOT report hasUp=true.
+	hp.mu.Lock()
+	pacer.setActiveFECLocked(hp, 60)
+	hp.mu.Unlock()
+	hp.lastFlowNs.Store(time.Now().UnixNano())
+	if upPct, _, hasUp, _ := pacer.HostFECMemorySample(peer); hasUp {
+		t.Fatalf("non-bulk activeFECPct must not be persisted as up_fec_pct, got hasUp=true upPct=%d", upPct)
+	}
+
+	// 5. Legacy RS fecTypeTailParity packets must not be classified as steady-state parity.
+	tailPkt := make([]byte, fecHeaderLen+2+kcpMinHeader)
+	binary.LittleEndian.PutUint16(tailPkt[4:6], fecTypeTailParity)
+	_, _, _, isParity, _, _, _, _ := pacer.inspectIncomingWithTS(tailPkt)
+	if isParity {
+		t.Fatal("fecTypeTailParity must not count as steady-state isFECParity")
+	}
 }
 
 func TestDynamicMultiTierFECScaleUpAndColdFastConverge(t *testing.T) {

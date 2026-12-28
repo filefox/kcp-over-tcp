@@ -185,11 +185,15 @@ type hostPacer struct {
 	lastBulkFlowAt       time.Time
 	bulkResumedAt        time.Time
 	lastFlowNs           atomic.Int64
+	bulkActiveFECPct     atomic.Int32 // steady-state local->remote FEC% observed during bulk windows (-1 until sampled)
 	rxFECData            atomic.Uint64
+	rxFECBulkData        atomic.Uint64
 	rxFECParity          atomic.Uint64
 	rxLastFECData        atomic.Uint64
+	rxLastFECBulkData    atomic.Uint64
 	rxLastFECParity      atomic.Uint64
-	rxObservedFECPct     atomic.Int32 // observed remote->local FEC% (-1 when not enough samples)
+	rxLastFECSampleNs    atomic.Int64
+	rxObservedFECPct     atomic.Int32 // observed remote->local bulk FEC% (-1 when not enough samples)
 	stripeHintSent         bool
 	stripeHintNotifiedLoss float64
 	minSRTTMs              int32
@@ -1985,6 +1989,7 @@ func (p *PacedPacketConn) newHostPacerLocked(hk string, now time.Time) *hostPace
 		sessCaps:           make(map[*kcp.UDPSession]uint8),
 	}
 	hp.activeFECPct.Store(int32(p.maxFECPct))
+	hp.bulkActiveFECPct.Store(-1)
 	hp.rxObservedFECPct.Store(-1)
 	hp.lastActiveNs.Store(now.UnixNano())
 	return hp
@@ -2437,8 +2442,23 @@ func (p *PacedPacketConn) SetHostInitialFECPct(addr net.Addr, pct int, fromMemor
 	return pct
 }
 
-// HostFECMemorySample returns the host's current local->remote (upPct) and observed
-// remote->local (downPct) FEC percentages for client-side persistent node memory.
+// HostActiveFECPct returns the host's current live local->remote FEC percentage.
+func (p *PacedPacketConn) HostActiveFECPct(addr net.Addr) (int, bool) {
+	if !p.fecEnabled || addr == nil {
+		return 0, false
+	}
+	p.peersMu.RLock()
+	hp := p.hosts[hostKey(addr)]
+	p.peersMu.RUnlock()
+	if hp == nil {
+		return 0, false
+	}
+	return int(hp.activeFECPct.Load()), true
+}
+
+// HostFECMemorySample returns the host's steady-state bulk local->remote (upPct) and
+// observed bulk remote->local (downPct) FEC percentages for client-side persistent memory.
+// Idle resets and non-bulk ACK-only protection tiers are excluded to avoid poisoning memory.
 func (p *PacedPacketConn) HostFECMemorySample(addr net.Addr) (upPct int, downPct int, hasUp bool, hasDown bool) {
 	if !p.fecEnabled || addr == nil {
 		return 0, 0, false, false
@@ -2449,8 +2469,8 @@ func (p *PacedPacketConn) HostFECMemorySample(addr net.Addr) (upPct int, downPct
 	if hp == nil {
 		return 0, 0, false, false
 	}
-	if hp.lastFlowNs.Load() > 0 {
-		upPct = int(hp.activeFECPct.Load())
+	if bulkUp := int(hp.bulkActiveFECPct.Load()); bulkUp >= 0 {
+		upPct = bulkUp
 		hasUp = true
 	}
 	if obs := int(hp.rxObservedFECPct.Load()); obs >= 0 {
@@ -3900,6 +3920,9 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 				}
 			}
 			hp.winNew = savedWinNew
+			if isBulkWindow && winNew >= 16 && !hp.fecProbeActive {
+				hp.bulkActiveFECPct.Store(hp.activeFECPct.Load())
+			}
 
 			// Hybrid BBR/Brutal auto-tuning & overload self-protection:
 			if hp.ceilingTargetBps > 0 && !policerRolledBack {
@@ -6352,10 +6375,10 @@ func (p *PacedPacketConn) inspectIncomingWithTS(pkt []byte) (una uint32, hasUNA 
 				return 0, false, false, true, false, false, 0, 0
 			}
 			fecType := fecRaw & 0x00ff
-			if fecType == fecTypeParity || fecType == fecTypeTailParity {
+			if fecType == fecTypeParity {
 				return 0, false, false, true, false, false, 0, 0
 			}
-			if fecType == fecTypeHARQParity || fecType == fecTypeHARQTailParity {
+			if fecType == fecTypeTailParity || fecType == fecTypeHARQParity || fecType == fecTypeHARQTailParity {
 				return 0, false, false, false, false, false, 0, 0
 			}
 			if fecType == fecTypeData || fecType == fecTypeStreamData {
@@ -6468,12 +6491,25 @@ func (p *PacedPacketConn) recordIncomingPacketWithTSForPeer(ps *peerSession, una
 	} else if isFECParity {
 		ps.host.rxFECParity.Add(1)
 	} else if isFECData {
+		if isPush && pktBytes >= 512 {
+			ps.host.rxFECBulkData.Add(1)
+		}
 		dTotal := ps.host.rxFECData.Add(1)
-		if dTotal&63 == 0 {
+		if dTotal&255 == 0 {
+			nowFECNs := time.Now().UnixNano()
+			prevNs := ps.host.rxLastFECSampleNs.Swap(nowFECNs)
 			prevD := ps.host.rxLastFECData.Swap(dTotal)
+			bTotal := ps.host.rxFECBulkData.Load()
+			prevB := ps.host.rxLastFECBulkData.Swap(bTotal)
 			pTotal := ps.host.rxFECParity.Load()
 			prevP := ps.host.rxLastFECParity.Swap(pTotal)
-			if dd := dTotal - prevD; dd >= 32 {
+			// Only record steady-state downlink FEC% during sustained bulk bursts (>=256 data pkts
+			// within 600ms, i.e. ~340 KiB at >=4.5 Mbps, with >=75% substantial payload frames) so
+			// idle keepalives and short 64 KiB web responses (which trigger StreamFEC flushTail
+			// bursts across striped pipes) never poison fec-memory.json.
+			if dd := dTotal - prevD; dd >= 128 && prevNs > 0 && nowFECNs > prevNs &&
+				(nowFECNs-prevNs) <= int64(600*time.Millisecond) &&
+				(bTotal-prevB)*4 >= dd*3 {
 				dp := pTotal - prevP
 				pct := int((dp*100 + dd/2) / dd)
 				if pct > extMaxFECPct {
@@ -6708,20 +6744,32 @@ func (p *PacedPacketConn) recordIncomingPacketWithTSForPeer(ps *peerSession, una
 				p.updateAckDupLocked(ps.host)
 				tailP = p.tailLossPermilleLocked(ps.host)
 				if p.autoFEC && (ps.host.dynamicFEC.Load() || ps.host.extFEC.Load()) && ps.host.lastFlowNs.Load() == 0 {
-					maxPct := p.maxFECPctForHost(ps.host)
+					maxAckPct := p.maxFECPctForHost(ps.host)
+					if maxAckPct > fecMemMaxInitPct {
+						maxAckPct = fecMemMaxInitPct
+					}
 					var wantAckFEC int
 					if ps.host.extFEC.Load() {
 						kEff := p.extEffectiveBlockKLocked(ps.host)
 						nP := kcp.MinFECParityForConfidence(kEff, ps.host.rxRawLossEWMA, extTargetFECConfidence, kEff)
 						wantAckFEC = (nP*100 + kEff - 1) / kEff
-						if wantAckFEC > maxPct {
-							wantAckFEC = maxPct
+						if wantAckFEC > maxAckPct {
+							wantAckFEC = maxAckPct
 						}
 					} else {
-						wantAckFEC = p.desiredFECPctForMax(ps.host.rxRawLossEWMA, maxPct)
+						wantAckFEC = p.desiredFECPctForMax(ps.host.rxRawLossEWMA, maxAckPct)
 					}
-					if wantAckFEC > int(ps.host.activeFECPct.Load()) {
+					curAckFEC := int(ps.host.activeFECPct.Load())
+					if wantAckFEC > curAckFEC {
 						p.setActiveFECLocked(ps.host, wantAckFEC)
+					} else if curAckFEC > p.maxFECPct {
+						targetAckFEC := wantAckFEC
+						if targetAckFEC < p.maxFECPct {
+							targetAckFEC = p.maxFECPct
+						}
+						if targetAckFEC < curAckFEC {
+							p.setActiveFECLocked(ps.host, targetAckFEC)
+						}
 					}
 				}
 				for s := range ps.host.sessions {

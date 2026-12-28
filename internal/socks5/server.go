@@ -44,8 +44,7 @@ func HandleServerStreamWithOptions(ctx context.Context, stream net.Conn, opts Se
 }
 
 func handleServerTCP(ctx context.Context, stream net.Conn, target string, dialTimeout time.Duration, outboundIface string) {
-	dialer := netbind.NewDialer(dialTimeout, outboundIface)
-	targetConn, err := dialer.DialContext(ctx, "tcp", target)
+	targetConn, err := netbind.DialContext(ctx, "tcp", target, dialTimeout, outboundIface)
 	if err != nil {
 		return
 	}

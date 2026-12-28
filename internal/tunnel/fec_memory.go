@@ -213,6 +213,18 @@ func (s *FECMemoryStore) ResolveInitial(serverAddr string, now time.Time, maxPct
 			}
 		}
 	}
+	// Sanity-bound remembered downlink FEC against observed physical loss so legacy
+	// poisoned entries (e.g. down_fec_pct=81 with loss_pct=0..1 from idle tail-flushes)
+	// cannot blast 60% wire bloat on cold start.
+	if entry.LossPct != nil && age <= fecMemMediumAge {
+		lp := *entry.LossPct
+		switch {
+		case lp == 0 && downPct > 20:
+			downPct = 20
+		case lp <= 2 && downPct > 30:
+			downPct = 30
+		}
+	}
 	return downPct, upPct, true
 }
 

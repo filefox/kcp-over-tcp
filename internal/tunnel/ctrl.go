@@ -272,6 +272,8 @@ func (s *Server) handleCtrlInitV2(stream net.Conn, hdr [ctrlInitV2ReqHdr]byte, p
 			curDown, curUp, hasDown, hasUp := s.paced.HostFECMemorySample(peerAddr)
 			if hasDown {
 				effFECDown = curDown
+			} else if liveDown, ok := s.paced.HostActiveFECPct(peerAddr); ok {
+				effFECDown = liveDown
 			}
 			if hasUp {
 				effFECUp = curUp
