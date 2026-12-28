@@ -940,3 +940,70 @@ func TestOutboundInterfaceValidation(t *testing.T) {
 		t.Fatal("expected Validate(server) to reject NUL byte in outbound_interface")
 	}
 }
+
+func TestResolvedServerPorts(t *testing.T) {
+	cfg, err := Parse([]byte(`
+mode: client
+psk: test-secret
+server_addr: 203.0.113.10:443
+server_ports: ["40443-40445", "443,40444"]
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if err := cfg.Validate("client"); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	ports, err := cfg.ResolvedServerPorts(443)
+	if err != nil {
+		t.Fatalf("ResolvedServerPorts: %v", err)
+	}
+	want := []uint16{443, 40443, 40444, 40445}
+	if len(ports) != len(want) {
+		t.Fatalf("ports=%v want=%v", ports, want)
+	}
+	for i := range want {
+		if ports[i] != want[i] {
+			t.Fatalf("ports[%d]=%d want=%d (full=%v)", i, ports[i], want[i], ports)
+		}
+	}
+
+	// Endpoint inheritance and per-endpoint override.
+	cfgMulti, err := Parse([]byte(`
+mode: client
+psk: test-secret
+server_ports: ["40443"]
+endpoints:
+  - name: inherit
+    server_addr: 203.0.113.10:443
+    http: { listen: "127.0.0.1:20801" }
+  - name: override
+    server_addr: 203.0.113.11:443
+    server_ports: ["40445-40446"]
+    http: { listen: "127.0.0.1:20802" }
+`))
+	if err != nil {
+		t.Fatalf("Parse multi: %v", err)
+	}
+	if err := cfgMulti.Validate("client"); err != nil {
+		t.Fatalf("Validate multi: %v", err)
+	}
+	eps := cfgMulti.ResolvedEndpoints()
+	p0, _ := eps[0].ResolvedServerPorts(443)
+	p1, _ := eps[1].ResolvedServerPorts(443)
+	if len(p0) != 2 || p0[0] != 443 || p0[1] != 40443 {
+		t.Fatalf("inherit ports=%v want [443 40443]", p0)
+	}
+	if len(p1) != 3 || p1[0] != 443 || p1[1] != 40445 || p1[2] != 40446 {
+		t.Fatalf("override ports=%v want [443 40445 40446]", p1)
+	}
+
+	// Invalid range rejected.
+	cfgBad, err := Parse([]byte("mode: client\npsk: s\nserver_addr: 203.0.113.10:443\nserver_ports: [\"40445-40443\"]\n"))
+	if err != nil {
+		t.Fatalf("Parse bad: %v", err)
+	}
+	if err := cfgBad.Validate("client"); err == nil {
+		t.Fatal("expected Validate(client) to reject inverted server_ports range")
+	}
+}

@@ -165,13 +165,24 @@ func randomFlowID() uint64 {
 	return binary.BigEndian.Uint64(b[:])
 }
 
+// PipeMetrics captures lock-free per-pipe path telemetry used by StripedConn's
+// ECF (Earliest Completion First) / BLEST-style multipath scheduler.
+type PipeMetrics struct {
+	InFlight int     // unacked KCP segments currently in flight on this pipe
+	SRTTMs   int32   // smoothed RTT of this pipe's KCP session in milliseconds (0 if unknown)
+	DelivBps float64 // recent ACKed/delivered throughput on this pipe in bytes/s (0 if unknown)
+	LossRate float64 // recent loss/retransmit ratio on this pipe in [0, 1]
+	Stalled  bool    // true if pipe is DeadLink or experiencing severe retransmission stall
+}
+
 // StripedConn bonds N independent net.Conn pipes (typically N smux streams on N
 // separate FakeTCP+KCP sessions) into a single ordered, reliable net.Conn.
 // This multiplies single-thread TCP throughput on high-loss links by eliminating
 // single-KCP-session Head-of-Line stalls.
 type StripedConn struct {
-	pipes    []net.Conn
-	loadFns  []func() int
+	pipes          []net.Conn
+	loadFns        []func() int
+	metricFns      []func() PipeMetrics
 	txChs          []chan stripeChunk
 	txReady        chan struct{}
 	reinject       atomic.Bool
@@ -223,10 +234,15 @@ func NewStripedConn(pipes []net.Conn) *StripedConn {
 }
 
 func NewStripedConnWithLoad(pipes []net.Conn, loadFns []func() int) *StripedConn {
+	return NewStripedConnWithMetrics(pipes, loadFns, nil)
+}
+
+func NewStripedConnWithMetrics(pipes []net.Conn, loadFns []func() int, metricFns []func() PipeMetrics) *StripedConn {
 	n := len(pipes)
 	sc := &StripedConn{
 		pipes:         pipes,
 		loadFns:       loadFns,
+		metricFns:     metricFns,
 		txChs:         make([]chan stripeChunk, n),
 		txReady:       make(chan struct{}, n),
 		pipeHeads:     make([]*stripeFrameRef, n),
@@ -491,10 +507,167 @@ func (sc *StripedConn) maybeReinjectStalledPipe(bestIdx int, bestInFlight int) {
 }
 
 func (sc *StripedConn) pickLeastLoadedPipe() int {
+	return sc.pickPipeForChunk(stripeChunkSize, false)
+}
+
+// pickPipeForChunk selects the optimal pipe for a chunk of chunkBytes using
+// Earliest Completion First (ECF) + BLEST-style Head-of-Line avoidance when
+// per-pipe path telemetry (SRTT, delivery rate, loss) is available, falling back
+// to in-flight + queue-depth balancing when metrics are absent or unseeded.
+func (sc *StripedConn) pickPipeForChunk(chunkBytes int, interactive bool) int {
+	n := len(sc.txChs)
+	if chunkBytes <= 0 {
+		chunkBytes = stripeChunkSize
+	}
+
+	if sc.metricFns != nil && n >= 2 {
+		var mets [stripeMaxPipes]PipeMetrics
+		var qLens [stripeMaxPipes]int
+		hasRTT := false
+		minSRTT := int32(0)
+		maxDeliv := 0.0
+		for i := 0; i < n && i < stripeMaxPipes; i++ {
+			qLens[i] = len(sc.txChs[i])
+			if i < len(sc.metricFns) && sc.metricFns[i] != nil {
+				m := sc.metricFns[i]()
+				mets[i] = m
+				if m.SRTTMs > 0 {
+					hasRTT = true
+					if !m.Stalled && (minSRTT == 0 || m.SRTTMs < minSRTT) {
+						minSRTT = m.SRTTMs
+					}
+				}
+				if !m.Stalled && m.DelivBps > maxDeliv {
+					maxDeliv = m.DelivBps
+				}
+			}
+		}
+		if hasRTT {
+			if minSRTT <= 0 {
+				for i := 0; i < n && i < stripeMaxPipes; i++ {
+					if mets[i].SRTTMs > 0 && (minSRTT == 0 || mets[i].SRTTMs < minSRTT) {
+						minSRTT = mets[i].SRTTMs
+					}
+				}
+			}
+			minLoss := 1.0
+			for i := 0; i < n && i < stripeMaxPipes; i++ {
+				if !mets[i].Stalled && mets[i].LossRate < minLoss {
+					minLoss = mets[i].LossRate
+				}
+			}
+			if minLoss > 0.50 {
+				minLoss = 0.0
+			}
+			const minEstRateBps = 2.0 * 1024.0 * 1024.0
+			refRate := maxDeliv
+			if refRate < minEstRateBps {
+				refRate = minEstRateBps
+			}
+			bestAvailIdx := -1
+			bestAvailEst := 1e18
+			bestAvailInFlight := 0
+			bestAllIdx := -1
+			bestAllEst := 1e18
+
+			for step := 0; step < n; step++ {
+				i := (sc.rrCursor + step) % n
+				m := mets[i]
+				srtt := float64(m.SRTTMs)
+				if srtt <= 0 {
+					srtt = float64(minSRTT)
+					if srtt <= 0 {
+						srtt = 50.0
+					}
+				}
+				loss := m.LossRate
+				if loss < 0 {
+					loss = 0
+				} else if loss > 0.50 {
+					loss = 0.50
+				}
+				lossMult := 1.0 + 3.0*loss
+
+				var estMs float64
+				if interactive {
+					// MinRTT preference for latency-sensitive interactive infancy (<64 KiB).
+					estMs = srtt*lossMult + float64(m.InFlight)*0.5 + float64(qLens[i])*10.0
+				} else {
+					// Avoid ECF self-starvation: an unloaded sibling pipe (InFlight < 16 && qLen == 0)
+					// has decayed DelivBps only because it was idle, NOT because it is slow.
+					// Likewise, comparable-RTT/loss healthy siblings share refRate so all healthy
+					// stripes receive balanced parallel load; individual DelivBps is only used to
+					// penalize an actively loaded pipe whose RTT or loss is genuinely degraded.
+					comparable := !m.Stalled &&
+						(minSRTT <= 0 || m.SRTTMs <= (minSRTT*135)/100+25) &&
+						loss <= minLoss+0.05
+					unloaded := m.InFlight < 16 && qLens[i] == 0
+					var rate float64
+					if comparable {
+						rate = refRate
+					} else if unloaded {
+						scaled := refRate
+						if srtt > 0 && minSRTT > 0 {
+							scaled = refRate * (float64(minSRTT) / srtt)
+						}
+						if m.DelivBps > scaled {
+							scaled = m.DelivBps
+						}
+						if scaled < 256.0*1024.0 {
+							scaled = 256.0 * 1024.0
+						}
+						rate = scaled
+					} else {
+						rate = m.DelivBps
+						if rate < 256.0*1024.0 {
+							if srtt > 0 && minSRTT > 0 {
+								rate = refRate * (float64(minSRTT) / srtt)
+							}
+							if rate < 256.0*1024.0 {
+								rate = 256.0 * 1024.0
+							}
+						}
+					}
+					queueBytes := float64(m.InFlight)*1350.0 + float64(qLens[i])*float64(stripeChunkSize) + float64(chunkBytes)
+					estMs = srtt + (queueBytes/rate)*1000.0*lossMult
+				}
+				if m.Stalled {
+					estMs += 2000.0
+				}
+				if estMs < bestAllEst {
+					bestAllEst = estMs
+					bestAllIdx = i
+				}
+				if qLens[i] < stripePipeQueueLen && estMs < bestAvailEst {
+					bestAvailEst = estMs
+					bestAvailIdx = i
+					bestAvailInFlight = m.InFlight
+				}
+			}
+
+			// BLEST-style HoL avoidance: if the overall fastest pipe is temporarily full
+			// and the best available alternative is dramatically slower in both RTT and
+			// projected completion time, wait briefly for the fast pipe instead of
+			// inducing a receiver-side Head-of-Line stall.
+			if bestAvailIdx >= 0 && bestAllIdx >= 0 && bestAvailIdx != bestAllIdx && qLens[bestAllIdx] >= stripePipeQueueLen && !mets[bestAllIdx].Stalled {
+				fastRTT := mets[bestAllIdx].SRTTMs
+				slowRTT := mets[bestAvailIdx].SRTTMs
+				if fastRTT > 0 && slowRTT > (fastRTT*180)/100+60 && bestAvailEst > bestAllEst+80.0 {
+					return -1
+				}
+			}
+
+			if bestAvailIdx >= 0 {
+				sc.rrCursor = (bestAvailIdx + 1) % n
+				sc.maybeReinjectStalledPipe(bestAvailIdx, bestAvailInFlight)
+			}
+			return bestAvailIdx
+		}
+	}
+
 	bestIdx := -1
 	bestScore := int(^uint(0) >> 1)
 	bestInFlight := 0
-	n := len(sc.txChs)
 	for step := 0; step < n; step++ {
 		i := (sc.rrCursor + step) % n
 		l := len(sc.txChs[i])
@@ -550,7 +723,7 @@ func (sc *StripedConn) pickAltIdlePipe(exclude int) int {
 	return bestIdx
 }
 
-func (sc *StripedConn) enqueueChunk(chunk stripeChunk, dupIfLossy bool) error {
+func (sc *StripedConn) enqueueChunk(chunk stripeChunk, dupIfLossy bool, interactive bool) error {
 	sc.txFlushMu.Lock()
 	if sc.txAborted {
 		sc.txFlushMu.Unlock()
@@ -560,6 +733,7 @@ func (sc *StripedConn) enqueueChunk(chunk stripeChunk, dupIfLossy bool) error {
 	sc.txPending++
 	sc.txFlushMu.Unlock()
 
+	chunkPayloadLen := len(chunk.frame) - stripeChunkHdrLen
 	for {
 		select {
 		case <-sc.doneCh:
@@ -568,7 +742,7 @@ func (sc *StripedConn) enqueueChunk(chunk stripeChunk, dupIfLossy bool) error {
 			return errStripeClosed
 		default:
 		}
-		idx := sc.pickLeastLoadedPipe()
+		idx := sc.pickPipeForChunk(chunkPayloadLen, interactive)
 		if idx >= 0 {
 			if dupIfLossy && chunk.ref != nil && len(sc.pipes) >= 2 && sc.reinject.Load() {
 				allow := true
@@ -648,7 +822,8 @@ func (sc *StripedConn) Write(p []byte) (int, error) {
 		if (sc.reinject.Load() && sc.loadFns != nil && len(sc.pipes) >= 2) || dupFirst {
 			ref = newStripeFrameRef(frame)
 		}
-		if err := sc.enqueueChunk(stripeChunk{frame: frame, ref: ref}, dupFirst); err != nil {
+		interactive := attained < stripeLASInfancyB
+		if err := sc.enqueueChunk(stripeChunk{frame: frame, ref: ref}, dupFirst, interactive); err != nil {
 			return written, err
 		}
 		attained += uint64(n)
@@ -673,7 +848,7 @@ func (sc *StripedConn) CloseWrite() error {
 	frame := getStripeFrame(0)
 	binary.BigEndian.PutUint32(frame[0:4], seq)
 	binary.BigEndian.PutUint32(frame[4:8], 0)
-	if err := sc.enqueueChunk(stripeChunk{frame: frame, fin: true}, false); err != nil {
+	if err := sc.enqueueChunk(stripeChunk{frame: frame, fin: true}, false, false); err != nil {
 		return err
 	}
 	// Wait until all queued chunks + FIN are flushed to the underlying pipes (or Close() aborts).
@@ -697,7 +872,7 @@ func (sc *StripedConn) CloseWithReset() error {
 		frame := getStripeFrame(0)
 		binary.BigEndian.PutUint32(frame[0:4], seq)
 		binary.BigEndian.PutUint32(frame[4:8], stripeChunkRST)
-		if sc.enqueueChunk(stripeChunk{frame: frame, fin: true}, false) == nil {
+		if sc.enqueueChunk(stripeChunk{frame: frame, fin: true}, false, false) == nil {
 			timer := time.AfterFunc(50*time.Millisecond, func() {
 				sc.txFlushMu.Lock()
 				sc.txAborted = true
@@ -785,49 +960,48 @@ func (sc *StripedConn) Read(p []byte) (int, error) {
 }
 
 func (sc *StripedConn) onPipeReadExit(err error) {
+	abruptAbort := false
 	sc.rxMu.Lock()
 	sc.activeReaders--
 	if sc.rxErr == nil {
 		if errors.Is(err, io.EOF) {
 			// A single pipe hitting EOF must NOT abort chunks still in flight on sibling pipes.
-			// When every pipe has exited without an explicit FIN or RST, signal ErrUnexpectedEOF
-			// if buffered future chunks indicate a truncated gap.
+			// When every pipe has exited without an explicit FIN or RST:
+			// - If future chunks remain buffered, signal ErrUnexpectedEOF.
+			// - If no ordered FIN was ever sent, the remote peer closed abruptly (e.g. client
+			//   cancelled an HTTP download) rather than half-closing via CloseWrite(); signal
+			//   ErrStreamReset and abort local TX immediately so upstream origin writes stop
+			//   pumping zombie bytes across the WAN.
 			if sc.activeReaders <= 0 {
 				if sc.rxHasRST {
 					if _, hasNext := sc.rxMap[sc.rxNext]; !hasNext {
 						sc.rxErr = ErrStreamReset
 					}
+					abruptAbort = true
 				} else if !sc.rxHasEOF {
 					if len(sc.rxMap) > 0 {
 						sc.rxErr = io.ErrUnexpectedEOF
 					} else {
-						sc.rxErr = io.EOF
+						sc.rxErr = ErrStreamReset
 					}
+					abruptAbort = true
 				}
 			}
 		} else if !sc.rxClosed {
 			sc.rxErr = err
+			abruptAbort = true
 		}
 	}
 	sc.rxCond.Broadcast()
 	sc.rxMu.Unlock()
-}
-
-func (sc *StripedConn) failRead(err error) {
-	sc.rxMu.Lock()
-	if sc.rxErr == nil && !sc.rxClosed {
-		sc.rxErr = err
+	if abruptAbort {
+		sc.abortTx()
 	}
-	sc.rxCond.Broadcast()
-	sc.rxMu.Unlock()
 }
 
-func (sc *StripedConn) fail(err error) {
-	sc.failRead(err)
-	_ = sc.Close()
-}
-
-func (sc *StripedConn) Close() error {
+// abortTx immediately cancels outbound writes on an abruptly reset striped stream
+// without erasing already-buffered readable rxMap chunks.
+func (sc *StripedConn) abortTx() {
 	sc.closeMu.Lock()
 	first := !sc.closed
 	sc.closed = true
@@ -853,7 +1027,28 @@ func (sc *StripedConn) Close() error {
 			}
 		}
 		sc.headMu.Unlock()
-		sc.rxMu.Lock()
+	}
+}
+
+func (sc *StripedConn) failRead(err error) {
+	sc.rxMu.Lock()
+	if sc.rxErr == nil && !sc.rxClosed {
+		sc.rxErr = err
+	}
+	sc.rxCond.Broadcast()
+	sc.rxMu.Unlock()
+}
+
+func (sc *StripedConn) fail(err error) {
+	sc.failRead(err)
+	_ = sc.Close()
+}
+
+func (sc *StripedConn) Close() error {
+	sc.abortTx()
+
+	sc.rxMu.Lock()
+	if !sc.rxClosed {
 		sc.rxClosed = true
 		for k, b := range sc.rxMap {
 			putStripeRxBuf(b)
@@ -868,8 +1063,8 @@ func (sc *StripedConn) Close() error {
 			sc.rxCur = nil
 		}
 		sc.rxCond.Broadcast()
-		sc.rxMu.Unlock()
 	}
+	sc.rxMu.Unlock()
 	return nil
 }
 
@@ -899,6 +1094,7 @@ func (sc *StripedConn) SetWriteDeadline(t time.Time) error {
 type pendingStripe struct {
 	pipes     []net.Conn
 	loadFns   []func() int
+	metricFns []func() PipeMetrics
 	received  int
 	createdAt time.Time
 }
@@ -961,7 +1157,7 @@ func (h *stripeHub) close() {
 }
 
 // addPipe registers an incoming striped pipe and returns a ready *StripedConn once all N pipes arrive.
-func (h *stripeHub) addPipe(flowID uint64, count, idx uint8, pipe net.Conn, loadFn func() int) *StripedConn {
+func (h *stripeHub) addPipe(flowID uint64, count, idx uint8, pipe net.Conn, loadFn func() int, metricFn ...func() PipeMetrics) *StripedConn {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -970,6 +1166,7 @@ func (h *stripeHub) addPipe(flowID uint64, count, idx uint8, pipe net.Conn, load
 		ps = &pendingStripe{
 			pipes:     make([]net.Conn, count),
 			loadFns:   make([]func() int, count),
+			metricFns: make([]func() PipeMetrics, count),
 			createdAt: time.Now(),
 		}
 		h.pending[flowID] = ps
@@ -980,9 +1177,22 @@ func (h *stripeHub) addPipe(flowID uint64, count, idx uint8, pipe net.Conn, load
 	}
 	ps.pipes[idx] = pipe
 	ps.loadFns[idx] = loadFn
+	if len(metricFn) > 0 {
+		ps.metricFns[idx] = metricFn[0]
+	}
 	ps.received++
 	if ps.received == int(count) {
 		delete(h.pending, flowID)
+		hasMetrics := false
+		for _, mf := range ps.metricFns {
+			if mf != nil {
+				hasMetrics = true
+				break
+			}
+		}
+		if hasMetrics {
+			return NewStripedConnWithMetrics(ps.pipes, ps.loadFns, ps.metricFns)
+		}
 		return NewStripedConnWithLoad(ps.pipes, ps.loadFns)
 	}
 	return nil

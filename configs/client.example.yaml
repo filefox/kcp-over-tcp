@@ -7,6 +7,8 @@ cipher: auto
 
 # Server IPv4 or bracketed IPv6 address and Fake-TCP port (e.g. "203.0.113.10:443" or "[2001:db8::10]:443")
 server_addr: "203.0.113.10:443"
+# Optional extra server ports/ranges for multi-port ECMP quality hunting (e.g. ["40443"] or ["40443-40450"])
+# server_ports: ["40443"]
 
 # Optional manual overrides (leave empty for automatic route/ARP discovery)
 interface: ""

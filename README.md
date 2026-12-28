@@ -161,7 +161,8 @@ tls:
 | `vless` | `listen`, `uuid`; local VLESS inbound (commonly paired with Clash / OpenClash) |
 | `forward` | `listen`, `target`; local TCP port forwarder |
 | `clash_provider` | `listen`, `public_host`; serves `/clash.yaml`, `/merge.yaml`, and `/proxies.yaml` |
-| `endpoints[]` | Multi-endpoint list; each entry may override `server_addr`, `psk`, `cipher`, `tls`, `kcp`, `stripe_conns`, and inbounds (unspecified fields inherit top-level values) |
+| `endpoints[]` | Multi-endpoint list; each entry may override `server_addr`, `server_ports`, `psk`, `cipher`, `tls`, `kcp`, `stripe_conns`, and inbounds (unspecified fields inherit top-level values) |
+| `server_ports` | Optional client-side extra server port list/ranges (e.g. `["40443"]` or `["40443-40450"]`) for Happy-Eyeballs multi-port ECMP quality hunting alongside `server_addr` |
 
 ### Configuration Examples
 
@@ -178,7 +179,8 @@ tls:
 `kcp-over-tcp` synthesizes and adapts mechanisms from the following open-source protocols, projects, and RFCs (detailed module mapping: [docs/architecture.md](docs/architecture.md#referenced-open-source-protocols--research)):
 
 - **Transport & Framing**: [KCP](https://github.com/xtaci/kcp-go) (`third_party/kcp-go`), [smux](https://github.com/xtaci/smux), [Hysteria Brutal](https://v2.hysteria.network/), RFC 1982 (serial number arithmetic), RFC 1071 (incremental checksum), RFC 6479 (anti-replay bitmap).
-- **Forward Error Correction**: **Tetrys (RFC 9407)** (on-the-fly sliding-window coding), **[Tsubasa](https://github.com/AFK-in-RL/tsubasa)** (conceptual ideas only — rolling XOR/Cauchy & low-CPU adaptive sizing; no code shared), **WebRTC FlexFEC/ULPFEC** & **Tambur (NSDI '23)** (confidence-based parity sizing & burst-aware coding), [`klauspost/reedsolomon`](https://github.com/klauspost/reedsolomon) (legacy block RS & GF(2⁸) SIMD), Type-II Hybrid ARQ.
+- **Forward Error Correction**: **Tetrys (RFC 9407)** (on-the-fly sliding-window coding), **[Tsubasa](https://github.com/AFK-in-RL/tsubasa)** (conceptual ideas only — rolling XOR/Cauchy, low-CPU adaptive sizing & multi-port/per-path quality selection; no code shared), **WebRTC FlexFEC/ULPFEC** & **Tambur (NSDI '23)** (confidence-based parity sizing & burst-aware coding), [`klauspost/reedsolomon`](https://github.com/klauspost/reedsolomon) (legacy block RS & GF(2⁸) SIMD), Type-II Hybrid ARQ.
+- **Multipath Scheduling & Flow Selection**: **MPTCP (RFC 8684)**, **ECF (CoNEXT '17)** (Earliest Completion First per-pipe chunk scheduling), **BLEST (IFIP Networking '16)** (Head-of-Line avoidance guard across heterogeneous-RTT pipes), **Happy Eyeballs v2 (RFC 8305)** (multi-port quality hunting & chronic outlier slot rotation), **RFC 9293** (abrupt close vs clean half-close abort).
 - **Loss Detection, Congestion Control & MTU**: **TCP RACK-TLP (RFC 8985)** (adaptive reorder holdback), **QUIC Recovery (RFC 9002)** & **DPLPMTUD (RFC 8899)** (MTU blackhole clamp), **BBRv2/v3** & **Careful Resume**, **PCC Vivace (NSDI '18)**, **WebRTC GCC** (Trendline slope & OWD queue filter), **LEDBAT++ (RFC 6817)** (one-way delay baseline).
 - **Camouflage & Inbounds**: **uTLS / Xray-core** (post-quantum TLS 1.3 `X25519MLKEM768` ClientHello fingerprints & RFC 8446 4-record ServerHello), **RFC 2018 / RFC 7323** (2-block SACK & on-demand TCP Timestamps), **VLESS**, SOCKS5 (RFC 1928), HTTP `CONNECT`.
 

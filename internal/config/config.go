@@ -94,6 +94,7 @@ type Config struct {
 	LocalIP           string              `yaml:"local_ip"`
 	GatewayMAC        string              `yaml:"gateway_mac"`
 	ServerAddr        string              `yaml:"server_addr"`
+	ServerPorts       []string            `yaml:"server_ports,omitempty"`
 	ListenAddr        string              `yaml:"listen_addr"`
 	ListenPorts       []string            `yaml:"listen_ports,omitempty"`
 	SharePort         *bool               `yaml:"share_port,omitempty"`
@@ -226,9 +227,10 @@ type ClashProviderConfig struct {
 }
 
 type EndpointConfig struct {
-	Name       string         `yaml:"name"`
-	ServerAddr string         `yaml:"server_addr"`
-	PSK        string         `yaml:"psk"`
+	Name        string              `yaml:"name"`
+	ServerAddr  string              `yaml:"server_addr"`
+	ServerPorts []string            `yaml:"server_ports,omitempty"`
+	PSK         string              `yaml:"psk"`
 	Cipher     string         `yaml:"cipher"`
 	ConnNum     int                 `yaml:"conn_num"`
 	StripeConns *StripeConnsSetting `yaml:"stripe_conns,omitempty"`
@@ -371,6 +373,11 @@ func (c *Config) ResolvedEndpoints() []*Config {
 			ec.Name = fmt.Sprintf("endpoint-%d", i+1)
 		}
 		ec.ServerAddr = ep.ServerAddr
+		if len(ep.ServerPorts) > 0 {
+			ec.ServerPorts = append([]string(nil), ep.ServerPorts...)
+		} else if len(c.ServerPorts) > 0 {
+			ec.ServerPorts = append([]string(nil), c.ServerPorts...)
+		}
 		if ep.PSK != "" {
 			ec.PSK = ep.PSK
 		}
@@ -603,9 +610,14 @@ func (c *Config) validateSingle(mode string) error {
 	}
 	var tunnelIP netip.Addr
 	if mode == "client" {
-		_, _, ip, err := ParseServerAddr(c.ServerAddr)
+		_, port, ip, err := ParseServerAddr(c.ServerAddr)
 		if err != nil {
 			return fmt.Errorf("invalid server_addr: %w", err)
+		}
+		if len(c.ServerPorts) > 0 {
+			if _, err := c.ResolvedServerPorts(port); err != nil {
+				return fmt.Errorf("invalid server_ports: %w", err)
+			}
 		}
 		tunnelIP = ip
 	} else {
@@ -952,6 +964,84 @@ func ResolveServerAddrPrefer(ctx context.Context, addr, localIP string, preferIP
 	return netip.Addr{}, 0, fmt.Errorf("no IP address found for server host %q", host)
 }
 
+func parsePortSpecs(specs []string, portSet map[uint16]struct{}, maxPorts int, fieldName string) error {
+	addPort := func(p int) error {
+		if p <= 0 || p > 65535 {
+			return fmt.Errorf("invalid %s port %d: must be in [1, 65535]", fieldName, p)
+		}
+		portSet[uint16(p)] = struct{}{}
+		if len(portSet) > maxPorts {
+			return fmt.Errorf("too many %s ports: max %d", fieldName, maxPorts)
+		}
+		return nil
+	}
+	for _, raw := range specs {
+		for _, tok := range strings.Split(raw, ",") {
+			tok = strings.TrimSpace(tok)
+			if tok == "" {
+				continue
+			}
+			if loStr, hiStr, isRange := strings.Cut(tok, "-"); isRange {
+				lo, err := strconv.Atoi(strings.TrimSpace(loStr))
+				if err != nil {
+					return fmt.Errorf("invalid %s range %q", fieldName, tok)
+				}
+				hi, err := strconv.Atoi(strings.TrimSpace(hiStr))
+				if err != nil {
+					return fmt.Errorf("invalid %s range %q", fieldName, tok)
+				}
+				if lo <= 0 || hi <= 0 || lo > 65535 || hi > 65535 || lo > hi {
+					return fmt.Errorf("invalid %s range %q", fieldName, tok)
+				}
+				if hi-lo+1 > maxPorts {
+					return fmt.Errorf("%s range %q exceeds max %d ports", fieldName, tok, maxPorts)
+				}
+				for p := lo; p <= hi; p++ {
+					if err := addPort(p); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			p, err := strconv.Atoi(tok)
+			if err != nil {
+				return fmt.Errorf("invalid %s entry %q", fieldName, tok)
+			}
+			if err := addPort(p); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// ResolvedServerPorts returns the deduplicated list of server ports for a client endpoint,
+// always preserving primaryPort (from server_addr) as index 0, followed by sorted additional
+// ports parsed from server_ports (supporting single ports, commas, and ranges like "40443-40450").
+func (c *Config) ResolvedServerPorts(primaryPort uint16) ([]uint16, error) {
+	if primaryPort == 0 {
+		return nil, errors.New("primary server port must be > 0")
+	}
+	if len(c.ServerPorts) == 0 {
+		return []uint16{primaryPort}, nil
+	}
+	portSet := map[uint16]struct{}{primaryPort: {}}
+	if err := parsePortSpecs(c.ServerPorts, portSet, MaxListenPorts, "server_ports"); err != nil {
+		return nil, err
+	}
+	extra := make([]uint16, 0, len(portSet)-1)
+	for p := range portSet {
+		if p != primaryPort {
+			extra = append(extra, p)
+		}
+	}
+	sort.Slice(extra, func(i, j int) bool { return extra[i] < extra[j] })
+	out := make([]uint16, 0, len(portSet))
+	out = append(out, primaryPort)
+	out = append(out, extra...)
+	return out, nil
+}
+
 // ResolvedListenAddrPorts parses server listen_addr and optional listen_ports
 // (single ports like "8443", comma-separated "443,8443", or ranges "40000-40005")
 // into a normalized bind IP and deduplicated, sorted list of TCP ports.
@@ -973,53 +1063,8 @@ func (c *Config) ResolvedListenAddrPorts() (netip.Addr, []uint16, error) {
 		ip = netip.IPv6Unspecified()
 	}
 
-	addPort := func(p int) error {
-		if p <= 0 || p > 65535 {
-			return fmt.Errorf("invalid listen port %d: must be in [1, 65535]", p)
-		}
-		portSet[uint16(p)] = struct{}{}
-		if len(portSet) > MaxListenPorts {
-			return fmt.Errorf("too many listen ports: max %d", MaxListenPorts)
-		}
-		return nil
-	}
-
-	for _, raw := range c.ListenPorts {
-		for _, tok := range strings.Split(raw, ",") {
-			tok = strings.TrimSpace(tok)
-			if tok == "" {
-				continue
-			}
-			if loStr, hiStr, isRange := strings.Cut(tok, "-"); isRange {
-				lo, err := strconv.Atoi(strings.TrimSpace(loStr))
-				if err != nil {
-					return netip.Addr{}, nil, fmt.Errorf("invalid listen_ports range %q", tok)
-				}
-				hi, err := strconv.Atoi(strings.TrimSpace(hiStr))
-				if err != nil {
-					return netip.Addr{}, nil, fmt.Errorf("invalid listen_ports range %q", tok)
-				}
-				if lo <= 0 || hi <= 0 || lo > 65535 || hi > 65535 || lo > hi {
-					return netip.Addr{}, nil, fmt.Errorf("invalid listen_ports range %q", tok)
-				}
-				if hi-lo+1 > MaxListenPorts {
-					return netip.Addr{}, nil, fmt.Errorf("listen_ports range %q exceeds max %d ports", tok, MaxListenPorts)
-				}
-				for p := lo; p <= hi; p++ {
-					if err := addPort(p); err != nil {
-						return netip.Addr{}, nil, err
-					}
-				}
-				continue
-			}
-			p, err := strconv.Atoi(tok)
-			if err != nil {
-				return netip.Addr{}, nil, fmt.Errorf("invalid listen_ports entry %q", tok)
-			}
-			if err := addPort(p); err != nil {
-				return netip.Addr{}, nil, err
-			}
-		}
+	if err := parsePortSpecs(c.ListenPorts, portSet, MaxListenPorts, "listen_ports"); err != nil {
+		return netip.Addr{}, nil, err
 	}
 
 	if len(portSet) == 0 {

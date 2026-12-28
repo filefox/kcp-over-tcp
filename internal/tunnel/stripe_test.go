@@ -1310,7 +1310,7 @@ func TestClientPoolExpressLaneAtMaxStripeAndSplitBulk(t *testing.T) {
 	// Keep 1 active stream on each of slots 0..7 to model an 8-pipe YouTube flow.
 	held := make([]net.Conn, autoStripeMax)
 	for i := 0; i < autoStripeMax; i++ {
-		st, _, _, _, ok := pool.slots[i].tryOpenExistingStream()
+		st, _, _, _, _, ok := pool.slots[i].tryOpenExistingStream()
 		if !ok {
 			t.Fatalf("failed to open active stream on slot[%d]", i)
 		}
@@ -1932,5 +1932,185 @@ kcp:
 	hp.mu.Unlock()
 	if got := pool.activeStripeConns(); got != 1 {
 		t.Fatalf("upload-dominant TX congestion expected collapse to 1 pipe, got %d", got)
+	}
+}
+
+func TestStripedConnECFAndBLESTAvoidsSlowPipe(t *testing.T) {
+	c0a, c0b := net.Pipe()
+	c1a, c1b := net.Pipe()
+
+	var fastPipeBytes, slowPipeBytes atomic.Int64
+	drain := func(c net.Conn, cnt *atomic.Int64) {
+		buf := make([]byte, 64*1024)
+		for {
+			n, err := c.Read(buf)
+			if n > 0 {
+				cnt.Add(int64(n))
+			}
+			if err != nil {
+				return
+			}
+		}
+	}
+	go drain(c0b, &fastPipeBytes)
+	go drain(c1b, &slowPipeBytes)
+	defer c0b.Close()
+	defer c1b.Close()
+
+	// Pipe 0: fast clean ECMP leg (80ms, 20 MiB/s, 1% loss).
+	// Pipe 1: slow congested ECMP leg (420ms, 1 MiB/s, 15% loss).
+	metricFns := []func() PipeMetrics{
+		func() PipeMetrics {
+			return PipeMetrics{InFlight: 30, SRTTMs: 80, DelivBps: 20 * 1024 * 1024, LossRate: 0.01}
+		},
+		func() PipeMetrics {
+			return PipeMetrics{InFlight: 5, SRTTMs: 420, DelivBps: 1 * 1024 * 1024, LossRate: 0.15}
+		},
+	}
+	sc := NewStripedConnWithMetrics([]net.Conn{c0a, c1a}, nil, metricFns)
+	defer sc.Close()
+
+	payload := make([]byte, 16*64*1024) // 1 MiB across 16 chunks
+	if _, err := sc.Write(payload); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if err := sc.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite: %v", err)
+	}
+
+	fastB := fastPipeBytes.Load()
+	slowB := slowPipeBytes.Load()
+	if fastB <= slowB*4 {
+		t.Fatalf("ECF/BLEST should steer bulk traffic onto fast pipe: fast=%d slow=%d", fastB, slowB)
+	}
+
+	// Deterministic symmetric-pipe check: equal metrics must strictly alternate 0, 1, 0, 1...
+	s0a, s0b := net.Pipe()
+	s1a, s1b := net.Pipe()
+	defer s0b.Close()
+	defer s1b.Close()
+	symMetrics := []func() PipeMetrics{
+		func() PipeMetrics { return PipeMetrics{InFlight: 20, SRTTMs: 100, DelivBps: 10 * 1024 * 1024, LossRate: 0.02} },
+		func() PipeMetrics { return PipeMetrics{InFlight: 20, SRTTMs: 100, DelivBps: 10 * 1024 * 1024, LossRate: 0.02} },
+	}
+	scSym := NewStripedConnWithMetrics([]net.Conn{s0a, s1a}, nil, symMetrics)
+	defer scSym.Close()
+	var picks [2]int
+	for i := 0; i < 16; i++ {
+		idx := scSym.pickPipeForChunk(stripeChunkSize, false)
+		if idx < 0 || idx > 1 {
+			t.Fatalf("unexpected symmetric pick %d", idx)
+		}
+		picks[idx]++
+	}
+	if picks[0] != 8 || picks[1] != 8 {
+		t.Fatalf("symmetric pipes must balance 8/8, got %d/%d", picks[0], picks[1])
+	}
+
+	// Deterministic BLEST HoL-avoidance check: when fast pipe 0 queue is full,
+	// pickPipeForChunk must return -1 (wait for fast pipe) rather than dumping onto slow pipe 1.
+	scBlest := &StripedConn{
+		pipes:     []net.Conn{s0a, s1a},
+		metricFns: metricFns,
+		txChs: []chan stripeChunk{
+			make(chan stripeChunk, stripePipeQueueLen),
+			make(chan stripeChunk, stripePipeQueueLen),
+		},
+	}
+	for i := 0; i < stripePipeQueueLen; i++ {
+		scBlest.txChs[0] <- stripeChunk{}
+	}
+	if got := scBlest.pickPipeForChunk(stripeChunkSize, false); got != -1 {
+		t.Fatalf("BLEST HoL guard should wait (-1) when fast pipe is full and slow pipe is 420ms/1MiB/s, got pipe %d", got)
+	}
+
+	// Anti-starvation check: an unloaded comparable-RTT sibling whose DelivBps decayed
+	// during a brief pause must still be chosen ahead of a busy sibling (no winner-take-all spiral).
+	antiStarveMetrics := []func() PipeMetrics{
+		func() PipeMetrics { return PipeMetrics{InFlight: 150, SRTTMs: 100, DelivBps: 20 * 1024 * 1024, LossRate: 0.02} },
+		func() PipeMetrics { return PipeMetrics{InFlight: 0, SRTTMs: 105, DelivBps: 300 * 1024, LossRate: 0.02} },
+	}
+	scStarve := &StripedConn{
+		pipes:     []net.Conn{s0a, s1a},
+		metricFns: antiStarveMetrics,
+		txChs: []chan stripeChunk{
+			make(chan stripeChunk, stripePipeQueueLen),
+			make(chan stripeChunk, stripePipeQueueLen),
+		},
+	}
+	if got := scStarve.pickPipeForChunk(stripeChunkSize, false); got != 1 {
+		t.Fatalf("ECF must not starve idle comparable sibling pipe 1 with decayed DelivBps, got pipe %d", got)
+	}
+}
+
+func TestStripedConnAbruptCloseAbortsServerTX(t *testing.T) {
+	c0a, c0b := net.Pipe()
+	c1a, c1b := net.Pipe()
+
+	scClient := NewStripedConn([]net.Conn{c0a, c1a})
+	scServer := NewStripedConn([]net.Conn{c0b, c1b})
+	defer scServer.Close()
+
+	// Client sends a small request and then abruptly calls Close() WITHOUT CloseWrite()
+	// (simulating curl --max-time abort or browser cancel).
+	if _, err := scClient.Write([]byte("GET /big HTTP/1.1\r\n\r\n")); err != nil {
+		t.Fatalf("client Write: %v", err)
+	}
+	buf := make([]byte, 64)
+	if _, err := scServer.Read(buf); err != nil {
+		t.Fatalf("server initial Read: %v", err)
+	}
+	_ = scClient.Close()
+
+	// Server Read must report ErrStreamReset (not clean io.EOF) and immediately abort TX.
+	_, err := scServer.Read(buf)
+	if !errors.Is(err, ErrStreamReset) {
+		t.Fatalf("expected ErrStreamReset on abrupt client close without FIN, got %v", err)
+	}
+	if _, werr := scServer.Write([]byte("zombie-data")); werr == nil {
+		t.Fatalf("expected server Write to fail immediately after abrupt client close")
+	}
+}
+
+func TestPortTrackerSelectionAndBackoff(t *testing.T) {
+	now := time.Now()
+	pt := newPortTracker([]uint16{443, 40443, 40444})
+
+	// Initial exploration spreads slots across all configured ports.
+	if p := pt.pickPort(0, 0, now); p != 443 {
+		t.Fatalf("slot 0 initial pick=%d, want 443", p)
+	}
+	if p := pt.pickPort(1, 0, now); p != 40443 {
+		t.Fatalf("slot 1 initial pick=%d, want 40443", p)
+	}
+	if p := pt.pickPort(2, 0, now); p != 40444 {
+		t.Fatalf("slot 2 initial pick=%d, want 40444", p)
+	}
+
+	// Feed observed quality: 443 is congested (340ms, 10% loss), 40443 is clean (100ms, 2% loss),
+	// 40444 is moderate (150ms, 4% loss).
+	for i := 0; i < 4; i++ {
+		pt.observe(443, 340, 0.10, now)
+		pt.observe(40443, 100, 0.02, now)
+		pt.observe(40444, 150, 0.04, now)
+	}
+
+	if p := pt.pickPort(3, 0, now); p != 40443 {
+		t.Fatalf("expected best-quality port 40443, got %d", p)
+	}
+	if p := pt.pickPort(0, 443, now); p != 40443 {
+		t.Fatalf("expected outlier rotation away from 443 to pick 40443, got %d", p)
+	}
+
+	// Simulate 40443 failing (e.g. blocked by firewall) -> cooldown skips 40443 and picks 40444.
+	pt.recordFail(40443, now)
+	if p := pt.pickPort(1, 0, now.Add(time.Second)); p != 40444 {
+		t.Fatalf("expected cooldown to skip failed 40443 and pick 40444, got %d", p)
+	}
+	// If 40444 and 443 also fail, fall back cleanly to primary 443.
+	pt.recordFail(40444, now)
+	pt.recordFail(443, now)
+	if p := pt.pickPort(1, 0, now.Add(time.Second)); p != 443 {
+		t.Fatalf("expected all-cooldown fallback to primary 443, got %d", p)
 	}
 }

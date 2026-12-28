@@ -118,6 +118,7 @@
   - **非阻塞后台扩管**：`slotDialerLoop` / `kickDialSlots` 异步建立备用 `auto-stripe` 槽位，避免扩管阻塞前台请求。
   - **对称 TX+RX `PeerBusyScore` 与主动预热 Express 交互快车道（`v2.0.0`）**：无锁对称上下行速率统计（`PeerTxBps`、`PeerRxBps`、`lastBulkTxNs`、`lastBulkRxNs`）使 `IsPeerStripeBulk` / `IsPeerBulk` / `PeerBusyScore` 同时精准识别饱和大下载与多管道大上传；大流出现时 `ClientPool` 主动预热专用 `expressSlot`，确保并发延迟探测与交互请求绕开繁忙大流 KCP 队列，维持近空载 RTT。
   - **每会话 KCP 节奏隔离、RFC 8382 共享瓶颈检测与 LAS 调度**：大流量会话 `interval` 钳制在 `clamp(avgSRTT/6, 15ms, 25ms)`，轻量或新建兄弟会话保持 `interval=10ms` 与 `ACKNoDelay(true)`；按兄弟管道 `OWD` 队列协方差（`r ≥ 0.65`）抑制无收益的带宽扩管并在试探初期保持恒定总速率（`NoteStripeProbe`）；`StripedConn` 采用 `100ms` 半衰期 LAS（`<64 KiB` 首程 `16 KiB` 小分片 + 更灵敏抢注），并区分 `FIN` / `RST`（`0xFFFFFFFF`，保留错误响应正文） / `ErrUnexpectedEOF` 截断检测，重组缓冲按消费速率与 `GOMEMLIMIT` 动态收放（`1–32 MiB`）。
+  - **ECF/BLEST 路径感知调度、抗离群 SRTT、多端口寻优与断流立即止损**：`PacedPacketConn` 暴露无锁单管遥测（`PeerPipeMetrics`：`InFlight`、`SRTTMs`、`DelivBps`、`LossRate`、`Stalled`），`StripedConn` 在交互首程按 MinRTT 选路、大流阶段按 **ECF（Earliest Completion First）** 估算预计送达时间，并配合 **BLEST 队头阻塞护栏**避免将分片倾倒至慢速高损 ECMP 管道；多会话 `avgSRTT` 自动剔除慢性慢腿离群值（`> 1.75×min + 40ms`）防止单条劣化路径误触发整机 `queue-bloat`；`ClientPool` 持续监控各槽位 RTT/丢包并优雅排水轮换慢性劣化槽位（`> 1.75×best + 50ms` 或丢包高出 `8%` 持续 `≥12s`），同时支持可选 `server_ports`（如 `["40443"]` 或 `["40443-40450"]`）做 EWMA 多端口质量寻优与失败退避；客户端未发有序 `FIN` 直接 `Close()` 时，服务端 `StripedConn` 立即上报 `ErrStreamReset` 并中止发送，杜绝中断下载后的僵尸流量泄漏。
   - **死管快速探测、摘除、回收与 `stripeHub` 孤儿流 RST**：融合已认证收包时间戳（`ClientConn.LastRxNano`、`ServerConn.PeerLastAuthRxNano`）与 KCP `SessionTelemetry`（`DeadLink`、`MaxXmit`）。客户端连接池在 `3s` 无认证收包（且满足 `DeadLink` 或 `InFlight > 0 && MaxXmit >= 5`）时摘除卡顿槽位，并按 `2s` 周期在 `12s`（`DeadLink` 或 `MaxXmit >= 10`）或静默 `50s` 后关闭重拨；服务端按 `3s` 周期在 `12s`（`DeadLink` 或 `MaxXmit >= 12`）或静默 `35s` 后调用 `ClosePeer` 回收。`stripeHub` 将孤儿流 TTL 缩短至 `5s`，关闭前向已到达管道发送 8 字节 `stripeChunkRST`（`0xFFFFFFFF`），使 `StripedConn.Read` 及时返回 `ErrStreamReset`。
 
 ### 5. 域名节点、定时 DNS 热切换与多节点 Clash 网关
@@ -140,7 +141,9 @@
 | :--- | :--- | :--- |
 | **[KCP](https://github.com/xtaci/kcp-go)** 与 **[smux](https://github.com/xtaci/smux)** | 低延迟可靠 ARQ（`fast2`/`fast3`/`brutal`）与多路复用 | `third_party/kcp-go`, `internal/tunnel` |
 | **Tetrys（RFC 9407）** | 在线滑动窗口纠删编码与增量矩阵消元 | `third_party/kcp-go/stream_fec.go` |
-| **[Tsubasa](https://github.com/AFK-in-RL/tsubasa)** | 仅思路参考，无代码关联（滚动 XOR / Cauchy 滑窗编码与低 CPU 自适应思想） | `third_party/kcp-go/stream_fec.go`, `internal/tunnel/brutal.go` |
+| **[Tsubasa](https://github.com/AFK-in-RL/tsubasa)** | 仅思路参考，无代码关联（滚动 XOR / Cauchy 滑窗编码、低 CPU 自适应定容与多端口/分路质量选路思想） | `third_party/kcp-go/stream_fec.go`, `internal/tunnel/{brutal,client}.go` |
+| **MPTCP（RFC 8684）、ECF（CoNEXT '17）与 BLEST（IFIP '16）** | 单管预计完成时间调度、交互首程 MinRTT 优选与异构 RTT 队头阻塞规避 | `internal/tunnel/stripe.go`, `internal/tunnel/brutal.go` |
+| **Happy Eyeballs v2（RFC 8305）** | `server_ports` 多端口 EWMA 质量寻优、失败指数退避与慢性劣化槽位平滑轮换 | `internal/tunnel/client.go`, `internal/config/config.go` |
 | **WebRTC FlexFEC/ULPFEC & Tambur（NSDI '23）** | 突发感知有效窗口与二项置信度最小冗余求解 | `third_party/kcp-go/fec.go`, `internal/tunnel/brutal.go` |
 | **[`klauspost/reedsolomon`](https://github.com/klauspost/reedsolomon)** | GF(2⁸) 分表 SIMD 加速与旧版块 RS 分档（`10/3`..`40/x`） | `third_party/kcp-go/gf256*.{go,s}`, `fec.go` |
 | **TCP RACK-TLP（RFC 8985）** | 基于时间的自适应乱序等待窗口（256-bit `rxSeenWindow`，`15–80ms`） | `internal/tunnel/loss_est.go`, `internal/tunnel/brutal.go` |

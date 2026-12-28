@@ -161,7 +161,14 @@ func runFirewallRules(args []string, stdout, stderr io.Writer) int {
 				fmt.Fprintf(stderr, "error: %v\n", err)
 				return 1
 			}
-			targets = append(targets, firewall.Target{IP: ip.String(), Port: p})
+			ports, err := ep.ResolvedServerPorts(p)
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 1
+			}
+			for _, sp := range ports {
+				targets = append(targets, firewall.Target{IP: ip.String(), Port: sp})
+			}
 		}
 		targets = dedupFirewallTargets(targets)
 		rules, err := firewall.RenderMultiClientRules(*osName, targets, *backend)
@@ -459,6 +466,7 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 		env           *rawlink.NetEnv
 		serverIP      netip.Addr
 		serverPort    uint16
+		serverPorts   []uint16
 		mux           *managedClientMux
 		pool          *tunnel.ClientPool
 		hooks         faketcp.Hooks
@@ -493,6 +501,12 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 			logger.Printf("[%s] %v", ep.Name, err)
 			return 1
 		}
+		serverPorts, err := ep.ResolvedServerPorts(port)
+		if err != nil {
+			cancelResolve()
+			logger.Printf("[%s] invalid server_ports: %v", ep.Name, err)
+			return 1
+		}
 		resolvedAddr := netip.AddrPortFrom(ip, port).String()
 		if strings.TrimSpace(rawAddr) != resolvedAddr {
 			logger.Printf("[%s] resolved server %s -> %s", ep.Name, rawAddr, resolvedAddr)
@@ -507,8 +521,11 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 			isDomain:      isDomain,
 			serverIP:      ip,
 			serverPort:    port,
+			serverPorts:   serverPorts,
 		}
-		fwTargets = append(fwTargets, firewall.Target{IP: ip.String(), Port: port})
+		for _, sp := range serverPorts {
+			fwTargets = append(fwTargets, firewall.Target{IP: ip.String(), Port: sp})
+		}
 	}
 	cancelResolve()
 
@@ -595,13 +612,15 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 				grp = cand
 				break
 			}
-			if len(cand.peers) < maxPeersPerMux {
+			if len(cand.peers)+len(item.serverPorts) <= maxPeersPerMux {
 				grp = cand
 				break
 			}
 			bucket++
 		}
-		grp.peers = append(grp.peers, rawlink.RemotePeer{RemoteIP: item.serverIP, Port: item.serverPort})
+		for _, sp := range item.serverPorts {
+			grp.peers = append(grp.peers, rawlink.RemotePeer{RemoteIP: item.serverIP, Port: sp})
+		}
 		grp.items = append(grp.items, item)
 	}
 
@@ -632,11 +651,11 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 			key.iface, grp.env.LocalIP, len(grp.items), epNames, spec.BPFString())
 	}
 
-	makeDialFn := func(item *resolvedClientEndpoint, mm *managedClientMux, env rawlink.NetEnv, serverIP netip.Addr, serverPort uint16) tunnel.DialFakeTCPFunc {
+	makeDialPortFn := func(item *resolvedClientEndpoint, mm *managedClientMux, env rawlink.NetEnv, serverIP netip.Addr) tunnel.DialFakeTCPPortFunc {
 		ep := item.ep
 		hooks := item.hooks
 		tlsOpts := item.tlsOpts
-		return func(dctx context.Context) (*faketcp.ClientConn, error) {
+		return func(dctx context.Context, serverPort uint16) (*faketcp.ClientConn, error) {
 			return faketcp.DialClientOnMux(dctx, mm.mux, faketcp.ClientConfig{
 				Env:               env,
 				ServerIP:          serverIP,
@@ -649,6 +668,13 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 				HandshakeTimeout:  ep.PendingTimeout,
 				Hooks:             hooks,
 			})
+		}
+	}
+
+	makeDialFn := func(item *resolvedClientEndpoint, mm *managedClientMux, env rawlink.NetEnv, serverIP netip.Addr, serverPort uint16) tunnel.DialFakeTCPFunc {
+		dialPort := makeDialPortFn(item, mm, env, serverIP)
+		return func(dctx context.Context) (*faketcp.ClientConn, error) {
+			return dialPort(dctx, serverPort)
 		}
 	}
 
@@ -700,6 +726,10 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 		if err != nil {
 			logger.Printf("[%s] init tunnel client pool failed: %v", ep.Name, err)
 			return 1
+		}
+		if len(item.serverPorts) > 1 {
+			pool.SetMultiPortDialer(item.serverPorts, makeDialPortFn(item, item.mux, *env, serverIP))
+			logger.Printf("[%s] multi-port hunting enabled: ports=%v", ep.Name, item.serverPorts)
 		}
 		item.pool = pool
 		epName := ep.Name
@@ -840,11 +870,20 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 						logger.Printf("[%s] DNS switch network discovery failed for %s (keeping %s): %v", item.ep.Name, newAddr, oldAddr, err)
 						continue
 					}
+					newPorts, pErr := item.ep.ResolvedServerPorts(newPort)
+					if pErr != nil {
+						newPorts = []uint16{newPort}
+					}
+					newPeers := make([]rawlink.RemotePeer, 0, len(newPorts))
+					for _, sp := range newPorts {
+						newPeers = append(newPeers, rawlink.RemotePeer{RemoteIP: newIP, Port: sp})
+					}
 					newSpec := rawlink.FilterSpec{
 						IsServer: false,
 						LocalIP:  newEnv.LocalIP,
 						RemoteIP: newIP,
 						Port:     newPort,
+						Peers:    newPeers,
 					}
 					newLink, err := rawlink.OpenLive(newEnv.InterfaceName, newSpec)
 					if err != nil {
@@ -857,12 +896,16 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 					}
 
 					// Update firewall rules before dialing the new IP so kernel RSTs cannot kill the new handshake.
-					nextTargets := make([]firewall.Target, len(resolved))
+					var nextTargets []firewall.Target
 					for j, r := range resolved {
 						if j == i {
-							nextTargets[j] = firewall.Target{IP: newIP.String(), Port: newPort}
+							for _, sp := range newPorts {
+								nextTargets = append(nextTargets, firewall.Target{IP: newIP.String(), Port: sp})
+							}
 						} else {
-							nextTargets[j] = firewall.Target{IP: r.serverIP.String(), Port: r.serverPort}
+							for _, sp := range r.serverPorts {
+								nextTargets = append(nextTargets, firewall.Target{IP: r.serverIP.String(), Port: sp})
+							}
 						}
 					}
 					if err := fwState.update(nextTargets); err != nil {
@@ -876,12 +919,17 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 
 					item.serverIP = newIP
 					item.serverPort = newPort
+					item.serverPorts = newPorts
 					item.env = newEnv
 					item.mux = newMM
 					resolvedAddrs[i] = newAddr
 					changed = true
 
-					if err := item.pool.UpdateTarget(newAddr, makeDialFn(item, newMM, *newEnv, newIP, newPort)); err != nil {
+					var dpFn tunnel.DialFakeTCPPortFunc
+					if len(newPorts) > 1 {
+						dpFn = makeDialPortFn(item, newMM, *newEnv, newIP)
+					}
+					if err := item.pool.UpdateTargetPorts(newAddr, newPorts, makeDialFn(item, newMM, *newEnv, newIP, newPort), dpFn); err != nil {
 						logger.Printf("[%s] DNS switch pool update warning for %s: %v", item.ep.Name, newAddr, err)
 					}
 

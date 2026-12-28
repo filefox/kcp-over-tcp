@@ -121,7 +121,11 @@ type peerSession struct {
 	txBpsAtomic         atomic.Int64
 	lastBulkTxNs        atomic.Int64
 	lastActiveNs        atomic.Int64
-	host         *hostPacer
+	srttMsAtomic        atomic.Int32
+	delivBpsAtomic      atomic.Int64
+	lossMilliAtomic     atomic.Int32 // smoothed per-session loss in [0..1000]
+	stalledAtomic       atomic.Bool
+	host                *hostPacer
 }
 
 // hostPacer aggregates Brutal pacing, loss estimation, overload self-protection,
@@ -3354,8 +3358,11 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 		hp.mu.Unlock()
 		// Sample KCP session telemetry without holding hp.mu (strict lock ordering).
 		// Prefer active sessions so idle standby auto-stripe pipes never drag avgSRTT down.
-		var sumSRTT, cntSRTT, sumActiveSRTT, cntActiveSRTT int64
-		var maxActiveRTTVar int32
+		var sumSRTT, cntSRTT int64
+		var activeSRTTs [16]int32
+		var activeRTTVars [16]int32
+		var cntActiveSRTT int
+		var minActiveSRTT, maxActiveSRTT int32
 		for i := 0; i < nSess; i++ {
 			tm := sessBuf[i].GetTelemetry()
 			teleBuf[i] = tm
@@ -3365,22 +3372,57 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 				if tm.RTTVarMs > maxRTTVar {
 					maxRTTVar = tm.RTTVarMs
 				}
-				if activeMask[i] {
-					sumActiveSRTT += int64(tm.SRTTMs)
-					cntActiveSRTT++
-					if tm.RTTVarMs > maxActiveRTTVar {
-						maxActiveRTTVar = tm.RTTVarMs
+				if activeMask[i] && cntActiveSRTT < len(activeSRTTs) {
+					activeSRTTs[cntActiveSRTT] = tm.SRTTMs
+					activeRTTVars[cntActiveSRTT] = tm.RTTVarMs
+					if minActiveSRTT == 0 || tm.SRTTMs < minActiveSRTT {
+						minActiveSRTT = tm.SRTTMs
 					}
+					if tm.SRTTMs > maxActiveSRTT {
+						maxActiveSRTT = tm.SRTTMs
+					}
+					cntActiveSRTT++
 				}
 			}
 		}
 		if cntActiveSRTT > 0 {
-			avgSRTT = int32(sumActiveSRTT / cntActiveSRTT)
-			maxRTTVar = maxActiveRTTVar
+			// Outlier-resistant multi-session SRTT: if one degraded ECMP stripe has
+			// SRTT > 1.75*min + 40ms while healthier sibling stripes exist, exclude
+			// chronic slow outlier(s) so they do not trigger false queue-bloat across
+			// the entire hostPacer.
+			excludeOutliers := cntActiveSRTT >= 2 && minActiveSRTT > 0 && maxActiveSRTT > (minActiveSRTT*175)/100+40
+			outlierCut := (minActiveSRTT*175)/100 + 40
+			var sumGood, cntGood int64
+			var maxGoodVar int32
+			for i := 0; i < cntActiveSRTT; i++ {
+				if excludeOutliers && activeSRTTs[i] > outlierCut {
+					continue
+				}
+				sumGood += int64(activeSRTTs[i])
+				cntGood++
+				if activeRTTVars[i] > maxGoodVar {
+					maxGoodVar = activeRTTVars[i]
+				}
+			}
+			if cntGood > 0 {
+				avgSRTT = int32(sumGood / cntGood)
+				maxRTTVar = maxGoodVar
+			}
 		} else if cntSRTT > 0 {
 			avgSRTT = int32(sumSRTT / cntSRTT)
 		}
 		hp.mu.Lock()
+
+		for i := 0; i < nSess; i++ {
+			s := sessBuf[i]
+			if ps := hp.sessPeer[s]; ps != nil {
+				cur := teleBuf[i]
+				if cur.SRTTMs > 0 {
+					ps.srttMsAtomic.Store(cur.SRTTMs)
+				}
+				ps.stalledAtomic.Store(cur.DeadLink || (cur.InFlight > 0 && cur.MaxXmit >= 5))
+			}
+		}
 
 		if avgSRTT > 0 {
 			hp.srttSeeded.Store(true)
@@ -3433,7 +3475,7 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 			if cur.QueueWaitMs > maxQueueWaitMs {
 				maxQueueWaitMs = cur.QueueWaitMs
 			}
-			var dBytes, dSegs uint64
+			var dBytes, dSegs, dSessLost, dSessFast uint64
 			if prev, ok := hp.sessTelemetry[s]; ok {
 				if cur.AckedBytes >= prev.AckedBytes {
 					dBytes = cur.AckedBytes - prev.AckedBytes
@@ -3444,12 +3486,14 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 					deltaAckedSegs += dSegs
 				}
 				if cur.LostSegs >= prev.LostSegs {
+					dSessLost = cur.LostSegs - prev.LostSegs
 					if !(nSess > 1 && healthySessCount > 0 && deadOrStalled && dSegs == 0 && dBytes == 0) {
-						deltaLost += cur.LostSegs - prev.LostSegs
+						deltaLost += dSessLost
 					}
 				}
 				if cur.FastRetransSegs >= prev.FastRetransSegs {
-					deltaFast += cur.FastRetransSegs - prev.FastRetransSegs
+					dSessFast = cur.FastRetransSegs - prev.FastRetransSegs
+					deltaFast += dSessFast
 				}
 				if cur.EarlyRetransSegs >= prev.EarlyRetransSegs {
 					deltaEarly += cur.EarlyRetransSegs - prev.EarlyRetransSegs
@@ -3457,12 +3501,14 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 			} else {
 				dBytes = cur.AckedBytes
 				dSegs = cur.AckedSegs
+				dSessLost = cur.LostSegs
+				dSessFast = cur.FastRetransSegs
 				deltaAckedBytes += dBytes
 				deltaAckedSegs += dSegs
 				if !(nSess > 1 && healthySessCount > 0 && deadOrStalled && dSegs == 0 && dBytes == 0) {
-					deltaLost += cur.LostSegs
+					deltaLost += dSessLost
 				}
-				deltaFast += cur.FastRetransSegs
+				deltaFast += dSessFast
 				deltaEarly += cur.EarlyRetransSegs
 			}
 			if elapsedSec > 0 {
@@ -3472,6 +3518,25 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 					hp.sessTxBps[s] = sessBps
 				} else {
 					hp.sessTxBps[s] = 0.70*prevBps + 0.30*sessBps
+				}
+			}
+			if ps := hp.sessPeer[s]; ps != nil {
+				if cur.SRTTMs > 0 {
+					ps.srttMsAtomic.Store(cur.SRTTMs)
+				}
+				ps.delivBpsAtomic.Store(int64(hp.sessTxBps[s]))
+				ps.stalledAtomic.Store(cur.DeadLink || (cur.InFlight > 0 && cur.MaxXmit >= 5))
+				if tot := dSegs + dSessLost + dSessFast; tot >= 20 {
+					sampleMilli := int32(((dSessLost + dSessFast) * 1000) / tot)
+					if sampleMilli > 1000 {
+						sampleMilli = 1000
+					}
+					prevMilli := ps.lossMilliAtomic.Load()
+					if prevMilli == 0 {
+						ps.lossMilliAtomic.Store(sampleMilli)
+					} else {
+						ps.lossMilliAtomic.Store((prevMilli*7 + sampleMilli*3) / 10)
+					}
 				}
 			}
 			if dBytes > 0 || dSegs > 0 || cur.SenderQueueLen > 0 {
@@ -7199,6 +7264,31 @@ func (p *PacedPacketConn) PeerTxBps(addr string) float64 {
 	ps := p.peers[addr]
 	p.peersMu.RUnlock()
 	return peerTxBpsFromPS(ps, time.Now().UnixNano())
+}
+
+// PeerPipeMetrics returns lock-free per-pipe path telemetry (in-flight count,
+// SRTT, recent delivered rate, loss ratio, stall state) for ECF/BLEST multipath
+// chunk scheduling in StripedConn and outlier slot detection in ClientPool.
+func (p *PacedPacketConn) PeerPipeMetrics(addr string) PipeMetrics {
+	p.peersMu.RLock()
+	ps := p.peers[addr]
+	p.peersMu.RUnlock()
+	if ps == nil {
+		return PipeMetrics{}
+	}
+	inFlight := 0
+	if ps.hasRxUNA.Load() {
+		if diff := int32(ps.txMaxSN.Load() - ps.rxUNA.Load()); diff > 0 {
+			inFlight = int(diff)
+		}
+	}
+	return PipeMetrics{
+		InFlight: inFlight,
+		SRTTMs:   ps.srttMsAtomic.Load(),
+		DelivBps: float64(ps.delivBpsAtomic.Load()),
+		LossRate: float64(ps.lossMilliAtomic.Load()) / 1000.0,
+		Stalled:  ps.stalledAtomic.Load(),
+	}
 }
 
 // PeerBusyScore returns a bidirectional pipe load score combining TX in-flight segments,

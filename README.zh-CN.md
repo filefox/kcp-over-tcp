@@ -161,7 +161,8 @@ tls:
 | `vless` | `listen`、`uuid`；本地 VLESS 入站（常用于对接 Clash / OpenClash） |
 | `forward` | `listen`、`target`；本地 TCP 端口转发 |
 | `clash_provider` | `listen`、`public_host`；提供 `/clash.yaml`、`/merge.yaml`、`/proxies.yaml` 订阅服务 |
-| `endpoints[]` | 多节点列表；每项可单独覆写 `server_addr`、`psk`、`cipher`、`tls`、`kcp`、`stripe_conns` 及入站配置，未填字段继承顶层 |
+| `endpoints[]` | 多节点列表；每项可单独覆写 `server_addr`、`server_ports`、`psk`、`cipher`、`tls`、`kcp`、`stripe_conns` 及入站配置，未填字段继承顶层 |
+| `server_ports` | 可选客户端附加服务端端口/范围（如 `["40443"]` 或 `["40443-40450"]`），配合 `server_addr` 做多端口质量探测与 ECMP 优路收敛 |
 
 ### 配置示例
 
@@ -178,7 +179,8 @@ tls:
 `kcp-over-tcp` 在传输、纠错、拥塞控制与伪装各层吸收并改进了以下开源协议、项目与 RFC（完整模块映射见 [docs/architecture.zh-CN.md](docs/architecture.zh-CN.md#参考的开源协议与研究)）：
 
 - **传输与封装**：[KCP](https://github.com/xtaci/kcp-go)（`third_party/kcp-go`）、[smux](https://github.com/xtaci/smux)、[Hysteria Brutal](https://v2.hysteria.network/)、RFC 1982（序列号回绕）、RFC 1071（增量校验和）、RFC 6479（滑动窗口防重放）。
-- **前向纠错（FEC）**：**Tetrys（RFC 9407）**（在线滑窗编码）、**[Tsubasa](https://github.com/AFK-in-RL/tsubasa)**（仅思路参考，无代码关联：滚动 XOR/Cauchy 与低 CPU 自适应思想）、**WebRTC FlexFEC/ULPFEC** 与 **Tambur（NSDI '23）**（置信度冗余求解与突发感知）、[`klauspost/reedsolomon`](https://github.com/klauspost/reedsolomon)（旧版块 RS 与 GF(2⁸) SIMD）、Type-II HARQ。
+- **前向纠错（FEC）**：**Tetrys（RFC 9407）**（在线滑窗编码）、**[Tsubasa](https://github.com/AFK-in-RL/tsubasa)**（仅思路参考，无代码关联：滚动 XOR/Cauchy、低 CPU 自适应定容与多端口/分路质量选路思想）、**WebRTC FlexFEC/ULPFEC** 与 **Tambur（NSDI '23）**（置信度冗余求解与突发感知）、[`klauspost/reedsolomon`](https://github.com/klauspost/reedsolomon)（旧版块 RS 与 GF(2⁸) SIMD）、Type-II HARQ。
+- **多路调度与选路**：**MPTCP（RFC 8684）**、**ECF（CoNEXT '17）**（按单管预测完成时间调度）、**BLEST（IFIP Networking '16）**（异构 RTT 跨管队头阻塞规避）、**Happy Eyeballs v2（RFC 8305）**（多端口质量探测与劣化槽位无缝轮换）、**RFC 9293**（异常断流立即中止 vs 正常半关闭分离）。
 - **丢包检测、拥塞控制与 MTU**：**TCP RACK-TLP（RFC 8985）**（自适应乱序等待窗口）、**QUIC 丢包恢复（RFC 9002）** 与 **DPLPMTUD（RFC 8899）**（黑洞 MTU 降钳）、**BBRv2/v3** 与 **Careful Resume**、**PCC Vivace（NSDI '18）**、**WebRTC GCC**（Trendline 斜率与 OWD 排队滤波）、**LEDBAT++（RFC 6817）**（单向时延基线）。
 - **伪装与入站协议**：**uTLS / Xray-core**（后量子 TLS 1.3 `X25519MLKEM768` 浏览器指纹与 RFC 8446 4-record ServerHello）、**RFC 2018 / RFC 7323**（2-block SACK 与按需 TCP Timestamps）、**VLESS**、SOCKS5（RFC 1928）、HTTP `CONNECT`。
 

@@ -47,11 +47,15 @@ func relayConn(a, b net.Conn, onErr ...func(dir string, err error)) {
 		if err != nil && !errors.Is(err, io.EOF) && logErr != nil {
 			logErr(dir, err)
 		}
-		if err != nil && errors.Is(err, syscall.ECONNRESET) {
-			if rc, ok := dst.(interface{ CloseWithReset() error }); ok {
-				_ = rc.CloseWithReset()
-				return
+		if err != nil && !errors.Is(err, io.EOF) {
+			if errors.Is(err, syscall.ECONNRESET) {
+				if rc, ok := dst.(interface{ CloseWithReset() error }); ok {
+					_ = rc.CloseWithReset()
+					return
+				}
 			}
+			_ = dst.Close()
+			return
 		}
 		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()

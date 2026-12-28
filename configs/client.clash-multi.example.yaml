@@ -5,6 +5,8 @@ cipher: auto
 conn_num: 1
 # Adaptive single-stream multi-pipe striping (defaults to "auto": 1..8 pipes by live loss/RTT/utilization; override per-endpoint with 1..8)
 stripe_conns: auto
+# Optional extra server ports/ranges inherited by endpoints for multi-port ECMP quality hunting (overridable per-endpoint)
+# server_ports: ["40443"]
 
 tls:
   enabled: true

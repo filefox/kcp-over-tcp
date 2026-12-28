@@ -23,9 +23,201 @@ var ErrPoolClosed = errors.New("tunnel client pool closed")
 
 type DialFakeTCPFunc func(ctx context.Context) (*faketcp.ClientConn, error)
 
+// DialFakeTCPPortFunc dials a Fake-TCP connection to a specific server port
+// (used when multi-port hunting via server_ports is configured).
+type DialFakeTCPPortFunc func(ctx context.Context, port uint16) (*faketcp.ClientConn, error)
+
+type portStats struct {
+	ewmaSRTTMs    float64
+	ewmaLoss      float64
+	samples       int
+	failStreak    int
+	cooldownUntil time.Time
+	lastTriedAt   time.Time
+}
+
+type portTracker struct {
+	mu    sync.Mutex
+	ports []uint16
+	stats map[uint16]*portStats
+}
+
+func newPortTracker(ports []uint16) *portTracker {
+	pt := &portTracker{
+		ports: append([]uint16(nil), ports...),
+		stats: make(map[uint16]*portStats, len(ports)),
+	}
+	for _, p := range ports {
+		pt.stats[p] = &portStats{}
+	}
+	return pt
+}
+
+func (pt *portTracker) observe(port uint16, srttMs int32, loss float64, now time.Time) {
+	if pt == nil || port == 0 || srttMs <= 0 {
+		return
+	}
+	pt.mu.Lock()
+	defer pt.mu.Unlock()
+	st, ok := pt.stats[port]
+	if !ok {
+		return
+	}
+	if loss < 0 {
+		loss = 0
+	} else if loss > 1 {
+		loss = 1
+	}
+	if st.samples == 0 {
+		st.ewmaSRTTMs = float64(srttMs)
+		st.ewmaLoss = loss
+	} else {
+		st.ewmaSRTTMs = 0.70*st.ewmaSRTTMs + 0.30*float64(srttMs)
+		st.ewmaLoss = 0.70*st.ewmaLoss + 0.30*loss
+	}
+	st.samples++
+	st.failStreak = 0
+	st.cooldownUntil = time.Time{}
+	st.lastTriedAt = now
+}
+
+func (pt *portTracker) recordSuccess(port uint16, now time.Time) {
+	if pt == nil || port == 0 {
+		return
+	}
+	pt.mu.Lock()
+	defer pt.mu.Unlock()
+	if st, ok := pt.stats[port]; ok {
+		st.failStreak = 0
+		st.cooldownUntil = time.Time{}
+		st.lastTriedAt = now
+	}
+}
+
+func (pt *portTracker) recordFail(port uint16, now time.Time) {
+	if pt == nil || port == 0 {
+		return
+	}
+	pt.mu.Lock()
+	defer pt.mu.Unlock()
+	if st, ok := pt.stats[port]; ok {
+		st.failStreak++
+		shift := st.failStreak - 1
+		if shift > 4 {
+			shift = 4
+		}
+		cooldown := (15 * time.Second) << uint(shift)
+		if cooldown > 5*time.Minute {
+			cooldown = 5 * time.Minute
+		}
+		st.cooldownUntil = now.Add(cooldown)
+		st.lastTriedAt = now
+	}
+}
+
+func (pt *portTracker) pickPort(slotIdx int, excludePort uint16, now time.Time) uint16 {
+	if pt == nil {
+		return 0
+	}
+	pt.mu.Lock()
+	defer pt.mu.Unlock()
+	if len(pt.ports) == 0 {
+		return 0
+	}
+	if len(pt.ports) == 1 {
+		return pt.ports[0]
+	}
+
+	// Primary slot starts on primary port unless it is in failure cooldown or a
+	// clearly better alternate port has already been proven.
+	if slotIdx == 0 && excludePort == 0 {
+		p0 := pt.ports[0]
+		st0 := pt.stats[p0]
+		if st0 != nil && (st0.cooldownUntil.IsZero() || !now.Before(st0.cooldownUntil)) && st0.samples < 3 {
+			st0.lastTriedAt = now
+			return p0
+		}
+	}
+
+	// Initial exploration: spread initial slots across untried ports so every
+	// candidate port gets real RTT/loss telemetry quickly.
+	if slotIdx >= 0 && excludePort == 0 {
+		cand := pt.ports[slotIdx%len(pt.ports)]
+		if st := pt.stats[cand]; st != nil && st.samples == 0 && (st.cooldownUntil.IsZero() || !now.Before(st.cooldownUntil)) {
+			st.lastTriedAt = now
+			return cand
+		}
+	}
+	for _, p := range pt.ports {
+		if p == excludePort {
+			continue
+		}
+		st := pt.stats[p]
+		if st != nil && st.samples == 0 && (st.cooldownUntil.IsZero() || !now.Before(st.cooldownUntil)) {
+			st.lastTriedAt = now
+			return p
+		}
+	}
+
+	// Periodic exploration of stale alternate ports (every 2m) during outlier rotation.
+	if excludePort != 0 {
+		for _, p := range pt.ports {
+			if p == excludePort {
+				continue
+			}
+			st := pt.stats[p]
+			if st != nil && (st.cooldownUntil.IsZero() || !now.Before(st.cooldownUntil)) &&
+				!st.lastTriedAt.IsZero() && now.Sub(st.lastTriedAt) >= 2*time.Minute {
+				st.lastTriedAt = now
+				return p
+			}
+		}
+	}
+
+	// Exploitation: pick the lowest-cost healthy port: srtt * (1 + 5*loss).
+	pickBest := func(skipExclude bool) uint16 {
+		var bestPort uint16
+		bestScore := 1e18
+		for _, p := range pt.ports {
+			if skipExclude && p == excludePort {
+				continue
+			}
+			st := pt.stats[p]
+			if st == nil || (!st.cooldownUntil.IsZero() && now.Before(st.cooldownUntil)) {
+				continue
+			}
+			score := st.ewmaSRTTMs * (1.0 + 5.0*st.ewmaLoss)
+			if st.samples == 0 {
+				score = 150.0
+			}
+			if score < bestScore {
+				bestScore = score
+				bestPort = p
+			}
+		}
+		return bestPort
+	}
+
+	if p := pickBest(excludePort != 0); p != 0 {
+		pt.stats[p].lastTriedAt = now
+		return p
+	}
+	if p := pickBest(false); p != 0 {
+		pt.stats[p].lastTriedAt = now
+		return p
+	}
+	// All ports in cooldown: fall back to primary port.
+	return pt.ports[0]
+}
+
 type poolSlot struct {
 	mu            sync.Mutex
+	slotIdx       int
+	port          uint16
 	hasSession    atomic.Bool
+	draining      atomic.Bool
+	drainSince    time.Time
+	outlierSince  time.Time
 	fakeConn      *faketcp.ClientConn
 	paced         *PacedPacketConn
 	kcpSess       *kcp.UDPSession
@@ -89,9 +281,13 @@ func nextSlotRotateAfter(minAge time.Duration) time.Duration {
 }
 
 var (
-	slotStallNoRx      = 3 * time.Second
-	slotDeadNoRx       = 12 * time.Second
-	slotSilentDeadNoRx = 50 * time.Second
+	slotStallNoRx       = 3 * time.Second
+	slotDeadNoRx        = 12 * time.Second
+	slotSilentDeadNoRx  = 50 * time.Second
+	slotOutlierHold     = 12 * time.Second
+	slotOutlierMinAge   = 15 * time.Second
+	slotOutlierCooldown = 30 * time.Second
+	slotDrainAbortAfter = 60 * time.Second
 )
 
 func (s *poolSlot) isHealthyLocked() bool {
@@ -139,6 +335,10 @@ func (s *poolSlot) isDeadLocked(nowNs int64) (dead bool, noRx time.Duration, tm 
 
 func (s *poolSlot) closeLocked() {
 	s.hasSession.Store(false)
+	s.draining.Store(false)
+	s.drainSince = time.Time{}
+	s.outlierSince = time.Time{}
+	s.port = 0
 	if s.smuxSess != nil {
 		_ = s.smuxSess.Close()
 		s.smuxSess = nil
@@ -156,6 +356,7 @@ func (s *poolSlot) closeLocked() {
 type warmStreamEntry struct {
 	pipes     []net.Conn
 	loadFns   []func() int
+	metricFns []func() PipeMetrics
 	sessions  []*smux.Session
 	conns     []*faketcp.ClientConn
 	slots     []*poolSlot
@@ -209,7 +410,7 @@ func (s *poolSlot) inspectForBulk(splitBulk bool) (healthy bool, busy bool, scor
 }
 
 func (s *poolSlot) inspectWithStreams(splitBulk bool) (healthy bool, busy bool, score int, numStreams int) {
-	if !s.hasSession.Load() {
+	if !s.hasSession.Load() || s.draining.Load() {
 		return false, false, 0, 0
 	}
 	s.mu.Lock()
@@ -236,29 +437,36 @@ func (s *poolSlot) inspectWithStreams(splitBulk bool) (healthy bool, busy bool, 
 	return true, busy, score, numStreams
 }
 
-func (s *poolSlot) tryOpenExistingStream() (net.Conn, func() int, *smux.Session, *faketcp.ClientConn, bool) {
+func (s *poolSlot) tryOpenExistingStream() (net.Conn, func() int, func() PipeMetrics, *smux.Session, *faketcp.ClientConn, bool) {
+	if s.draining.Load() {
+		return nil, nil, nil, nil, nil, false
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.isHealthyLocked() {
-		return nil, nil, nil, nil, false
+		return nil, nil, nil, nil, nil, false
 	}
 	st, err := s.smuxSess.OpenStream()
 	if err != nil {
-		return nil, nil, nil, nil, false
+		return nil, nil, nil, nil, nil, false
 	}
 	s.noteStreamOpen(time.Now().UnixNano())
 	var loadFn func() int
+	var metricFn func() PipeMetrics
 	if s.paced != nil && s.fakeConn != nil && s.fakeConn.RemoteAddr() != nil {
 		paced := s.paced
 		peerAddr := s.fakeConn.RemoteAddr().String()
-		loadFn = func() int { return paced.PeerBusyScore(peerAddr) }
+		loadFn = func() int { return paced.InFlight(peerAddr) }
+		metricFn = func() PipeMetrics { return paced.PeerPipeMetrics(peerAddr) }
 	}
-	return st, loadFn, s.smuxSess, s.fakeConn, true
+	return st, loadFn, metricFn, s.smuxSess, s.fakeConn, true
 }
 
 type poolTarget struct {
 	serverAddr string
 	dialFn     DialFakeTCPFunc
+	dialPortFn DialFakeTCPPortFunc
+	ports      *portTracker
 }
 
 type ClientPool struct {
@@ -290,10 +498,11 @@ type ClientPool struct {
 	stripeCheckKick  chan struct{}
 	expressSlot      *poolSlot
 	expressDialWant  atomic.Bool
-	slotRotateMinAge atomic.Int64
-	slotIdleRotate   atomic.Int64
-	warmerWG         sync.WaitGroup
-	slots            []*poolSlot
+	slotRotateMinAge  atomic.Int64
+	slotIdleRotate    atomic.Int64
+	lastOutlierRotate time.Time
+	warmerWG          sync.WaitGroup
+	slots             []*poolSlot
 	rr               atomic.Uint64
 
 	closeMu sync.Mutex
@@ -321,7 +530,7 @@ func NewClientPool(dialFn DialFakeTCPFunc, cfg *config.Config, onReconnect func(
 	}
 	slots := make([]*poolSlot, n)
 	for i := range slots {
-		slots[i] = &poolSlot{}
+		slots[i] = &poolSlot{slotIdx: i}
 	}
 	var fecMem *FECMemoryStore
 	if cfg.KCP.AutoFECEnabled() && (cfg.ServerAddr != "" || cfg.KCP.FECMemoryPath != "") {
@@ -329,7 +538,7 @@ func NewClientPool(dialFn DialFakeTCPFunc, cfg *config.Config, onReconnect func(
 	}
 	var expressSlot *poolSlot
 	if cfg.AutoStripeEnabled() {
-		expressSlot = &poolSlot{}
+		expressSlot = &poolSlot{slotIdx: -1}
 	}
 	p := &ClientPool{
 		cfg:         cfg,
@@ -371,10 +580,33 @@ func (p *ClientPool) currentServerAddr() string {
 	return p.cfg.ServerAddr
 }
 
+// SetMultiPortDialer attaches a multi-port dialer and candidate port list (with
+// primary port at index 0) for automatic multi-port ECMP quality hunting.
+func (p *ClientPool) SetMultiPortDialer(ports []uint16, dialPortFn DialFakeTCPPortFunc) {
+	if len(ports) <= 1 || dialPortFn == nil {
+		return
+	}
+	cur := p.target.Load()
+	if cur == nil {
+		return
+	}
+	p.target.Store(&poolTarget{
+		serverAddr: cur.serverAddr,
+		dialFn:     cur.dialFn,
+		dialPortFn: dialPortFn,
+		ports:      newPortTracker(ports),
+	})
+}
+
 // UpdateTarget atomically replaces the dial target (e.g. after a DNS change),
 // flushes FEC memory for the previous server IP, discards pre-warmed streams,
 // and closes existing slots so subsequent streams reconnect to the new server.
 func (p *ClientPool) UpdateTarget(serverAddr string, newDialFn DialFakeTCPFunc) error {
+	return p.UpdateTargetPorts(serverAddr, nil, newDialFn, nil)
+}
+
+// UpdateTargetPorts atomically replaces both the dial target and optional multi-port dialer.
+func (p *ClientPool) UpdateTargetPorts(serverAddr string, ports []uint16, newDialFn DialFakeTCPFunc, dialPortFn DialFakeTCPPortFunc) error {
 	if newDialFn == nil {
 		return errors.New("newDialFn is required")
 	}
@@ -384,9 +616,15 @@ func (p *ClientPool) UpdateTarget(serverAddr string, newDialFn DialFakeTCPFunc) 
 	// Flush observed metrics for the previous server address before swapping.
 	_ = p.FlushFECMemory()
 
+	var pt *portTracker
+	if len(ports) > 1 && dialPortFn != nil {
+		pt = newPortTracker(ports)
+	}
 	p.target.Store(&poolTarget{
 		serverAddr: serverAddr,
 		dialFn:     newDialFn,
+		dialPortFn: dialPortFn,
+		ports:      pt,
 	})
 	p.fecNegotiated.Store(false)
 	p.maxBWNegotiated.Store(false)
@@ -422,6 +660,10 @@ drained:
 }
 
 func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isReconnect bool) error {
+	return p.dialSlotWithExcludeLocked(ctx, slot, isReconnect, 0)
+}
+
+func (p *ClientPool) dialSlotWithExcludeLocked(ctx context.Context, slot *poolSlot, isReconnect bool, excludePort uint16) error {
 	slot.closeLocked()
 
 	backoff := 200 * time.Millisecond
@@ -431,7 +673,24 @@ func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isRecon
 			return ErrPoolClosed
 		}
 		target := p.target.Load()
-		fakeConn, err := target.dialFn(ctx)
+		var fakeConn *faketcp.ClientConn
+		var err error
+		var dialedPort uint16
+		if target.dialPortFn != nil && target.ports != nil {
+			dialedPort = target.ports.pickPort(slot.slotIdx, excludePort, time.Now())
+			if dialedPort != 0 {
+				fakeConn, err = target.dialPortFn(ctx, dialedPort)
+				if err != nil {
+					target.ports.recordFail(dialedPort, time.Now())
+					excludePort = dialedPort // retry a different candidate port next attempt
+				} else {
+					target.ports.recordSuccess(dialedPort, time.Now())
+				}
+			}
+		}
+		if dialedPort == 0 {
+			fakeConn, err = target.dialFn(ctx)
+		}
 		if err != nil {
 			lastErr = err
 			select {
@@ -493,6 +752,10 @@ func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isRecon
 		slot.paced = paced
 		slot.kcpSess = kcpSess
 		slot.smuxSess = smuxSess
+		slot.port = dialedPort
+		slot.draining.Store(false)
+		slot.drainSince = time.Time{}
+		slot.outlierSince = time.Time{}
 		slot.hasSession.Store(true)
 		nowDial := time.Now()
 		slot.dialedAt = nowDial
@@ -632,48 +895,51 @@ func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isRecon
 	return fmt.Errorf("dial tunnel slot failed: %w", lastErr)
 }
 
-func (p *ClientPool) openSlotStream(ctx context.Context, slot *poolSlot) (net.Conn, func() int, error) {
+func (p *ClientPool) openSlotStream(ctx context.Context, slot *poolSlot) (net.Conn, func() int, func() PipeMetrics, error) {
 	slot.mu.Lock()
 	defer slot.mu.Unlock()
 
 	if p.isClosed() {
-		return nil, nil, ErrPoolClosed
+		return nil, nil, nil, ErrPoolClosed
 	}
 
-	makeLoadFn := func() func() int {
+	makeFns := func() (func() int, func() PipeMetrics) {
 		if slot.paced != nil && slot.fakeConn != nil && slot.fakeConn.RemoteAddr() != nil {
 			paced := slot.paced
 			peerAddr := slot.fakeConn.RemoteAddr().String()
-			return func() int { return paced.PeerBusyScore(peerAddr) }
+			return func() int { return paced.InFlight(peerAddr) }, func() PipeMetrics { return paced.PeerPipeMetrics(peerAddr) }
 		}
-		return nil
+		return nil, nil
 	}
 
 	if slot.isHealthyLocked() && !slot.isStalledLocked(time.Now().UnixNano()) {
 		if st, err := slot.smuxSess.OpenStream(); err == nil {
 			slot.noteStreamOpen(time.Now().UnixNano())
-			return st, makeLoadFn(), nil
+			lf, mf := makeFns()
+			return st, lf, mf, nil
 		}
 		// Session just died; fall through to reconnect.
 		if err := p.dialSlotLocked(ctx, slot, true); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		st, err := slot.smuxSess.OpenStream()
 		if err == nil {
 			slot.noteStreamOpen(time.Now().UnixNano())
 		}
-		return st, makeLoadFn(), err
+		lf, mf := makeFns()
+		return st, lf, mf, err
 	}
 
 	wasPreviouslyDialed := slot.fakeConn != nil || slot.smuxSess != nil
 	if err := p.dialSlotLocked(ctx, slot, wasPreviouslyDialed); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	st, err := slot.smuxSess.OpenStream()
 	if err == nil {
 		slot.noteStreamOpen(time.Now().UnixNano())
 	}
-	return st, makeLoadFn(), err
+	lf, mf := makeFns()
+	return st, lf, mf, err
 }
 
 func (p *ClientPool) ensureSlotDialed(ctx context.Context, slot *poolSlot) error {
@@ -821,6 +1087,12 @@ func (p *ClientPool) reapDeadSlots(now time.Time) {
 	nowNs := now.UnixNano()
 	needRedial := false
 	redialExpress := false
+	target := p.target.Load()
+	var pt *portTracker
+	if target != nil {
+		pt = target.ports
+	}
+
 	checkSlot := func(slot *poolSlot) (closed bool, noRx time.Duration, tm kcp.SessionTelemetry) {
 		if slot == nil || p.isClosed() {
 			return false, 0, tm
@@ -844,9 +1116,24 @@ func (p *ClientPool) reapDeadSlots(now time.Time) {
 		return closed, noRx, tm
 	}
 	wantStripe := int(p.curAutoStripe.Load())
+	if !p.cfg.AutoStripeEnabled() && int(p.cfg.StripeConns) > wantStripe {
+		wantStripe = int(p.cfg.StripeConns)
+	}
 	if wantStripe < 1 {
 		wantStripe = 1
 	}
+
+	type slotQual struct {
+		idx       int
+		slot      *poolSlot
+		port      uint16
+		srttMs    int32
+		loss      float64
+		age       time.Duration
+		numStream int
+	}
+	quals := make([]slotQual, 0, len(p.slots))
+
 	for i, slot := range p.slots {
 		if p.isClosed() {
 			return
@@ -859,8 +1146,158 @@ func (p *ClientPool) reapDeadSlots(now time.Time) {
 			if i == 0 || i < wantStripe {
 				needRedial = true
 			}
+			continue
+		}
+
+		// Finish rotating any previously marked draining slot ONLY once all active user
+		// streams have finished cleanly (never force-kill live user connections).
+		if slot.draining.Load() {
+			p.drainWarmEntriesForSlot(slot)
+			slot.mu.Lock()
+			if slot.isHealthyLocked() && slot.draining.Load() {
+				userStreams := slot.smuxSess.NumStreams() - int(slot.ctrlStreams.Load())
+				if userStreams <= 0 {
+					oldPort := slot.port
+					slot.closeLocked()
+					slot.mu.Unlock()
+					if i == 0 || i < wantStripe {
+						// Redial immediately in background avoiding the bad port if multi-port.
+						go func(sl *poolSlot, exPort uint16) {
+							dctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+							defer cancel()
+							sl.mu.Lock()
+							defer sl.mu.Unlock()
+							if p.isClosed() || sl.isHealthyLocked() {
+								return
+							}
+							if p.dialSlotWithExcludeLocked(dctx, sl, true, exPort) == nil && !p.isClosed() {
+								p.kickWarm()
+							}
+						}(slot, oldPort)
+					}
+					continue
+				}
+				// If long-lived streams keep this slot busy past slotDrainAbortAfter, cancel
+				// the drain gracefully instead of disrupting active connections.
+				if !slot.drainSince.IsZero() && now.Sub(slot.drainSince) >= slotDrainAbortAfter {
+					slot.draining.Store(false)
+					slot.drainSince = time.Time{}
+					slot.outlierSince = time.Time{}
+				}
+			}
+			slot.mu.Unlock()
+			continue
+		}
+
+		// Sample per-slot path quality for portTracker and chronic outlier detection.
+		slot.mu.Lock()
+		if slot.isHealthyLocked() && slot.paced != nil && slot.fakeConn != nil && slot.fakeConn.RemoteAddr() != nil {
+			m := slot.paced.PeerPipeMetrics(slot.fakeConn.RemoteAddr().String())
+			if m.SRTTMs <= 0 && slot.kcpSess != nil {
+				m.SRTTMs = slot.kcpSess.GetTelemetry().SRTTMs
+			}
+			if m.SRTTMs > 0 {
+				if pt != nil && slot.port != 0 {
+					pt.observe(slot.port, m.SRTTMs, m.LossRate, now)
+				}
+				nStreams := slot.smuxSess.NumStreams() - int(slot.ctrlStreams.Load())
+				if nStreams < 0 {
+					nStreams = 0
+				}
+				quals = append(quals, slotQual{
+					idx:       i,
+					slot:      slot,
+					port:      slot.port,
+					srttMs:    m.SRTTMs,
+					loss:      m.LossRate,
+					age:       now.Sub(slot.dialedAt),
+					numStream: nStreams,
+				})
+			}
+		}
+		slot.mu.Unlock()
+	}
+
+	// Chronic outlier slot rotation: when >=2 healthy non-draining slots have live
+	// RTT samples, evict at most one persistently degraded ECMP slot (make-before-break
+	// drain if busy, immediate redial if idle) so slow/lossy 4-tuples or congested ports
+	// are continuously hunted out.
+	if len(quals) >= 2 && (p.lastOutlierRotate.IsZero() || now.Sub(p.lastOutlierRotate) >= slotOutlierCooldown) {
+		bestSRTT := quals[0].srttMs
+		bestLoss := quals[0].loss
+		for _, q := range quals[1:] {
+			if q.srttMs < bestSRTT {
+				bestSRTT = q.srttMs
+			}
+			if q.loss < bestLoss {
+				bestLoss = q.loss
+			}
+		}
+		rttCut := (bestSRTT*175)/100 + 50
+		var worst *slotQual
+		worstScore := 0.0
+		for i := range quals {
+			q := &quals[i]
+			// Require either significant RTT degradation (> 1.75*best + 50ms) or severe
+			// persistent loss (>= 25% and +15% above best) so transient uplink bursts on
+			// healthy low-RTT slots never trigger false rotations.
+			isOutlier := q.srttMs > rttCut || (q.loss >= 0.25 && q.loss > bestLoss+0.15)
+			q.slot.mu.Lock()
+			if !isOutlier || q.age < slotOutlierMinAge {
+				q.slot.outlierSince = time.Time{}
+				q.slot.mu.Unlock()
+				continue
+			}
+			if q.slot.outlierSince.IsZero() {
+				q.slot.outlierSince = now
+			}
+			held := now.Sub(q.slot.outlierSince)
+			q.slot.mu.Unlock()
+			if held >= slotOutlierHold {
+				sc := float64(q.srttMs) * (1.0 + 5.0*q.loss)
+				if sc > worstScore {
+					worstScore = sc
+					worst = q
+				}
+			}
+		}
+		if worst != nil {
+			p.lastOutlierRotate = now
+			p.drainWarmEntriesForSlot(worst.slot)
+			worst.slot.mu.Lock()
+			if worst.slot.isHealthyLocked() && !worst.slot.draining.Load() {
+				userStreams := worst.slot.smuxSess.NumStreams() - int(worst.slot.ctrlStreams.Load())
+				oldPort := worst.slot.port
+				if fnPtr := p.fecLogf.Load(); fnPtr != nil && *fnPtr != nil {
+					(*fnPtr)("[pool] node=%s rotating outlier slot[%d] port=%d (srtt=%dms vs best=%dms, loss=%.1f%% vs best=%.1f%%, streams=%d)",
+						p.currentServerAddr(), worst.idx, oldPort, worst.srttMs, bestSRTT, worst.loss*100, bestLoss*100, userStreams)
+				}
+				if userStreams <= 0 {
+					worst.slot.closeLocked()
+					worst.slot.mu.Unlock()
+					go func(sl *poolSlot, exPort uint16) {
+						dctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+						defer cancel()
+						sl.mu.Lock()
+						defer sl.mu.Unlock()
+						if p.isClosed() || sl.isHealthyLocked() {
+							return
+						}
+						if p.dialSlotWithExcludeLocked(dctx, sl, true, exPort) == nil && !p.isClosed() {
+							p.kickWarm()
+						}
+					}(worst.slot, oldPort)
+				} else {
+					worst.slot.draining.Store(true)
+					worst.slot.drainSince = now
+					worst.slot.mu.Unlock()
+				}
+			} else {
+				worst.slot.mu.Unlock()
+			}
 		}
 	}
+
 	if p.expressSlot != nil && !p.isClosed() {
 		if closed, noRx, tm := checkSlot(p.expressSlot); closed {
 			if fnPtr := p.fecLogf.Load(); fnPtr != nil && *fnPtr != nil {
@@ -1266,7 +1703,7 @@ func (p *ClientPool) buildWarmEntry() (warmStreamEntry, bool) {
 		baseIdx := int(p.rr.Add(1)-1) % poolLen
 		for step := 0; step < poolLen; step++ {
 			slot := p.slots[(baseIdx+step)%poolLen]
-			st, loadFn, ss, fc, ok := slot.tryOpenExistingStream()
+			st, loadFn, metricFn, ss, fc, ok := slot.tryOpenExistingStream()
 			if !ok {
 				continue
 			}
@@ -1277,6 +1714,7 @@ func (p *ClientPool) buildWarmEntry() (warmStreamEntry, bool) {
 			return warmStreamEntry{
 				pipes:     []net.Conn{st},
 				loadFns:   []func() int{loadFn},
+				metricFns: []func() PipeMetrics{metricFn},
 				sessions:  []*smux.Session{ss},
 				conns:     []*faketcp.ClientConn{fc},
 				slots:     []*poolSlot{slot},
@@ -1323,6 +1761,7 @@ func (p *ClientPool) buildWarmEntry() (warmStreamEntry, bool) {
 	entry := warmStreamEntry{
 		pipes:     make([]net.Conn, stripeN),
 		loadFns:   make([]func() int, stripeN),
+		metricFns: make([]func() PipeMetrics, stripeN),
 		sessions:  make([]*smux.Session, stripeN),
 		conns:     make([]*faketcp.ClientConn, stripeN),
 		slots:     make([]*poolSlot, stripeN),
@@ -1330,13 +1769,14 @@ func (p *ClientPool) buildWarmEntry() (warmStreamEntry, bool) {
 	}
 	for i := 0; i < stripeN; i++ {
 		slot := p.slots[(baseIdx+i)%len(p.slots)]
-		st, loadFn, ss, fc, ok := slot.tryOpenExistingStream()
+		st, loadFn, metricFn, ss, fc, ok := slot.tryOpenExistingStream()
 		if !ok {
 			entry.closeAll()
 			return warmStreamEntry{}, false
 		}
 		entry.pipes[i] = st
 		entry.loadFns[i] = loadFn
+		entry.metricFns[i] = metricFn
 		entry.sessions[i] = ss
 		entry.conns[i] = fc
 		entry.slots[i] = slot
@@ -1397,7 +1837,7 @@ func (p *ClientPool) popWarmStream(wantCount int) (net.Conn, bool) {
 			entry.closeAll()
 			return nil, false
 		}
-		sc := NewStripedConnWithLoad(entry.pipes, entry.loadFns)
+		sc := NewStripedConnWithMetrics(entry.pipes, entry.loadFns, entry.metricFns)
 		if p.stripeReinject.Load() {
 			sc.SetReinjectPolicy(p.makeReinjectPolicy(p.slots[0]))
 			sc.SetReinject(true)
@@ -1411,14 +1851,15 @@ func (p *ClientPool) openStreamsOnSlots(idxs []int) (net.Conn, bool) {
 		return nil, false
 	}
 	if len(idxs) == 1 {
-		st, _, _, _, ok := p.slots[idxs[0]].tryOpenExistingStream()
+		st, _, _, _, _, ok := p.slots[idxs[0]].tryOpenExistingStream()
 		return st, ok
 	}
 	type openRes struct {
-		pipe   net.Conn
-		loadFn func() int
-		slot   *poolSlot
-		ok     bool
+		pipe     net.Conn
+		loadFn   func() int
+		metricFn func() PipeMetrics
+		slot     *poolSlot
+		ok       bool
 	}
 	results := make([]openRes, len(idxs))
 	var wg sync.WaitGroup
@@ -1427,9 +1868,9 @@ func (p *ClientPool) openStreamsOnSlots(idxs []int) (net.Conn, bool) {
 		go func(pos, slotIdx int) {
 			defer wg.Done()
 			sl := p.slots[slotIdx]
-			st, loadFn, _, _, ok := sl.tryOpenExistingStream()
+			st, loadFn, metricFn, _, _, ok := sl.tryOpenExistingStream()
 			if ok {
-				results[pos] = openRes{pipe: st, loadFn: loadFn, slot: sl, ok: true}
+				results[pos] = openRes{pipe: st, loadFn: loadFn, metricFn: metricFn, slot: sl, ok: true}
 			}
 		}(i, idx)
 	}
@@ -1437,11 +1878,13 @@ func (p *ClientPool) openStreamsOnSlots(idxs []int) (net.Conn, bool) {
 
 	pipes := make([]net.Conn, 0, len(idxs))
 	loadFns := make([]func() int, 0, len(idxs))
+	metricFns := make([]func() PipeMetrics, 0, len(idxs))
 	succSlots := make([]*poolSlot, 0, len(idxs))
 	for _, r := range results {
 		if r.ok {
 			pipes = append(pipes, r.pipe)
 			loadFns = append(loadFns, r.loadFn)
+			metricFns = append(metricFns, r.metricFn)
 			succSlots = append(succSlots, r.slot)
 		}
 	}
@@ -1469,7 +1912,7 @@ func (p *ClientPool) openStreamsOnSlots(idxs []int) (net.Conn, bool) {
 		}
 		return nil, false
 	}
-	sc := NewStripedConnWithLoad(pipes, loadFns)
+	sc := NewStripedConnWithMetrics(pipes, loadFns, metricFns)
 	if p.stripeReinject.Load() {
 		sc.SetReinjectPolicy(p.makeReinjectPolicy(succSlots[0]))
 		sc.SetReinject(true)
@@ -1505,7 +1948,7 @@ func (p *ClientPool) OpenStream(ctx context.Context) (net.Conn, error) {
 				express := p.slots[1]
 				eh, eb, es := express.inspect()
 				if eh && (!eb || es < slot0Score) {
-					if st, _, _, _, ok := express.tryOpenExistingStream(); ok {
+					if st, _, _, _, _, ok := express.tryOpenExistingStream(); ok {
 						p.kickWarm()
 						return st, nil
 					}
@@ -1519,7 +1962,7 @@ func (p *ClientPool) OpenStream(ctx context.Context) (net.Conn, error) {
 		}
 		poolLen := p.singleSlotLimit()
 		idx := int(p.rr.Add(1)-1) % poolLen
-		st, _, err := p.openSlotStream(ctx, p.slots[idx])
+		st, _, _, err := p.openSlotStream(ctx, p.slots[idx])
 		if err == nil {
 			p.kickWarm()
 		}
@@ -1586,7 +2029,7 @@ func (p *ClientPool) OpenStream(ctx context.Context) (net.Conn, error) {
 			if express != nil {
 				eh, eb, _, eStreams := express.inspectWithStreams(false)
 				if eh && !eb && eStreams < 2 {
-					if st, _, _, _, ok := express.tryOpenExistingStream(); ok {
+					if st, _, _, _, _, ok := express.tryOpenExistingStream(); ok {
 						p.kickWarm()
 						return st, nil
 					}
@@ -1617,7 +2060,7 @@ func (p *ClientPool) OpenStream(ctx context.Context) (net.Conn, error) {
 				}
 			}
 			// Cold boot: zero healthy slots — dial slot[0] synchronously and let background dialer fill the rest.
-			st, _, err := p.openSlotStream(ctx, p.slots[0])
+			st, _, _, err := p.openSlotStream(ctx, p.slots[0])
 			if err == nil {
 				p.kickDialSlots(stripeN)
 				p.kickWarm()
@@ -1634,29 +2077,48 @@ func (p *ClientPool) OpenStream(ctx context.Context) (net.Conn, error) {
 	if !p.cfg.AutoStripeEnabled() {
 		baseIdx = int(p.rr.Add(1)-1) % len(p.slots)
 	}
+	// If any slot is gracefully draining for outlier rotation and at least 2 non-draining
+	// slots are available, bond the non-draining slots so new streams bypass the outlier
+	// while active streams on the draining slot finish with zero disruption.
+	chosenSlots := make([]*poolSlot, 0, stripeN)
+	for i := 0; i < len(p.slots) && len(chosenSlots) < stripeN; i++ {
+		sl := p.slots[(baseIdx+i)%len(p.slots)]
+		if !sl.draining.Load() {
+			chosenSlots = append(chosenSlots, sl)
+		}
+	}
+	if len(chosenSlots) < 2 {
+		chosenSlots = chosenSlots[:0]
+		for i := 0; i < stripeN; i++ {
+			chosenSlots = append(chosenSlots, p.slots[(baseIdx+i)%len(p.slots)])
+		}
+	}
+	useN := len(chosenSlots)
 	flowID := randomFlowID()
-	pipes := make([]net.Conn, stripeN)
-	loadFns := make([]func() int, stripeN)
-	errs := make([]error, stripeN)
+	pipes := make([]net.Conn, useN)
+	loadFns := make([]func() int, useN)
+	metricFns := make([]func() PipeMetrics, useN)
+	errs := make([]error, useN)
 
 	var wg sync.WaitGroup
-	for i := 0; i < stripeN; i++ {
+	for i := 0; i < useN; i++ {
 		wg.Add(1)
 		go func(pipeIdx int) {
 			defer wg.Done()
-			slot := p.slots[(baseIdx+pipeIdx)%len(p.slots)]
-			st, loadFn, err := p.openSlotStream(ctx, slot)
+			slot := chosenSlots[pipeIdx]
+			st, loadFn, metricFn, err := p.openSlotStream(ctx, slot)
 			if err != nil {
 				errs[pipeIdx] = err
 				return
 			}
-			if err := writeStripePipeHeader(st, flowID, uint8(stripeN), uint8(pipeIdx)); err != nil {
+			if err := writeStripePipeHeader(st, flowID, uint8(useN), uint8(pipeIdx)); err != nil {
 				_ = st.Close()
 				errs[pipeIdx] = err
 				return
 			}
 			pipes[pipeIdx] = st
 			loadFns[pipeIdx] = loadFn
+			metricFns[pipeIdx] = metricFn
 		}(i)
 	}
 	wg.Wait()
@@ -1671,7 +2133,7 @@ func (p *ClientPool) OpenStream(ctx context.Context) (net.Conn, error) {
 			return nil, err
 		}
 	}
-	sc := NewStripedConnWithLoad(pipes, loadFns)
+	sc := NewStripedConnWithMetrics(pipes, loadFns, metricFns)
 	if p.stripeReinject.Load() {
 		sc.SetReinjectPolicy(p.makeReinjectPolicy(p.slots[baseIdx]))
 		sc.SetReinject(true)
