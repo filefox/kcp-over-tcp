@@ -76,35 +76,36 @@ All results below are **single-thread (`1-stream`)** HTTP/HTTPS transfers on **`
 
 ---
 
-## 4. Live WAN (`v2.0.0`, Evening Peak `1-stream` HTTPS vs Direct TCP+TLS)
+## 4. Live WAN (`v2.0.1`, Daytime `1-stream` HTTPS vs Direct TCP+TLS)
 
-All 7 VPS nodes run `v2.0.0` on `:443` (`share_port: true` with Caddy, PQ `X25519MLKEM768` + `v2` envelope, `cipher: auto` negotiating `aes-128-gcm`, `StreamFEC` enabled). The 7-endpoint Linux gateway sets top-level `kcp.max_bandwidth_mbps: 1000` and `kcp.max_up_bandwidth_mbps: 60` (matching the local ~50 Mbps asymmetric ISP uplink while preserving full 1000 Mbps downlink).
+All 8 VPS nodes run `v2.0.1` on `:443` (`share_port: true` with Caddy, PQ `X25519MLKEM768` + `v2` envelope, `cipher: auto` negotiating `aes-128-gcm`, `StreamFEC` enabled). The 8-endpoint Linux gateway sets top-level `kcp.max_bandwidth_mbps: 1000` and `kcp.max_up_bandwidth_mbps: 60` (matching the local ~50 Mbps asymmetric ISP uplink while preserving full 1000 Mbps downlink).
 
-**Direct TCP+TLS baseline (no proxy, `1-stream`, 20:45 local evening peak)**:
-- `1 GiB (20 s)` OVH EU average: **`3.49 MiB/s`**
-- `CF 50 MiB`: **`0.46 MiB/s`** (`9.1 MiB` in `20.0 s`)
-- `10× 64 KiB` CF (`n=10`): **`1,120.4 ms` avg / `1,031.5 ms` med / `1,995.9 ms` max**
+**Direct TCP+TLS baseline (no proxy, `1-stream`, 10:45 local daytime)**:
+- `1 GiB (20 s)` OVH EU average: **`10.31 MiB/s`**
+- `CF 50 MiB`: **`9.63 MiB/s`** (`5.19 s`)
+- `10× 64 KiB` CF (`n=9`): **`746.8 ms` avg / `639.1 ms` med / `1,083.8 ms` max**
 
 ### IPv4 Nodes (`1 GiB / 20 s` Avg, `CF 50 MiB`, `10× 64 KiB`, Gateway CPU & RSS)
 
-| Anonymized Node | `1 GiB (20 s)` Avg (vs Direct `3.49`) | `CF 50 MiB` T1 / T2 (vs Direct `0.46`) | `64 KiB` Avg / Med / Max (vs Direct `1,031.5`) | Gateway CPU (`20 s`, `1.8 GHz`) | Gateway RSS |
+| Anonymized Node | `1 GiB (20 s)` Avg (vs Direct `10.31`) | `CF 50 MiB` T1 / T2 (vs Direct `9.63`) | `64 KiB` Avg / Med / Max (vs Direct `639.1`) | Gateway CPU (`20 s`, `1.8 GHz`) | Gateway RSS |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **US VPS A** (`1000M`, `fastcgo`) | **`24.86 MiB/s`** (**`7.1×`**) | `16.94 /` **`34.67 MiB/s`** (**`75.4×`**) | `435.6 /` **`418.6`** `/ 581.1 ms` | `24.1%` | `130.6 MiB` |
-| **JP VPS B** (`2500M`, `fastcgo`) | **`19.86 MiB/s`** (**`5.7×`**) | `20.18 /` **`26.86 MiB/s`** (**`58.4×`**) | `393.2 /` **`346.4`** `/ 549.8 ms` | `36.0%` | `179.6 MiB` |
-| **HK VPS C** (`200M`, `fastcgo`) | **`12.85 MiB/s`** (**`3.7×`**) | **`15.29`** `/ 14.71 MiB/s` (**`33.2×`**) | `207.2 /` **`188.0`** `/ 363.4 ms` | `23.3%` | `198.4 MiB` |
-| **HK VPS A** (`1000M`, `fastcgo`) | **`6.32 MiB/s`** (**`1.8×`**) | `3.43 /` **`7.25 MiB/s`** (**`15.8×`**) | `598.3 /` **`554.2`** `/ 828.3 ms` | `16.4%` | `174.3 MiB` |
-| **US VPS B** (`200M`, `static`) | **`6.23 MiB/s`** (**`1.8×`**) | **`6.47`** `/ 5.73 MiB/s` (**`14.1×`**) | `395.0 /` **`384.1`** `/ 424.5 ms` | `13.8%` | `164.9 MiB` |
-| **HK VPS B** (`300M`, `fastcgo`) | **`3.88 MiB/s`** (**`1.1×`**) | **`5.68`** `/ 4.13 MiB/s` (**`12.3×`**) | `530.5 /` **`488.7`** `/ 694.0 ms` | `14.4%` | `198.8 MiB` |
-| **JP VPS A** (`1000M`, `fastcgo`) | **`3.13 MiB/s`** | `3.74 /` **`4.82 MiB/s`** (**`10.5×`**) | `1,037.9 /` **`955.1`** `/ 1,937.0 ms` | `13.0%` | `187.6 MiB` |
+| **JP VPS B** (`2500M`, `fastcgo`) | **`24.42 MiB/s`** (**`2.4×`**) | `31.61 /` **`42.56 MiB/s`** (**`4.4×`**) | `352.0 /` **`341.0`** `/ 492.6 ms` | `27.4%` | `104.9 MiB` |
+| **US VPS A** (`1000M`, `fastcgo`) | **`21.43 MiB/s`** (**`2.1×`**) | `16.62 /` **`41.59 MiB/s`** (**`4.3×`**) | `459.2 /` **`430.7`** `/ 607.6 ms` | `17.5%` | `87.6 MiB` |
+| **HK VPS A** (`1000M`, `fastcgo`) | **`20.93 MiB/s`** (**`2.0×`**) | `3.75 /` **`31.47 MiB/s`** (**`3.3×`**) | `458.4 /` **`448.1`** `/ 490.7 ms` | `25.4%` | `165.4 MiB` |
+| **HK VPS C** (`200M`, `fastcgo`) | **`15.90 MiB/s`** (**`1.5×`**) | `14.17 /` **`17.95 MiB/s`** (**`1.9×`**) | `126.6 /` **`119.8`** `/ 208.4 ms` | `22.0%` | `150.2 MiB` |
+| **US VPS B** (`200M`, `static`) | **`8.28 MiB/s`** | **`7.16`** `/ 6.85 MiB/s` | `432.9 /` **`431.2`** `/ 455.8 ms` | `13.8%` | `155.9 MiB` |
+| **JP VPS A** (`1000M`, `fastcgo`) | **`7.70 MiB/s`** | `8.97 /` **`12.87 MiB/s`** (**`1.3×`**) | `838.6 /` **`793.5`** `/ 1,225.2 ms` | `13.4%` | `148.2 MiB` |
+| **JP VPS C** (`1000M`, `fastcgo`) | **`6.28 MiB/s`** | `7.07 /` **`8.24 MiB/s`** | `964.3 /` **`907.9`** `/ 1,513.6 ms` | `12.6%` | `119.1 MiB` |
+| **HK VPS B** (`300M`, `fastcgo`)* | `0.13 MiB/s` | `0.32 / 0.21 MiB/s` | `1,868.0 / 670.1 / 4,663.9 ms` | `4.3%` | `152.3 MiB` |
 
-*Note: Gateway CPU in the table above was sampled under default `turbo = auto` (`1.8 GHz` base clock). Final 7-endpoint Linux gateway RSS (14 VLESS/HTTP listeners sharing one `RawLink` + `ClientMux`): **`175.4 MiB`**.*
+*Note: Gateway CPU in the table above was sampled under default `turbo = auto` (`1.8 GHz` base clock). Final 8-endpoint Linux gateway RSS (16 VLESS/HTTP listeners sharing one `RawLink` + `ClientMux`): **`165.8 MiB`**. During this run, **HK VPS B** experienced severe ~40–60% ISP QoS policer drops on `:443`.*
 
-### Asymmetric Home-Fiber Upload & Concurrent Loaded Latency (`v2.0.0`, `JP VPS B`, ~50M ISP Uplink)
+### Asymmetric Home-Fiber Upload & Concurrent Loaded Latency (`v2.0.1`, `JP VPS B`, ~50M ISP Uplink)
 
-| Metric | Direct TCP+TLS (No Proxy) | `v2.0.0` (`max_up: 60`, Bidirectional Express Lane) |
+| Metric | Direct TCP+TLS (No Proxy) | `v2.0.1` (`max_up: 60`, Bidirectional Express Lane) |
 | :--- | :---: | :---: |
-| **`20 MiB` Single-Stream HTTPS Upload** | `5.11 MB/s` (`~40.9 Mbps`) | **`4.13–5.19 MB/s`** (`~33.0–41.5 Mbps`, near physical uplink limit) |
-| **Concurrent `generate_204` Latency During Full Upload (`n=17`)** | — | **`147.7 ms` med / `206.6 ms` max** (`min 137.3 ms`, zero bufferbloat spikes) |
+| **`20 MiB` Single-Stream HTTPS Upload** | `5.66 MB/s` (`~45.3 Mbps`) | **`3.38–3.87 MB/s`** (`~27.0–31.0 Mbps`) |
+| **Concurrent `generate_204` Latency During Full Upload (`n=14`)** | — | **`189.5 ms` med / `501.3 ms` max** (`min 142.7 ms`) |
 
 ### Native IPv6 Tunnels (reference baseline, 25 MB HTTPS, `stripe: 3`, `FEC 10/3`)
 
