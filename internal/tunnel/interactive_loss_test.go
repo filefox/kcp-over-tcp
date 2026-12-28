@@ -213,3 +213,139 @@ func TestPeerPipeMetricsCapturesPerPipeRXLoss(t *testing.T) {
 		t.Fatalf("expected PeerPipeMetrics.LossRate >= 0.25 on 40%% RX-loss pipe, got %.3f", m.LossRate)
 	}
 }
+
+func TestInteractiveExtOOBHoldAndReconnectRestore(t *testing.T) {
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 244), Port: 40443}
+	mc := newFakeAckPacketConn(peer)
+	defer mc.Close()
+
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		MTU:           1350,
+		DataShards:    10,
+		ParityShards:  3,
+		BandwidthMbps: 600,
+	}
+	pacer := WrapBrutalPacketConn(mc, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+
+	sess, err := kcp.NewConn2(peer, nil, 10, 3, mc)
+	if err != nil {
+		t.Fatalf("NewConn2: %v", err)
+	}
+	defer sess.Close()
+	pacer.RegisterKCPSession(peer, sess)
+	pacer.EnableSessionFECCaps(peer, sess, true, true, true)
+	pacer.AttachSessionOOB(peer, sess)
+
+	ps := pacer.getPeer(peer)
+	hp := ps.host
+	hp.mu.Lock()
+	hp.activeFECPct.Store(30)
+	hp.peerSteadyHasSample = true
+	hp.peerSteadyLoss = 0.45
+	hp.mu.Unlock()
+
+	sendOOB := func(permille uint16, exp, lost uint32) {
+		pkt := encodeLossReportOOB(permille, 0, exp, lost, 0, 0, false)
+		if err := sess.SendOOB(pkt[:]); err != nil {
+			t.Fatalf("SendOOB: %v", err)
+		}
+		select {
+		case wire := <-mc.txCh:
+			mc.rxCh <- wire
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for OOB wire frame")
+		}
+	}
+
+	// 1. Severe 45% forward OOB loss raises activeFECPct well above fecMemMaxInitPct (60%).
+	sendOOB(450, 40, 18)
+	dl := time.Now().Add(time.Second)
+	for hp.activeFECPct.Load() < 80 && time.Now().Before(dl) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := hp.activeFECPct.Load(); got < 80 {
+		t.Fatalf("expected ext-oob >= 80%% at 45%% loss, got %d%%", got)
+	}
+
+	// 2. A brief 100ms calm OOB sample (0% loss) + clean reverse RX packets MUST NOT
+	// silently chop activeFECPct back to 60% or 30% during the 45s interactive hold.
+	sendOOB(0, 44, 18)
+	time.Sleep(25 * time.Millisecond)
+	for i := uint32(1); i <= 32; i++ {
+		rxPkt := makeKCPPkt(true, kcpCmdPush, i, 200)
+		una, hasUNA, isFECData, isFECParity, isBypass, isPush, pushSN := pacer.inspectIncoming(rxPkt)
+		pacer.recordIncomingPacketForPeer(ps, una, len(rxPkt), hasUNA, isFECData, isFECParity, isBypass, isPush, pushSN)
+	}
+	if got := hp.activeFECPct.Load(); got < 80 {
+		t.Fatalf("ReadFrom chopped interactive ext-oob FEC down to %d%%, want >= 80%%", got)
+	}
+
+	// 3. Full slot disconnect & reconnect: after UnregisterKCPSession + RegisterKCPSession +
+	// EnableSessionFECCaps, the new session immediately restores high ext-FEC from recentPeerRawLoss.
+	pacer.UnregisterKCPSession(peer, sess)
+	sess2, err := kcp.NewConn2(peer, nil, 10, 3, mc)
+	if err != nil {
+		t.Fatalf("NewConn2 sess2: %v", err)
+	}
+	defer sess2.Close()
+	pacer.RegisterKCPSession(peer, sess2)
+	pacer.EnableSessionFECCaps(peer, sess2, true, true, true)
+	if got := hp.activeFECPct.Load(); got < 70 {
+		t.Fatalf("expected reconnect EnableSessionFECCaps to restore ext-FEC >= 70%%, got %d%%", got)
+	}
+}
+
+func TestInteractiveStallReinjectBelowBulkThreshold(t *testing.T) {
+	a0, b0 := net.Pipe()
+	a1, b1 := net.Pipe()
+	p0Delay := &delayedWriteConn{Conn: a0, delay: 220 * time.Millisecond}
+	p1Fast := &delayedWriteConn{Conn: a1, delay: 1 * time.Millisecond}
+
+	var loadMu sync.Mutex
+	inFlight0 := 0
+	inFlight1 := 0
+	loadFns := []func() int{
+		func() int { loadMu.Lock(); defer loadMu.Unlock(); return inFlight0 },
+		func() int { loadMu.Lock(); defer loadMu.Unlock(); return inFlight1 },
+	}
+
+	scSend := NewStripedConnWithLoad([]net.Conn{p0Delay, p1Fast}, loadFns)
+	scSend.SetReinjectPolicy(func() (bool, time.Duration) { return true, 100 * time.Millisecond })
+	scSend.SetInteractiveDupPolicy(func() bool { return false }) // isolate stall reinject, not dupFirst
+	scSend.SetReinject(true)
+	scRecv := NewStripedConn([]net.Conn{b0, b1})
+	defer scSend.Close()
+	defer scRecv.Close()
+
+	// Write a 12 KiB interactive webpage chunk -> lands on pipe 0 (delayed 220ms).
+	chunk0 := bytes.Repeat([]byte("WEB-HTML-CHUNK0-"), 768)
+	if _, err := scSend.Write(chunk0); err != nil {
+		t.Fatalf("write chunk0: %v", err)
+	}
+	// Simulate pipe 0 stalling with small interactive inFlight=12 (well below bulk 256 threshold).
+	time.Sleep(130 * time.Millisecond)
+	loadMu.Lock()
+	inFlight0 = 12
+	inFlight1 = 0
+	loadMu.Unlock()
+
+	chunk1 := bytes.Repeat([]byte("WEB-HTML-CHUNK1-"), 768)
+	if _, err := scSend.Write(chunk1); err != nil {
+		t.Fatalf("write chunk1: %v", err)
+	}
+	go func() { _ = scSend.CloseWrite() }()
+
+	got, err := io.ReadAll(scRecv)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	want := append(append([]byte(nil), chunk0...), chunk1...)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("payload mismatch: got %d bytes, want %d bytes", len(got), len(want))
+	}
+	if scSend.ReinjectCount() == 0 {
+		t.Fatal("expected interactive stall reinject to fire at inFlight=12 (<256 bulk threshold)")
+	}
+}

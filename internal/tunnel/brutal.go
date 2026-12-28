@@ -2073,6 +2073,17 @@ func (p *PacedPacketConn) EnableSessionFECCaps(addr net.Addr, sess *kcp.UDPSessi
 		hp.sessCaps[sess] = caps
 		p.syncHostCapFlagsLocked(hp)
 		pct := int(hp.activeFECPct.Load())
+		// If this host recently observed heavy forward OOB loss (e.g. across a slot
+		// reconnect during a loss storm), immediately restore ext-FEC protection.
+		if hp.extFEC.Load() && !hp.policerCapActive && !hp.congested &&
+			!hp.recentPeerRawAt.IsZero() && now.Sub(hp.recentPeerRawAt) <= 5*time.Minute && hp.recentPeerRawLoss >= 0.12 {
+			want := p.extDesiredFECPctLocked(hp, hp.recentPeerRawLoss, hp.lossEWMA, p.maxFECPctForHost(hp))
+			if want > pct {
+				p.setActiveFECLocked(hp, want)
+				hp.fecExtUpAt = now
+				pct = int(hp.activeFECPct.Load())
+			}
+		}
 		sessMax := p.maxFECPctForCaps(caps)
 		if pct > sessMax {
 			pct = sessMax
@@ -2271,7 +2282,13 @@ func (p *PacedPacketConn) AttachSessionOOB(addr net.Addr, sess *kcp.UDPSession) 
 		hp.peerRawExp = rxExp
 		hp.peerRawLost = rxLost
 		hp.peerRawLastAt = now
-		hp.recentPeerRawLoss = hp.peerRawLoss
+		// Fast-attack / slow-decay memory for interactive forward loss so a single
+		// calm 100ms OOB window cannot wipe out an active 25-75% loss storm.
+		if hp.recentPeerRawAt.IsZero() || now.Sub(hp.recentPeerRawAt) > 2*time.Minute || hp.peerRawLoss >= hp.recentPeerRawLoss {
+			hp.recentPeerRawLoss = hp.peerRawLoss
+		} else {
+			hp.recentPeerRawLoss = 0.85*hp.recentPeerRawLoss + 0.15*hp.peerRawLoss
+		}
 		hp.recentPeerRawAt = now
 		hp.peerBurstLevel = flags & lossReportFlagBurstMask
 		if hasOWD {
@@ -7081,14 +7098,20 @@ func (p *PacedPacketConn) recordIncomingPacketWithTSForPeer(ps *peerSession, una
 				p.updateAckDupLocked(ps.host)
 				tailP = p.tailLossPermilleLocked(ps.host)
 				if p.autoFEC && (ps.host.dynamicFEC.Load() || ps.host.extFEC.Load()) && ps.host.lastFlowNs.Load() == 0 {
+					nowRx := time.Unix(0, nowNs)
+					hasRecentPeerOOB := !ps.host.recentPeerRawAt.IsZero() && nowRx.Sub(ps.host.recentPeerRawAt) <= 5*time.Minute && ps.host.recentPeerRawLoss > 0
 					maxAckPct := p.maxFECPctForHost(ps.host)
-					if maxAckPct > fecMemMaxInitPct {
+					// Keep the 60% cap only when estimating purely from reverse-direction RX loss
+					// without fresh forward OOB feedback; when peer OOB reports extreme forward loss
+					// (e.g. 25-75% evening-peak), allow full extFEC ceiling (up to 95%) so ReadFrom
+					// never chops down an active ext-oob escalation on the very next RX packet.
+					if !(ps.host.extFEC.Load() && hasRecentPeerOOB) && maxAckPct > fecMemMaxInitPct {
 						maxAckPct = fecMemMaxInitPct
 					}
 					effLoss := ps.host.rxRawLossEWMA
 					// Never let lower reverse-direction RX loss (e.g. clean uplink) drag down
 					// forward TX FEC when recent peer OOB feedback reported heavy forward loss.
-					if !ps.host.recentPeerRawAt.IsZero() && time.Unix(0, nowNs).Sub(ps.host.recentPeerRawAt) <= 5*time.Minute && ps.host.recentPeerRawLoss > effLoss {
+					if hasRecentPeerOOB && ps.host.recentPeerRawLoss > effLoss {
 						effLoss = ps.host.recentPeerRawLoss
 					}
 					var wantAckFEC int
@@ -7106,12 +7129,22 @@ func (p *PacedPacketConn) recordIncomingPacketWithTSForPeer(ps *peerSession, una
 					if wantAckFEC > curAckFEC {
 						p.setActiveFECLocked(ps.host, wantAckFEC)
 					} else if curAckFEC > p.maxFECPct {
-						targetAckFEC := wantAckFEC
-						if targetAckFEC < p.maxFECPct {
-							targetAckFEC = p.maxFECPct
-						}
-						if targetAckFEC < curAckFEC {
-							p.setActiveFECLocked(ps.host, targetAckFEC)
+						// Never silently slam interactive ext-FEC back down to 30% on brief RX/OOB dips:
+						// hold for 45s after any ext-oob/ext-loss boost, then step down gently (-10% / 10s).
+						holdUp := !ps.host.fecExtUpAt.IsZero() && nowRx.Sub(ps.host.fecExtUpAt) < 45*time.Second
+						stepCooled := ps.host.lastFECDownAt.IsZero() || nowRx.Sub(ps.host.lastFECDownAt) >= 10*time.Second
+						if !holdUp && stepCooled && wantAckFEC <= curAckFEC-10 {
+							targetAckFEC := curAckFEC - 10
+							if targetAckFEC < wantAckFEC {
+								targetAckFEC = wantAckFEC
+							}
+							if targetAckFEC < p.maxFECPct {
+								targetAckFEC = p.maxFECPct
+							}
+							if targetAckFEC < curAckFEC {
+								p.setActiveFECLocked(ps.host, targetAckFEC)
+								ps.host.lastFECDownAt = nowRx
+							}
 						}
 					}
 				}

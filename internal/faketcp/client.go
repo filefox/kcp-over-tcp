@@ -1172,10 +1172,11 @@ func (c *ClientConn) keepaliveLoop() {
 	isTLS := c.cfg.TLS.Enabled
 	nextWait := func() time.Duration {
 		if isTLS {
-			// Variable-interval keepalive in [12s, 22s) so idle flows avoid
-			// conspicuous 5-10s Ping-Pong bursts while staying well below
-			// serverDeadNoRx (35s), slotSilentDeadNoRx (50s), and NAT timeouts.
-			return 12*time.Second + time.Duration(cryptoRandUint32()%10000)*time.Millisecond
+			// Variable-interval keepalive in [7s, 13s) so idle flows avoid
+			// fixed-periodicity signatures while staying safely below aggressive
+			// corporate NAT/firewall idle timeouts (15-20s), slotSilentStallNoRx
+			// (18s), slotSilentDeadNoRx (28s), and serverDeadNoRx (35s).
+			return 7*time.Second + time.Duration(cryptoRandUint32()%6000)*time.Millisecond
 		}
 		// Randomize heartbeat interval in [0.75x, 1.50x] to eliminate fixed periodic spikes.
 		jitterPct := 75 + int(cryptoRandUint32()%76)
@@ -1194,13 +1195,13 @@ func (c *ClientConn) keepaliveLoop() {
 		case <-timer.C:
 			if isTLS {
 				sinceRx := time.Since(time.Unix(0, c.lastRxNano.Load()))
-				if sinceRx < 10*time.Second {
-					timer.Reset(5*time.Second + time.Duration(cryptoRandUint32()%5000)*time.Millisecond)
+				if sinceRx < 6*time.Second {
+					timer.Reset(3*time.Second + time.Duration(cryptoRandUint32()%3000)*time.Millisecond)
 					continue
 				}
 				c.sendV2Keepalive(false)
-				if sinceRx >= 20*time.Second {
-					timer.Reset(3*time.Second + time.Duration(cryptoRandUint32()%3000)*time.Millisecond)
+				if sinceRx >= 12*time.Second {
+					timer.Reset(2*time.Second + time.Duration(cryptoRandUint32()%2000)*time.Millisecond)
 					continue
 				}
 			} else {

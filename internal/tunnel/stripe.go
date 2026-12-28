@@ -480,12 +480,21 @@ func (sc *StripedConn) maybeReinjectStalledPipe(bestIdx int, bestInFlight int) {
 
 	// Find any sibling pipe whose KCP in-flight backlog has spiked sharply above the
 	// healthiest pipe while its head chunk has remained un-advanced for >= stallAge.
+	// Also rescue interactive (<256 KiB) or explicitly stalled pipes whose small
+	// webpage/API chunks never reach the bulk 256-segment threshold.
+	interactiveFlow := sc.decayedAttainedLocked(nowNs) < 256*1024
 	for i := range sc.pipes {
 		if i == bestIdx || i >= len(sc.loadFns) || sc.loadFns[i] == nil {
 			continue
 		}
 		inFlight := sc.loadFns[i]()
-		if inFlight < stripeReinjectMinInFlight || inFlight < bestInFlight*3+128 {
+		bulkStalled := inFlight >= stripeReinjectMinInFlight && inFlight >= bestInFlight*3+128
+		pipeStalled := false
+		if sc.metricFns != nil && i < len(sc.metricFns) && sc.metricFns[i] != nil {
+			pipeStalled = sc.metricFns[i]().Stalled
+		}
+		interactiveStalled := inFlight >= 4 && bestInFlight <= 32 && (pipeStalled || (interactiveFlow && inFlight >= bestInFlight*2+8))
+		if !bulkStalled && !interactiveStalled {
 			continue
 		}
 		sc.headMu.Lock()

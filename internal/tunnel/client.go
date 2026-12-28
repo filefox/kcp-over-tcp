@@ -283,7 +283,8 @@ func nextSlotRotateAfter(minAge time.Duration) time.Duration {
 var (
 	slotStallNoRx       = 3 * time.Second
 	slotDeadNoRx        = 12 * time.Second
-	slotSilentDeadNoRx  = 50 * time.Second
+	slotSilentStallNoRx = 18 * time.Second
+	slotSilentDeadNoRx  = 28 * time.Second
 	slotOutlierHold     = 12 * time.Second
 	slotOutlierMinAge   = 15 * time.Second
 	slotOutlierCooldown = 30 * time.Second
@@ -309,6 +310,13 @@ func (s *poolSlot) isStalledLocked(nowNs int64) bool {
 	lastRx := s.fakeConn.LastRxNano()
 	if lastRx <= 0 || nowNs-lastRx < int64(slotStallNoRx) {
 		return false
+	}
+	// In TLS v2 mode, keepaliveLoop probes every 7-13s (retrying every 2-4s past 12s).
+	// If no authenticated packet or Pong arrived for >= slotSilentStallNoRx (18s),
+	// treat the slot as a silently NAT-expired zombie so OpenStream/warmCh never
+	// place new user requests onto it while waiting for reapDeadSlots.
+	if s.fakeConn.IsTLSMode() && slotSilentStallNoRx > 0 && nowNs-lastRx >= int64(slotSilentStallNoRx) {
+		return true
 	}
 	tm := s.kcpSess.GetTelemetry()
 	return tm.DeadLink || (tm.InFlight > 0 && tm.MaxXmit >= 5)
@@ -378,6 +386,7 @@ func (e warmStreamEntry) isValid(maxAge time.Duration) bool {
 	if len(e.pipes) == 0 || time.Since(e.createdAt) >= maxAge {
 		return false
 	}
+	nowNs := time.Now().UnixNano()
 	for i := range e.pipes {
 		if e.pipes[i] == nil || e.sessions[i] == nil || e.sessions[i].IsClosed() || e.conns[i] == nil {
 			return false
@@ -386,6 +395,11 @@ func (e warmStreamEntry) isValid(maxAge time.Duration) bool {
 		case <-e.conns[i].Done():
 			return false
 		default:
+		}
+		if e.conns[i].IsTLSMode() && slotSilentStallNoRx > 0 {
+			if lastRx := e.conns[i].LastRxNano(); lastRx > 0 && nowNs-lastRx >= int64(slotSilentStallNoRx) {
+				return false
+			}
 		}
 	}
 	return true
@@ -443,7 +457,7 @@ func (s *poolSlot) tryOpenExistingStream() (net.Conn, func() int, func() PipeMet
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.isHealthyLocked() {
+	if !s.isHealthyLocked() || s.isStalledLocked(time.Now().UnixNano()) {
 		return nil, nil, nil, nil, nil, false
 	}
 	st, err := s.smuxSess.OpenStream()
