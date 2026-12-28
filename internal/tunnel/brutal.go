@@ -3767,6 +3767,11 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 		isPureEOFDrain := p.autoTune && hp.hasCleanBaseline && expectedWinSegs >= 128 && winNew == 0
 		isBulkWindow := expectedWinSegs < 128 || float64(winNew) >= expectedWinSegs*0.25
 		isAppLimited := !isBulkWindow || (hp.wireBps > 0 && curSentWireBps < hp.wireBps*0.75)
+		// Origin-limited (upstream-limited): sender is feeding well below wireBps with an empty
+		// KCP send queue (totalSenderQ==0) and no RTO collapse, so transient ISP cross-traffic
+		// RTT jitter must not slash target or pin knownWireCapBps to a slow upstream's rate.
+		originLimited := hasSessTelemetry && isAppLimited && totalSenderQ == 0 && !rtoDominated &&
+			hp.wireBps > 0 && curSentWireBps < hp.wireBps*0.55
 		if estBottleWireBps > 0 {
 			if ackedSegs >= 24 && retransLoss < 0.02 && !srttInflated {
 				initBps := startupInitMbps * 1_000_000.0 / 8.0
@@ -4050,7 +4055,13 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 								bottle = startFloor
 							}
 						}
-						pinCap := validBottle && !wasColdBulkResume && (reason == "policer-overrun" || !(fromStartup && hp.ceilingTargetBps > 0 && bottle < hp.ceilingTargetBps*0.25))
+						originLimitedBloat := !fromStartup && originLimited && (reason == "queue-bloat" || reason == "rtt-bloat")
+						if originLimitedBloat && hp.effectiveTargetBps > floorBps {
+							if startFloor := hp.effectiveTargetBps * 0.85; bottle < startFloor {
+								bottle = startFloor
+							}
+						}
+						pinCap := validBottle && !wasColdBulkResume && !originLimitedBloat && (reason == "policer-overrun" || !(fromStartup && hp.ceilingTargetBps > 0 && bottle < hp.ceilingTargetBps*0.25))
 						if pinCap {
 							if hp.knownWireCapBps > 0 && bottle >= hp.knownWireCapBps*0.85 && bottle <= hp.knownWireCapBps*1.15 {
 								if hp.capConfirmCount < 4 {
@@ -4494,7 +4505,7 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 						if lossyExtLink || coldBulkResume {
 							mildBloatTrigger = hp.rttBloatStreak >= 4 && (estBottleWireBps == 0 || curSentWireBps > estBottleSendBps*1.25 || (hasTrend && rttSlope > 8.0))
 						}
-						if !losslessRate && hp.probeSubState != probeRTT && hp.probeSubState != probeDown &&
+						if !losslessRate && !originLimited && hp.probeSubState != probeRTT && hp.probeSubState != probeDown &&
 							isBulkWindow && hasLoadForBackoff && canBackoff &&
 							(!coldNoAckBurst || hp.rttBloatStreak >= 3) &&
 							((srttSevere && (estBottleWireBps == 0 || curSentWireBps > estBottleSendBps*1.12)) ||

@@ -2735,6 +2735,68 @@ func TestAdaptiveACKNoDelayAndLowRateQueueBloatGuard(t *testing.T) {
 	}
 }
 
+func TestOriginLimitedSlowUpstreamDoesNotLockQueueBloatCap(t *testing.T) {
+	const mbps = 1_000_000.0 / 8.0
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 188), Port: 443}
+	mc := newFakeAckPacketConn(peer)
+	defer mc.Close()
+	cfg := config.KCPConfig{
+		Mode:             "brutal",
+		MTU:              1350,
+		DataShards:       10,
+		ParityShards:     3,
+		BandwidthMbps:    700,
+		MaxBandwidthMbps: 1000,
+	}
+	pacer := WrapBrutalPacketConn(mc, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+
+	sess, err := kcp.NewConn2(peer, nil, 10, 3, pacer)
+	if err != nil {
+		t.Fatalf("NewConn2: %v", err)
+	}
+	defer sess.Close()
+	pacer.RegisterKCPSession(peer, sess)
+
+	hp := pacer.getPeer(peer).host
+	now := time.Now()
+
+	// Simulate a 311 Mbps tunnel feeding from a slow 41 Mbps upstream origin (SenderQueueLen==0,
+	// curSentWireBps ~ 50 Mbps << wireBps ~ 400 Mbps) when transient ISP RTT jitter spikes to 204ms.
+	hp.mu.Lock()
+	hp.bbrStarted = true
+	hp.bbrState = bbrProbeBW
+	hp.effectiveTargetBps = 311 * mbps
+	hp.ceilingTargetBps = 700 * mbps
+	hp.probeMaxBps = 1000 * mbps
+	hp.knownWireCapBps = 0
+	hp.minSRTTMs = 95
+	hp.lastSRTTMs = 204
+	hp.minSRTTAt = now
+	hp.rttBloatStreak = 3
+	hp.lossEWMA = 0.04
+	hp.deliveryEWMA = 41 * mbps
+	hp.winStart = now.Add(-300 * time.Millisecond)
+	hp.winNew = 1500 // ~50 Mbps sent (well below 311 Mbps target)
+	hp.winRetrans = 60
+	hp.winWireBytes = 1560 * 1200
+	hp.winAckedSegs.Store(1200)
+	pacer.updateWireBpsLocked(hp)
+	hp.mu.Unlock()
+
+	_, _ = pacer.WriteTo(makeKCPPkt(true, kcpCmdPush, 1, 1200), peer)
+
+	hp.mu.Lock()
+	gotState := hp.bbrState
+	gotTargetMbps := hp.effectiveTargetBps * 8.0 / 1_000_000.0
+	gotCapMbps := hp.knownWireCapBps * 8.0 / 1_000_000.0
+	hp.mu.Unlock()
+	if gotState == bbrDrain || gotTargetMbps < 300.0 || gotCapMbps > 0 {
+		t.Fatalf("origin-limited slow upstream must not trigger queue-bloat slash or pin cap: state=%d target=%.1f Mbps cap=%.1f Mbps",
+			gotState, gotTargetMbps, gotCapMbps)
+	}
+}
+
 func TestBBRCruiseLossOverloadAndDeliveryAnchoredProbeDown(t *testing.T) {
 	const mbps = 1_000_000.0 / 8.0
 
