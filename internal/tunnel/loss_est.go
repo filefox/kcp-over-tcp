@@ -16,6 +16,10 @@ const (
 	lossReportMagic0        = 'R'
 	lossReportMagic1        = 'L'
 	lossReportVersion       = 2
+	pathRTTOOBLen           = 6
+	pathRTTOOBMagic0        = 'R'
+	pathRTTOOBMagic1        = 'T'
+	pathRTTOOBVersion       = 1
 	lossReportFlagBurstMask = byte(0x03)
 	owdQueueInvalid         = uint16(0xFFFF)
 	owdMinFilterWindow      = 30 * time.Second
@@ -545,6 +549,30 @@ func decodeLossReportOOB(data []byte) (lossPermille uint16, flags byte, rxExpect
 		hasOWD = true
 	}
 	return lossPermille, flags, rxExpected, rxLost, fwdQueueMs, fwdSlope, hasOWD, true
+}
+
+// encodePathRTTOOB encodes a 6-byte sender->receiver bulk-packet min-SRTT hint.
+// Older peers that only understand the 18-byte lossReportOOB frame ignore it safely.
+func encodePathRTTOOB(minRTTMs uint16) [pathRTTOOBLen]byte {
+	var buf [pathRTTOOBLen]byte
+	buf[0] = pathRTTOOBMagic0
+	buf[1] = pathRTTOOBMagic1
+	buf[2] = pathRTTOOBVersion
+	buf[3] = 0
+	binary.BigEndian.PutUint16(buf[4:6], minRTTMs)
+	return buf
+}
+
+// decodePathRTTOOB decodes a 6-byte sender->receiver bulk-packet min-SRTT hint.
+func decodePathRTTOOB(data []byte) (minRTTMs int32, ok bool) {
+	if len(data) != pathRTTOOBLen || data[0] != pathRTTOOBMagic0 || data[1] != pathRTTOOBMagic1 || data[2] != pathRTTOOBVersion {
+		return 0, false
+	}
+	v := binary.BigEndian.Uint16(data[4:6])
+	if v == 0 || v > 10000 {
+		return 0, false
+	}
+	return int32(v), true
 }
 
 type owdMinSample struct {

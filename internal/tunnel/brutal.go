@@ -264,10 +264,22 @@ type hostPacer struct {
 	peakDelivWireBps     float64
 	peakDelivAt          time.Time
 	prevNetSRTTMs        int32
-	drainStartAt         time.Time
-	drainUntil           time.Time
-	drainMinSRTTMs       int32
-	drainGain            float64
+	drainStartAt            time.Time
+	drainUntil              time.Time
+	drainMinSRTTMs          int32
+	drainLateMinSRTTMs      int32
+	drainStartSRTTMs        int32
+	drainFromStartup        bool
+	drainPreStartupCapBps   float64
+	drainGain               float64
+	sizeSplitFloorMs        int32
+	sizeSplitFloorAt        time.Time
+	resumeRetreatSettleUntil time.Time
+	rxBulkMinSRTTMs         int32
+	rxBulkMinSRTTAt         time.Time
+	peerTxMinRTTMs          int32
+	peerTxMinRTTAt          time.Time
+	lastPathRTTOOBAt        time.Time
 	capConfirmCount      int
 	prevProbeDelivBps    float64
 	rxLossInitExp        atomic.Uint64
@@ -2193,6 +2205,14 @@ func (p *PacedPacketConn) AttachSessionOOB(addr net.Addr, sess *kcp.UDPSession) 
 	ps := p.getPeer(addr)
 	hp := ps.host
 	_ = sess.SetOOBHandler(func(data []byte) {
+		if peerRTT, ok := decodePathRTTOOB(data); ok {
+			now := time.Now()
+			hp.mu.Lock()
+			hp.peerTxMinRTTMs = peerRTT
+			hp.peerTxMinRTTAt = now
+			hp.mu.Unlock()
+			return
+		}
 		permille, flags, rxExp, rxLost, fwdQ, fwdSlope, hasOWD, ok := decodeLossReportOOB(data)
 		if !ok {
 			return
@@ -2367,11 +2387,17 @@ func (p *PacedPacketConn) HostObservedPathResume(addr net.Addr) (downBWMbps, min
 		return 0, 0, false
 	}
 	hp.mu.Lock()
-	rxPeak := hp.rxBWFilter.Max(time.Now(), rxBWFilterWindow)
+	now := time.Now()
+	rxPeak := hp.rxBWFilter.Max(now, rxBWFilterWindow)
 	if rxPeak <= 0 {
 		rxPeak = hp.rxPeakBps
 	}
 	minRTT := hp.minSRTTMs
+	if hp.peerTxMinRTTMs > 0 && !hp.peerTxMinRTTAt.IsZero() && now.Sub(hp.peerTxMinRTTAt) <= rxBWFilterWindow {
+		minRTT = hp.peerTxMinRTTMs
+	} else if hp.rxBulkMinSRTTMs > 0 && !hp.rxBulkMinSRTTAt.IsZero() && now.Sub(hp.rxBulkMinSRTTAt) <= rxBWFilterWindow {
+		minRTT = hp.rxBulkMinSRTTMs
+	}
 	hp.mu.Unlock()
 	if rxPeak <= 0 || minRTT <= 0 {
 		return 0, 0, false
@@ -3105,6 +3131,8 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 	var curAppliedWnd, curAppliedInt int
 	var curHasWireCap, curInStartup bool
 	blackholeClampMTU := 0
+	var sendPathRTTMs int32
+	var sendPathRTTSess *kcp.UDPSession
 	isPush := pushCount > 0
 
 	hp.mu.Lock()
@@ -3499,15 +3527,18 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 		}
 
 		prevMinSRTT := hp.minSRTTMs
+		smallPktWin := (total > 0 && winWireBytes < total*700) || elapsedWin > time.Second
+		sizeSplitActive := hp.sizeSplitFloorMs > 0 && !hp.sizeSplitFloorAt.IsZero() && now.Sub(hp.sizeSplitFloorAt) < 10*time.Minute
+		smallPktDipBlocked := sizeSplitActive && smallPktWin && avgSRTT > 0 && avgSRTT < (hp.sizeSplitFloorMs*80)/100
 		srttInflated := false
 		srttSevere := false
 		var rttSlope float64
 		var hasTrend bool
 		if avgSRTT > 0 {
-			if prevMinSRTT > 0 && avgSRTT < prevMinSRTT {
+			if prevMinSRTT > 0 && avgSRTT < prevMinSRTT && !smallPktDipBlocked {
 				prevMinSRTT = avgSRTT
 			}
-			if prevMinSRTT > 0 && netSRTT < prevMinSRTT {
+			if prevMinSRTT > 0 && netSRTT < prevMinSRTT && !smallPktDipBlocked {
 				netSRTT = prevMinSRTT
 			}
 			if netSRTT > 0 {
@@ -3585,13 +3616,18 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 					hp.minSRTTAt = now
 				}
 			}
-			if hp.minSRTTMs == 0 || avgSRTT < hp.minSRTTMs ||
-				(!srttInflated && now.Sub(hp.minSRTTAt) >= 60*time.Second) ||
+			if hp.minSRTTMs == 0 || (avgSRTT < hp.minSRTTMs && !smallPktDipBlocked) ||
+				(!srttInflated && !smallPktDipBlocked && now.Sub(hp.minSRTTAt) >= 60*time.Second) ||
 				now.Sub(hp.minSRTTAt) >= 180*time.Second {
-				if avgSRTT < hp.minSRTTMs || hp.minSRTTMs == 0 {
+				if (avgSRTT < hp.minSRTTMs && !smallPktDipBlocked) || hp.minSRTTMs == 0 {
 					hp.minSRTTMs = avgSRTT
-				} else {
+				} else if !smallPktDipBlocked {
 					hp.minSRTTMs = netSRTT
+				}
+				if sizeSplitActive && !smallPktWin && avgSRTT > 0 && avgSRTT < hp.sizeSplitFloorMs {
+					// Large bulk packets genuinely moved to a lower-RTT path: update the floor downward.
+					hp.sizeSplitFloorMs = avgSRTT
+					hp.sizeSplitFloorAt = now
 				}
 				hp.minSRTTMsAtomic.Store(hp.minSRTTMs)
 				hp.minSRTTAt = now
@@ -4002,6 +4038,16 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 							!srttSevere && !rtoDominated && hp.effectiveTargetBps > floorBps &&
 							hp.peakDelivWireBps < hp.effectiveTargetBps*0.45
 						hp.idleResetStartup = false
+						hp.drainFromStartup = fromStartup && (reason == "queue-bloat" || reason == "rtt-bloat")
+						if hp.drainFromStartup {
+							preCap := hp.startupCapBps
+							if hp.effectiveTargetBps > preCap {
+								preCap = hp.effectiveTargetBps
+							}
+							hp.drainPreStartupCapBps = preCap
+						} else {
+							hp.drainPreStartupCapBps = 0
+						}
 						hp.bbrState = bbrDrain
 						hp.probeSubState = probeCruise
 						hp.probeAcceptStreak = 0
@@ -4157,6 +4203,8 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 						}
 						hp.drainStartAt = now
 						hp.drainMinSRTTMs = netSRTT
+						hp.drainLateMinSRTTMs = 0
+						hp.drainStartSRTTMs = netSRTT
 						hp.drainUntil = now.Add(drainDur)
 						hp.congested = true
 						hp.probingUp = false
@@ -4209,7 +4257,13 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 					switch hp.bbrState {
 					case bbrStartup:
 						if hp.resumeActive && hp.resumeMinRTTMs > 0 && netSRTT > 0 {
-							if netSRTT > (hp.resumeMinRTTMs*135)/100+20 || netSRTT < hp.resumeMinRTTMs/2 {
+							// On size-split routes (small-pkt CN2 35ms / large-pkt NTT 184ms),
+							// initial small handshake/header packets return much faster than the
+							// remembered bulk RTT (e.g. 36ms < 158ms/2). Only treat a halved RTT
+							// as a route change once large bulk packets are actually being delivered.
+							rttMuchHigher := netSRTT > (hp.resumeMinRTTMs*135)/100+20
+							rttMuchLowerBulk := netSRTT < hp.resumeMinRTTMs/2 && !smallPktWin && deliveredBps >= floorBps
+							if rttMuchHigher || rttMuchLowerBulk {
 								oldMbps := hp.startupCapBps * 8.0 / 1_000_000.0
 								hp.resumeActive = false
 								hp.resumeWireBps = 0
@@ -4236,6 +4290,13 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 								hp.srttElevatedSince = time.Time{}
 								hp.srttElevatedMinMs = 0
 								hp.rttTrend.Reset()
+								settleDur := time.Duration(netSRTT) * 5 * time.Millisecond
+								if settleDur < 1000*time.Millisecond {
+									settleDur = 1000 * time.Millisecond
+								} else if settleDur > 2000*time.Millisecond {
+									settleDur = 2000 * time.Millisecond
+								}
+								hp.resumeRetreatSettleUntil = now.Add(settleDur)
 								newMbps := retreatCap * 8.0 / 1_000_000.0
 								hp.lastLoggedTargetMbps = newMbps
 								tuneChg = autoTuneChange{
@@ -4248,6 +4309,25 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 							} else if hp.startupBestDeliv >= floorBps {
 								hp.resumeActive = false
 							}
+						}
+						inResumeSettle := !hp.resumeRetreatSettleUntil.IsZero() && now.Before(hp.resumeRetreatSettleUntil)
+						if inResumeSettle && !rtoDominated && sampleLoss < 0.05 && netSRTT > hp.minSRTTMs {
+							// After resume-retreat on a size-split route (e.g. small-pkt CN2 35ms ->
+							// large-pkt NTT 184ms), let SRTT finish converging cleanly instead of
+							// mistaking the second half of EWMA convergence for queue-bloat.
+							hp.minSRTTMs = netSRTT
+							hp.minSRTTMsAtomic.Store(hp.minSRTTMs)
+							hp.minSRTTAt = now
+							hp.srttElevatedSince = time.Time{}
+							hp.srttElevatedMinMs = 0
+							hp.rttBloatStreak = 0
+							hp.rttTrend.Reset()
+							if netSRTT >= 100 {
+								hp.sizeSplitFloorMs = netSRTT
+								hp.sizeSplitFloorAt = now
+							}
+							srttInflated = false
+							srttSevere = false
 						}
 						if cleanCond {
 							hp.hasCleanBaseline = true
@@ -4269,7 +4349,8 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 						startupSaturated := curSentWireBps >= hp.wireBps*0.45 && (estBottleWireBps >= floorBps || hp.startupBestDeliv >= floorBps)
 						bufferedStartupExit := srttSevere && hp.minSRTTMs > 0 &&
 							estBottleWireBps >= floorBps && curSentWireBps > estBottleSendBps*1.20
-						hystartExit := (!losslessRate || bufferedStartupExit || (srttSevere && estBottleWireBps < floorBps && hp.peakDelivWireBps >= floorBps)) &&
+						hystartExit := !inResumeSettle &&
+							(!losslessRate || bufferedStartupExit || (srttSevere && estBottleWireBps < floorBps && hp.peakDelivWireBps >= floorBps)) &&
 							hasDelivForExit && hp.minSRTTMs > 0 && isBulkWindow && continuousFlow &&
 							((startupSaturated && (srttSevere || resumeBloat || srttTrigger)) ||
 								(hp.rttBloatStreak >= 2 && (srttSevere || resumeBloat || srttTrigger)))
@@ -4436,11 +4517,36 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 						}
 
 					case bbrDrain:
-						if netSRTT > 0 && (hp.drainMinSRTTMs == 0 || netSRTT < hp.drainMinSRTTMs) {
-							hp.drainMinSRTTMs = netSRTT
-						}
 						drainElapsed := now.Sub(hp.drainStartAt)
-						if srttInflated && drainElapsed < 3*time.Second {
+						if netSRTT > 0 {
+							if hp.drainMinSRTTMs == 0 || netSRTT < hp.drainMinSRTTMs {
+								hp.drainMinSRTTMs = netSRTT
+							}
+							if drainElapsed >= 300*time.Millisecond && (hp.drainLateMinSRTTMs == 0 || netSRTT < hp.drainLateMinSRTTMs) {
+								hp.drainLateMinSRTTMs = netSRTT
+							}
+						}
+						rebaseMs := hp.drainLateMinSRTTMs
+						if rebaseMs == 0 {
+							rebaseMs = hp.drainMinSRTTMs
+						}
+						rebaseWait := time.Duration(rebaseMs) * 4 * time.Millisecond
+						if rebaseWait < 800*time.Millisecond {
+							rebaseWait = 800 * time.Millisecond
+						} else if rebaseWait > 1500*time.Millisecond {
+							rebaseWait = 1500 * time.Millisecond
+						}
+						// If RTT remains completely flat after >=4 RTTs of heavy draining (0.25x-0.75x)
+						// with low loss, this is a base-RTT / packet-size-split route shift (e.g.
+						// small-pkt CN2 30ms -> large-pkt NTT 184ms), NOT a congestion queue.
+						flatUnloadedShift := srttInflated &&
+							rebaseMs > 0 && hp.minSRTTMs > 0 &&
+							rebaseMs > (hp.minSRTTMs*125)/100+25 &&
+							!rtoDominated && sampleLoss < 0.08 &&
+							(!hasTrend || (rttSlope > -6.0 && rttSlope < 15.0)) &&
+							(hp.drainStartSRTTMs == 0 || rebaseMs >= (hp.drainStartSRTTMs*85)/100)
+						fastDrainRebase := flatUnloadedShift && drainElapsed >= rebaseWait
+						if srttInflated && drainElapsed < 3*time.Second && !fastDrainRebase {
 							queueBackedOff = true
 							switch {
 							case hp.minSRTTMs > 0 && netSRTT > (hp.minSRTTMs*5)/2:
@@ -4461,27 +4567,65 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 							}
 							p.updateWireBpsLocked(hp)
 							p.syncKCPBucketLocked(hp, true)
-						} else if !inDrain && (!srttInflated || drainElapsed >= 3*time.Second) {
-							if srttInflated && drainElapsed >= 3*time.Second &&
-								hp.drainMinSRTTMs > 0 && hp.minSRTTMs > 0 &&
-								hp.drainMinSRTTMs > (hp.minSRTTMs*125)/100+25 {
-								curMbps := hp.effectiveTargetBps * 8.0 / 1_000_000.0
-								hp.minSRTTMs = hp.drainMinSRTTMs
+						} else if (!inDrain || fastDrainRebase) && (!srttInflated || drainElapsed >= 3*time.Second || fastDrainRebase) {
+							rebased := false
+							if srttInflated && (drainElapsed >= 3*time.Second || fastDrainRebase) &&
+								rebaseMs > 0 && hp.minSRTTMs > 0 &&
+								rebaseMs > (hp.minSRTTMs*125)/100+25 {
+								rebased = true
+								oldMbps := hp.effectiveTargetBps * 8.0 / 1_000_000.0
+								hp.minSRTTMs = rebaseMs
 								hp.minSRTTMsAtomic.Store(hp.minSRTTMs)
 								hp.minSRTTAt = now
+								hp.sizeSplitFloorMs = rebaseMs
+								hp.sizeSplitFloorAt = now
 								hp.srttElevatedSince = time.Time{}
 								hp.srttElevatedMinMs = 0
 								hp.knownWireCapBps = 0
 								hp.capConfirmCount = 0
 								hp.rttTrend.Reset()
 								hp.rttBloatStreak = 0
+								newMbps := oldMbps
+								if hp.drainFromStartup {
+									// False queue-bloat aborted cold Startup on a size-split route:
+									// restore Startup ramp instead of trapping the flow in ProbeBW.
+									nextCap := hp.effectiveTargetBps * 2.0
+									if preHalf := hp.drainPreStartupCapBps * 0.50; preHalf > nextCap {
+										nextCap = preHalf
+									}
+									if hp.drainPreStartupCapBps > 0 && nextCap > hp.drainPreStartupCapBps {
+										nextCap = hp.drainPreStartupCapBps
+									}
+									if nextCap > probeMax {
+										nextCap = probeMax
+									}
+									if nextCap < floorBps {
+										nextCap = floorBps
+									}
+									hp.bbrState = bbrStartup
+									hp.startupCapBps = nextCap
+									hp.effectiveTargetBps = nextCap
+									hp.startupFullRounds = 0
+									hp.startupOverrunRounds = 0
+									newMbps = nextCap * 8.0 / 1_000_000.0
+								} else {
+									hp.cruiseUntil = now.Add(500 * time.Millisecond)
+								}
+								hp.lastLoggedTargetMbps = newMbps
 								tuneChg = autoTuneChange{
-									oldMbps: curMbps, newMbps: curMbps, reason: "drain-rtt-rebase",
+									oldMbps: oldMbps, newMbps: newMbps, reason: "drain-rtt-rebase",
 									srttMs: hp.lastSRTTMs, delivMbps: deliveredBps * 8.0 / 1_000_000.0, loss: sampleLoss,
 								}
 							}
 							hp.drainMinSRTTMs = 0
-							hp.bbrState = bbrProbeBW
+							hp.drainLateMinSRTTMs = 0
+							hp.drainStartSRTTMs = 0
+							wasFromStartup := hp.drainFromStartup
+							hp.drainFromStartup = false
+							hp.drainPreStartupCapBps = 0
+							if !(rebased && wasFromStartup) {
+								hp.bbrState = bbrProbeBW
+							}
 							hp.idleResetStartup = false
 							hp.probeSubState = probeCruise
 							hp.drainUntil = time.Time{}
@@ -4542,8 +4686,9 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 							if losslessRate {
 								fastWait = 4 * time.Second
 							}
+							flatSevereShift := srttSevere && !rtoDominated && sampleLoss < 0.05 && (!hasTrend || math.Abs(rttSlope) < 4.0)
 							fastRTTCheck := isBulkWindow && continuousFlow && !reverseOnlyRTT &&
-								srttInflated && (!srttSevere || losslessRate) && !hp.srttElevatedSince.IsZero() &&
+								srttInflated && (!srttSevere || losslessRate || flatSevereShift) && !hp.srttElevatedSince.IsZero() &&
 								now.Sub(hp.srttElevatedSince) >= fastWait &&
 								(!hasTrend || math.Abs(rttSlope) < 4.0) &&
 								(hp.lastProbeRTTAt.IsZero() || now.Sub(hp.lastProbeRTTAt) >= 12*time.Second)
@@ -4708,7 +4853,7 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 								if hasDownRate {
 									pDown = hp.fate.down.rate()
 								}
-								policerConfirmed, _ := hp.fate.JudgeDown(downGain, downDeliv, hp.probeDownBaseDeliv, hp.probeDownBaseLoss, now)
+								policerConfirmed, randomConfirmed := hp.fate.JudgeDown(downGain, downDeliv, hp.probeDownBaseDeliv, hp.probeDownBaseLoss, now)
 								urgent := hp.probeDownUrgent
 								baseDeliv := hp.probeDownBaseDeliv
 								hp.probeSubState = probeCruise
@@ -4716,6 +4861,15 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 								hp.probeDownGain = 0.85
 								hp.probeDownUrgent = false
 								hp.nextDownCheckAt = now.Add(12 * time.Second)
+								if randomConfirmed && !policerConfirmed && hp.knownWireCapBps > 0 && hp.effectiveTargetBps < probeMax*0.85 {
+									// ProbeDown proved loss is rate-independent random loss (cutting rate
+									// reduced delivery proportionally without reducing loss): clear any
+									// false cold-start policer cap so ProbeUp can recover full capacity.
+									hp.knownWireCapBps = 0
+									hp.policerCapActive = false
+									hp.capConfirmCount = 0
+									hp.cruiseUntil = now.Add(500 * time.Millisecond)
+								}
 								if urgent && policerConfirmed {
 									bottle := downDeliv
 									if baseDeliv > bottle {
@@ -4789,10 +4943,13 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 										hp.minSRTTMs = hp.probeRTTMinMs
 										hp.minSRTTMsAtomic.Store(hp.minSRTTMs)
 										hp.minSRTTAt = now
+										hp.sizeSplitFloorMs = hp.probeRTTMinMs
+										hp.sizeSplitFloorAt = now
 										hp.srttElevatedSince = time.Time{}
 										hp.srttElevatedMinMs = 0
 										hp.knownWireCapBps = 0
 										hp.capConfirmCount = 0
+										hp.cruiseUntil = now.Add(500 * time.Millisecond)
 										hp.rttTrend.Reset()
 										tuneChg = autoTuneChange{
 											oldMbps: curMbps, newMbps: curMbps, reason: "route-rtt-rebase",
@@ -4865,9 +5022,21 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 								}
 								accepted, isPolicer := hp.fate.JudgeProbe(hp.probeGain, avgUp, hp.probeCruiseDelivEWMA, rttCongested, now)
 								pushedTarget := hp.probeUpMaxSentBps > 0 && hp.probeUpMaxSentBps >= hp.effectiveTargetBps*0.85
-								probeLossBad := rtoDominated || sampleLoss >= 0.12 ||
-									(retransLoss >= 0.15 && (!hp.randomLossProven || retransLoss > hp.randomLossEst+0.08))
 								highPhysLoss := hp.peerRawLossValid && !hp.peerRawLastAt.IsZero() && now.Sub(hp.peerRawLastAt) <= 5*time.Second && hp.peerRawLoss >= 0.15
+								// On extreme rate-independent random-loss links (>=30% physical loss) where
+								// StreamFEC is already at its 95% parity ceiling (~48.7% recovery limit),
+								// residual KCP loss naturally sits at 12-40% even when ProbeUp scales delivery
+								// cleanly without increasing physical loss. Do not veto an accepted probe for
+								// FEC-ceiling residual loss when JudgeProbe confirmed no policer step.
+								fecSaturatedRandom := hp.extFEC.Load() && hp.randomLossProven && hp.randomLossEst >= 0.30 &&
+									int(hp.activeFECPct.Load()) >= p.maxFECPctForHost(hp)-5 &&
+									!rtoDominated && (!highPhysLoss || hp.peerRawLoss < hp.randomLossEst+0.12)
+								sampleLossBad := sampleLoss >= 0.12
+								if fecSaturatedRandom {
+									sampleLossBad = sampleLoss >= 0.45
+								}
+								probeLossBad := rtoDominated || sampleLossBad ||
+									(!fecSaturatedRandom && retransLoss >= 0.15 && (!hp.randomLossProven || retransLoss > hp.randomLossEst+0.08))
 								recentFECDown := hp.extFEC.Load() && !hp.lastFECDownAt.IsZero() && now.Sub(hp.lastFECDownAt) <= 5*time.Second
 								if accepted && probeLossBad {
 									accepted = false
@@ -5565,6 +5734,16 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 					curWireBps = capRef
 				}
 			}
+			// Periodically advertise our observed large-packet bulk minSRTT to the receiver
+			// via a 6-byte OOB frame so size-split routes (small-pkt CN2 / large-pkt NTT)
+			// persist the true downlink bulk RTT in fec-memory.json instead of client small-pkt RTT.
+			if p.fecEnabled && nSess > 0 && !smallPktWin && isBulkWindow && hp.minSRTTMs > 0 &&
+				(tuneChg.reason == "drain-rtt-rebase" || tuneChg.reason == "route-rtt-rebase" ||
+					hp.lastPathRTTOOBAt.IsZero() || now.Sub(hp.lastPathRTTOOBAt) >= 2*time.Second) {
+				hp.lastPathRTTOOBAt = now
+				sendPathRTTMs = hp.minSRTTMs
+				sendPathRTTSess = sessBuf[0]
+			}
 		}
 	}
 
@@ -5639,6 +5818,10 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 		if fnPtr := p.logf.Load(); fnPtr != nil && *fnPtr != nil {
 			(*fnPtr)("[mtu-blackhole] host=%s clamped KCP MTU to %d", hk, blackholeClampMTU)
 		}
+	}
+	if sendPathRTTMs > 0 && sendPathRTTMs <= 10000 && sendPathRTTSess != nil {
+		pkt := encodePathRTTOOB(uint16(sendPathRTTMs))
+		_ = sendPathRTTSess.SendOOB(pkt[:])
 	}
 	if winClosed && p.autoTune && nSess > 0 && avgSRTT > 0 {
 		tuneSRTT := netSRTT
@@ -5962,9 +6145,18 @@ func (p *PacedPacketConn) maybeExpandRxWindow(hp *hostPacer, rxBps float64) {
 		avgSRTT = int32(sumSRTT / cntSRTT)
 		if avgSRTT > 0 {
 			nowRx := time.Now()
+			isBulkRx := rxBps >= 2_000_000
 			hp.mu.Lock()
 			hp.lastSRTTMs = avgSRTT
-			if hp.minSRTTMs == 0 || avgSRTT < hp.minSRTTMs {
+			if isBulkRx {
+				if hp.rxBulkMinSRTTMs == 0 || avgSRTT < hp.rxBulkMinSRTTMs || nowRx.Sub(hp.rxBulkMinSRTTAt) >= 60*time.Second {
+					hp.rxBulkMinSRTTMs = avgSRTT
+					hp.rxBulkMinSRTTAt = nowRx
+				}
+			}
+			rxSplitBlocked := !isBulkRx && hp.sizeSplitFloorMs > 0 && !hp.sizeSplitFloorAt.IsZero() &&
+				nowRx.Sub(hp.sizeSplitFloorAt) < 10*time.Minute && avgSRTT < (hp.sizeSplitFloorMs*80)/100
+			if hp.minSRTTMs == 0 || (avgSRTT < hp.minSRTTMs && !rxSplitBlocked) {
 				hp.minSRTTMs = avgSRTT
 				hp.minSRTTMsAtomic.Store(hp.minSRTTMs)
 				hp.minSRTTAt = nowRx
