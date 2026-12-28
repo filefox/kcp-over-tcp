@@ -12,6 +12,8 @@
 mode: client
 psk: "replace-with-random-hex-psk"
 cipher: auto
+# Optional extra server ports/ranges for multi-port ECMP quality hunting (inherited by all endpoints)
+# server_ports: ["40443"]
 verify_checksum: true
 keepalive_interval: 20s
 conn_num: 1

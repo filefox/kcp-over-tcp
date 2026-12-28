@@ -13,10 +13,13 @@ CLIENT_UNIT="${KCP_CLIENT_UNIT:-/etc/systemd/system/kcp-over-tcp-client.service}
 # Defaults
 ACTION=""
 PORT="443"
+LISTEN_PORTS=""
 SHARE_PORT="true"
 SHARE_QUEUE_NUM="4430"
 LISTEN_IP=""
 SERVER_ADDR=""
+SERVER_PORTS=""
+SERVER_PORTS_SET="false"
 PSK=""
 PSK_SET="false"
 CIPHER="auto"
@@ -114,6 +117,7 @@ Common Options:
 Server Options:
   --listen-ip <ip>           Bind IP (default: "::" dual-stack IPv4+IPv6; or specific IPv4/IPv6)
   --port <port>              Fake-TCP listen port (default: 443)
+  --listen-ports <ports>     Optional extra listen ports/ranges (comma-separated, e.g. 40443 or 40443-40445)
   --outbound-interface <if>  Bind server outbound TCP/UDP, fallback, TLS probe & DNS to NIC (alias: --outbound-iface;
                              supports Ethernet & L3 wg0/tun0; "none" forces OS routing; auto-selected if only one works)
   --share-port               Enable kernel-native port sharing via NFQUEUE bypass (default: on)
@@ -122,6 +126,7 @@ Server Options:
 
 Client Options:
   --server <ip:port>         Remote Fake-TCP server IPv4:Port or [IPv6]:Port (required for client)
+  --server-ports <ports>     Optional extra server ports/ranges for multi-port ECMP hunting (comma-separated, e.g. 40443 or 40443-40445)
   --append                   Incrementally append a new server endpoint to existing client.yaml (alias: --add)
   --name <node-name>         OpenClash proxy node name (default: kcp-faketcp-vless; auto-suffixed on --append)
   --vless-port <port>        VLESS inbound listen port (default: 10811, auto-incremented on --append; "" disables)
@@ -132,11 +137,11 @@ Client Options:
   --public-host <ipv4>       LAN/host IP advertised in OpenClash YAML (auto-detected if omitted)
 
 Examples:
-  # 1. Deploy server with automatic lightweight bandwidth sizing (~3-43 MiB; FEC is fully automatic)
-  sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --auto-bandwidth
+  # 1. Deploy server on :443 (share_port) + extra :40443 for multi-port ECMP hunting
+  sudo ./scripts/deploy.sh server --port 443 --listen-ports 40443 --sni www.microsoft.com --auto-bandwidth
 
   # 2. Deploy server using safe 250 Mbps default (zero test traffic; FEC auto-negotiated & memorized)
-  sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --no-bench
+  sudo ./scripts/deploy.sh server --port 443 --listen-ports 40443 --sni www.microsoft.com --no-bench
 
   # 2b. Deploy server on a multi-NIC host (inbound Fake-TCP on eth0, sole WAN egress on eth1)
   sudo ./scripts/deploy.sh server --port 443 --interface eth0 --outbound-interface eth1 --no-bench
@@ -144,11 +149,11 @@ Examples:
   # 3. Run standalone bandwidth test (server / probe / sweep)
   ./scripts/deploy.sh bench server
 
-  # 4. Deploy client / OpenClash gateway (first server)
-  sudo ./scripts/deploy.sh client --server 203.0.113.10:40443 --psk "<YOUR_PSK>" --name jp --vless-port 10811 --clash-port 18080
+  # 4. Deploy client / OpenClash gateway (first server, hunting across :443 and :40443)
+  sudo ./scripts/deploy.sh client --server 203.0.113.10:443 --server-ports 40443 --psk "<YOUR_PSK>" --name jp --vless-port 10811 --clash-port 18080
 
   # 5. Incrementally add another server to existing client (auto-assigns next free VLESS port)
-  sudo ./scripts/deploy.sh client --append --server '[2001:db8::20]:40443' --psk "<SECOND_PSK>" --name hk
+  sudo ./scripts/deploy.sh client --append --server '[2001:db8::20]:443' --server-ports 40443 --psk "<SECOND_PSK>" --name hk
 
   # 6. Uninstall cleanly
   sudo ./scripts/deploy.sh uninstall
@@ -773,6 +778,13 @@ mode: server
 psk: "${PSK}"
 cipher: ${CIPHER}
 listen_addr: "${listen_addr}"
+EOF
+        local lp_yaml
+        lp_yaml="$(format_port_list_yaml "$LISTEN_PORTS")"
+        if [ -n "$lp_yaml" ]; then
+            echo "listen_ports: ${lp_yaml}"
+        fi
+        cat <<EOF
 share_port: ${SHARE_PORT}
 share_queue_num: ${SHARE_QUEUE_NUM}
 EOF
@@ -853,6 +865,7 @@ EOF
     ok "KCP-over-FakeTCP Server deployed and running!"
     echo "------------------------------------------------------------------"
     echo "  Listen Addr : ${listen_addr}"
+    [ -n "$LISTEN_PORTS" ] && echo "  Extra Ports : ${LISTEN_PORTS}"
     echo "  Inbound NIC : ${INTERFACE:-auto}"
     echo "  Outbound NIC: ${OUTBOUND_INTERFACE:-auto (OS routing)}"
     echo "  PSK         : ${PSK}"
@@ -866,15 +879,19 @@ EOF
     elif [ "${FEC_EXPLICIT:-false}" = "true" ] && [ "${FEC}" != "10/3" ]; then
         cli_fec_arg=" --fec ${DATA_SHARDS}/${PARITY_SHARDS}"
     fi
+    local cli_ports_arg=""
+    if [ -n "$LISTEN_PORTS" ]; then
+        cli_ports_arg=" --server-ports ${LISTEN_PORTS}"
+    fi
     echo "  KCP / FEC   : mode=${KCP_MODE}, mtu=${MTU}, wnd=${WND}, fec=${fec_label}, bw=${BANDWIDTH_MBPS}Mbps"
     echo "  Firewall    : ${fw_label}"
     echo "  Config      : ${CONFIG_DIR}/server.yaml"
     echo "------------------------------------------------------------------"
     echo "Client deploy command:"
-    echo "  sudo ./scripts/deploy.sh client --server ${advertise_ip}:${PORT} --psk '${PSK}' --sni ${SNI}${cli_fec_arg} --bandwidth ${BANDWIDTH_MBPS}"
+    echo "  sudo ./scripts/deploy.sh client --server ${advertise_ip}:${PORT}${cli_ports_arg} --psk '${PSK}' --sni ${SNI}${cli_fec_arg} --bandwidth ${BANDWIDTH_MBPS}"
     if [ -n "$advertise_ip6" ]; then
         echo "  # Or via IPv6:"
-        echo "  sudo ./scripts/deploy.sh client --server '[${advertise_ip6}]:${PORT}' --psk '${PSK}' --sni ${SNI}${cli_fec_arg} --bandwidth ${BANDWIDTH_MBPS}"
+        echo "  sudo ./scripts/deploy.sh client --server '[${advertise_ip6}]:${PORT}'${cli_ports_arg} --psk '${PSK}' --sni ${SNI}${cli_fec_arg} --bandwidth ${BANDWIDTH_MBPS}"
     fi
 }
 
@@ -883,6 +900,22 @@ yaml_escape() {
     s="${s//\\/\\\\}"
     s="${s//\"/\\\"}"
     printf '%s' "$s"
+}
+
+format_port_list_yaml() {
+    local raw="$1" item trimmed out=""
+    [ -n "$raw" ] || return 0
+    local IFS=','
+    for item in $raw; do
+        trimmed="$(printf '%s' "$item" | tr -d '[:space:]')"
+        [ -n "$trimmed" ] || continue
+        if [ -n "$out" ]; then
+            out="${out}, \"$(yaml_escape "$trimmed")\""
+        else
+            out="\"$(yaml_escape "$trimmed")\""
+        fi
+    done
+    [ -n "$out" ] && printf '[%s]' "$out"
 }
 
 validate_port_num() {
@@ -1060,6 +1093,13 @@ render_endpoint_yaml() {
     server_addr: "${esc_server}"
 EOF
     if [ "$include_overrides" = "true" ]; then
+        if [ "$SERVER_PORTS_SET" = "true" ]; then
+            local ep_sp_yaml
+            ep_sp_yaml="$(format_port_list_yaml "$SERVER_PORTS")"
+            if [ -n "$ep_sp_yaml" ]; then
+                echo "    server_ports: ${ep_sp_yaml}"
+            fi
+        fi
         if [ "$PSK_SET" = "true" ] && [ -n "$PSK" ]; then
             echo "    psk: \"${esc_psk}\""
         fi
@@ -1179,6 +1219,13 @@ deploy_client() {
         [ -n "$PSK" ] || fatal "PSK cannot be empty"
     fi
 
+    if [ "$interactive_wizard" = "true" ] && [ "$SERVER_PORTS_SET" != "true" ] && [ -t 0 ]; then
+        read -rp "Extra server ports/ranges for multi-port ECMP hunting (e.g. 40443; Enter to skip): " sp_in
+        if [ -n "$sp_in" ]; then
+            SERVER_PORTS="$sp_in"
+            SERVER_PORTS_SET="true"
+        fi
+    fi
     if [ "$interactive_wizard" = "true" ] && [ "$BANDWIDTH_SET" != "true" ] && [ -t 0 ]; then
         read -rp "Brutal target bandwidth Mbps (Enter to skip, default: ${BANDWIDTH_MBPS}): " bw_in
         if [ -n "$bw_in" ]; then
@@ -1303,6 +1350,11 @@ mode: client
 psk: "${esc_psk}"
 cipher: ${CIPHER}
 EOF
+            local top_sp_yaml
+            top_sp_yaml="$(format_port_list_yaml "$SERVER_PORTS")"
+            if [ -n "$top_sp_yaml" ]; then
+                echo "server_ports: ${top_sp_yaml}"
+            fi
             if [ -n "$INTERFACE" ]; then
                 echo "interface: \"$(yaml_escape "$INTERFACE")\""
             fi
@@ -1408,6 +1460,7 @@ EOF
     echo "------------------------------------------------------------------"
     echo "  Node Name     : ${NODE_NAME}"
     echo "  Remote Server : ${SERVER_ADDR}"
+    [ -n "$SERVER_PORTS" ] && echo "  Server Ports  : ${SERVER_PORTS}"
     [ -n "$INTERFACE" ]   && echo "  Interface     : ${INTERFACE}"
     [ -n "$VLESS_PORT" ]  && echo "  VLESS Inbound : ${PUBLIC_HOST}:${VLESS_PORT} (UUID: ${VLESS_UUID})"
     [ -n "$SOCKS5_PORT" ] && echo "  SOCKS5 Inbound: ${PUBLIC_HOST}:${SOCKS5_PORT}"
@@ -1478,11 +1531,13 @@ fi
 while [ $# -gt 0 ]; do
     case "$1" in
         --port)           PORT="$2"; shift 2 ;;
+        --listen-ports)   LISTEN_PORTS="$2"; shift 2 ;;
         --share-port)     SHARE_PORT="true"; shift ;;
         --no-share-port)  SHARE_PORT="false"; shift ;;
         --queue-num)      SHARE_QUEUE_NUM="$2"; shift 2 ;;
         --listen-ip)      LISTEN_IP="$2"; shift 2 ;;
         --server)         SERVER_ADDR="$2"; shift 2 ;;
+        --server-ports)   SERVER_PORTS="$2"; SERVER_PORTS_SET="true"; shift 2 ;;
         --psk)            PSK="$2"; PSK_SET="true"; shift 2 ;;
         --cipher)         CIPHER="$2"; CIPHER_SET="true"; shift 2 ;;
         --sni)            SNI="$2"; SNI_SET="true"; shift 2 ;;

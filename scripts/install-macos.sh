@@ -12,6 +12,7 @@ PLIST_PATH="/Library/LaunchDaemons/${PLIST_LABEL}.plist"
 
 ACTION="install"
 SERVER_RAW=""
+SERVER_PORTS=""
 PSK=""
 CIPHER="auto"
 UUID=""
@@ -51,7 +52,8 @@ Usage:
   sudo ./install-macos.sh [install|status|uninstall] [options]
 
 Options:
-  --server, --hosts <list>    Server endpoint(s): "203.0.113.10:40443" or "jp=203.0.113.10:40443,hk=203.0.113.20:40443"
+  --server, --hosts <list>    Server endpoint(s): "203.0.113.10:443" or "jp=203.0.113.10:443,hk=203.0.113.20:443"
+  --server-ports <ports>      Optional extra server ports/ranges for multi-port ECMP hunting (e.g. "40443" or "40443-40445")
   --psk <secret>              Pre-shared key from your Linux server (required)
   --cipher <name>             AEAD cipher: auto (default) | aes-128-gcm | aes-256-gcm | chacha20-poly1305
   --uuid <uuid>               VLESS UUID (auto-generated if omitted)
@@ -71,7 +73,7 @@ Options:
 
 Examples:
   sudo ./install-macos.sh
-  sudo ./install-macos.sh --hosts "jp=203.0.113.10:40443,hk=203.0.113.20:40443" --psk "<PSK>" --open-clash
+  sudo ./install-macos.sh --hosts "jp=203.0.113.10:443,hk=203.0.113.20:443" --server-ports "40443" --psk "<PSK>" --open-clash
   sudo ./install-macos.sh status
   sudo ./install-macos.sh uninstall
 EOF
@@ -94,6 +96,8 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --server|--servers|--hosts|--endpoints)
             SERVER_RAW="$2"; shift 2 ;;
+        --server-ports)
+            SERVER_PORTS="$2"; shift 2 ;;
         --psk)
             PSK="$2"; shift 2 ;;
         --cipher)
@@ -260,7 +264,10 @@ do_install() {
         if [ "$NO_PROMPT" = "true" ]; then
             fatal "--server / --hosts is required with --no-prompt"
         fi
-        read -rp "Enter server address(es) (e.g. 203.0.113.10:40443 or jp=1.2.3.4:40443,hk=5.6.7.8:40443): " SERVER_RAW
+        read -rp "Enter server address(es) (e.g. 203.0.113.10:443 or jp=1.2.3.4:443,hk=5.6.7.8:443): " SERVER_RAW
+        if [ -z "$SERVER_PORTS" ]; then
+            read -rp "Extra server ports/ranges for multi-port ECMP hunting (e.g. 40443; Enter to skip): " SERVER_PORTS
+        fi
     fi
     [ -n "$SERVER_RAW" ] || fatal "Server address is required."
 
@@ -303,6 +310,21 @@ do_install() {
         *) fatal "Invalid --cipher '$CIPHER' (must be auto, aes-128-gcm, aes-256-gcm, or chacha20-poly1305)" ;;
     esac
 
+    local sp_yaml="" sp_item sp_trimmed
+    if [ -n "$SERVER_PORTS" ]; then
+        local IFS=','
+        for sp_item in $SERVER_PORTS; do
+            sp_trimmed="$(printf '%s' "$sp_item" | tr -d '[:space:]')"
+            [ -n "$sp_trimmed" ] || continue
+            if [ -n "$sp_yaml" ]; then
+                sp_yaml="${sp_yaml}, \"${sp_trimmed}\""
+            else
+                sp_yaml="\"${sp_trimmed}\""
+            fi
+        done
+        [ -n "$sp_yaml" ] && sp_yaml="[${sp_yaml}]"
+    fi
+
     info "Writing config to ${CONFIG_FILE}..."
     {
         cat <<EOF
@@ -310,6 +332,11 @@ do_install() {
 mode: client
 psk: "${PSK}"
 cipher: ${CIPHER}
+EOF
+        if [ -n "$sp_yaml" ]; then
+            echo "server_ports: ${sp_yaml}"
+        fi
+        cat <<EOF
 verify_checksum: true
 keepalive_interval: 20s
 conn_num: ${CONN_NUM}

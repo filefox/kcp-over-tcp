@@ -14,9 +14,9 @@
 .EXAMPLE
     .\scripts\install-windows.ps1
 .EXAMPLE
-    .\scripts\install-windows.ps1 -ServerAddr "203.0.113.10:40443" -PSK "your-psk" -Name "jp-faketcp" -OpenClash
+    .\scripts\install-windows.ps1 -ServerAddr "203.0.113.10:443" -ServerPorts "40443" -PSK "your-psk" -Name "jp-faketcp" -OpenClash
 .EXAMPLE
-    .\scripts\install-windows.ps1 -Append -ServerAddr "hk=[2001:db8::20]:40443" -PSK "second-psk"
+    .\scripts\install-windows.ps1 -Append -ServerAddr "hk=[2001:db8::20]:443" -ServerPorts "40443" -PSK "second-psk"
 .EXAMPLE
     .\scripts\install-windows.ps1 -Status
 .EXAMPLE
@@ -27,6 +27,8 @@
 param(
     [Alias("Hosts", "Servers", "Endpoints")]
     [string[]]$ServerAddr = @(),
+    [Alias("ExtraPorts")]
+    [string[]]$ServerPorts = @(),
     [string]$PSK = "",
     [string]$Cipher = "auto",
     [string]$UUID = "",
@@ -474,6 +476,7 @@ function Write-ClientConfig {
     $stripeExplicit = $ScriptBoundParams.ContainsKey("StripeConns") -or $ScriptBoundParams.ContainsKey("ConnNum")
     $basePortExplicit     = $ScriptBoundParams.ContainsKey("BasePort")
     $httpBasePortExplicit = $ScriptBoundParams.ContainsKey("HTTPBasePort")
+    $serverPortsExplicit  = $ScriptBoundParams.ContainsKey("ServerPorts")
 
     $Cipher = $Cipher.Trim().ToLower()
     if ($Cipher -eq "") { $Cipher = "auto" }
@@ -543,6 +546,8 @@ function Write-ClientConfig {
             if ($bwIn -match "^\d+$") { $BandwidthMbps = [int]$bwIn; $bwExplicit = $true }
             $stIn = Read-Host "Single-stream stripe pipes [auto|1..8] (Enter to inherit existing)"
             if ($stIn -ne "") { $StripeConns = $stIn.Trim().ToLower(); $stripeExplicit = $true }
+            $spIn = Read-Host "Extra server ports/ranges for multi-port ECMP hunting (e.g. 40443; Enter to inherit existing)"
+            if ($spIn -ne "") { $ServerPorts = @($spIn.Trim()); $serverPortsExplicit = $true }
         } else {
             Write-Host "=== Configure FakeTCP Server Endpoint(s) ===" -ForegroundColor Cyan
             $PSK = Read-Host "Pre-Shared Key (PSK, must match server)"
@@ -558,6 +563,8 @@ function Write-ClientConfig {
             if ($bwIn -match "^\d+$") { $BandwidthMbps = [int]$bwIn }
             $stIn = Read-Host "Single-stream stripe pipes [auto|1..8] (optional, Enter for default: auto)"
             if ($stIn -ne "") { $StripeConns = $stIn.Trim().ToLower(); $stripeExplicit = $true }
+            $spIn = Read-Host "Extra server ports/ranges for multi-port ECMP hunting (e.g. 40443; Enter to skip)"
+            if ($spIn -ne "") { $ServerPorts = @($spIn.Trim()); $serverPortsExplicit = $true }
         }
 
         $idx = 0
@@ -666,6 +673,23 @@ function Write-ClientConfig {
     $escPSK = ConvertTo-YamlString $PSK
     $escSNI = ConvertTo-YamlString $SNI
 
+    $serverPortsList = @()
+    $spJoined = ($ServerPorts -join ",").Trim()
+    if ($spJoined -ne "") {
+        foreach ($spEntry in ($spJoined -split "[,;\s]+")) {
+            $spItem = $spEntry.Trim()
+            if ($spItem -ne "") { $serverPortsList += $spItem }
+        }
+    }
+    $serverPortsYaml = ""
+    if ($serverPortsList.Count -gt 0) {
+        $quotedPorts = @()
+        foreach ($spItem in $serverPortsList) {
+            $quotedPorts += "`"$(ConvertTo-YamlString $spItem)`""
+        }
+        $serverPortsYaml = "[" + ($quotedPorts -join ", ") + "]"
+    }
+
     $epSnippet = New-Object System.Text.StringBuilder
     foreach ($ep in $endpoints) {
         $escName = ConvertTo-YamlString $ep.Name
@@ -673,6 +697,9 @@ function Write-ClientConfig {
         [void]$epSnippet.AppendLine("  - name: `"$escName`"")
         [void]$epSnippet.AppendLine("    server_addr: `"$escAddr`"")
         if ($script:UseAppend) {
+            if ($serverPortsExplicit -and ($serverPortsYaml -ne "")) {
+                [void]$epSnippet.AppendLine("    server_ports: $serverPortsYaml")
+            }
             if ($pskExplicit -and ($PSK -ne "")) {
                 [void]$epSnippet.AppendLine("    psk: `"$escPSK`"")
             }
@@ -719,6 +746,9 @@ function Write-ClientConfig {
         [void]$sb.AppendLine("mode: client")
         [void]$sb.AppendLine("psk: `"$escPSK`"")
         [void]$sb.AppendLine("cipher: $Cipher")
+        if ($serverPortsYaml -ne "") {
+            [void]$sb.AppendLine("server_ports: $serverPortsYaml")
+        }
         if ($ifaceVal -ne "") {
             $escIface = ConvertTo-YamlString $ifaceVal
             [void]$sb.AppendLine("interface: `"$escIface`"")

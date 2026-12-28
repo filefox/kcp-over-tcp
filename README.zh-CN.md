@@ -41,9 +41,11 @@ curl -fLO https://github.com/filefox/kcp-over-tcp/releases/latest/download/kcp-o
 tar -xzf kcp-over-tcp-linux-amd64.tar.gz && cd kcp-over-tcp-linux-amd64
 
 # 默认监听 [::]:443 并开启 share_port: true（与 Caddy/Nginx/Xray 共存）
-sudo ./scripts/deploy.sh server --port 443 --sni www.microsoft.com
+# 加上 --listen-ports 40443 可同步开启额外端口供客户端多端口 ECMP 自动寻优
+sudo ./scripts/deploy.sh server --port 443 --listen-ports 40443 --sni www.microsoft.com
 
 # 可选参数：
+#   --listen-ports <ports>  额外监听端口/范围（逗号分隔，如 40443 或 40443-40445；空闲端口自动独占 RST-drop）
 #   --auto-bandwidth     自动测速并写入 bandwidth_mbps / burst
 #   --interface <nic>    显式指定 Fake-TCP 收发的二层以太网网卡
 #   --outbound-interface <nic>  多网卡服务器上指定出口绑定网卡（TCP/UDP、探测回落、TLS 采样与 DNS）
@@ -55,16 +57,18 @@ sudo ./scripts/deploy.sh server --port 443 --sni www.microsoft.com
 
 ```bash
 # 支持域名（默认 :443）、域名:端口、IPv4:端口 或 [IPv6]:端口
+# 可选 --server-ports 启用多端口 ECMP 自动寻优（与主端口协同探测）
 sudo ./scripts/deploy.sh client \
   --server node.example.com \
+  --server-ports 40443 \
   --psk "<服务端PSK>" \
   --sni www.microsoft.com \
   --name jp \
   --vless-port 10811 \
   --clash-port 18080
 
-# 追加更多节点到同一进程
-sudo ./scripts/deploy.sh client --append --server '[2001:db8::20]:443' --psk "<第二个PSK>" --name hk
+# 追加更多节点到同一进程（默认继承顶层 server_ports，也可传 --server-ports 单独覆写）
+sudo ./scripts/deploy.sh client --append --server '[2001:db8::20]:443' --server-ports 40443 --psk "<第二个PSK>" --name hk
 
 # 状态与卸载
 sudo ./scripts/deploy.sh status
@@ -78,8 +82,8 @@ sudo ./scripts/deploy.sh uninstall
 解压 `kcp-over-tcp-windows-amd64.zip`，双击 **`一键安装.bat`** 或在 PowerShell 执行：
 
 ```powershell
-.\install-windows.ps1 -ServerAddr "jp=jp.example.com,hk=203.0.113.20:443" -PSK "<服务端PSK>" -SNI "www.microsoft.com" -OpenClash
-.\install-windows.ps1 -Append -ServerAddr "sg=[2001:db8::30]:443" -PSK "<第二个PSK>"
+.\install-windows.ps1 -ServerAddr "jp=jp.example.com,hk=203.0.113.20:443" -ServerPorts "40443" -PSK "<服务端PSK>" -SNI "www.microsoft.com" -OpenClash
+.\install-windows.ps1 -Append -ServerAddr "sg=[2001:db8::30]:443" -ServerPorts "40443" -PSK "<第二个PSK>"
 .\install-windows.ps1 -Status
 .\install-windows.ps1 -Uninstall
 ```
@@ -91,7 +95,7 @@ sudo ./scripts/deploy.sh uninstall
 解压 `kcp-over-tcp-darwin-arm64-demo.tar.gz`（或 `amd64`），仅支持客户端，需 `sudo`：
 
 ```bash
-sudo ./install-macos.sh --hosts "jp=jp.example.com,hk=203.0.113.20:443" --psk "<服务端PSK>" --open-clash
+sudo ./install-macos.sh --hosts "jp=jp.example.com,hk=203.0.113.20:443" --server-ports "40443" --psk "<服务端PSK>" --open-clash
 sudo ./install-macos.sh status
 sudo ./install-macos.sh uninstall
 ```

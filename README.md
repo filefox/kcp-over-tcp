@@ -41,9 +41,11 @@ curl -fLO https://github.com/filefox/kcp-over-tcp/releases/latest/download/kcp-o
 tar -xzf kcp-over-tcp-linux-amd64.tar.gz && cd kcp-over-tcp-linux-amd64
 
 # Default: listen [::]:443 with share_port: true (coexists with Caddy/Nginx/Xray)
-sudo ./scripts/deploy.sh server --port 443 --sni www.microsoft.com
+# Pass --listen-ports 40443 to enable single-process multi-port ECMP hunting alongside :443
+sudo ./scripts/deploy.sh server --port 443 --listen-ports 40443 --sni www.microsoft.com
 
 # Optional flags:
+#   --listen-ports <ports>  Extra listen ports/ranges (e.g. 40443 or 40443-40445; free ports auto-use RST-drop)
 #   --auto-bandwidth     Measure upload and write bandwidth_mbps / burst
 #   --interface <nic>    Explicit L2 Ethernet NIC for Fake-TCP capture/injection
 #   --outbound-interface <nic>  Bind server egress (TCP/UDP, fallback, TLS probe, DNS) on multi-NIC hosts
@@ -55,16 +57,18 @@ sudo ./scripts/deploy.sh server --port 443 --sni www.microsoft.com
 
 ```bash
 # Supports domain (default :443), domain:port, IPv4:port, or [IPv6]:port
+# Optional --server-ports enables multi-port ECMP quality hunting alongside the primary port
 sudo ./scripts/deploy.sh client \
   --server node.example.com \
+  --server-ports 40443 \
   --psk "<PSK_FROM_SERVER>" \
   --sni www.microsoft.com \
   --name jp \
   --vless-port 10811 \
   --clash-port 18080
 
-# Append more servers to the same process
-sudo ./scripts/deploy.sh client --append --server '[2001:db8::20]:443' --psk "<SECOND_PSK>" --name hk
+# Append more servers to the same process (inherits top-level server_ports, or pass --server-ports to override)
+sudo ./scripts/deploy.sh client --append --server '[2001:db8::20]:443' --server-ports 40443 --psk "<SECOND_PSK>" --name hk
 
 # Manage
 sudo ./scripts/deploy.sh status
@@ -78,8 +82,8 @@ For local SOCKS5/HTTP only (no Clash), pass `--socks5-port 1080 --http-port 1082
 Extract `kcp-over-tcp-windows-amd64.zip` and double-click **`一键安装.bat`**, or run PowerShell:
 
 ```powershell
-.\install-windows.ps1 -ServerAddr "jp=jp.example.com,hk=203.0.113.20:443" -PSK "<PSK>" -SNI "www.microsoft.com" -OpenClash
-.\install-windows.ps1 -Append -ServerAddr "sg=[2001:db8::30]:443" -PSK "<SECOND_PSK>"
+.\install-windows.ps1 -ServerAddr "jp=jp.example.com,hk=203.0.113.20:443" -ServerPorts "40443" -PSK "<PSK>" -SNI "www.microsoft.com" -OpenClash
+.\install-windows.ps1 -Append -ServerAddr "sg=[2001:db8::30]:443" -ServerPorts "40443" -PSK "<SECOND_PSK>"
 .\install-windows.ps1 -Status
 .\install-windows.ps1 -Uninstall
 ```
@@ -91,7 +95,7 @@ Local Clash URLs: `http://127.0.0.1:18080/clash.yaml`, `/merge.yaml`, `/proxies.
 Extract `kcp-over-tcp-darwin-arm64-demo.tar.gz` (or `amd64`), client-only, requires `sudo`:
 
 ```bash
-sudo ./install-macos.sh --hosts "jp=jp.example.com,hk=203.0.113.20:443" --psk "<PSK>" --open-clash
+sudo ./install-macos.sh --hosts "jp=jp.example.com,hk=203.0.113.20:443" --server-ports "40443" --psk "<PSK>" --open-clash
 sudo ./install-macos.sh status
 sudo ./install-macos.sh uninstall
 ```
