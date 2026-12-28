@@ -1682,6 +1682,22 @@ func (p *ClientPool) makeReinjectPolicy(slot *poolSlot) func() (bool, time.Durat
 	}
 }
 
+func (p *ClientPool) makeInteractiveDupPolicy(slot *poolSlot) func() bool {
+	return func() bool {
+		slot.mu.Lock()
+		paced := slot.paced
+		var addr net.Addr
+		if slot.fakeConn != nil {
+			addr = slot.fakeConn.RemoteAddr()
+		}
+		slot.mu.Unlock()
+		if paced == nil || addr == nil {
+			return false
+		}
+		return paced.InteractiveDupPolicy(addr)
+	}
+}
+
 func (p *ClientPool) singleSlotLimit() int {
 	if p.cfg.AutoStripeEnabled() {
 		n := p.cfg.ConnNum
@@ -1840,6 +1856,7 @@ func (p *ClientPool) popWarmStream(wantCount int) (net.Conn, bool) {
 		sc := NewStripedConnWithMetrics(entry.pipes, entry.loadFns, entry.metricFns)
 		if p.stripeReinject.Load() {
 			sc.SetReinjectPolicy(p.makeReinjectPolicy(p.slots[0]))
+			sc.SetInteractiveDupPolicy(p.makeInteractiveDupPolicy(p.slots[0]))
 			sc.SetReinject(true)
 		}
 		return sc, true
@@ -1915,6 +1932,7 @@ func (p *ClientPool) openStreamsOnSlots(idxs []int) (net.Conn, bool) {
 	sc := NewStripedConnWithMetrics(pipes, loadFns, metricFns)
 	if p.stripeReinject.Load() {
 		sc.SetReinjectPolicy(p.makeReinjectPolicy(succSlots[0]))
+		sc.SetInteractiveDupPolicy(p.makeInteractiveDupPolicy(succSlots[0]))
 		sc.SetReinject(true)
 	}
 	return sc, true
@@ -2136,6 +2154,7 @@ func (p *ClientPool) OpenStream(ctx context.Context) (net.Conn, error) {
 	sc := NewStripedConnWithMetrics(pipes, loadFns, metricFns)
 	if p.stripeReinject.Load() {
 		sc.SetReinjectPolicy(p.makeReinjectPolicy(p.slots[baseIdx]))
+		sc.SetInteractiveDupPolicy(p.makeInteractiveDupPolicy(p.slots[baseIdx]))
 		sc.SetReinject(true)
 	}
 	p.kickWarm()

@@ -123,7 +123,10 @@ type peerSession struct {
 	lastActiveNs        atomic.Int64
 	srttMsAtomic        atomic.Int32
 	delivBpsAtomic      atomic.Int64
-	lossMilliAtomic     atomic.Int32 // smoothed per-session loss in [0..1000]
+	lossMilliAtomic     atomic.Int32 // smoothed per-session TX loss in [0..1000]
+	rxLossMilliAtomic   atomic.Int32 // smoothed per-session RX raw loss in [0..1000]
+	rxLossAccExp        uint64
+	rxLossAccMiss       uint64
 	stalledAtomic       atomic.Bool
 	host                *hostPacer
 }
@@ -306,6 +309,8 @@ type hostPacer struct {
 	peerRawExp              uint32
 	peerRawLost             uint32
 	peerRawLastAt           time.Time
+	recentPeerRawLoss       float64   // last OOB peer raw loss retained across short idle pauses
+	recentPeerRawAt         time.Time
 	peerSteadyLoss          float64
 	peerSteadyHasSample     bool
 	peerSteadyExp           uint32
@@ -815,9 +820,15 @@ func (p *PacedPacketConn) tailLossPermilleLocked(hp *hostPacer) uint32 {
 		return 0
 	}
 	pLoss := 0.0
+	hasRecentPeer := !hp.recentPeerRawAt.IsZero() && time.Since(hp.recentPeerRawAt) <= 5*time.Minute && hp.recentPeerRawLoss > 0
 	switch {
 	case hp.peerRawLossValid:
 		pLoss = hp.peerRawLoss
+	case hasRecentPeer:
+		pLoss = hp.recentPeerRawLoss
+		if hp.rxLossHasSample.Load() && hp.rxRawLossEWMA > pLoss {
+			pLoss = hp.rxRawLossEWMA
+		}
 	case hp.rxLossHasSample.Load():
 		pLoss = hp.rxRawLossEWMA
 	case hp.lossEWMA > 0:
@@ -1008,6 +1019,11 @@ func (p *PacedPacketConn) updateAckDupLocked(hp *hostPacer) {
 	var loss float64
 	if hp.rxLossHasSample.Load() && hp.rxRawLossEWMA > loss {
 		loss = hp.rxRawLossEWMA
+	}
+	if hp.peerRawLossValid && !hp.peerRawLastAt.IsZero() && time.Since(hp.peerRawLastAt) <= 15*time.Second && hp.peerRawLoss > loss {
+		loss = hp.peerRawLoss
+	} else if !hp.congested && !hp.recentPeerRawAt.IsZero() && time.Since(hp.recentPeerRawAt) <= 2*time.Minute && hp.recentPeerRawLoss > loss {
+		loss = hp.recentPeerRawLoss
 	}
 	if hp.randomLossProven && hp.randomLossEst > loss {
 		loss = hp.randomLossEst
@@ -1407,8 +1423,13 @@ func (p *PacedPacketConn) updateAutoFECLocked(hp *hostPacer, now time.Time, samp
 		return chg
 	}
 	// Extended residual-loss FEC path when peer negotiated capExtFEC/capStreamFEC and sends fresh OOB raw loss.
+	// Allow upward escalation even on low-rate / interactive (!isBulkWindow) web-browsing flows when
+	// the peer reports fresh OOB physical loss (winNew >= 4), while gating scale-down strictly on
+	// isBulkWindow so idle/interactive pauses never falsely drop FEC.
+	extInteractiveUp := !isBulkWindow && hp.winNew >= 4 && !srttInflated && !hp.congested
 	if hp.extFEC.Load() && hp.peerRawLossValid && !hp.peerRawLastAt.IsZero() && now.Sub(hp.peerRawLastAt) <= 5*time.Second &&
-		!hp.policerCapActive && !hp.fecProbeActive && isBulkWindow && hp.winNew >= 16 {
+		!hp.policerCapActive && !hp.fecProbeActive && ((isBulkWindow && hp.winNew >= 16) || extInteractiveUp) {
+		allowExtDown := allowScaleDown && isBulkWindow
 		pPhys := hp.peerRawLoss
 		if hp.peerSteadyHasSample {
 			pPhys = hp.peerSteadyLoss
@@ -1444,7 +1465,7 @@ func (p *PacedPacketConn) updateAutoFECLocked(hp *hostPacer, now time.Time, samp
 				hp.fecCleanBackoff--
 				hp.fecCleanPkts = 0
 			}
-			if !allowScaleDown || cur <= 0 {
+			if !allowExtDown || cur <= 0 {
 				hp.fecExtDownStreak = 0
 				return chg
 			}
@@ -1528,7 +1549,7 @@ func (p *PacedPacketConn) updateAutoFECLocked(hp *hostPacer, now time.Time, samp
 				return chg
 			}
 			hp.fecExtUpStreak++
-			if (wantPct >= cur+15 && (hp.randomLossProven || (cur > 0 && hp.bbrState == bbrStartup && hp.peerSteadyHasSample))) || hp.fecExtUpStreak >= 2 {
+			if (wantPct >= cur+15 && (hp.randomLossProven || !isBulkWindow || (cur > 0 && hp.bbrState == bbrStartup && hp.peerSteadyHasSample))) || hp.fecExtUpStreak >= 2 {
 				p.setActiveFECLocked(hp, wantPct)
 				hp.fecExtUpStreak = 0
 				hp.fecExtUpAt = now
@@ -1567,7 +1588,7 @@ func (p *PacedPacketConn) updateAutoFECLocked(hp *hostPacer, now time.Time, samp
 		needDownStreak := 3 + int(downBackoff)*2
 		extUpCooled := hp.fecExtUpAt.IsZero() || now.Sub(hp.fecExtUpAt) >= upCooldown
 		extDownCooled := hp.fecDownSince.IsZero() || now.Sub(hp.fecDownSince) >= downCooldown
-		if !congestedGate && wantPct <= cur-10 && allowScaleDown && extUpCooled && extDownCooled {
+		if !congestedGate && wantPct <= cur-10 && allowExtDown && extUpCooled && extDownCooled {
 			hp.fecExtDownStreak++
 			if hp.fecExtDownStreak >= needDownStreak {
 				// Step down smoothly (10% when <=40% or backed off, 15% when >40%) to
@@ -2250,6 +2271,8 @@ func (p *PacedPacketConn) AttachSessionOOB(addr net.Addr, sess *kcp.UDPSession) 
 		hp.peerRawExp = rxExp
 		hp.peerRawLost = rxLost
 		hp.peerRawLastAt = now
+		hp.recentPeerRawLoss = hp.peerRawLoss
+		hp.recentPeerRawAt = now
 		hp.peerBurstLevel = flags & lossReportFlagBurstMask
 		if hasOWD {
 			hp.peerOWDValid = true
@@ -2267,16 +2290,44 @@ func (p *PacedPacketConn) AttachSessionOOB(addr net.Addr, sess *kcp.UDPSession) 
 			hp.peerSteadyExp = rxExp
 			hp.peerSteadyLost = rxLost
 		}
-		tailP := p.tailLossPermilleLocked(hp)
-		p.updateAckDupLocked(hp)
+		var oobFecChg fecChange
+		var totalTxBps float64
 		for s := range hp.sessions {
-			sessBuf[nSess] = s
-			nSess++
-			if nSess == len(sessBuf) {
-				break
+			if sp := hp.sessPeer[s]; sp != nil {
+				totalTxBps += float64(sp.txBpsAtomic.Load())
+			}
+			if nSess < len(sessBuf) {
+				sessBuf[nSess] = s
+				nSess++
 			}
 		}
+		// Interactive / low-rate OOB FEC boost: during sparse web browsing (<25% of wire cap),
+		// paceWaitBatch's bulk window never fires; immediately lift TX FEC to match fresh OOB
+		// forward loss (>=12%) so interactive TLS/HTTP bursts do not suffer repeated KCP RTOs.
+		lowRateInteractive := hp.lastFlowNs.Load() == 0 || hp.wireBps <= 0 || totalTxBps < hp.wireBps*0.25
+		if p.autoFEC && hp.extFEC.Load() && lowRateInteractive && !hp.policerCapActive && !hp.fecProbeActive && !hp.congested &&
+			hp.peerRawLoss >= 0.12 && rxExp >= 12 {
+			curPct := int(hp.activeFECPct.Load())
+			maxPct := p.maxFECPctForHost(hp)
+			if !hp.fecPolicerCapUntil.IsZero() && now.Before(hp.fecPolicerCapUntil) && maxPct > hp.fecPolicerCapPct {
+				maxPct = hp.fecPolicerCapPct
+			}
+			wantPct := p.extDesiredFECPctLocked(hp, hp.peerRawLoss, hp.lossEWMA, maxPct)
+			if wantPct > curPct && (wantPct >= curPct+5 || curPct < 10) {
+				p.setActiveFECLocked(hp, wantPct)
+				hp.fecExtUpAt = now
+				hp.fecDownSince = time.Time{}
+				hp.fecWarmupDone = false
+				oobFecChg = fecChange{oldPct: curPct, newPct: wantPct, reason: "ext-oob", loss: hp.peerRawLoss}
+			}
+		}
+		tailP := p.tailLossPermilleLocked(hp)
+		p.updateAckDupLocked(hp)
+		hk := hp.hostKey
 		hp.mu.Unlock()
+		if oobFecChg.oldPct != oobFecChg.newPct {
+			p.logFECTransition(hk, oobFecChg.oldPct, oobFecChg.newPct, oobFecChg.reason, oobFecChg.loss)
+		}
 		for i := 0; i < nSess; i++ {
 			sessBuf[i].SetFECTailLossPermille(tailP)
 		}
@@ -6999,6 +7050,24 @@ func (p *PacedPacketConn) recordIncomingPacketWithTSForPeer(ps *peerSession, una
 					deliv = fExp - fMiss
 				}
 				ps.host.rxLossTracker.Observe(deliv, fMiss)
+				// Track per-pipe RX raw loss so ECF/BLEST scheduling and outlier slot
+				// rotation also detect downlink-only ECMP packet loss asymmetry.
+				ps.rxLossAccExp += fExp
+				ps.rxLossAccMiss += fMiss
+				if ps.rxLossAccExp >= 16 {
+					sampleMilli := int32((ps.rxLossAccMiss * 1000) / ps.rxLossAccExp)
+					if sampleMilli > 1000 {
+						sampleMilli = 1000
+					}
+					prevMilli := ps.rxLossMilliAtomic.Load()
+					if prevMilli == 0 {
+						ps.rxLossMilliAtomic.Store(sampleMilli)
+					} else {
+						ps.rxLossMilliAtomic.Store((prevMilli*7 + sampleMilli*3) / 10)
+					}
+					ps.rxLossAccExp = 0
+					ps.rxLossAccMiss = 0
+				}
 			}
 			if ps.host.rxLossTracker.HasSample() {
 				ps.host.rxRawLossEWMA = ps.host.rxLossTracker.Loss()
@@ -7016,16 +7085,22 @@ func (p *PacedPacketConn) recordIncomingPacketWithTSForPeer(ps *peerSession, una
 					if maxAckPct > fecMemMaxInitPct {
 						maxAckPct = fecMemMaxInitPct
 					}
+					effLoss := ps.host.rxRawLossEWMA
+					// Never let lower reverse-direction RX loss (e.g. clean uplink) drag down
+					// forward TX FEC when recent peer OOB feedback reported heavy forward loss.
+					if !ps.host.recentPeerRawAt.IsZero() && time.Unix(0, nowNs).Sub(ps.host.recentPeerRawAt) <= 5*time.Minute && ps.host.recentPeerRawLoss > effLoss {
+						effLoss = ps.host.recentPeerRawLoss
+					}
 					var wantAckFEC int
 					if ps.host.extFEC.Load() {
 						kEff := p.extEffectiveBlockKLocked(ps.host)
-						nP := kcp.MinFECParityForConfidence(kEff, ps.host.rxRawLossEWMA, extTargetFECConfidence, kEff)
+						nP := kcp.MinFECParityForConfidence(kEff, effLoss, extTargetFECConfidence, kEff)
 						wantAckFEC = (nP*100 + kEff - 1) / kEff
 						if wantAckFEC > maxAckPct {
 							wantAckFEC = maxAckPct
 						}
 					} else {
-						wantAckFEC = p.desiredFECPctForMax(ps.host.rxRawLossEWMA, maxAckPct)
+						wantAckFEC = p.desiredFECPctForMax(effLoss, maxAckPct)
 					}
 					curAckFEC := int(ps.host.activeFECPct.Load())
 					if wantAckFEC > curAckFEC {
@@ -7282,11 +7357,15 @@ func (p *PacedPacketConn) PeerPipeMetrics(addr string) PipeMetrics {
 			inFlight = int(diff)
 		}
 	}
+	lossMilli := ps.lossMilliAtomic.Load()
+	if rxLoss := ps.rxLossMilliAtomic.Load(); rxLoss > lossMilli {
+		lossMilli = rxLoss
+	}
 	return PipeMetrics{
 		InFlight: inFlight,
 		SRTTMs:   ps.srttMsAtomic.Load(),
 		DelivBps: float64(ps.delivBpsAtomic.Load()),
-		LossRate: float64(ps.lossMilliAtomic.Load()) / 1000.0,
+		LossRate: float64(lossMilli) / 1000.0,
 		Stalled:  ps.stalledAtomic.Load(),
 	}
 }
@@ -7680,6 +7759,11 @@ func (p *PacedPacketConn) ReinjectPolicy(addr net.Addr) (allow bool, minStallAge
 	if hp.rxLossHasSample.Load() && hp.rxRawLossEWMA > loss {
 		loss = hp.rxRawLossEWMA
 	}
+	if hp.peerRawLossValid && !hp.peerRawLastAt.IsZero() && time.Since(hp.peerRawLastAt) <= 15*time.Second && hp.peerRawLoss > loss {
+		loss = hp.peerRawLoss
+	} else if !hp.recentPeerRawAt.IsZero() && time.Since(hp.recentPeerRawAt) <= 2*time.Minute && hp.recentPeerRawLoss > loss {
+		loss = hp.recentPeerRawLoss
+	}
 	congested := hp.congested
 	capBps := hp.knownWireCapBps
 	if capBps <= 0 {
@@ -7700,6 +7784,35 @@ func (p *PacedPacketConn) ReinjectPolicy(addr net.Addr) (allow bool, minStallAge
 		}
 	}
 	return true, minAge
+}
+
+// InteractiveDupPolicy returns whether tiny initial handshake/request chunks (seq <= 2,
+// <= stripeDupFirstMaxSize) should be cross-stripe duplicated on lossy links. Unlike
+// bulk stall reinjection, this consumes negligible bandwidth (<4 KiB per new stream) and
+// therefore stays enabled on narrow/asymmetric uplinks (e.g. 50-60 Mbps home broadband).
+func (p *PacedPacketConn) InteractiveDupPolicy(addr net.Addr) bool {
+	if addr == nil {
+		return false
+	}
+	p.peersMu.RLock()
+	hp := p.hosts[hostKey(addr)]
+	p.peersMu.RUnlock()
+	if hp == nil {
+		return false
+	}
+	hp.mu.Lock()
+	loss := hp.lossEWMA
+	if hp.rxLossHasSample.Load() && hp.rxRawLossEWMA > loss {
+		loss = hp.rxRawLossEWMA
+	}
+	if hp.peerRawLossValid && !hp.peerRawLastAt.IsZero() && time.Since(hp.peerRawLastAt) <= 15*time.Second && hp.peerRawLoss > loss {
+		loss = hp.peerRawLoss
+	} else if !hp.recentPeerRawAt.IsZero() && time.Since(hp.recentPeerRawAt) <= 5*time.Minute && hp.recentPeerRawLoss > loss {
+		loss = hp.recentPeerRawLoss
+	}
+	congested := hp.congested
+	hp.mu.Unlock()
+	return !congested && loss >= 0.02
 }
 
 // SeedHostRXLoss initializes rxRawLossEWMA from recent persistent node memory

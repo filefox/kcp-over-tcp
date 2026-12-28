@@ -248,6 +248,9 @@ func (s *Server) dispatchStream(stream net.Conn, peerAddr net.Addr, kcpSess *kcp
 					bonded.SetReinjectPolicy(func() (bool, time.Duration) {
 						return paced.ReinjectPolicy(pa)
 					})
+					bonded.SetInteractiveDupPolicy(func() bool {
+						return paced.InteractiveDupPolicy(pa)
+					})
 				}
 				bonded.SetReinject(true)
 			}

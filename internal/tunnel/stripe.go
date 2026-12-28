@@ -187,6 +187,7 @@ type StripedConn struct {
 	txReady        chan struct{}
 	reinject       atomic.Bool
 	reinjectPolicy atomic.Pointer[func() (bool, time.Duration)]
+	dupPolicy      atomic.Pointer[func() bool]
 
 	headMu     sync.Mutex
 	pipeHeads  []*stripeFrameRef // latest non-FIN chunk dispatched on each pipe (for MPTCP-style stall reinject)
@@ -276,6 +277,17 @@ func (sc *StripedConn) SetReinjectPolicy(fn func() (allow bool, minStallAge time
 		return
 	}
 	sc.reinjectPolicy.Store(&fn)
+}
+
+// SetInteractiveDupPolicy attaches an optional dynamic gate for duplicating tiny
+// initial handshake/request chunks (seq <= 2, <= stripeDupFirstMaxSize) across a
+// sibling stripe on lossy links without requiring high bulk uplink capacity.
+func (sc *StripedConn) SetInteractiveDupPolicy(fn func() bool) {
+	if fn == nil {
+		sc.dupPolicy.Store(nil)
+		return
+	}
+	sc.dupPolicy.Store(&fn)
 }
 
 // ReinjectCount returns how many stalled chunks were opportunistically reinjected.
@@ -708,12 +720,13 @@ func (sc *StripedConn) pickAltIdlePipe(exclude int) int {
 	bestIdx := -1
 	bestScore := int(^uint(0) >> 1)
 	for i := range sc.txChs {
-		if i == exclude || len(sc.txChs[i]) > 0 {
+		l := len(sc.txChs[i])
+		if i == exclude || l >= stripePipeQueueLen {
 			continue
 		}
-		score := 0
+		score := l * 48
 		if sc.loadFns != nil && i < len(sc.loadFns) && sc.loadFns[i] != nil {
-			score = sc.loadFns[i]()
+			score += sc.loadFns[i]()
 		}
 		if score < bestScore {
 			bestScore = score
@@ -746,7 +759,9 @@ func (sc *StripedConn) enqueueChunk(chunk stripeChunk, dupIfLossy bool, interact
 		if idx >= 0 {
 			if dupIfLossy && chunk.ref != nil && len(sc.pipes) >= 2 && sc.reinject.Load() {
 				allow := true
-				if fnPtr := sc.reinjectPolicy.Load(); fnPtr != nil && *fnPtr != nil {
+				if dpPtr := sc.dupPolicy.Load(); dpPtr != nil && *dpPtr != nil {
+					allow = (*dpPtr)()
+				} else if fnPtr := sc.reinjectPolicy.Load(); fnPtr != nil && *fnPtr != nil {
 					allow, _ = (*fnPtr)()
 				}
 				if allow {
@@ -818,7 +833,10 @@ func (sc *StripedConn) Write(p []byte) (int, error) {
 		binary.BigEndian.PutUint32(frame[4:8], uint32(n))
 		copy(frame[stripeChunkHdrLen:], p[:n])
 		var ref *stripeFrameRef
-		dupFirst := seq == 0 && n <= stripeDupFirstMaxSize && len(sc.pipes) >= 2 && sc.reinject.Load()
+		// Duplicate the first 3 tiny chunks (seq 0..2: stream header + TLS ClientHello /
+		// DNS query / HTTP GET on client, or TLS ServerHello / cert flight on server) across
+		// a sibling stripe on lossy links to eliminate multi-second handshake/TTFB RTO stalls.
+		dupFirst := seq <= 2 && n <= stripeDupFirstMaxSize && len(sc.pipes) >= 2 && sc.reinject.Load()
 		if (sc.reinject.Load() && sc.loadFns != nil && len(sc.pipes) >= 2) || dupFirst {
 			ref = newStripeFrameRef(frame)
 		}
