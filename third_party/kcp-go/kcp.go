@@ -324,7 +324,16 @@ type KCP struct {
 	fastresend     int32  // fast retransmit trigger count, 0 = disabled
 	fastAckMaxStep uint32 // optional per-packet fastack increment cap (0 = unlimited)
 	nocwnd         int32  // 1 = disable congestion control
-	stream     int32  // 1 = stream mode (no message boundaries), 0 = message mode
+	stream         int32  // 1 = stream mode (no message boundaries), 0 = message mode
+
+	// Lightweight RACK (RFC 8985) time-based loss detection (opt-in)
+	rackEnabled   bool
+	rackHasAck    bool
+	rackXmitTS    uint32
+	rackEndSN     uint32
+	rx_latest_rtt int32
+	rackReordMs   uint32
+	rackCleanAcks uint32
 
 	// Logging
 	logmask KCPLogType
@@ -553,6 +562,9 @@ func (kcp *KCP) Send(buffer []byte) int {
 // below the current smoothed RTT.
 func (kcp *KCP) update_ack(rtt int32) {
 	var rto uint32
+	if rtt > 0 {
+		kcp.rx_latest_rtt = rtt
+	}
 	if kcp.rx_srtt == 0 {
 		kcp.rx_srtt = rtt
 		kcp.rx_rttvar = rtt >> 1
@@ -927,6 +939,34 @@ func (kcp *KCP) Input(data []byte, pktType PacketType, ackNoDelay bool) int {
 				kcp.debugLog(IKCP_LOG_IN_ACK, "conv", conv, "sn", sn, "una", una, "ts", ts, "rto", kcp.rx_rto)
 			}
 			newlyAcked := kcp.parse_ack(sn)
+			if newlyAcked && pktType == IKCP_PACKET_REGULAR && kcp.rackEnabled {
+				if !kcp.rackHasAck || _itimediff(ts, kcp.rackXmitTS) > 0 || (ts == kcp.rackXmitTS && _itimediff(sn, kcp.rackEndSN) > 0) {
+					kcp.rackXmitTS = ts
+					kcp.rackEndSN = sn
+					kcp.rackHasAck = true
+					kcp.rackCleanAcks++
+					if kcp.rackCleanAcks >= 32 && kcp.rackReordMs > 0 {
+						kcp.rackCleanAcks = 0
+						kcp.rackReordMs = (kcp.rackReordMs * 3) / 4
+						if kcp.rackReordMs < 4 {
+							kcp.rackReordMs = 0
+						}
+					}
+				} else if _itimediff(sn, kcp.rackEndSN) < 0 && _itimediff(ts, kcp.rackXmitTS) < 0 {
+					// Older segment newly ACKed after a newer one (network reordering or FEC recovery):
+					// adapt RACK reorder window so RACK never races ahead of StreamFEC recovery.
+					reord := uint32(_itimediff(kcp.rackXmitTS, ts))
+					baseRTT := max(kcp.rx_srtt, kcp.rx_latest_rtt)
+					maxReord := uint32(max(baseRTT/2, 40))
+					if reord > maxReord {
+						reord = maxReord
+					}
+					if reord > kcp.rackReordMs {
+						kcp.rackReordMs = reord
+					}
+					kcp.rackCleanAcks = 0
+				}
+			}
 			if (newlyAcked || kcp.fastAckMaxStep == 0) && _itimediff(sn, kcp.snd_una) >= 0 && _itimediff(sn, kcp.snd_nxt) < 0 {
 				ackBatch = append(ackBatch, ackItem{sn: sn, ts: ts})
 				if len(ackBatch) == len(ackBuf) {
@@ -1207,6 +1247,11 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 			}
 		}
 	} else if flushType == IKCP_FLUSH_FULL {
+		var rackWait uint32
+		if kcp.rackEnabled && kcp.rackHasAck {
+			rackWait = kcp.rackWaitMs()
+		}
+		rackRetransBudget := 4
 		bufLen := kcp.snd_buf.Len()
 		for ri := 0; ri < bufLen; ri++ {
 			segment := kcp.snd_buf.At(ri)
@@ -1214,6 +1259,8 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 			if segment.acked == 1 {
 				continue
 			}
+			rackPassed := rackWait > 0 && rackRetransBudget > 0 && segment.xmit == 1 && segment.fastack > 0 && segment.fastack != 0xFFFFFFFF &&
+				(_itimediff(kcp.rackXmitTS, segment.ts) > 0 || (kcp.rackXmitTS == segment.ts && _itimediff(kcp.rackEndSN, segment.sn) > 0))
 			if segment.xmit == 0 { // initial transmit
 				needsend = true
 				segment.rto = kcp.rx_rto
@@ -1229,6 +1276,14 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 				(kcp.fastAckMaxStep == 0 || bufLen-ri <= int(resent)) { // early retransmit (tail-only when paced/FEC)
 				needsend = true
 				segment.fastack = 0xFFFFFFFF
+				segment.rto = kcp.rx_rto
+				segment.resendts = current + segment.rto
+				change++
+				earlyRetransSegs++
+			} else if rackPassed && _itimediff(current, segment.ts) >= int32(rackWait) { // RACK time-based retransmit (capped, xmit==1 only)
+				needsend = true
+				rackRetransBudget--
+				segment.fastack = 0xFFFFFFFF // single-shot until RTO resets
 				segment.rto = kcp.rx_rto
 				segment.resendts = current + segment.rto
 				change++
@@ -1267,9 +1322,20 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 				}
 			}
 
-			// get the nearest rto
+			// get the nearest rto (or RACK reorder timer)
 			if rto := _itimediff(segment.resendts, current); rto > 0 && uint32(rto) < nextUpdate {
 				nextUpdate = uint32(rto)
+			}
+			if rackPassed && !needsend {
+				if rem := _itimediff(segment.ts+rackWait, current); rem > 0 {
+					remU := uint32(rem)
+					if remU < 2 {
+						remU = 2
+					}
+					if remU < nextUpdate {
+						nextUpdate = remU
+					}
+				}
 			}
 		}
 	}
@@ -1330,6 +1396,35 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 	DefaultSnmp.storeRingBufferRcvQueue(kcp.rcv_queue.Len())
 	DefaultSnmp.storeRingBufferSndBuffer(kcp.snd_buf.Len())
 	return nextUpdate
+}
+
+// rackWaitMs returns the RFC 8985 RACK detection threshold (max(srtt, latest_rtt) + reo_wnd)
+// in milliseconds, automatically widening reo_wnd for RTT jitter, ACK coalescing interval,
+// and observed out-of-order / StreamFEC recovery spans so RACK never triggers spurious retransmits.
+func (kcp *KCP) rackWaitMs() uint32 {
+	baseRTT := max(kcp.rx_srtt, kcp.rx_latest_rtt)
+	if baseRTT <= 0 {
+		return 0
+	}
+	reoWnd := max(uint32(baseRTT)/4, kcp.interval*2)
+	if reoWnd < 15 {
+		reoWnd = 15
+	}
+	if kcp.rx_rttvar > 0 {
+		if varWnd := uint32(kcp.rx_rttvar) * 2; varWnd > reoWnd {
+			reoWnd = varWnd
+		}
+	}
+	if kcp.rackReordMs > 0 {
+		if fecWnd := kcp.rackReordMs + kcp.interval; fecWnd > reoWnd {
+			reoWnd = fecWnd
+		}
+	}
+	maxReo := max(uint32(baseRTT)/2, 40)
+	if reoWnd > maxReo {
+		reoWnd = maxReo
+	}
+	return uint32(baseRTT) + reoWnd
 }
 
 // makeSpace sends buffered bytes when adding space would exceed one MTU, then

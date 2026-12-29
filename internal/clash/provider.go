@@ -1,7 +1,10 @@
+// Package clash renders and serves Clash/Mihomo proxy-provider, full profile,
+// and merge override YAML configurations.
 package clash
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -13,6 +16,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"kcp-over-tcp/internal/config"
+	"kcp-over-tcp/internal/proxyutil"
 )
 
 type ProviderDoc struct {
@@ -170,10 +174,18 @@ func RenderProviderYAML(cfg *config.Config, publicHost string) (string, error) {
 // Mihomo Party / FlClash profile containing all FakeTCP endpoints, proxy groups, and
 // loop-prevention DIRECT rules for every configured FakeTCP server IP or domain.
 func RenderFullProfileYAML(cfg *config.Config, publicHost string) (string, error) {
+	return RenderFullProfileYAMLWithIPs(cfg, publicHost, nil)
+}
+
+// RenderFullProfileYAMLWithIPs renders a complete Clash/Mihomo profile while
+// preserving DOMAIN,<host>,DIRECT rules for domain endpoints and adding
+// IP-CIDR,<ip>/32,DIRECT,no-resolve rules for any extra resolved server IPs.
+func RenderFullProfileYAMLWithIPs(cfg *config.Config, publicHost string, extraServerIPs []string) (string, error) {
 	proxies, serverIPs, serverDomains, err := buildProxiesAndServerIPs(cfg, publicHost)
 	if err != nil {
 		return "", err
 	}
+	serverIPs = mergeUniqueIPs(serverIPs, extraServerIPs)
 
 	proxyNames := make([]string, 0, len(proxies))
 	for _, p := range proxies {
@@ -211,19 +223,9 @@ func RenderFullProfileYAML(cfg *config.Config, publicHost string) (string, error
 		}
 	}
 
-	rules := make([]string, 0, len(serverIPs)+len(serverDomains)+9)
-	hasIPv6Server := false
-	for _, ipStr := range serverIPs {
-		if addr, err := netip.ParseAddr(ipStr); err == nil && addr.Is6() {
-			hasIPv6Server = true
-			rules = append(rules, fmt.Sprintf("IP-CIDR6,%s/128,DIRECT,no-resolve", addr.String()))
-		} else {
-			rules = append(rules, fmt.Sprintf("IP-CIDR,%s/32,DIRECT,no-resolve", ipStr))
-		}
-	}
-	for _, d := range serverDomains {
-		rules = append(rules, fmt.Sprintf("DOMAIN,%s,DIRECT", d))
-	}
+	directRules, hasIPv6Server := formatServerDirectRules(serverIPs, serverDomains)
+	rules := make([]string, 0, len(directRules)+9)
+	rules = append(rules, directRules...)
 	rules = append(rules,
 		"IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
 		"IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
@@ -260,10 +262,17 @@ func RenderFullProfileYAML(cfg *config.Config, publicHost string) (string, error
 // that injects the local FakeTCP proxy-provider and loop-prevention DIRECT rules into
 // an existing Clash subscription.
 func RenderMergeYAML(cfg *config.Config, providerURL string) (string, error) {
+	return RenderMergeYAMLWithIPs(cfg, providerURL, nil)
+}
+
+// RenderMergeYAMLWithIPs renders a Clash Merge override snippet with both
+// DOMAIN and resolved IP-CIDR loop-prevention DIRECT rules.
+func RenderMergeYAMLWithIPs(cfg *config.Config, providerURL string, extraServerIPs []string) (string, error) {
 	_, serverIPs, serverDomains, err := buildProxiesAndServerIPs(cfg, "")
 	if err != nil {
 		return "", err
 	}
+	serverIPs = mergeUniqueIPs(serverIPs, extraServerIPs)
 	if providerURL == "" {
 		providerURL = "http://127.0.0.1:18080/proxies.yaml"
 	}
@@ -287,18 +296,61 @@ func RenderMergeYAML(cfg *config.Config, providerURL string) (string, error) {
 	b.WriteString("    use:\n")
 	b.WriteString("      - kcp-faketcp\n\n")
 	b.WriteString("prepend-rules:\n")
-	for _, ipStr := range serverIPs {
-		if addr, err := netip.ParseAddr(ipStr); err == nil && addr.Is6() {
-			b.WriteString(fmt.Sprintf("  - IP-CIDR6,%s/128,DIRECT,no-resolve\n", addr.String()))
-		} else {
-			b.WriteString(fmt.Sprintf("  - IP-CIDR,%s/32,DIRECT,no-resolve\n", ipStr))
-		}
-	}
-	for _, d := range serverDomains {
-		b.WriteString(fmt.Sprintf("  - DOMAIN,%s,DIRECT\n", d))
+	directRules, _ := formatServerDirectRules(serverIPs, serverDomains)
+	for _, r := range directRules {
+		b.WriteString("  - " + r + "\n")
 	}
 	b.WriteString("  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve\n")
 	return b.String(), nil
+}
+
+func mergeUniqueIPs(base, extra []string) []string {
+	if len(extra) == 0 {
+		return base
+	}
+	seen := make(map[string]bool, len(base)+len(extra))
+	out := make([]string, 0, len(base)+len(extra))
+	for _, s := range base {
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	for _, s := range extra {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if ap, err := netip.ParseAddrPort(s); err == nil {
+			s = ap.Addr().Unmap().String()
+		} else if a, err := netip.ParseAddr(s); err == nil {
+			s = a.Unmap().String()
+		} else {
+			continue
+		}
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func formatServerDirectRules(serverIPs, serverDomains []string) ([]string, bool) {
+	rules := make([]string, 0, len(serverIPs)+len(serverDomains))
+	hasIPv6 := false
+	for _, ipStr := range serverIPs {
+		if addr, err := netip.ParseAddr(ipStr); err == nil && addr.Is6() {
+			hasIPv6 = true
+			rules = append(rules, fmt.Sprintf("IP-CIDR6,%s/128,DIRECT,no-resolve", addr.String()))
+		} else {
+			rules = append(rules, fmt.Sprintf("IP-CIDR,%s/32,DIRECT,no-resolve", ipStr))
+		}
+	}
+	for _, d := range serverDomains {
+		rules = append(rules, fmt.Sprintf("DOMAIN,%s,DIRECT", d))
+	}
+	return rules, hasIPv6
 }
 
 type renderedClashDocs struct {
@@ -307,13 +359,15 @@ type renderedClashDocs struct {
 	merge    string
 }
 
-// ProviderServer serves dynamically updatable Clash/OpenClash YAML endpoints.
+// ProviderServer serves dynamically updatable Clash/OpenClash YAML endpoints
+// and an optional read-only JSON status snapshot (/status.json).
 type ProviderServer struct {
-	srv        *http.Server
-	addr       net.Addr
-	publicHost string
+	srv         *http.Server
+	addr        net.Addr
+	publicHost  string
 	providerURL string
-	docs       atomic.Pointer[renderedClashDocs]
+	docs        atomic.Pointer[renderedClashDocs]
+	statusFn    atomic.Pointer[func() any]
 }
 
 // Addr returns the listening TCP address.
@@ -321,18 +375,32 @@ func (p *ProviderServer) Addr() net.Addr {
 	return p.addr
 }
 
-// UpdateConfig re-renders /proxies.yaml, /clash.yaml, and /merge.yaml atomically
-// (e.g. after a DNS resolution update changes a server's anti-loop IP-CIDR rule).
+// SetStatusProvider registers a callback invoked on GET /status.json.
+func (p *ProviderServer) SetStatusProvider(fn func() any) {
+	if fn == nil {
+		p.statusFn.Store(nil)
+		return
+	}
+	p.statusFn.Store(&fn)
+}
+
+// UpdateConfig re-renders /proxies.yaml, /clash.yaml, and /merge.yaml atomically.
 func (p *ProviderServer) UpdateConfig(cfg *config.Config) error {
+	return p.UpdateConfigWithIPs(cfg, nil)
+}
+
+// UpdateConfigWithIPs re-renders YAML docs using cfg (preserving raw domain names)
+// while adding resolvedServerIPs as IP-CIDR DIRECT rules alongside DOMAIN rules.
+func (p *ProviderServer) UpdateConfigWithIPs(cfg *config.Config, resolvedServerIPs []string) error {
 	providerContent, err := RenderProviderYAML(cfg, p.publicHost)
 	if err != nil {
 		return err
 	}
-	profileContent, err := RenderFullProfileYAML(cfg, p.publicHost)
+	profileContent, err := RenderFullProfileYAMLWithIPs(cfg, p.publicHost, resolvedServerIPs)
 	if err != nil {
 		return err
 	}
-	mergeContent, err := RenderMergeYAML(cfg, p.providerURL)
+	mergeContent, err := RenderMergeYAMLWithIPs(cfg, p.providerURL, resolvedServerIPs)
 	if err != nil {
 		return err
 	}
@@ -342,6 +410,42 @@ func (p *ProviderServer) UpdateConfig(cfg *config.Config) error {
 		merge:    mergeContent,
 	})
 	return nil
+}
+
+func (p *ProviderServer) handleStatus(w http.ResponseWriter, _ *http.Request) {
+	fnPtr := p.statusFn.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		http.Error(w, "status provider not configured", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode((*fnPtr)())
+}
+
+func (p *ProviderServer) handleProvider(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(p.docs.Load().provider))
+}
+
+func (p *ProviderServer) handleProfile(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="kcp-over-tcp-clash.yaml"`)
+	w.Header().Set("profile-update-interval", "24")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(p.docs.Load().profile))
+}
+
+func (p *ProviderServer) handleMerge(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(p.docs.Load().merge))
+}
+
+func serveProviderListener(srv *http.Server, ln net.Listener) {
+	_ = srv.Serve(ln)
 }
 
 // StartProviderHTTP starts a Clash/OpenClash HTTP server whose rendered configs
@@ -370,38 +474,17 @@ func StartProviderHTTP(ctx context.Context, listenAddr string, cfg *config.Confi
 	}
 
 	mux := http.NewServeMux()
-	providerHandler := func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(ps.docs.Load().provider))
-	}
-	profileHandler := func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
-		w.Header().Set("Content-Disposition", `attachment; filename="kcp-over-tcp-clash.yaml"`)
-		w.Header().Set("profile-update-interval", "24")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(ps.docs.Load().profile))
-	}
-	mergeHandler := func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(ps.docs.Load().merge))
-	}
-	mux.HandleFunc("/", providerHandler)
-	mux.HandleFunc("/proxies.yaml", providerHandler)
-	mux.HandleFunc("/clash.yaml", profileHandler)
-	mux.HandleFunc("/profile.yaml", profileHandler)
-	mux.HandleFunc("/merge.yaml", mergeHandler)
+	mux.HandleFunc("/", ps.handleProvider)
+	mux.HandleFunc("/proxies.yaml", ps.handleProvider)
+	mux.HandleFunc("/clash.yaml", ps.handleProfile)
+	mux.HandleFunc("/profile.yaml", ps.handleProfile)
+	mux.HandleFunc("/merge.yaml", ps.handleMerge)
+	mux.HandleFunc("/status.json", ps.handleStatus)
 
 	srv := &http.Server{Handler: mux}
 	ps.srv = srv
-	go func() {
-		<-ctx.Done()
-		_ = srv.Close()
-	}()
-	go func() {
-		_ = srv.Serve(ln)
-	}()
+	go proxyutil.CloseOnContextDone(ctx, srv)
+	go serveProviderListener(srv, ln)
 	return ps, nil
 }
 

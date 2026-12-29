@@ -294,10 +294,10 @@ kcp:
 
 	autoFEC := true
 	cliCfg := &config.Config{
-		Mode:       "client",
-		ServerAddr: "203.0.113.20:443",
-		PSK:        srvCfg.PSK,
-		Cipher:     srvCfg.Cipher,
+		Mode:        "client",
+		ServerAddr:  "203.0.113.20:443",
+		PSK:         srvCfg.PSK,
+		Cipher:      srvCfg.Cipher,
 		ConnNum:     1,
 		StripeConns: 1,
 		TLS:         config.TLSConfig{Enabled: true, SNI: "www.microsoft.com", Fingerprint: "chrome"},
@@ -474,8 +474,8 @@ func TestPhaseFateJudgeDownAndVivaceProbe(t *testing.T) {
 	// 4. Vivace excess-loss JudgeProbe rejection even when delivery appears to grow slightly.
 	pf.ResetDown()
 	pf.ResetProbe()
-	pf.Record(phaseCruise, 200, 4, now)  // 2% baseline
-	pf.Record(phaseUp, 200, 70, now)     // 35% spike (+33% > gainDelta 20% and > 3*sigma)
+	pf.Record(phaseCruise, 200, 4, now) // 2% baseline
+	pf.Record(phaseUp, 200, 70, now)    // 35% spike (+33% > gainDelta 20% and > 3*sigma)
 	acc, isPol := pf.JudgeProbe(1.20, 115, 100, false, now)
 	if acc || !isPol {
 		t.Fatalf("expected Vivace excess-loss guard to reject as policer, got acc=%v pol=%v", acc, isPol)

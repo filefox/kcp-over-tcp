@@ -129,202 +129,33 @@ func findPhysicalInterfaceByIndex(ifaces []net.Interface, idx int) *net.Interfac
 	return nil
 }
 
+// DiscoverNetEnv resolves local interface, IPv4/IPv6 & MAC, and next-hop gateway MAC
+// on Windows, honoring manual overrides and resolving Npcap device paths automatically.
 func DiscoverNetEnv(targetIP netip.Addr, ifaceOverride, localIPOverride, gatewayMACOverride string) (*NetEnv, error) {
+	q, err := parseNetEnvQuery(targetIP, localIPOverride)
+	if err != nil {
+		return nil, err
+	}
 	env := &NetEnv{}
 	ifaces, _ := net.Interfaces()
-
-	var localIPOverrideVal netip.Addr
-	hasLocalIPOverride := false
-	if localIPOverride != "" {
-		ip, err := parseOverrideIP(localIPOverride)
-		if err != nil {
-			return nil, err
-		}
-		localIPOverrideVal = ip
-		hasLocalIPOverride = true
+	if q.isV6 {
+		return discoverNetEnvWindowsV6(env, ifaces, q, ifaceOverride, gatewayMACOverride)
 	}
-
-	if targetIP.IsValid() {
-		targetIP = targetIP.Unmap()
-	}
-	isV6 := (targetIP.IsValid() && targetIP.Is6()) || (hasLocalIPOverride && localIPOverrideVal.Is6())
-	needGateway := targetIP.IsValid() && !targetIP.IsUnspecified()
-
-	if isV6 {
-		return discoverNetEnvWindowsV6(env, ifaces, targetIP, needGateway, ifaceOverride, localIPOverrideVal, hasLocalIPOverride, gatewayMACOverride)
-	}
-	return discoverNetEnvWindowsV4(env, ifaces, targetIP, needGateway, ifaceOverride, localIPOverrideVal, hasLocalIPOverride, gatewayMACOverride)
+	return discoverNetEnvWindowsV4(env, ifaces, q, ifaceOverride, gatewayMACOverride)
 }
 
-func discoverNetEnvWindowsV4(env *NetEnv, ifaces []net.Interface, targetIP netip.Addr, needGateway bool, ifaceOverride string, localIPOverrideVal netip.Addr, hasLocalIPOverride bool, gatewayMACOverride string) (*NetEnv, error) {
-	var localIP [4]byte
-	var discoveredGW [4]byte
-
-	if hasLocalIPOverride && !localIPOverrideVal.IsUnspecified() {
-		localIP = localIPOverrideVal.As4()
-	} else {
-		// Prefer parsing physical default routes first so Clash/Mihomo TUN mode
-		// (which installs a virtual Wintun default route) cannot hijack local IP discovery.
-		if routes, err := discoverWindowsRoutes(); err == nil {
-			for _, r := range routes {
-				if findPhysicalInterfaceByIP(ifaces, netip.AddrFrom4(r.LocalIP)) != nil {
-					localIP = r.LocalIP
-					discoveredGW = r.Gateway
-					break
-				}
-			}
-			if localIP == ([4]byte{}) {
-				localIP = routes[0].LocalIP
-				discoveredGW = routes[0].Gateway
-			}
-		}
-		if localIP == ([4]byte{}) {
-			probeTarget := [4]byte{8, 8, 8, 8}
-			if needGateway {
-				probeTarget = targetIP.As4()
-			}
-			conn, err := net.Dial("udp4", fmt.Sprintf("%s:9", netip.AddrFrom4(probeTarget)))
-			if err != nil {
-				return nil, fmt.Errorf("discover local IP: %w", err)
-			}
-			ua := conn.LocalAddr().(*net.UDPAddr)
-			_ = conn.Close()
-			copy(localIP[:], ua.IP.To4())
-		}
-	}
-	env.LocalIP = netip.AddrFrom4(localIP)
-
-	var iface *net.Interface
-	if ifaceOverride != "" {
-		var err error
-		iface, err = net.InterfaceByName(ifaceOverride)
-		if err != nil {
+func bindWindowsInterfaceAndNpcap(env *NetEnv, ifaces []net.Interface, iface *net.Interface, ifaceOverride string) (*net.Interface, error) {
+	if ifaceOverride != "" && iface == nil {
+		if cand, err := net.InterfaceByName(ifaceOverride); err == nil {
+			iface = cand
+		} else {
 			// On Windows users may pass an Npcap device path (\Device\NPF_{GUID}).
 			env.InterfaceName = ifaceOverride
 		}
 	}
-	if iface == nil {
+	if iface == nil && env.LocalIP.IsValid() {
 		iface = findPhysicalInterfaceByIP(ifaces, env.LocalIP)
 	}
-	if iface == nil {
-		for i := range ifaces {
-			if interfaceHasIP(&ifaces[i], env.LocalIP) {
-				iface = &ifaces[i]
-				break
-			}
-		}
-	}
-	if iface != nil {
-		if env.InterfaceName == "" {
-			env.InterfaceName = iface.Name
-		}
-		if len(iface.HardwareAddr) == 6 {
-			copy(env.LocalMAC[:], iface.HardwareAddr)
-		}
-	}
-	// Resolve the Npcap device path (\Device\NPF_{GUID}) automatically when possible.
-	if !strings.HasPrefix(strings.ToUpper(env.InterfaceName), `\DEVICE\NPF_`) {
-		if npcapDev, err := resolveWindowsPcapDeviceByIP(env.LocalIP); err == nil {
-			env.InterfaceName = npcapDev
-		}
-	}
-	if env.InterfaceName == "" {
-		return nil, errors.New("unable to resolve Windows interface; specify interface in config")
-	}
-
-	if gatewayMACOverride != "" {
-		mac, err := parseOverrideMAC(gatewayMACOverride)
-		if err != nil {
-			return nil, err
-		}
-		env.GatewayMAC = mac
-		return env, nil
-	}
-
-	if needGateway {
-		t4 := targetIP.As4()
-		// Try direct ARP first (same subnet), otherwise resolve physical default gateway MAC.
-		if mac, err := sendARP(t4, localIP); err == nil {
-			env.GatewayIP = targetIP
-			env.GatewayMAC = mac
-			return env, nil
-		}
-		gw := discoveredGW
-		if gw == ([4]byte{}) {
-			routes, err := discoverWindowsRoutes()
-			if err != nil {
-				return nil, fmt.Errorf("gateway discovery failed: %w", err)
-			}
-			for _, r := range routes {
-				if r.LocalIP == localIP {
-					gw = r.Gateway
-					break
-				}
-			}
-			if gw == ([4]byte{}) {
-				gw = routes[0].Gateway
-			}
-		}
-		mac, err := sendARP(gw, localIP)
-		if err != nil {
-			return nil, fmt.Errorf("gateway ARP failed for %s: %w", netip.AddrFrom4(gw), err)
-		}
-		env.GatewayIP = netip.AddrFrom4(gw)
-		env.GatewayMAC = mac
-	}
-	return env, nil
-}
-
-func discoverNetEnvWindowsV6(env *NetEnv, ifaces []net.Interface, targetIP netip.Addr, needGateway bool, ifaceOverride string, localIPOverrideVal netip.Addr, hasLocalIPOverride bool, gatewayMACOverride string) (*NetEnv, error) {
-	var iface *net.Interface
-	var discoveredGW netip.Addr
-
-	if routes, err := discoverWindowsRoutesV6(); err == nil {
-		for _, r := range routes {
-			if cand := findPhysicalInterfaceByIndex(ifaces, r.IfIndex); cand != nil {
-				iface = cand
-				discoveredGW = r.Gateway
-				break
-			}
-		}
-		if iface == nil && len(routes) > 0 {
-			if cand, err := net.InterfaceByIndex(routes[0].IfIndex); err == nil {
-				iface = cand
-				discoveredGW = routes[0].Gateway
-			}
-		}
-	}
-
-	if ifaceOverride != "" {
-		if cand, err := net.InterfaceByName(ifaceOverride); err == nil {
-			iface = cand
-		} else {
-			env.InterfaceName = ifaceOverride
-		}
-	}
-
-	if hasLocalIPOverride && !localIPOverrideVal.IsUnspecified() {
-		env.LocalIP = localIPOverrideVal
-		if iface == nil {
-			iface = findPhysicalInterfaceByIP(ifaces, env.LocalIP)
-		}
-	} else {
-		if probed, ok := probeLocalIPv6(targetIP, iface); ok {
-			env.LocalIP = probed
-		} else if iface != nil {
-			ip, err := interfaceIPv6(iface, targetIP.IsLinkLocalUnicast())
-			if err != nil {
-				return nil, err
-			}
-			env.LocalIP = ip
-		} else if probed, ok := probeLocalIPv6(targetIP, nil); ok {
-			env.LocalIP = probed
-			iface = findPhysicalInterfaceByIP(ifaces, probed)
-		} else {
-			return nil, errors.New("could not discover local IPv6 address on Windows; specify local_ip and interface")
-		}
-	}
-
 	if iface == nil && env.LocalIP.IsValid() {
 		for i := range ifaces {
 			if interfaceHasIP(&ifaces[i], env.LocalIP) {
@@ -349,7 +180,53 @@ func discoverNetEnvWindowsV6(env *NetEnv, ifaces []net.Interface, targetIP netip
 	if env.InterfaceName == "" {
 		return nil, errors.New("unable to resolve Windows interface; specify interface in config")
 	}
+	return iface, nil
+}
 
+func discoverLocalIPv4Windows(ifaces []net.Interface, q netEnvQuery) (localIP, discoveredGW [4]byte, err error) {
+	if q.hasLocalIP && !q.localIP.IsUnspecified() {
+		return q.localIP.As4(), discoveredGW, nil
+	}
+	// Prefer parsing physical default routes first so Clash/Mihomo TUN mode
+	// (which installs a virtual Wintun default route) cannot hijack local IP discovery.
+	if routes, rErr := discoverWindowsRoutes(); rErr == nil {
+		for _, r := range routes {
+			if findPhysicalInterfaceByIP(ifaces, netip.AddrFrom4(r.LocalIP)) != nil {
+				localIP = r.LocalIP
+				discoveredGW = r.Gateway
+				break
+			}
+		}
+		if localIP == ([4]byte{}) {
+			localIP = routes[0].LocalIP
+			discoveredGW = routes[0].Gateway
+		}
+	}
+	if localIP == ([4]byte{}) {
+		probeTarget := [4]byte{8, 8, 8, 8}
+		if q.needGateway {
+			probeTarget = q.targetIP.As4()
+		}
+		conn, dErr := net.Dial("udp4", fmt.Sprintf("%s:9", netip.AddrFrom4(probeTarget)))
+		if dErr != nil {
+			return localIP, discoveredGW, fmt.Errorf("discover local IP: %w", dErr)
+		}
+		ua := conn.LocalAddr().(*net.UDPAddr)
+		_ = conn.Close()
+		copy(localIP[:], ua.IP.To4())
+	}
+	return localIP, discoveredGW, nil
+}
+
+func discoverNetEnvWindowsV4(env *NetEnv, ifaces []net.Interface, q netEnvQuery, ifaceOverride, gatewayMACOverride string) (*NetEnv, error) {
+	localIP, discoveredGW, err := discoverLocalIPv4Windows(ifaces, q)
+	if err != nil {
+		return nil, err
+	}
+	env.LocalIP = netip.AddrFrom4(localIP)
+	if _, err := bindWindowsInterfaceAndNpcap(env, ifaces, nil, ifaceOverride); err != nil {
+		return nil, err
+	}
 	if gatewayMACOverride != "" {
 		mac, err := parseOverrideMAC(gatewayMACOverride)
 		if err != nil {
@@ -358,32 +235,121 @@ func discoverNetEnvWindowsV6(env *NetEnv, ifaces []net.Interface, targetIP netip
 		env.GatewayMAC = mac
 		return env, nil
 	}
+	if !q.needGateway {
+		return env, nil
+	}
 
-	if needGateway {
-		gw := discoveredGW
-		if !gw.IsValid() || gw.IsUnspecified() {
-			gw = targetIP
+	t4 := q.targetIP.As4()
+	if mac, err := sendARP(t4, localIP); err == nil {
+		env.GatewayIP = q.targetIP
+		env.GatewayMAC = mac
+		return env, nil
+	}
+	gw := discoveredGW
+	if gw == ([4]byte{}) {
+		routes, err := discoverWindowsRoutes()
+		if err != nil {
+			return nil, fmt.Errorf("gateway discovery failed: %w", err)
 		}
-		env.GatewayIP = gw
-		ifIdx := 0
-		ifName := ""
-		if iface != nil {
-			ifIdx = iface.Index
-			ifName = iface.Name
-		}
-		if mac, ok := lookupWindowsNDP(gw, ifIdx); ok {
-			env.GatewayMAC = mac
-			return env, nil
-		}
-		warmWindowsNDP(gw, ifIdx, ifName)
-		for i := 0; i < 6; i++ {
-			time.Sleep(100 * time.Millisecond)
-			if mac, ok := lookupWindowsNDP(gw, ifIdx); ok {
-				env.GatewayMAC = mac
-				return env, nil
+		for _, r := range routes {
+			if r.LocalIP == localIP {
+				gw = r.Gateway
+				break
 			}
 		}
+		if gw == ([4]byte{}) {
+			gw = routes[0].Gateway
+		}
+	}
+	mac, err := sendARP(gw, localIP)
+	if err != nil {
+		return nil, fmt.Errorf("gateway ARP failed for %s: %w", netip.AddrFrom4(gw), err)
+	}
+	env.GatewayIP = netip.AddrFrom4(gw)
+	env.GatewayMAC = mac
+	return env, nil
+}
+
+func discoverNetEnvWindowsV6(env *NetEnv, ifaces []net.Interface, q netEnvQuery, ifaceOverride, gatewayMACOverride string) (*NetEnv, error) {
+	var iface *net.Interface
+	var discoveredGW netip.Addr
+
+	if routes, err := discoverWindowsRoutesV6(); err == nil {
+		for _, r := range routes {
+			if cand := findPhysicalInterfaceByIndex(ifaces, r.IfIndex); cand != nil {
+				iface = cand
+				discoveredGW = r.Gateway
+				break
+			}
+		}
+		if iface == nil && len(routes) > 0 {
+			if cand, err := net.InterfaceByIndex(routes[0].IfIndex); err == nil {
+				iface = cand
+				discoveredGW = routes[0].Gateway
+			}
+		}
+	}
+	if ifaceOverride != "" {
+		if cand, err := net.InterfaceByName(ifaceOverride); err == nil {
+			iface = cand
+		} else {
+			env.InterfaceName = ifaceOverride
+		}
+	}
+
+	if q.hasLocalIP && !q.localIP.IsUnspecified() {
+		env.LocalIP = q.localIP
+	} else if probed, ok := probeLocalIPv6(q.targetIP, iface); ok {
+		env.LocalIP = probed
+	} else if iface != nil {
+		ip, err := interfaceIPv6(iface, q.targetIP.IsLinkLocalUnicast())
+		if err != nil {
+			return nil, err
+		}
+		env.LocalIP = ip
+	} else if probed, ok := probeLocalIPv6(q.targetIP, nil); ok {
+		env.LocalIP = probed
+		iface = findPhysicalInterfaceByIP(ifaces, probed)
+	} else {
+		return nil, errors.New("could not discover local IPv6 address on Windows; specify local_ip and interface")
+	}
+
+	var err error
+	iface, err = bindWindowsInterfaceAndNpcap(env, ifaces, iface, "")
+	if err != nil {
+		return nil, err
+	}
+	if gatewayMACOverride != "" {
+		mac, err := parseOverrideMAC(gatewayMACOverride)
+		if err != nil {
+			return nil, err
+		}
+		env.GatewayMAC = mac
+		return env, nil
+	}
+	if !q.needGateway {
+		return env, nil
+	}
+
+	gw := discoveredGW
+	if !gw.IsValid() || gw.IsUnspecified() {
+		gw = q.targetIP
+	}
+	env.GatewayIP = gw
+	ifIdx, ifName := 0, ""
+	if iface != nil {
+		ifIdx, ifName = iface.Index, iface.Name
+	}
+	mac, ok, _ := pollNeighborMAC(6, 100*time.Millisecond,
+		func() { warmWindowsNDP(gw, ifIdx, ifName) },
+		func() ([6]byte, bool, error) {
+			m, found := lookupWindowsNDP(gw, ifIdx)
+			return m, found, nil
+		},
+	)
+	if !ok {
 		return nil, fmt.Errorf("could not resolve IPv6 NDP MAC for next-hop %s; set gateway_mac manually", gw)
 	}
+	env.GatewayMAC = mac
 	return env, nil
 }

@@ -367,17 +367,119 @@ func warmNeighbor(ip netip.Addr, ifaceName string) {
 	}
 }
 
-func findInterfaceByIP(want netip.Addr) (*net.Interface, error) {
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return nil, err
+func discoverRouteLinux(q netEnvQuery, ifaceOverride, gatewayMACOverride string) (routeIface string, nextHop netip.Addr, err error) {
+	if q.needGateway {
+		if q.isV6 {
+			routeIface, nextHop, err = lookupRouteLinuxV6(q.targetIP)
+		} else {
+			routeIface, nextHop, err = lookupRouteLinuxV4(q.targetIP.As4())
+		}
+		if err != nil && (ifaceOverride == "" || gatewayMACOverride == "") {
+			return "", netip.Addr{}, fmt.Errorf("route discovery failed: %w", err)
+		}
+		return routeIface, nextHop, nil
 	}
-	for i := range ifaces {
-		if interfaceHasIP(&ifaces[i], want) {
-			return &ifaces[i], nil
+	if ifaceOverride != "" || (q.hasLocalIP && !q.localIP.IsUnspecified()) {
+		return "", netip.Addr{}, nil
+	}
+	// Server mode: pick default route interface (try requested family first,
+	// then fall back to the other family so dual-stack [::] works on IPv4-only hosts too).
+	if q.isV6 {
+		if rIface, _, rErr := lookupRouteLinuxV6(netip.MustParseAddr("2001:4860:4860::8888")); rErr == nil {
+			return rIface, netip.Addr{}, nil
+		}
+		if rIface, _, rErr := lookupRouteLinuxV4([4]byte{8, 8, 8, 8}); rErr == nil {
+			return rIface, netip.Addr{}, nil
+		}
+		return "", netip.Addr{}, nil
+	}
+	if rIface, _, rErr := lookupRouteLinuxV4([4]byte{8, 8, 8, 8}); rErr == nil {
+		return rIface, netip.Addr{}, nil
+	}
+	if rIface, _, rErr := lookupRouteLinuxV6(netip.MustParseAddr("2001:4860:4860::8888")); rErr == nil {
+		return rIface, netip.Addr{}, nil
+	}
+	return "", netip.Addr{}, nil
+}
+
+func selectInterfaceLinux(q netEnvQuery, ifaceOverride, routeIface string) (*net.Interface, error) {
+	switch {
+	case ifaceOverride != "":
+		iface, err := net.InterfaceByName(ifaceOverride)
+		if err != nil {
+			return nil, fmt.Errorf("interface %q: %w", ifaceOverride, err)
+		}
+		return iface, nil
+	case q.hasLocalIP && !q.localIP.IsUnspecified():
+		iface, err := findInterfaceByIP(q.localIP)
+		if err != nil && routeIface != "" {
+			iface, err = net.InterfaceByName(routeIface)
+		}
+		return iface, err
+	case routeIface != "":
+		iface, err := net.InterfaceByName(routeIface)
+		if err != nil {
+			return nil, fmt.Errorf("interface %q: %w", routeIface, err)
+		}
+		return iface, nil
+	default:
+		if !q.needGateway {
+			if ifaces, err := net.Interfaces(); err == nil {
+				for i := range ifaces {
+					if (ifaces[i].Flags&net.FlagUp) != 0 && (ifaces[i].Flags&net.FlagLoopback) == 0 && len(ifaces[i].HardwareAddr) == 6 {
+						return &ifaces[i], nil
+					}
+				}
+			}
+		}
+		return nil, errors.New("could not determine network interface; specify interface in config")
+	}
+}
+
+func resolveLocalIPLinux(q netEnvQuery, iface *net.Interface) (netip.Addr, error) {
+	if q.hasLocalIP && !q.localIP.IsUnspecified() {
+		return q.localIP, nil
+	}
+	if q.isV6 {
+		if probed, ok := probeLocalIPv6(q.targetIP, iface); ok {
+			return probed, nil
+		}
+		if ip, err := interfaceIPv6(iface, q.targetIP.IsLinkLocalUnicast()); err == nil {
+			return ip, nil
+		} else if !q.needGateway {
+			return netip.IPv6Unspecified(), nil
+		} else {
+			return netip.Addr{}, err
 		}
 	}
-	return nil, fmt.Errorf("no interface has IP %s", want)
+	return interfaceIPv4(iface)
+}
+
+func resolveGatewayMACLinux(env *NetEnv, iface *net.Interface, isV6 bool) ([6]byte, error) {
+	if isV6 {
+		mac, ok, err := pollNeighborMAC(6, 50*time.Millisecond,
+			func() { warmNeighbor(env.GatewayIP, env.InterfaceName) },
+			func() ([6]byte, bool, error) { return lookupNDPLinux(env.GatewayIP, iface.Index) },
+		)
+		if err != nil {
+			return [6]byte{}, fmt.Errorf("query IPv6 neighbor table: %w", err)
+		}
+		if !ok {
+			return [6]byte{}, fmt.Errorf("could not resolve IPv6 NDP MAC for next-hop %s on %s; set gateway_mac manually", env.GatewayIP, env.InterfaceName)
+		}
+		return mac, nil
+	}
+	mac, ok, err := pollNeighborMAC(5, 50*time.Millisecond,
+		func() { warmNeighbor(env.GatewayIP, env.InterfaceName) },
+		func() ([6]byte, bool, error) { return lookupARPLinux(env.GatewayIP, env.InterfaceName) },
+	)
+	if err != nil {
+		return [6]byte{}, fmt.Errorf("read /proc/net/arp: %w", err)
+	}
+	if !ok {
+		return [6]byte{}, fmt.Errorf("could not resolve MAC for next-hop %s on %s; set gateway_mac manually", env.GatewayIP, env.InterfaceName)
+	}
+	return mac, nil
 }
 
 // DiscoverNetEnv resolves local interface, local IP/MAC, and (when targetIP is
@@ -385,119 +487,33 @@ func findInterfaceByIP(want netip.Addr) (*net.Interface, error) {
 // Pass netip.IPv4Unspecified() (or zero Addr) for IPv4 server discovery, or
 // netip.IPv6Unspecified() for IPv6 server discovery.
 func DiscoverNetEnv(targetIP netip.Addr, ifaceOverride, localIPOverride, gatewayMACOverride string) (*NetEnv, error) {
-	env := &NetEnv{}
-
-	var localIPOverrideVal netip.Addr
-	hasLocalIPOverride := false
-	if localIPOverride != "" {
-		ip, err := parseOverrideIP(localIPOverride)
-		if err != nil {
-			return nil, err
-		}
-		localIPOverrideVal = ip
-		hasLocalIPOverride = true
+	q, err := parseNetEnvQuery(targetIP, localIPOverride)
+	if err != nil {
+		return nil, err
+	}
+	routeIface, nextHop, err := discoverRouteLinux(q, ifaceOverride, gatewayMACOverride)
+	if err != nil {
+		return nil, err
+	}
+	iface, err := selectInterfaceLinux(q, ifaceOverride, routeIface)
+	if err != nil {
+		return nil, err
+	}
+	localIP, err := resolveLocalIPLinux(q, iface)
+	if err != nil {
+		return nil, err
 	}
 
-	if targetIP.IsValid() {
-		targetIP = targetIP.Unmap()
+	env := &NetEnv{
+		InterfaceName: iface.Name,
+		LocalIP:       localIP,
 	}
-	isV6 := (targetIP.IsValid() && targetIP.Is6()) || (hasLocalIPOverride && localIPOverrideVal.Is6())
-	needGateway := targetIP.IsValid() && !targetIP.IsUnspecified()
-
-	var routeIface string
-	var nextHop netip.Addr
-	if needGateway {
-		var err error
-		if isV6 {
-			routeIface, nextHop, err = lookupRouteLinuxV6(targetIP)
-		} else {
-			routeIface, nextHop, err = lookupRouteLinuxV4(targetIP.As4())
-		}
-		if err != nil && (ifaceOverride == "" || gatewayMACOverride == "") {
-			return nil, fmt.Errorf("route discovery failed: %w", err)
-		}
+	if q.needGateway {
 		env.GatewayIP = nextHop
-	} else if ifaceOverride == "" && (!hasLocalIPOverride || localIPOverrideVal.IsUnspecified()) {
-		// Server mode: pick default route interface (try requested family first,
-		// then fall back to the other family so dual-stack [::] works on IPv4-only hosts too).
-		if isV6 {
-			if rIface, _, err := lookupRouteLinuxV6(netip.MustParseAddr("2001:4860:4860::8888")); err == nil {
-				routeIface = rIface
-			} else if rIface, _, err := lookupRouteLinuxV4([4]byte{8, 8, 8, 8}); err == nil {
-				routeIface = rIface
-			}
-		} else {
-			if rIface, _, err := lookupRouteLinuxV4([4]byte{8, 8, 8, 8}); err == nil {
-				routeIface = rIface
-			} else if rIface, _, err := lookupRouteLinuxV6(netip.MustParseAddr("2001:4860:4860::8888")); err == nil {
-				routeIface = rIface
-			}
-		}
 	}
-
-	var iface *net.Interface
-	var err error
-	switch {
-	case ifaceOverride != "":
-		iface, err = net.InterfaceByName(ifaceOverride)
-		if err != nil {
-			return nil, fmt.Errorf("interface %q: %w", ifaceOverride, err)
-		}
-	case hasLocalIPOverride && !localIPOverrideVal.IsUnspecified():
-		iface, err = findInterfaceByIP(localIPOverrideVal)
-		if err != nil && routeIface != "" {
-			iface, err = net.InterfaceByName(routeIface)
-		}
-		if err != nil {
-			return nil, err
-		}
-	case routeIface != "":
-		iface, err = net.InterfaceByName(routeIface)
-		if err != nil {
-			return nil, fmt.Errorf("interface %q: %w", routeIface, err)
-		}
-	default:
-		// Final fallback for server mode without a default route: pick the first up Ethernet NIC.
-		if !needGateway {
-			if ifaces, ierr := net.Interfaces(); ierr == nil {
-				for i := range ifaces {
-					if (ifaces[i].Flags&net.FlagUp) != 0 && (ifaces[i].Flags&net.FlagLoopback) == 0 && len(ifaces[i].HardwareAddr) == 6 {
-						iface = &ifaces[i]
-						break
-					}
-				}
-			}
-		}
-		if iface == nil {
-			return nil, errors.New("could not determine network interface; specify interface in config")
-		}
-	}
-
-	env.InterfaceName = iface.Name
 	if len(iface.HardwareAddr) == 6 {
 		copy(env.LocalMAC[:], iface.HardwareAddr)
 	}
-	if hasLocalIPOverride && !localIPOverrideVal.IsUnspecified() {
-		env.LocalIP = localIPOverrideVal
-	} else if isV6 {
-		if probed, ok := probeLocalIPv6(targetIP, iface); ok {
-			env.LocalIP = probed
-		} else if ip, err := interfaceIPv6(iface, targetIP.IsLinkLocalUnicast()); err == nil {
-			env.LocalIP = ip
-		} else if !needGateway {
-			// Server listening on [::]:port can still accept packets for any IPv6 on this NIC.
-			env.LocalIP = netip.IPv6Unspecified()
-		} else {
-			return nil, err
-		}
-	} else {
-		ip, err := interfaceIPv4(iface)
-		if err != nil {
-			return nil, err
-		}
-		env.LocalIP = ip
-	}
-
 	if gatewayMACOverride != "" {
 		mac, err := parseOverrideMAC(gatewayMACOverride)
 		if err != nil {
@@ -506,50 +522,15 @@ func DiscoverNetEnv(targetIP netip.Addr, ifaceOverride, localIPOverride, gateway
 		env.GatewayMAC = mac
 		return env, nil
 	}
-
-	if needGateway {
+	if q.needGateway {
 		if !env.GatewayIP.IsValid() || env.GatewayIP.IsUnspecified() {
-			env.GatewayIP = targetIP
+			env.GatewayIP = q.targetIP
 		}
-		if isV6 {
-			mac, ok, err := lookupNDPLinux(env.GatewayIP, iface.Index)
-			if err != nil {
-				return nil, fmt.Errorf("query IPv6 neighbor table: %w", err)
-			}
-			if !ok {
-				warmNeighbor(env.GatewayIP, env.InterfaceName)
-				for i := 0; i < 6; i++ {
-					time.Sleep(50 * time.Millisecond)
-					mac, ok, err = lookupNDPLinux(env.GatewayIP, iface.Index)
-					if err == nil && ok {
-						break
-					}
-				}
-			}
-			if !ok {
-				return nil, fmt.Errorf("could not resolve IPv6 NDP MAC for next-hop %s on %s; set gateway_mac manually", env.GatewayIP, env.InterfaceName)
-			}
-			env.GatewayMAC = mac
-		} else {
-			mac, ok, err := lookupARPLinux(env.GatewayIP, env.InterfaceName)
-			if err != nil {
-				return nil, fmt.Errorf("read /proc/net/arp: %w", err)
-			}
-			if !ok {
-				warmNeighbor(env.GatewayIP, env.InterfaceName)
-				for i := 0; i < 5; i++ {
-					time.Sleep(50 * time.Millisecond)
-					mac, ok, err = lookupARPLinux(env.GatewayIP, env.InterfaceName)
-					if err == nil && ok {
-						break
-					}
-				}
-			}
-			if !ok {
-				return nil, fmt.Errorf("could not resolve MAC for next-hop %s on %s; set gateway_mac manually", env.GatewayIP, env.InterfaceName)
-			}
-			env.GatewayMAC = mac
+		mac, err := resolveGatewayMACLinux(env, iface, q.isV6)
+		if err != nil {
+			return nil, err
 		}
+		env.GatewayMAC = mac
 	}
 	return env, nil
 }

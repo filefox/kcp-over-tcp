@@ -316,16 +316,9 @@ var helloRetryRequestRandom = [32]byte{
 }
 
 func parseRealServerHelloInfo(payload []byte) (suite uint16, keyShareGroup uint16, isTLS13 bool, err error) {
-	if len(payload) < 4+2+32+1 || payload[0] != TLSHandshakeServerHello {
-		return 0, 0, false, ErrInvalidTLSRecord
-	}
-	hsLen := int(payload[1])<<16 | int(payload[2])<<8 | int(payload[3])
-	if 4+hsLen > len(payload) {
-		return 0, 0, false, ErrInvalidTLSRecord
-	}
-	body := payload[4 : 4+hsLen]
-	if len(body) < 2+32+1 {
-		return 0, 0, false, ErrInvalidTLSRecord
+	body, err := parseHandshakeBody(payload, TLSHandshakeServerHello)
+	if err != nil {
+		return 0, 0, false, err
 	}
 	var rnd [32]byte
 	copy(rnd[:], body[2:34])
@@ -346,21 +339,16 @@ func parseRealServerHelloInfo(payload []byte) (suite uint16, keyShareGroup uint1
 	if off+extLen > len(body) {
 		return 0, 0, false, ErrInvalidTLSRecord
 	}
-	exts := body[off : off+extLen]
-	for len(exts) >= 4 {
-		et := binary.BigEndian.Uint16(exts[0:2])
-		el := int(binary.BigEndian.Uint16(exts[2:4]))
-		exts = exts[4:]
-		if el > len(exts) {
-			return 0, 0, false, ErrInvalidTLSRecord
-		}
-		eb := exts[:el]
-		exts = exts[el:]
+	err = walkTLSExtensions(body[off:off+extLen], func(et uint16, eb []byte) error {
 		if et == tlsExtSupportedVersions && len(eb) == 2 && binary.BigEndian.Uint16(eb) == TLSVersion13 {
 			isTLS13 = true
 		} else if et == tlsExtKeyShare && len(eb) >= 4 {
 			keyShareGroup = binary.BigEndian.Uint16(eb[0:2])
 		}
+		return nil
+	})
+	if err != nil {
+		return 0, 0, false, err
 	}
 	return suite, keyShareGroup, isTLS13, nil
 }

@@ -25,7 +25,7 @@ package kcp
 import "sync"
 
 // sendQueueKeep is the maximum slice capacity retained after the queue drains.
-const sendQueueKeep = 64
+const sendQueueKeep = 512
 
 // sendQueue is a bounded FIFO of packets awaiting post-processing. It grows
 // its backing slice on demand and drops oversized storage after draining.

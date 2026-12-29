@@ -2,13 +2,15 @@ package socks5
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
-	"syscall"
+
+	"kcp-over-tcp/internal/proxyutil"
+	"kcp-over-tcp/internal/tunnelproto"
 )
 
 const (
@@ -25,47 +27,12 @@ const (
 	repAddrNotSupported byte = 0x08
 )
 
-var copyBufPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, 64*1024)
-		return &b
-	},
-}
-
 func relayConn(a, b net.Conn, onErr ...func(dir string, err error)) {
-	var wg sync.WaitGroup
-	wg.Add(2)
 	var logErr func(string, error)
 	if len(onErr) > 0 {
 		logErr = onErr[0]
 	}
-	cp := func(dir string, dst, src net.Conn) {
-		defer wg.Done()
-		bp := copyBufPool.Get().(*[]byte)
-		_, err := io.CopyBuffer(dst, src, *bp)
-		copyBufPool.Put(bp)
-		if err != nil && !errors.Is(err, io.EOF) && logErr != nil {
-			logErr(dir, err)
-		}
-		if err != nil && !errors.Is(err, io.EOF) {
-			if errors.Is(err, syscall.ECONNRESET) {
-				if rc, ok := dst.(interface{ CloseWithReset() error }); ok {
-					_ = rc.CloseWithReset()
-					return
-				}
-			}
-			_ = dst.Close()
-			return
-		}
-		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
-		} else {
-			_ = dst.Close()
-		}
-	}
-	go cp("a<-b", a, b)
-	go cp("b<-a", b, a)
-	wg.Wait()
+	proxyutil.Relay(a, b, "a<-b", "b<-a", logErr)
 }
 
 type StreamCallbacks struct {
@@ -81,9 +48,7 @@ type ClientServer struct {
 	openStream func(ctx context.Context) (net.Conn, error)
 	callbacks  StreamCallbacks
 
-	mu       sync.Mutex
-	listener net.Listener
-	closed   bool
+	tcp proxyutil.TCPListener
 }
 
 func NewClientServer(listenAddr, username, password string, openStream func(ctx context.Context) (net.Conn, error), cb ...StreamCallbacks) *ClientServer {
@@ -99,59 +64,13 @@ func NewClientServer(listenAddr, username, password string, openStream func(ctx 
 	return s
 }
 
-func (s *ClientServer) Addr() net.Addr {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.listener == nil {
-		return nil
-	}
-	return s.listener.Addr()
-}
+func (s *ClientServer) Addr() net.Addr { return s.tcp.Addr() }
 
 func (s *ClientServer) Serve(ctx context.Context) error {
-	ln, err := net.Listen("tcp", s.listenAddr)
-	if err != nil {
-		return err
-	}
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		_ = ln.Close()
-		return nil
-	}
-	s.listener = ln
-	s.mu.Unlock()
-
-	go func() {
-		<-ctx.Done()
-		_ = s.Close()
-	}()
-
-	for {
-		conn, err := ln.Accept()
-		if err != nil {
-			s.mu.Lock()
-			closed := s.closed
-			s.mu.Unlock()
-			if closed || ctx.Err() != nil {
-				return nil
-			}
-			return err
-		}
-		go s.handleConn(ctx, conn)
-	}
+	return s.tcp.Serve(ctx, s.listenAddr, s.handleConn)
 }
 
-func (s *ClientServer) Close() error {
-	s.mu.Lock()
-	s.closed = true
-	ln := s.listener
-	s.mu.Unlock()
-	if ln != nil {
-		return ln.Close()
-	}
-	return nil
-}
+func (s *ClientServer) Close() error { return s.tcp.Close() }
 
 func (s *ClientServer) handleConn(ctx context.Context, conn net.Conn) {
 	defer conn.Close()
@@ -241,7 +160,7 @@ func (s *ClientServer) negotiateAuth(conn net.Conn) error {
 	if _, err := io.ReadFull(conn, pBuf); err != nil {
 		return err
 	}
-	if string(uBuf) != s.username || string(pBuf) != s.password {
+	if !proxyutil.CheckBasicCredentials(string(uBuf), string(pBuf), s.username, s.password) {
 		_, _ = conn.Write([]byte{userPassVer, 0x01})
 		return errors.New("invalid credentials")
 	}
@@ -328,58 +247,20 @@ func (s *ClientServer) handleUDPAssociate(ctx context.Context, tcpConn net.Conn)
 		return
 	}
 
-	var clientAddr atomic.Pointer[net.UDPAddr]
-	done := make(chan struct{})
-	var closeOnce sync.Once
-	stopAll := func() {
-		closeOnce.Do(func() {
-			close(done)
-			_ = udpConn.Close()
-			_ = stream.Close()
-		})
+	var expectedIP netip.Addr
+	if ta, ok := tcpConn.RemoteAddr().(*net.TCPAddr); ok && ta.IP != nil {
+		if ip, ok := netip.AddrFromSlice(ta.IP); ok {
+			expectedIP = ip.Unmap()
+		}
 	}
-
-	// Local UDP -> tunnel stream
-	go func() {
-		defer stopAll()
-		buf := make([]byte, 65536)
-		for {
-			n, raddr, err := udpConn.ReadFromUDP(buf)
-			if err != nil {
-				return
-			}
-			clientAddr.Store(raddr)
-			target, payload, err := ParseSOCKS5UDPDatagram(buf[:n])
-			if err != nil {
-				continue
-			}
-			if err := WriteUDPFrame(stream, target, payload); err != nil {
-				return
-			}
-		}
-	}()
-
-	// Tunnel stream -> local UDP
-	go func() {
-		defer stopAll()
-		payloadBuf := make([]byte, MaxUDPPayload)
-		outBuf := make([]byte, 0, MaxUDPPayload+300)
-		for {
-			fromAddr, payload, err := ReadUDPFrame(stream, payloadBuf)
-			if err != nil {
-				return
-			}
-			cli := clientAddr.Load()
-			if cli == nil {
-				continue
-			}
-			dgram, err := BuildSOCKS5UDPDatagram(outBuf, fromAddr, payload)
-			if err != nil {
-				continue
-			}
-			_, _ = udpConn.WriteToUDP(dgram, cli)
-		}
-	}()
+	assoc := &socks5UDPAssoc{
+		udpConn:    udpConn,
+		stream:     stream,
+		expectedIP: expectedIP,
+		done:       make(chan struct{}),
+	}
+	go assoc.forwardLocalToTunnel()
+	go assoc.forwardTunnelToLocal()
 
 	// RFC 1928: UDP association terminates when TCP control connection closes.
 	var discard [16]byte
@@ -388,9 +269,77 @@ func (s *ClientServer) handleUDPAssociate(ctx context.Context, tcpConn net.Conn)
 			break
 		}
 	}
-	stopAll()
-	<-done
+	assoc.stop()
+	<-assoc.done
 }
 
-// unused helper check guard for binary import if needed in tests
-var _ = binary.BigEndian
+type socks5UDPAssoc struct {
+	udpConn    *net.UDPConn
+	stream     net.Conn
+	expectedIP netip.Addr
+	clientAddr atomic.Pointer[netip.AddrPort]
+	closeOnce  sync.Once
+	done       chan struct{}
+}
+
+func (a *socks5UDPAssoc) stop() {
+	a.closeOnce.Do(func() {
+		close(a.done)
+		_ = a.udpConn.Close()
+		_ = a.stream.Close()
+	})
+}
+
+func (a *socks5UDPAssoc) forwardLocalToTunnel() {
+	defer a.stop()
+	buf := make([]byte, 65536)
+	for {
+		n, raddr, err := a.udpConn.ReadFromUDPAddrPort(buf)
+		if err != nil {
+			return
+		}
+		if a.expectedIP.IsValid() && raddr.Addr().Unmap() != a.expectedIP {
+			continue
+		}
+		norm := netip.AddrPortFrom(raddr.Addr().Unmap(), raddr.Port())
+		a.clientAddr.Store(&norm)
+		ap, dom, payload, err := ParseSOCKS5UDPDatagramAddrPort(buf[:n])
+		if err != nil {
+			continue
+		}
+		if ap.IsValid() {
+			err = tunnelproto.WriteUDPFrameAddrPort(a.stream, ap, payload)
+		} else {
+			err = tunnelproto.WriteUDPFrame(a.stream, dom, payload)
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (a *socks5UDPAssoc) forwardTunnelToLocal() {
+	defer a.stop()
+	payloadBuf := make([]byte, MaxUDPPayload)
+	outBuf := make([]byte, 0, MaxUDPPayload+300)
+	for {
+		ap, dom, payload, err := tunnelproto.ReadUDPFrameAddrPort(a.stream, payloadBuf)
+		if err != nil {
+			return
+		}
+		cli := a.clientAddr.Load()
+		if cli == nil {
+			continue
+		}
+		var dgram []byte
+		if ap.IsValid() {
+			dgram, err = BuildSOCKS5UDPDatagramAddrPort(outBuf, ap, payload)
+		} else {
+			dgram, err = BuildSOCKS5UDPDatagram(outBuf, dom, payload)
+		}
+		if err != nil {
+			continue
+		}
+		_, _ = a.udpConn.WriteToUDPAddrPort(dgram, *cli)
+	}
+}

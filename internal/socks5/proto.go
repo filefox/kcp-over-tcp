@@ -6,239 +6,143 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
+
+	"kcp-over-tcp/internal/proxyutil"
+	"kcp-over-tcp/internal/tunnelproto"
 )
 
 const (
-	ProtoVer byte = 0x01
-	CmdTCP   byte = 0x01
-	CmdUDP   byte = 0x02
+	ProtoVer = tunnelproto.ProtoVer
+	CmdTCP   = tunnelproto.CmdTCP
+	CmdUDP   = tunnelproto.CmdUDP
 
-	AddrIPv4   byte = 0x01
-	AddrDomain byte = 0x03
-	AddrIPv6   byte = 0x04
+	AddrIPv4   = tunnelproto.AddrIPv4
+	AddrDomain = tunnelproto.AddrDomain
+	AddrIPv6   = tunnelproto.AddrIPv6
 
-	MaxUDPPayload = 65507
+	MaxUDPPayload = tunnelproto.MaxUDPPayload
 )
 
 var (
-	ErrUnsupportedVersion = errors.New("unsupported subprotocol version")
-	ErrUnsupportedCommand = errors.New("unsupported subprotocol command")
-	ErrUnsupportedAddr    = errors.New("unsupported address type")
-	ErrInvalidDomain      = errors.New("invalid domain name")
-	ErrUDPPayloadTooLarge = errors.New("udp payload exceeds max size")
-	ErrBufferTooSmall     = errors.New("udp read buffer too small")
+	ErrUnsupportedVersion = tunnelproto.ErrUnsupportedVersion
+	ErrUnsupportedCommand = tunnelproto.ErrUnsupportedCommand
+	ErrUnsupportedAddr    = tunnelproto.ErrUnsupportedAddr
+	ErrInvalidDomain      = tunnelproto.ErrInvalidDomain
+	ErrUDPPayloadTooLarge = tunnelproto.ErrUDPPayloadTooLarge
+	ErrBufferTooSmall     = tunnelproto.ErrBufferTooSmall
 	ErrUDPFragmented      = errors.New("fragmented socks5 udp datagrams are not supported")
 )
 
 func isValidDomainBytes(dom []byte) bool {
-	if len(dom) == 0 || len(dom) > 255 {
-		return false
-	}
-	for _, b := range dom {
-		if b <= 0x20 || b >= 0x7f || b == '[' || b == ']' || b == ':' || b == '/' || b == '\\' {
-			return false
-		}
-	}
-	return true
+	return proxyutil.IsValidDomainBytes(dom)
 }
 
 func encodeAddress(dst []byte, addr string) ([]byte, error) {
-	if addr == "" {
-		return append(dst, AddrIPv4, 0, 0, 0, 0, 0, 0), nil
-	}
-	host, portStr, err := net.SplitHostPort(addr)
-	if err != nil {
-		return nil, fmt.Errorf("split host:port %q: %w", addr, err)
-	}
-	portNum, err := strconv.Atoi(portStr)
-	if err != nil || portNum < 0 || portNum > 65535 {
-		return nil, fmt.Errorf("invalid port %q", portStr)
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		if ip4 := ip.To4(); ip4 != nil {
-			dst = append(dst, AddrIPv4)
-			dst = append(dst, ip4...)
-		} else {
-			dst = append(dst, AddrIPv6)
-			dst = append(dst, ip.To16()...)
-		}
-	} else {
-		if !isValidDomainBytes([]byte(host)) {
-			return nil, fmt.Errorf("%w: %q", ErrInvalidDomain, host)
-		}
-		dst = append(dst, AddrDomain, byte(len(host)))
-		dst = append(dst, host...)
-	}
-	var p [2]byte
-	binary.BigEndian.PutUint16(p[:], uint16(portNum))
-	dst = append(dst, p[:]...)
-	return dst, nil
+	return tunnelproto.EncodeAddress(dst, addr)
 }
 
 func readAddress(r io.Reader) (string, error) {
-	var atyp [1]byte
-	if _, err := io.ReadFull(r, atyp[:]); err != nil {
-		return "", err
-	}
-	var host string
-	switch atyp[0] {
-	case AddrIPv4:
-		var ip [4]byte
-		if _, err := io.ReadFull(r, ip[:]); err != nil {
-			return "", err
-		}
-		host = net.IP(ip[:]).String()
-	case AddrIPv6:
-		var ip [16]byte
-		if _, err := io.ReadFull(r, ip[:]); err != nil {
-			return "", err
-		}
-		host = net.IP(ip[:]).String()
-	case AddrDomain:
-		var ln [1]byte
-		if _, err := io.ReadFull(r, ln[:]); err != nil {
-			return "", err
-		}
-		dom := make([]byte, ln[0])
-		if _, err := io.ReadFull(r, dom); err != nil {
-			return "", err
-		}
-		if !isValidDomainBytes(dom) {
-			return "", ErrInvalidDomain
-		}
-		host = string(dom)
-	default:
-		return "", fmt.Errorf("%w: 0x%02x", ErrUnsupportedAddr, atyp[0])
-	}
-	var portBuf [2]byte
-	if _, err := io.ReadFull(r, portBuf[:]); err != nil {
-		return "", err
-	}
-	port := binary.BigEndian.Uint16(portBuf[:])
-	return net.JoinHostPort(host, strconv.Itoa(int(port))), nil
+	return tunnelproto.ReadAddress(r)
 }
 
 // WriteStreamHeader writes [1B Ver=0x01][1B Cmd][1B AddrType][Addr][2B Port].
 func WriteStreamHeader(w io.Writer, cmd byte, addr string) error {
-	if cmd != CmdTCP && cmd != CmdUDP {
-		return fmt.Errorf("%w: 0x%02x", ErrUnsupportedCommand, cmd)
-	}
-	buf := make([]byte, 0, 2+260)
-	buf = append(buf, ProtoVer, cmd)
-	var err error
-	buf, err = encodeAddress(buf, addr)
-	if err != nil {
-		return err
-	}
-	_, err = w.Write(buf)
-	return err
+	return tunnelproto.WriteStreamHeader(w, cmd, addr)
 }
 
 // ReadStreamHeader reads [1B Ver][1B Cmd][1B AddrType][Addr][2B Port].
 func ReadStreamHeader(r io.Reader) (byte, string, error) {
-	var hdr [2]byte
-	if _, err := io.ReadFull(r, hdr[:]); err != nil {
-		return 0, "", err
-	}
-	if hdr[0] != ProtoVer {
-		return 0, "", fmt.Errorf("%w: 0x%02x", ErrUnsupportedVersion, hdr[0])
-	}
-	if hdr[1] != CmdTCP && hdr[1] != CmdUDP {
-		return 0, "", fmt.Errorf("%w: 0x%02x", ErrUnsupportedCommand, hdr[1])
-	}
-	addr, err := readAddress(r)
-	if err != nil {
-		return 0, "", err
-	}
-	return hdr[1], addr, nil
+	return tunnelproto.ReadStreamHeader(r)
 }
 
 // WriteUDPFrame writes [2B PayloadLen][AddrType][Addr][2B Port][Payload].
 func WriteUDPFrame(w io.Writer, addr string, payload []byte) error {
-	if len(payload) > MaxUDPPayload {
-		return fmt.Errorf("%w: %d > %d", ErrUDPPayloadTooLarge, len(payload), MaxUDPPayload)
-	}
-	buf := make([]byte, 2, 2+260+len(payload))
-	binary.BigEndian.PutUint16(buf[0:2], uint16(len(payload)))
-	var err error
-	buf, err = encodeAddress(buf, addr)
-	if err != nil {
-		return err
-	}
-	buf = append(buf, payload...)
-	_, err = w.Write(buf)
-	return err
+	return tunnelproto.WriteUDPFrame(w, addr, payload)
 }
 
 // ReadUDPFrame reads a length-prefixed UDP frame into buf and returns (addr, payloadSlice, err).
 func ReadUDPFrame(r io.Reader, buf []byte) (string, []byte, error) {
-	var lenBuf [2]byte
-	if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
-		return "", nil, err
-	}
-	payloadLen := int(binary.BigEndian.Uint16(lenBuf[:]))
-	if payloadLen > MaxUDPPayload {
-		return "", nil, fmt.Errorf("%w: %d", ErrUDPPayloadTooLarge, payloadLen)
-	}
-	if payloadLen > len(buf) {
-		return "", nil, fmt.Errorf("%w: need %d, have %d", ErrBufferTooSmall, payloadLen, len(buf))
-	}
-	addr, err := readAddress(r)
-	if err != nil {
-		return "", nil, err
-	}
-	if _, err := io.ReadFull(r, buf[:payloadLen]); err != nil {
-		return "", nil, err
-	}
-	return addr, buf[:payloadLen], nil
+	return tunnelproto.ReadUDPFrame(r, buf)
 }
 
-// ParseSOCKS5UDPDatagram parses an RFC 1928 UDP request/reply datagram.
-func ParseSOCKS5UDPDatagram(pkt []byte) (string, []byte, error) {
+// ParseSOCKS5UDPDatagramAddrPort parses an RFC 1928 UDP datagram with zero allocations
+// for IPv4/IPv6 targets.
+func ParseSOCKS5UDPDatagramAddrPort(pkt []byte) (ap netip.AddrPort, dom string, payload []byte, err error) {
 	if len(pkt) < 10 {
-		return "", nil, io.ErrUnexpectedEOF
+		return netip.AddrPort{}, "", nil, io.ErrUnexpectedEOF
 	}
 	if pkt[2] != 0x00 {
-		return "", nil, ErrUDPFragmented
+		return netip.AddrPort{}, "", nil, ErrUDPFragmented
 	}
 	off := 3
 	atyp := pkt[off]
 	off++
-	var host string
 	switch atyp {
 	case AddrIPv4:
 		if len(pkt) < off+4+2 {
-			return "", nil, io.ErrUnexpectedEOF
+			return netip.AddrPort{}, "", nil, io.ErrUnexpectedEOF
 		}
-		host = net.IP(pkt[off : off+4]).String()
+		var ip4 [4]byte
+		copy(ip4[:], pkt[off:off+4])
 		off += 4
+		port := binary.BigEndian.Uint16(pkt[off : off+2])
+		off += 2
+		return netip.AddrPortFrom(netip.AddrFrom4(ip4), port), "", pkt[off:], nil
 	case AddrIPv6:
 		if len(pkt) < off+16+2 {
-			return "", nil, io.ErrUnexpectedEOF
+			return netip.AddrPort{}, "", nil, io.ErrUnexpectedEOF
 		}
-		host = net.IP(pkt[off : off+16]).String()
+		var ip16 [16]byte
+		copy(ip16[:], pkt[off:off+16])
 		off += 16
+		port := binary.BigEndian.Uint16(pkt[off : off+2])
+		off += 2
+		return netip.AddrPortFrom(netip.AddrFrom16(ip16).Unmap(), port), "", pkt[off:], nil
 	case AddrDomain:
 		if len(pkt) < off+1 {
-			return "", nil, io.ErrUnexpectedEOF
+			return netip.AddrPort{}, "", nil, io.ErrUnexpectedEOF
 		}
 		dlen := int(pkt[off])
 		off++
 		if len(pkt) < off+dlen+2 {
-			return "", nil, io.ErrUnexpectedEOF
+			return netip.AddrPort{}, "", nil, io.ErrUnexpectedEOF
 		}
 		if !isValidDomainBytes(pkt[off : off+dlen]) {
-			return "", nil, ErrInvalidDomain
+			return netip.AddrPort{}, "", nil, ErrInvalidDomain
 		}
-		host = string(pkt[off : off+dlen])
+		host := string(pkt[off : off+dlen])
 		off += dlen
+		port := binary.BigEndian.Uint16(pkt[off : off+2])
+		off += 2
+		return netip.AddrPort{}, net.JoinHostPort(host, strconv.Itoa(int(port))), pkt[off:], nil
 	default:
-		return "", nil, fmt.Errorf("%w: 0x%02x", ErrUnsupportedAddr, atyp)
+		return netip.AddrPort{}, "", nil, fmt.Errorf("%w: 0x%02x", ErrUnsupportedAddr, atyp)
 	}
-	port := binary.BigEndian.Uint16(pkt[off : off+2])
-	off += 2
-	return net.JoinHostPort(host, strconv.Itoa(int(port))), pkt[off:], nil
+}
+
+// ParseSOCKS5UDPDatagram parses an RFC 1928 UDP request/reply datagram.
+func ParseSOCKS5UDPDatagram(pkt []byte) (string, []byte, error) {
+	ap, dom, payload, err := ParseSOCKS5UDPDatagramAddrPort(pkt)
+	if err != nil {
+		return "", nil, err
+	}
+	if ap.IsValid() {
+		return ap.String(), payload, nil
+	}
+	return dom, payload, nil
+}
+
+// BuildSOCKS5UDPDatagramAddrPort constructs an RFC 1928 UDP datagram for a numeric AddrPort.
+func BuildSOCKS5UDPDatagramAddrPort(dst []byte, ap netip.AddrPort, payload []byte) ([]byte, error) {
+	if len(payload) > MaxUDPPayload {
+		return nil, fmt.Errorf("%w: %d", ErrUDPPayloadTooLarge, len(payload))
+	}
+	dst = append(dst[:0], 0x00, 0x00, 0x00)
+	dst = tunnelproto.EncodeAddrPort(dst, ap)
+	dst = append(dst, payload...)
+	return dst, nil
 }
 
 // BuildSOCKS5UDPDatagram constructs an RFC 1928 UDP datagram into dst[:0].

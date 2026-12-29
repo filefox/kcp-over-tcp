@@ -8,7 +8,6 @@ import (
 	"net/netip"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"kcp-over-tcp/internal/crypto"
@@ -35,12 +34,13 @@ var closeNoticePayload = []byte{0x00, 0x00, 0x00, 0x00, 'K', 'F', 'I', 'N'}
 
 // Hooks provides optional lock-free metric callbacks for TX, RX, and auth/replay drops.
 type Hooks struct {
-	OnTx        func(bytes int)
-	OnRx        func(bytes int)
-	OnAuthDrop  func()
-	OnClose     func(err error)
-	OnPeerClose func(addr net.Addr)
-	OnCipher    func(local, negotiated string)
+	OnTx          func(bytes int)
+	OnRx          func(bytes int)
+	OnAuthDrop    func()
+	OnRxQueueDrop func()
+	OnClose       func(err error)
+	OnPeerClose   func(addr net.Addr)
+	OnCipher      func(local, negotiated string)
 }
 
 type PeerKey struct {
@@ -190,10 +190,6 @@ func effectiveSegMSSWithLocal(tpl *packet.HeaderTemplate, peerMSS, localMSS uint
 	return maxSeg
 }
 
-func effectiveSegMSS(tpl *packet.HeaderTemplate, peerMSS uint16) int {
-	return effectiveSegMSSWithLocal(tpl, peerMSS, 0)
-}
-
 func randomEphemeralPort() uint16 {
 	// IANA / Windows / macOS ephemeral range [49152, 65535]
 	const minPort = 49152
@@ -206,18 +202,6 @@ type rxItem struct {
 	off  int
 	n    int
 	addr net.Addr
-}
-
-func advanceSeqAtomic(dst *atomic.Uint32, endSeq uint32) {
-	for {
-		cur := dst.Load()
-		if !SeqAfter(endSeq, cur) {
-			return
-		}
-		if dst.CompareAndSwap(cur, endSeq) {
-			return
-		}
-	}
 }
 
 type deadlineSignal struct {

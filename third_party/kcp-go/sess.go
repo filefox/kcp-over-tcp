@@ -173,6 +173,8 @@ type (
 		readNotify                  atomic.Pointer[func()] // see SetReadNotify
 		headerSize                  int                    // the header size additional to a KCP frame
 		ackNoDelay                  bool                   // send ACKs immediately for each incoming packet (testing only)
+		ackNoDelayAtomic            atomic.Bool            // lock-free mirror of ackNoDelay for postProcess inline tail FEC
+		kcpSndQueueLen              atomic.Int32           // lock-free snapshot of kcp.snd_queue.Len() from output()
 		writeDelay                  bool                   // delay kcp.flush() for Write() for bulk transfer
 		dup                         atomic.Int64           // duplicate UDP packets (testing only)
 
@@ -206,7 +208,8 @@ type (
 		streamFECDecoder    *streamFECDecoder
 		streamFECProfile    atomic.Uint32
 		streamFECHARQWaitMs atomic.Uint32
-		kcpSndUna        atomic.Uint32
+		tailPolicerMode     atomic.Bool
+		kcpSndUna           atomic.Uint32
 		hasKcpSndUna     atomic.Bool
 		streamHarqBuf    [2]streamHarqNackReq
 
@@ -253,6 +256,7 @@ func (s *UDPSession) output(buf []byte, size int) {
 	if size < IKCP_OVERHEAD {
 		return
 	}
+	s.kcpSndQueueLen.Store(int32(s.kcp.snd_queue.Len()))
 
 	// make a copy
 	bts := defaultBufferPool.Get()[:size+s.headerSize]
@@ -812,6 +816,7 @@ func (s *UDPSession) SetACKNoDelay(nodelay bool) {
 	defer s.mutex.Unlock()
 
 	s.ackNoDelay = nodelay
+	s.ackNoDelayAtomic.Store(nodelay)
 }
 
 // (deprecated)
@@ -889,6 +894,7 @@ func (s *UDPSession) SetStreamFECEnabled(enable bool) {
 			senc.SetBypassMarker(s.fecEncoder.bypassMarker.Load())
 			senc.SetTailFlush(s.fecEncoder.tailFlushEnabled.Load())
 			senc.SetTailLossPermille(s.fecEncoder.tailLossPermille.Load())
+			senc.SetTailPolicerMode(s.tailPolicerMode.Load())
 			senc.SetProfile(StreamFECProfile(s.streamFECProfile.Load()))
 			s.streamFECEnc.Store(senc)
 		}
@@ -902,6 +908,15 @@ func (s *UDPSession) SetStreamFECEnabled(enable bool) {
 func (s *UDPSession) SetStreamFECPct(pct int) {
 	if senc := s.streamFECEnc.Load(); senc != nil {
 		senc.SetFECPct(pct)
+	}
+}
+
+// SetFECTailPolicerMode toggles adaptive tail-FEC capping for hard-policed or
+// congested paths (F2).
+func (s *UDPSession) SetFECTailPolicerMode(active bool) {
+	s.tailPolicerMode.Store(active)
+	if senc := s.streamFECEnc.Load(); senc != nil {
+		senc.SetTailPolicerMode(active)
 	}
 }
 
@@ -1339,6 +1354,8 @@ func (s *UDPSession) postProcess(w *txWorker) (more bool) {
 	bytesToSend := 0
 	var batchEnqMs uint32
 	processedAny := false
+	processedDataPkts := 0
+	processedDataBytes := 0
 	recordBatchWait := func() {
 		if batchEnqMs == 0 {
 			return
@@ -1384,7 +1401,44 @@ func (s *UDPSession) postProcess(w *txWorker) (more bool) {
 					tailEnabled = s.fecEncoder.TailFlushEnabled()
 				}
 				flushedTail := false
-				if s.tailFlushPending.Swap(false) && hasPending {
+				if !s.tailFlushPending.Load() && processedAny && tailEnabled && hasPending &&
+					senc != nil && s.ackNoDelayAtomic.Load() && senc.tailLossPermille.Load() >= 80 &&
+					s.kcpSndQueueLen.Load() == 0 && processedDataPkts > 0 && processedDataPkts <= 2 &&
+					processedDataBytes <= 1600 && senc.CanInlineTailFlush(2) {
+					maxOut := maxPacketSize
+					if ac, ok := s.block.(*aeadCrypt); ok {
+						maxOut -= ac.Overhead()
+					}
+					if s.hasKcpSndUna.Load() {
+						senc.SetAckedKCPSN(s.kcpSndUna.Load())
+					}
+					if rep, needMoreTail := senc.flushInlineTailOne(maxOut); rep != nil {
+						ecc := [][]byte{rep}
+						s.encryptECC(ecc)
+						bts := defaultBufferPool.Get()[:len(ecc[0])]
+						copy(bts, ecc[0])
+						var msg ipv4.Message
+						msg.Addr = s.remoteAddr
+						if s.cmsg != nil {
+							msg.OOB = *s.cmsg
+						}
+						msg.Buffers = w.append(bts)
+						bytesToSend += len(bts)
+						w.txqueue = append(w.txqueue, msg)
+						s.sendTx(w, bytesToSend)
+						bytesToSend = 0
+						if !needMoreTail {
+							s.tailFlushDue.Store(0)
+							flushedTail = true
+							if senc.tailLossPermille.Load() >= 80 && senc.activeWindow() > 0 {
+								s.crossBurstDue.Store(time.Now().UnixNano() + int64(20*time.Millisecond))
+								s.armTailTimer(20 * time.Millisecond)
+							}
+						}
+						hasPending = senc.HasPendingTail()
+					}
+				}
+				if !flushedTail && s.tailFlushPending.Swap(false) && hasPending {
 					if due := s.tailFlushDue.Load(); due > 0 && time.Now().UnixNano() >= due {
 						s.tailFlushDue.Store(0)
 						flushedTail = true
@@ -1507,6 +1561,10 @@ func (s *UDPSession) postProcess(w *txWorker) (more bool) {
 							maxOut -= ac.Overhead()
 						}
 						ecc = senc.encode(buf, maxOut)
+						if len(buf) >= senc.headerOffset+6 && binary.LittleEndian.Uint16(buf[senc.headerOffset+4:]) == typeStreamData {
+							processedDataPkts++
+							processedDataBytes += len(buf) - s.headerSize
+						}
 					} else {
 						ecc = s.fecEncoder.encode(buf, maxFECEncodeLatency)
 					}
@@ -1751,6 +1809,14 @@ func (s *UDPSession) SetMinRTOMarginPct(pct uint32) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	s.kcp.rtoMinMarginPct = pct
+}
+
+// SetRACKEnabled toggles RFC 8985 lightweight time-based loss detection (RACK)
+// for mid-window and short-burst losses that do not reach fastresend.
+func (s *UDPSession) SetRACKEnabled(enable bool) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.kcp.rackEnabled = enable
 }
 
 // SetOOBHandler registers a callback for receiving out-of-band (OOB) data.

@@ -16,22 +16,26 @@ import (
 const (
 	// StripeMagic is the leading byte on a smux stream identifying a striped pipe.
 	// Standard un-striped streams begin with socks5.ProtoVer (0x01), preserving full backwards compatibility.
-	StripeMagic byte = 0x02
+	StripeMagic     byte = 0x02
+	StripeJoinMagic byte = 0x05
 
-	stripeHeaderLen    = 11 // 1B magic + 8B flowID + 1B count + 1B pipeIdx
-	stripeChunkHdrLen  = 8  // 4B seq + 4B payload len (0 = FIN, 0xFFFFFFFF = RST)
-	stripeChunkRST     = uint32(0xFFFFFFFF)
-	stripeChunkSize    = 64 * 1024 // 1:1 aligned with socks5/vless 64 KiB relay buffer
-	stripeFrameBufSize = stripeChunkHdrLen + stripeChunkSize
-	stripeMaxChunkSize = 256 * 1024
-	stripePipeQueueLen = 16               // 16 * 64 KiB = 1 MiB queued per pipe
-	stripeMaxReorderB  = 32 * 1024 * 1024 // 32 MiB out-of-order reassembly cap
-	stripeMinReorderB  = 1 * 1024 * 1024  // 1 MiB contracted cap when reader stalls / memory pressure
-	stripeInitReorderB = 8 * 1024 * 1024  // 8 MiB default starting cap
-	stripeLASInfancyB      = 64 * 1024 // <64 KiB RTT-decayed attained bytes -> interactive LAS chunking
-	stripeLASChunkSize     = 16 * 1024
-	stripeDupFirstMaxSize  = 4 * 1024 // <=4 KiB initial request/ClientHello/DNS dual-pipe dup on lossy links
-	stripeMaxPipes     = 8
+	stripeHeaderLen       = 11 // 1B magic + 8B flowID + 1B count + 1B pipeIdx
+	stripeJoinHeaderLen   = 9  // 1B magic + 8B flowID
+	stripeChunkHdrLen     = 8  // 4B seq + 4B payload len (0 = FIN, 0xFFFFFFFF = RST)
+	stripeChunkRST        = uint32(0xFFFFFFFF)
+	stripeChunkSize       = 64 * 1024 // 1:1 aligned with socks5/vless 64 KiB relay buffer
+	stripeFrameBufSize    = stripeChunkHdrLen + stripeChunkSize
+	stripeMaxChunkSize    = 256 * 1024
+	stripePipeQueueLen    = 16               // 16 * 64 KiB = 1 MiB queued per pipe
+	stripeMaxReorderB     = 32 * 1024 * 1024 // 32 MiB out-of-order reassembly cap
+	stripeMinReorderB     = 1 * 1024 * 1024  // 1 MiB contracted cap when reader stalls / memory pressure
+	stripeInitReorderB    = 8 * 1024 * 1024  // 8 MiB default starting cap
+	stripeLASInfancyB     = 64 * 1024        // <64 KiB RTT-decayed attained bytes -> interactive LAS chunking
+	stripeLASChunkSize    = 16 * 1024
+	stripeDupFirstMaxSize   = 4 * 1024 // <=4 KiB initial request/ClientHello/DNS dual-pipe dup on lossy links
+	stripeIdleResumeGapNs   = int64(150 * time.Millisecond)
+	stripeIdleResumeMaxSize = 1200 // <=1200B idle-resume request hedged across sibling pipe on lossy links
+	stripeMaxPipes          = 8
 
 	stripeReinjectMinInFlight = 256
 	stripeReinjectStallAge    = 120 * time.Millisecond
@@ -145,6 +149,22 @@ func writeStripePipeHeader(w io.Writer, flowID uint64, count, idx uint8) error {
 	return err
 }
 
+func writeStripeJoinHeader(w io.Writer, flowID uint64) error {
+	var hdr [stripeJoinHeaderLen]byte
+	hdr[0] = StripeJoinMagic
+	binary.BigEndian.PutUint64(hdr[1:9], flowID)
+	_, err := w.Write(hdr[:])
+	return err
+}
+
+func readStripeJoinHeaderRest(r io.Reader) (uint64, error) {
+	var rest [stripeJoinHeaderLen - 1]byte
+	if _, err := io.ReadFull(r, rest[:]); err != nil {
+		return 0, err
+	}
+	return binary.BigEndian.Uint64(rest[:]), nil
+}
+
 func readStripePipeHeaderRest(r io.Reader) (flowID uint64, count, idx uint8, err error) {
 	var rest [stripeHeaderLen - 1]byte
 	if _, err = io.ReadFull(r, rest[:]); err != nil {
@@ -153,7 +173,7 @@ func readStripePipeHeaderRest(r io.Reader) (flowID uint64, count, idx uint8, err
 	flowID = binary.BigEndian.Uint64(rest[0:8])
 	count = rest[8]
 	idx = rest[9]
-	if count < 2 || count > stripeMaxPipes || idx >= count {
+	if count < 1 || count > stripeMaxPipes || idx >= count {
 		return 0, 0, 0, fmt.Errorf("invalid stripe header count=%d idx=%d", count, idx)
 	}
 	return flowID, count, idx, nil
@@ -170,8 +190,10 @@ func randomFlowID() uint64 {
 type PipeMetrics struct {
 	InFlight int     // unacked KCP segments currently in flight on this pipe
 	SRTTMs   int32   // smoothed RTT of this pipe's KCP session in milliseconds (0 if unknown)
+	RTTVarMs int32   // RTT variance (jitter) of this pipe's KCP session in milliseconds (0 if unknown)
 	DelivBps float64 // recent ACKed/delivered throughput on this pipe in bytes/s (0 if unknown)
 	LossRate float64 // recent loss/retransmit ratio on this pipe in [0, 1]
+	FECPct   int     // active FEC overhead percentage on this pipe (0..95)
 	Stalled  bool    // true if pipe is DeadLink or experiencing severe retransmission stall
 }
 
@@ -181,6 +203,7 @@ type PipeMetrics struct {
 // single-KCP-session Head-of-Line stalls.
 type StripedConn struct {
 	pipes          []net.Conn
+	pipesSnap      atomic.Pointer[[]net.Conn]
 	loadFns        []func() int
 	metricFns      []func() PipeMetrics
 	txChs          []chan stripeChunk
@@ -206,24 +229,34 @@ type StripedConn struct {
 	txPending   int
 	txAborted   bool
 
-	rxMu           sync.Mutex
-	rxCond         *sync.Cond
-	rxMap          map[uint32][]byte
-	rxBuffered     int
-	rxNext         uint32
-	rxCur          []byte
-	rxCurPool      []byte
-	rxHasEOF       bool
-	rxEOFSeq       uint32
-	rxHasRST       bool
-	rxRSTSeq       uint32
-	rxReadWinBytes uint64
-	rxReadWinNs    int64
-	rxReadRateBps  float64
-	lastReadNs     int64
-	rxErr          error
-	rxClosed       bool
-	activeReaders  int
+	rxMu            sync.Mutex
+	rxCond          *sync.Cond // strictly for reorder-window backpressure & close/error
+	rxReadReady     chan struct{}
+	rxBackpressured bool
+	rxMap           map[uint32][]byte
+	rxBuffered      int
+	rxNext          uint32
+	rxCur           []byte
+	rxCurPool       []byte
+	rxHasEOF        bool
+	rxEOFSeq        uint32
+	rxHasRST        bool
+	rxRSTSeq        uint32
+	rxReadWinBytes  uint64
+	rxReadWinNs     int64
+	rxReadRateBps   float64
+	lastReadNs      int64
+	rxErr           error
+	rxClosed        bool
+	activeReaders   int
+
+	flowID        uint64
+	pipeCount     atomic.Int32
+	totalRxBytes  atomic.Uint64
+	totalTxBytes  atomic.Uint64
+	lastGrowChkNs atomic.Int64
+	elasticGrowFn atomic.Pointer[func(*StripedConn)]
+	onClose       func()
 
 	closeMu sync.Mutex
 	closed  bool
@@ -247,10 +280,14 @@ func NewStripedConnWithMetrics(pipes []net.Conn, loadFns []func() int, metricFns
 		txChs:         make([]chan stripeChunk, n),
 		txReady:       make(chan struct{}, n),
 		pipeHeads:     make([]*stripeFrameRef, n),
+		rxReadReady:   make(chan struct{}, 1),
 		rxMap:         make(map[uint32][]byte, 64),
 		activeReaders: n,
 		doneCh:        make(chan struct{}),
 	}
+	sc.pipeCount.Store(int32(n))
+	initSnap := append([]net.Conn(nil), pipes...)
+	sc.pipesSnap.Store(&initSnap)
 	sc.rxCond = sync.NewCond(&sc.rxMu)
 	sc.txFlushCond = sync.NewCond(&sc.txFlushMu)
 
@@ -260,6 +297,109 @@ func NewStripedConnWithMetrics(pipes []net.Conn, loadFns []func() int, metricFns
 		go sc.readPipeLoop(pipes[i])
 	}
 	return sc
+}
+
+func (sc *StripedConn) signalReadReady() {
+	select {
+	case sc.rxReadReady <- struct{}{}:
+	default:
+	}
+}
+
+// PipeCount returns the current number of bonded subflow pipes.
+func (sc *StripedConn) PipeCount() int {
+	return int(sc.pipeCount.Load())
+}
+
+// FlowID returns the 64-bit flow identifier (0 if unset).
+func (sc *StripedConn) FlowID() uint64 {
+	return sc.flowID
+}
+
+// SetElasticGrowHook registers a callback invoked (throttled) once the stream
+// carries substantial traffic, allowing cold-start single-pipe flows to join
+// additional striped subflows mid-transfer.
+func (sc *StripedConn) SetElasticGrowHook(fn func(*StripedConn)) {
+	if fn == nil {
+		sc.elasticGrowFn.Store(nil)
+		return
+	}
+	sc.elasticGrowFn.Store(&fn)
+}
+
+func (sc *StripedConn) maybeTriggerElasticGrow(nowNs int64) {
+	fnPtr := sc.elasticGrowFn.Load()
+	if fnPtr == nil || *fnPtr == nil || sc.pipeCount.Load() >= stripeMaxPipes {
+		return
+	}
+	if sc.totalRxBytes.Load()+sc.totalTxBytes.Load() < 512*1024 {
+		return
+	}
+	prev := sc.lastGrowChkNs.Load()
+	if prev > 0 && nowNs-prev < int64(500*time.Millisecond) {
+		return
+	}
+	if !sc.lastGrowChkNs.CompareAndSwap(prev, nowNs) {
+		return
+	}
+	go (*fnPtr)(sc)
+}
+
+// AddPipe dynamically attaches a new ordered subflow pipe to an active StripedConn
+// (elastic subflow join). Returns false if the connection is closing or at capacity.
+func (sc *StripedConn) AddPipe(pipe net.Conn, loadFn func() int, metricFn func() PipeMetrics) bool {
+	if pipe == nil {
+		return false
+	}
+	sc.writeMu.Lock()
+	if sc.txClosed || len(sc.pipes) >= stripeMaxPipes {
+		sc.writeMu.Unlock()
+		return false
+	}
+	sc.closeMu.Lock()
+	if sc.closed {
+		sc.closeMu.Unlock()
+		sc.writeMu.Unlock()
+		return false
+	}
+	idx := len(sc.pipes)
+	ch := make(chan stripeChunk, stripePipeQueueLen)
+	sc.pipes = append(sc.pipes, pipe)
+	newSnap := append([]net.Conn(nil), sc.pipes...)
+	sc.pipesSnap.Store(&newSnap)
+	sc.txChs = append(sc.txChs, ch)
+	if sc.loadFns != nil || loadFn != nil {
+		for len(sc.loadFns) < idx {
+			sc.loadFns = append(sc.loadFns, nil)
+		}
+		sc.loadFns = append(sc.loadFns, loadFn)
+	}
+	if sc.metricFns != nil || metricFn != nil {
+		for len(sc.metricFns) < idx {
+			sc.metricFns = append(sc.metricFns, nil)
+		}
+		sc.metricFns = append(sc.metricFns, metricFn)
+	}
+	sc.headMu.Lock()
+	sc.pipeHeads = append(sc.pipeHeads, nil)
+	sc.headMu.Unlock()
+	sc.pipeCount.Store(int32(idx + 1))
+
+	sc.rxMu.Lock()
+	if sc.rxClosed {
+		sc.rxMu.Unlock()
+		sc.closeMu.Unlock()
+		sc.writeMu.Unlock()
+		return false
+	}
+	sc.activeReaders++
+	sc.rxMu.Unlock()
+	sc.closeMu.Unlock()
+	sc.writeMu.Unlock()
+
+	go sc.writePipeLoop(idx, pipe, ch)
+	go sc.readPipeLoop(pipe)
+	return true
 }
 
 // SetReinject enables or disables MPTCP-style opportunistic head-of-line chunk
@@ -399,7 +539,7 @@ func (sc *StripedConn) readPipeLoop(pipe net.Conn) {
 				sc.rxHasRST = true
 				sc.rxRSTSeq = seq
 			}
-			sc.rxCond.Broadcast()
+			sc.signalReadReady()
 			sc.rxMu.Unlock()
 			continue
 		}
@@ -413,7 +553,7 @@ func (sc *StripedConn) readPipeLoop(pipe net.Conn) {
 				sc.rxHasEOF = true
 				sc.rxEOFSeq = seq
 			}
-			sc.rxCond.Broadcast()
+			sc.signalReadReady()
 			sc.rxMu.Unlock()
 			continue
 		}
@@ -428,6 +568,7 @@ func (sc *StripedConn) readPipeLoop(pipe net.Conn) {
 		sc.rxMu.Lock()
 		// Backpressure out-of-order future chunks while NEVER blocking rxNext (deadlock-free).
 		for sc.rxBuffered >= sc.maxReorderBytesLocked(time.Now().UnixNano()) && seq != sc.rxNext && !sc.rxClosed && sc.rxErr == nil {
+			sc.rxBackpressured = true
 			sc.rxCond.Wait()
 		}
 		if sc.rxClosed || sc.rxErr != nil {
@@ -441,10 +582,12 @@ func (sc *StripedConn) readPipeLoop(pipe net.Conn) {
 		} else if _, dup := sc.rxMap[seq]; !dup {
 			sc.rxMap[seq] = buf
 			sc.addRxBufferedLocked(len(buf))
+			if seq == sc.rxNext {
+				sc.signalReadReady()
+			}
 		} else {
 			putStripeRxBuf(buf)
 		}
-		sc.rxCond.Broadcast()
 		sc.rxMu.Unlock()
 	}
 }
@@ -527,162 +670,172 @@ func (sc *StripedConn) maybeReinjectStalledPipe(bestIdx int, bestInFlight int) {
 	}
 }
 
-func (sc *StripedConn) pickLeastLoadedPipe() int {
-	return sc.pickPipeForChunk(stripeChunkSize, false)
+func (sc *StripedConn) sampleECFMetrics(n int, mets *[stripeMaxPipes]PipeMetrics, qLens *[stripeMaxPipes]int) (minSRTT int32, minLoss, refRate float64, ok bool) {
+	maxDeliv := 0.0
+	for i := 0; i < n && i < stripeMaxPipes; i++ {
+		qLens[i] = len(sc.txChs[i])
+		if i < len(sc.metricFns) && sc.metricFns[i] != nil {
+			m := sc.metricFns[i]()
+			mets[i] = m
+			if m.SRTTMs > 0 {
+				ok = true
+				if !m.Stalled && (minSRTT == 0 || m.SRTTMs < minSRTT) {
+					minSRTT = m.SRTTMs
+				}
+			}
+			if !m.Stalled && m.DelivBps > maxDeliv {
+				maxDeliv = m.DelivBps
+			}
+		}
+	}
+	if !ok {
+		return 0, 0, 0, false
+	}
+	if minSRTT <= 0 {
+		for i := 0; i < n && i < stripeMaxPipes; i++ {
+			if mets[i].SRTTMs > 0 && (minSRTT == 0 || mets[i].SRTTMs < minSRTT) {
+				minSRTT = mets[i].SRTTMs
+			}
+		}
+	}
+	minLoss = 1.0
+	for i := 0; i < n && i < stripeMaxPipes; i++ {
+		if !mets[i].Stalled && mets[i].LossRate < minLoss {
+			minLoss = mets[i].LossRate
+		}
+	}
+	if minLoss > 0.50 {
+		minLoss = 0.0
+	}
+	refRate = max(maxDeliv, 2.0*1024.0*1024.0)
+	return minSRTT, minLoss, refRate, true
+}
+
+func estimatePipeCompletionMs(m PipeMetrics, qLen, chunkBytes int, minSRTT int32, minLoss, refRate float64, interactive bool) float64 {
+	srtt := float64(m.SRTTMs)
+	if srtt <= 0 {
+		srtt = float64(minSRTT)
+		if srtt <= 0 {
+			srtt = 50.0
+		}
+	}
+	// M2: fold RTT jitter (2*rttvar, capped at srtt) into effective completion time
+	// so jittery ECMP legs are penalized accurately alongside raw SRTT.
+	effRTT := srtt
+	if m.RTTVarMs > 0 {
+		effRTT += min(float64(m.RTTVarMs)*2.0, srtt)
+	}
+	loss := clampFloat64(m.LossRate, 0, 0.50)
+	lossMult := 1.0 + 3.0*loss
+
+	var estMs float64
+	if interactive {
+		estMs = effRTT*lossMult + float64(m.InFlight)*0.5 + float64(qLen)*10.0
+	} else {
+		comparable := !m.Stalled && (minSRTT <= 0 || m.SRTTMs <= (minSRTT*135)/100+25) && loss <= minLoss+0.05
+		unloaded := m.InFlight < 16 && qLen == 0
+		var rate float64
+		switch {
+		case comparable:
+			rate = refRate
+		case unloaded:
+			scaled := refRate
+			if srtt > 0 && minSRTT > 0 {
+				scaled = refRate * (float64(minSRTT) / srtt)
+			}
+			rate = max(max(scaled, m.DelivBps), 256.0*1024.0)
+		default:
+			rate = m.DelivBps
+			if rate < 256.0*1024.0 {
+				if srtt > 0 && minSRTT > 0 {
+					rate = refRate * (float64(minSRTT) / srtt)
+				}
+				rate = max(rate, 256.0*1024.0)
+			}
+		}
+		queueBytes := float64(m.InFlight)*1350.0 + float64(qLen)*float64(stripeChunkSize) + float64(chunkBytes)
+		// M2: account for actual wire expansion from active FEC overhead or high
+		// uncompensated loss (without double-counting).
+		wireInfl := 1.0
+		if m.FECPct > 0 {
+			wireInfl = 1.0 + float64(clampInt(m.FECPct, 0, 95))/100.0
+		}
+		if loss >= 0.08 {
+			if lossInfl := 1.0 / (1.0 - loss); lossInfl > wireInfl {
+				wireInfl = lossInfl
+			}
+		}
+		queueBytes *= wireInfl
+		estMs = effRTT + (queueBytes/rate)*1000.0*lossMult
+	}
+	if m.Stalled {
+		estMs += 2000.0
+	}
+	return estMs
+}
+
+func (sc *StripedConn) pickPipeWithECF(n, chunkBytes int, interactive bool) (idx int, ok bool) {
+	var mets [stripeMaxPipes]PipeMetrics
+	var qLens [stripeMaxPipes]int
+	minSRTT, minLoss, refRate, hasRTT := sc.sampleECFMetrics(n, &mets, &qLens)
+	if !hasRTT {
+		return -1, false
+	}
+
+	bestAvailIdx := -1
+	bestAvailEst := 1e18
+	bestAvailInFlight := 0
+	bestAllIdx := -1
+	bestAllEst := 1e18
+
+	for step := 0; step < n; step++ {
+		i := (sc.rrCursor + step) % n
+		estMs := estimatePipeCompletionMs(mets[i], qLens[i], chunkBytes, minSRTT, minLoss, refRate, interactive)
+		if estMs < bestAllEst {
+			bestAllEst = estMs
+			bestAllIdx = i
+		}
+		if qLens[i] < stripePipeQueueLen && estMs < bestAvailEst {
+			bestAvailEst = estMs
+			bestAvailIdx = i
+			bestAvailInFlight = mets[i].InFlight
+		}
+	}
+
+	if bestAvailIdx >= 0 && bestAllIdx >= 0 && bestAvailIdx != bestAllIdx && qLens[bestAllIdx] >= stripePipeQueueLen && !mets[bestAllIdx].Stalled {
+		fastRTT := mets[bestAllIdx].SRTTMs
+		slowRTT := mets[bestAvailIdx].SRTTMs
+		rttSkew := fastRTT > 0 && slowRTT > (fastRTT*180)/100+60 && bestAvailEst > bestAllEst+80.0
+		// M2 Dynamic BLEST: also withhold slow/degraded ECMP legs that have severe
+		// loss or jitter skew even when baseline SRTT is similar, preventing HoL stalls.
+		lossSkew := mets[bestAvailIdx].LossRate >= 0.15 &&
+			mets[bestAvailIdx].LossRate >= mets[bestAllIdx].LossRate+0.12 &&
+			bestAvailEst > bestAllEst+40.0
+		jitterSkew := mets[bestAvailIdx].RTTVarMs >= 35 &&
+			mets[bestAvailIdx].RTTVarMs >= mets[bestAllIdx].RTTVarMs*3+20 &&
+			bestAvailEst > bestAllEst+20.0
+		if rttSkew || lossSkew || jitterSkew {
+			return -1, true
+		}
+	}
+	if bestAvailIdx >= 0 {
+		sc.rrCursor = (bestAvailIdx + 1) % n
+		sc.maybeReinjectStalledPipe(bestAvailIdx, bestAvailInFlight)
+	}
+	return bestAvailIdx, true
 }
 
 // pickPipeForChunk selects the optimal pipe for a chunk of chunkBytes using
 // Earliest Completion First (ECF) + BLEST-style Head-of-Line avoidance when
-// per-pipe path telemetry (SRTT, delivery rate, loss) is available, falling back
-// to in-flight + queue-depth balancing when metrics are absent or unseeded.
+// per-pipe path telemetry is available, falling back to queue + in-flight load.
 func (sc *StripedConn) pickPipeForChunk(chunkBytes int, interactive bool) int {
 	n := len(sc.txChs)
 	if chunkBytes <= 0 {
 		chunkBytes = stripeChunkSize
 	}
-
 	if sc.metricFns != nil && n >= 2 {
-		var mets [stripeMaxPipes]PipeMetrics
-		var qLens [stripeMaxPipes]int
-		hasRTT := false
-		minSRTT := int32(0)
-		maxDeliv := 0.0
-		for i := 0; i < n && i < stripeMaxPipes; i++ {
-			qLens[i] = len(sc.txChs[i])
-			if i < len(sc.metricFns) && sc.metricFns[i] != nil {
-				m := sc.metricFns[i]()
-				mets[i] = m
-				if m.SRTTMs > 0 {
-					hasRTT = true
-					if !m.Stalled && (minSRTT == 0 || m.SRTTMs < minSRTT) {
-						minSRTT = m.SRTTMs
-					}
-				}
-				if !m.Stalled && m.DelivBps > maxDeliv {
-					maxDeliv = m.DelivBps
-				}
-			}
-		}
-		if hasRTT {
-			if minSRTT <= 0 {
-				for i := 0; i < n && i < stripeMaxPipes; i++ {
-					if mets[i].SRTTMs > 0 && (minSRTT == 0 || mets[i].SRTTMs < minSRTT) {
-						minSRTT = mets[i].SRTTMs
-					}
-				}
-			}
-			minLoss := 1.0
-			for i := 0; i < n && i < stripeMaxPipes; i++ {
-				if !mets[i].Stalled && mets[i].LossRate < minLoss {
-					minLoss = mets[i].LossRate
-				}
-			}
-			if minLoss > 0.50 {
-				minLoss = 0.0
-			}
-			const minEstRateBps = 2.0 * 1024.0 * 1024.0
-			refRate := maxDeliv
-			if refRate < minEstRateBps {
-				refRate = minEstRateBps
-			}
-			bestAvailIdx := -1
-			bestAvailEst := 1e18
-			bestAvailInFlight := 0
-			bestAllIdx := -1
-			bestAllEst := 1e18
-
-			for step := 0; step < n; step++ {
-				i := (sc.rrCursor + step) % n
-				m := mets[i]
-				srtt := float64(m.SRTTMs)
-				if srtt <= 0 {
-					srtt = float64(minSRTT)
-					if srtt <= 0 {
-						srtt = 50.0
-					}
-				}
-				loss := m.LossRate
-				if loss < 0 {
-					loss = 0
-				} else if loss > 0.50 {
-					loss = 0.50
-				}
-				lossMult := 1.0 + 3.0*loss
-
-				var estMs float64
-				if interactive {
-					// MinRTT preference for latency-sensitive interactive infancy (<64 KiB).
-					estMs = srtt*lossMult + float64(m.InFlight)*0.5 + float64(qLens[i])*10.0
-				} else {
-					// Avoid ECF self-starvation: an unloaded sibling pipe (InFlight < 16 && qLen == 0)
-					// has decayed DelivBps only because it was idle, NOT because it is slow.
-					// Likewise, comparable-RTT/loss healthy siblings share refRate so all healthy
-					// stripes receive balanced parallel load; individual DelivBps is only used to
-					// penalize an actively loaded pipe whose RTT or loss is genuinely degraded.
-					comparable := !m.Stalled &&
-						(minSRTT <= 0 || m.SRTTMs <= (minSRTT*135)/100+25) &&
-						loss <= minLoss+0.05
-					unloaded := m.InFlight < 16 && qLens[i] == 0
-					var rate float64
-					if comparable {
-						rate = refRate
-					} else if unloaded {
-						scaled := refRate
-						if srtt > 0 && minSRTT > 0 {
-							scaled = refRate * (float64(minSRTT) / srtt)
-						}
-						if m.DelivBps > scaled {
-							scaled = m.DelivBps
-						}
-						if scaled < 256.0*1024.0 {
-							scaled = 256.0 * 1024.0
-						}
-						rate = scaled
-					} else {
-						rate = m.DelivBps
-						if rate < 256.0*1024.0 {
-							if srtt > 0 && minSRTT > 0 {
-								rate = refRate * (float64(minSRTT) / srtt)
-							}
-							if rate < 256.0*1024.0 {
-								rate = 256.0 * 1024.0
-							}
-						}
-					}
-					queueBytes := float64(m.InFlight)*1350.0 + float64(qLens[i])*float64(stripeChunkSize) + float64(chunkBytes)
-					estMs = srtt + (queueBytes/rate)*1000.0*lossMult
-				}
-				if m.Stalled {
-					estMs += 2000.0
-				}
-				if estMs < bestAllEst {
-					bestAllEst = estMs
-					bestAllIdx = i
-				}
-				if qLens[i] < stripePipeQueueLen && estMs < bestAvailEst {
-					bestAvailEst = estMs
-					bestAvailIdx = i
-					bestAvailInFlight = m.InFlight
-				}
-			}
-
-			// BLEST-style HoL avoidance: if the overall fastest pipe is temporarily full
-			// and the best available alternative is dramatically slower in both RTT and
-			// projected completion time, wait briefly for the fast pipe instead of
-			// inducing a receiver-side Head-of-Line stall.
-			if bestAvailIdx >= 0 && bestAllIdx >= 0 && bestAvailIdx != bestAllIdx && qLens[bestAllIdx] >= stripePipeQueueLen && !mets[bestAllIdx].Stalled {
-				fastRTT := mets[bestAllIdx].SRTTMs
-				slowRTT := mets[bestAvailIdx].SRTTMs
-				if fastRTT > 0 && slowRTT > (fastRTT*180)/100+60 && bestAvailEst > bestAllEst+80.0 {
-					return -1
-				}
-			}
-
-			if bestAvailIdx >= 0 {
-				sc.rrCursor = (bestAvailIdx + 1) % n
-				sc.maybeReinjectStalledPipe(bestAvailIdx, bestAvailInFlight)
-			}
-			return bestAvailIdx
+		if idx, ok := sc.pickPipeWithECF(n, chunkBytes, interactive); ok {
+			return idx
 		}
 	}
 
@@ -695,7 +848,6 @@ func (sc *StripedConn) pickPipeForChunk(chunkBytes int, interactive bool) int {
 		if l >= stripePipeQueueLen {
 			continue
 		}
-		// Weight each queued 64 KiB chunk as ~48 KCP segments plus real-time KCP in-flight packets.
 		inFlight := 0
 		if sc.loadFns != nil && i < len(sc.loadFns) && sc.loadFns[i] != nil {
 			inFlight = sc.loadFns[i]()
@@ -823,8 +975,10 @@ func (sc *StripedConn) Write(p []byte) (int, error) {
 		return 0, errStripeClosed
 	}
 	nowNs := time.Now().UnixNano()
+	prevWriteNs := sc.lastWriteNs.Load()
 	attained := sc.decayedAttainedLocked(nowNs)
 	sc.lastWriteNs.Store(nowNs)
+	idleResume := prevWriteNs > 0 && (nowNs-prevWriteNs) >= stripeIdleResumeGapNs && len(p) <= stripeIdleResumeMaxSize
 	written := 0
 	for len(p) > 0 {
 		maxChunk := stripeChunkSize
@@ -843,9 +997,10 @@ func (sc *StripedConn) Write(p []byte) (int, error) {
 		copy(frame[stripeChunkHdrLen:], p[:n])
 		var ref *stripeFrameRef
 		// Duplicate the first 3 tiny chunks (seq 0..2: stream header + TLS ClientHello /
-		// DNS query / HTTP GET on client, or TLS ServerHello / cert flight on server) across
-		// a sibling stripe on lossy links to eliminate multi-second handshake/TTFB RTO stalls.
-		dupFirst := seq <= 2 && n <= stripeDupFirstMaxSize && len(sc.pipes) >= 2 && sc.reinject.Load()
+		// DNS query / HTTP GET on client, or TLS ServerHello / cert flight on server) and
+		// single small idle-resume requests (>=150ms idle, <=1200B, e.g. HTTP/2 keep-alive,
+		// WebSocket, SSH) across a sibling stripe on lossy links to eliminate tail RTO stalls.
+		dupFirst := ((seq <= 2 && n <= stripeDupFirstMaxSize) || (idleResume && written == 0)) && len(sc.pipes) >= 2 && sc.reinject.Load()
 		if (sc.reinject.Load() && sc.loadFns != nil && len(sc.pipes) >= 2) || dupFirst {
 			ref = newStripeFrameRef(frame)
 		}
@@ -857,6 +1012,10 @@ func (sc *StripedConn) Write(p []byte) (int, error) {
 		sc.attainedBytes.Store(attained)
 		written += n
 		p = p[n:]
+	}
+	if written > 0 {
+		sc.totalTxBytes.Add(uint64(written))
+		sc.maybeTriggerElasticGrow(nowNs)
 	}
 	return written, nil
 }
@@ -921,6 +1080,7 @@ func (sc *StripedConn) CloseWithReset() error {
 func (sc *StripedConn) recordReadLocked(n int) {
 	nowNs := time.Now().UnixNano()
 	sc.lastReadNs = nowNs
+	sc.totalRxBytes.Add(uint64(n))
 	if sc.rxReadWinNs == 0 {
 		sc.rxReadWinNs = nowNs
 	}
@@ -935,6 +1095,7 @@ func (sc *StripedConn) recordReadLocked(n int) {
 		sc.rxReadWinBytes = 0
 		sc.rxReadWinNs = nowNs
 	}
+	sc.maybeTriggerElasticGrow(nowNs)
 }
 
 func (sc *StripedConn) Read(p []byte) (int, error) {
@@ -942,7 +1103,6 @@ func (sc *StripedConn) Read(p []byte) (int, error) {
 		return 0, nil
 	}
 	sc.rxMu.Lock()
-	defer sc.rxMu.Unlock()
 
 	for {
 		if len(sc.rxCur) > 0 {
@@ -953,13 +1113,17 @@ func (sc *StripedConn) Read(p []byte) (int, error) {
 				sc.rxCurPool = nil
 			}
 			sc.recordReadLocked(n)
+			sc.rxMu.Unlock()
 			return n, nil
 		}
 		if chunk, ok := sc.rxMap[sc.rxNext]; ok {
 			delete(sc.rxMap, sc.rxNext)
 			sc.addRxBufferedLocked(-len(chunk))
 			sc.rxNext++
-			sc.rxCond.Broadcast()
+			if sc.rxBackpressured {
+				sc.rxBackpressured = false
+				sc.rxCond.Broadcast()
+			}
 			n := copy(p, chunk)
 			if n < len(chunk) {
 				sc.rxCur = chunk[n:]
@@ -968,21 +1132,29 @@ func (sc *StripedConn) Read(p []byte) (int, error) {
 				putStripeRxBuf(chunk)
 			}
 			sc.recordReadLocked(n)
+			sc.rxMu.Unlock()
 			return n, nil
 		}
 		if sc.rxHasRST && sc.rxNext == sc.rxRSTSeq {
+			sc.rxMu.Unlock()
 			return 0, ErrStreamReset
 		}
 		if sc.rxHasEOF && sc.rxNext == sc.rxEOFSeq {
+			sc.rxMu.Unlock()
 			return 0, io.EOF
 		}
 		if sc.rxErr != nil {
-			return 0, sc.rxErr
+			err := sc.rxErr
+			sc.rxMu.Unlock()
+			return 0, err
 		}
 		if sc.rxClosed {
+			sc.rxMu.Unlock()
 			return 0, io.EOF
 		}
-		sc.rxCond.Wait()
+		sc.rxMu.Unlock()
+		<-sc.rxReadReady
+		sc.rxMu.Lock()
 	}
 }
 
@@ -1008,10 +1180,10 @@ func (sc *StripedConn) onPipeReadExit(err error) {
 				} else if !sc.rxHasEOF {
 					if len(sc.rxMap) > 0 {
 						sc.rxErr = io.ErrUnexpectedEOF
-					} else {
+					} else if sc.pipeCount.Load() > 1 {
 						sc.rxErr = ErrStreamReset
 					}
-					abruptAbort = true
+					abruptAbort = sc.pipeCount.Load() > 1
 				}
 			}
 		} else if !sc.rxClosed {
@@ -1019,6 +1191,7 @@ func (sc *StripedConn) onPipeReadExit(err error) {
 			abruptAbort = true
 		}
 	}
+	sc.signalReadReady()
 	sc.rxCond.Broadcast()
 	sc.rxMu.Unlock()
 	if abruptAbort {
@@ -1043,8 +1216,10 @@ func (sc *StripedConn) abortTx() {
 		sc.txFlushCond.Broadcast()
 		sc.txFlushMu.Unlock()
 
-		for _, p := range sc.pipes {
-			_ = p.Close()
+		if sp := sc.pipesSnap.Load(); sp != nil {
+			for _, p := range *sp {
+				_ = p.Close()
+			}
 		}
 		sc.headMu.Lock()
 		for i, ref := range sc.pipeHeads {
@@ -1062,6 +1237,7 @@ func (sc *StripedConn) failRead(err error) {
 	if sc.rxErr == nil && !sc.rxClosed {
 		sc.rxErr = err
 	}
+	sc.signalReadReady()
 	sc.rxCond.Broadcast()
 	sc.rxMu.Unlock()
 }
@@ -1072,11 +1248,48 @@ func (sc *StripedConn) fail(err error) {
 }
 
 func (sc *StripedConn) Close() error {
+	// On a 1-pipe elastic StripedConn closing cleanly (no RX error/reset), flush
+	// any queued TX chunks with an ordered FIN like a standard net.Conn.
+	if sc.pipeCount.Load() == 1 {
+		sc.rxMu.Lock()
+		clean := sc.rxErr == nil && !sc.rxHasRST && !sc.rxClosed
+		sc.rxMu.Unlock()
+		if clean {
+			sc.writeMu.Lock()
+			needFlush := !sc.txClosed
+			if needFlush {
+				sc.txClosed = true
+				seq := sc.txSeq
+				sc.txSeq++
+				frame := getStripeFrame(0)
+				binary.BigEndian.PutUint32(frame[0:4], seq)
+				binary.BigEndian.PutUint32(frame[4:8], 0)
+				if sc.enqueueChunk(stripeChunk{frame: frame, fin: true}, false, false) == nil {
+					timer := time.AfterFunc(100*time.Millisecond, func() {
+						sc.txFlushMu.Lock()
+						sc.txAborted = true
+						sc.txFlushCond.Broadcast()
+						sc.txFlushMu.Unlock()
+					})
+					sc.txFlushMu.Lock()
+					for sc.txPending > 0 && !sc.txAborted {
+						sc.txFlushCond.Wait()
+					}
+					sc.txFlushMu.Unlock()
+					timer.Stop()
+				}
+			}
+			sc.writeMu.Unlock()
+		}
+	}
 	sc.abortTx()
 
+	var onClose func()
 	sc.rxMu.Lock()
 	if !sc.rxClosed {
 		sc.rxClosed = true
+		onClose = sc.onClose
+		sc.onClose = nil
 		for k, b := range sc.rxMap {
 			putStripeRxBuf(b)
 			delete(sc.rxMap, k)
@@ -1089,29 +1302,49 @@ func (sc *StripedConn) Close() error {
 			sc.rxCurPool = nil
 			sc.rxCur = nil
 		}
+		sc.signalReadReady()
 		sc.rxCond.Broadcast()
 	}
 	sc.rxMu.Unlock()
+	if onClose != nil {
+		onClose()
+	}
 	return nil
 }
 
-func (sc *StripedConn) LocalAddr() net.Addr  { return sc.pipes[0].LocalAddr() }
-func (sc *StripedConn) RemoteAddr() net.Addr { return sc.pipes[0].RemoteAddr() }
+func (sc *StripedConn) LocalAddr() net.Addr {
+	if sp := sc.pipesSnap.Load(); sp != nil && len(*sp) > 0 {
+		return (*sp)[0].LocalAddr()
+	}
+	return nil
+}
+func (sc *StripedConn) RemoteAddr() net.Addr {
+	if sp := sc.pipesSnap.Load(); sp != nil && len(*sp) > 0 {
+		return (*sp)[0].RemoteAddr()
+	}
+	return nil
+}
 func (sc *StripedConn) SetDeadline(t time.Time) error {
-	for _, p := range sc.pipes {
-		_ = p.SetDeadline(t)
+	if sp := sc.pipesSnap.Load(); sp != nil {
+		for _, p := range *sp {
+			_ = p.SetDeadline(t)
+		}
 	}
 	return nil
 }
 func (sc *StripedConn) SetReadDeadline(t time.Time) error {
-	for _, p := range sc.pipes {
-		_ = p.SetReadDeadline(t)
+	if sp := sc.pipesSnap.Load(); sp != nil {
+		for _, p := range *sp {
+			_ = p.SetReadDeadline(t)
+		}
 	}
 	return nil
 }
 func (sc *StripedConn) SetWriteDeadline(t time.Time) error {
-	for _, p := range sc.pipes {
-		_ = p.SetWriteDeadline(t)
+	if sp := sc.pipesSnap.Load(); sp != nil {
+		for _, p := range *sp {
+			_ = p.SetWriteDeadline(t)
+		}
 	}
 	return nil
 }
@@ -1129,12 +1362,14 @@ type pendingStripe struct {
 type stripeHub struct {
 	mu      sync.Mutex
 	pending map[uint64]*pendingStripe
+	active  map[uint64]*StripedConn
 	doneCh  chan struct{}
 }
 
 func newStripeHub() *stripeHub {
 	h := &stripeHub{
 		pending: make(map[uint64]*pendingStripe),
+		active:  make(map[uint64]*StripedConn),
 		doneCh:  make(chan struct{}),
 	}
 	go h.gcLoop()
@@ -1183,6 +1418,25 @@ func (h *stripeHub) close() {
 	h.mu.Unlock()
 }
 
+func (h *stripeHub) removeActive(flowID uint64, sc *StripedConn) {
+	h.mu.Lock()
+	if cur, ok := h.active[flowID]; ok && cur == sc {
+		delete(h.active, flowID)
+	}
+	h.mu.Unlock()
+}
+
+// joinPipe attaches an elastic subflow pipe to an already-active StripedConn.
+func (h *stripeHub) joinPipe(flowID uint64, pipe net.Conn, loadFn func() int, metricFn func() PipeMetrics) bool {
+	h.mu.Lock()
+	sc := h.active[flowID]
+	h.mu.Unlock()
+	if sc == nil {
+		return false
+	}
+	return sc.AddPipe(pipe, loadFn, metricFn)
+}
+
 // addPipe registers an incoming striped pipe and returns a ready *StripedConn once all N pipes arrive.
 func (h *stripeHub) addPipe(flowID uint64, count, idx uint8, pipe net.Conn, loadFn func() int, metricFn ...func() PipeMetrics) *StripedConn {
 	h.mu.Lock()
@@ -1217,10 +1471,16 @@ func (h *stripeHub) addPipe(flowID uint64, count, idx uint8, pipe net.Conn, load
 				break
 			}
 		}
+		var sc *StripedConn
 		if hasMetrics {
-			return NewStripedConnWithMetrics(ps.pipes, ps.loadFns, ps.metricFns)
+			sc = NewStripedConnWithMetrics(ps.pipes, ps.loadFns, ps.metricFns)
+		} else {
+			sc = NewStripedConnWithLoad(ps.pipes, ps.loadFns)
 		}
-		return NewStripedConnWithLoad(ps.pipes, ps.loadFns)
+		sc.flowID = flowID
+		sc.onClose = func() { h.removeActive(flowID, sc) }
+		h.active[flowID] = sc
+		return sc
 	}
 	return nil
 }

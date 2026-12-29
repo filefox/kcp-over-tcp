@@ -1,5 +1,6 @@
 //go:build amd64 && cgo
 
+// Package cgotest provides C leaf test fixtures for verifying fastcgo ABI transitions.
 package cgotest
 
 /*

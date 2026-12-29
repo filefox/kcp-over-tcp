@@ -1,9 +1,9 @@
+// Package httpproxy implements an HTTP/1.1 forward and CONNECT tunnel proxy
+// backed by multiplexed KCP streams.
 package httpproxy
 
 import (
-	"bufio"
 	"context"
-	"crypto/subtle"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -13,101 +13,17 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
-	"kcp-over-tcp/internal/socks5"
+	"kcp-over-tcp/internal/proxyutil"
+	"kcp-over-tcp/internal/tunnelproto"
 )
-
-var copyBufPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, 64*1024)
-		return &b
-	},
-}
 
 // Callbacks exposes stream lifecycle and error hooks matching socks5/vless inbounds.
 type Callbacks struct {
 	OnStreamOpen  func()
 	OnStreamClose func()
 	OnError       func(dir string, err error)
-}
-
-type bufferedConn struct {
-	net.Conn
-	r *bufio.Reader
-}
-
-func (b *bufferedConn) Read(p []byte) (int, error) {
-	if b.r != nil {
-		if b.r.Buffered() > 0 {
-			return b.r.Read(p)
-		}
-		b.r = nil
-	}
-	return b.Conn.Read(p)
-}
-
-func (b *bufferedConn) CloseWrite() error {
-	if cw, ok := b.Conn.(interface{ CloseWrite() error }); ok {
-		return cw.CloseWrite()
-	}
-	return b.Conn.Close()
-}
-
-type trackedConn struct {
-	net.Conn
-	closeOnce sync.Once
-	onClose   func()
-}
-
-func (c *trackedConn) Close() error {
-	err := c.Conn.Close()
-	c.closeOnce.Do(func() {
-		if c.onClose != nil {
-			c.onClose()
-		}
-	})
-	return err
-}
-
-func (c *trackedConn) CloseWrite() error {
-	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
-		return cw.CloseWrite()
-	}
-	return c.Close()
-}
-
-func relayConn(a, b net.Conn, onErr func(string, error)) {
-	var wg sync.WaitGroup
-	wg.Add(2)
-	cp := func(dir string, dst, src net.Conn) {
-		defer wg.Done()
-		bp := copyBufPool.Get().(*[]byte)
-		_, err := io.CopyBuffer(dst, src, *bp)
-		copyBufPool.Put(bp)
-		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) && onErr != nil {
-			onErr(dir, err)
-		}
-		if err != nil && !errors.Is(err, io.EOF) {
-			if errors.Is(err, syscall.ECONNRESET) {
-				if rc, ok := dst.(interface{ CloseWithReset() error }); ok {
-					_ = rc.CloseWithReset()
-					return
-				}
-			}
-			_ = dst.Close()
-			return
-		}
-		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
-		} else {
-			_ = dst.Close()
-		}
-	}
-	go cp("http<-tunnel", a, b)
-	go cp("tunnel<-http", b, a)
-	wg.Wait()
 }
 
 // Server exposes a local HTTP/HTTPS (CONNECT) proxy whose outbound TCP connections
@@ -182,10 +98,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	s.httpSrv = srv
 	s.mu.Unlock()
 
-	go func() {
-		<-ctx.Done()
-		_ = s.Close()
-	}()
+	go proxyutil.CloseOnContextDone(ctx, s)
 
 	err = srv.Serve(ln)
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -251,9 +164,7 @@ func (s *Server) checkAuth(r *http.Request) bool {
 	if !ok {
 		return false
 	}
-	userOK := subtle.ConstantTimeCompare([]byte(user), []byte(s.username)) == 1
-	passOK := subtle.ConstantTimeCompare([]byte(pass), []byte(s.password)) == 1
-	return userOK && passOK
+	return proxyutil.CheckBasicCredentials(user, pass, s.username, s.password)
 }
 
 func (s *Server) serverContext() context.Context {
@@ -313,17 +224,14 @@ func (s *Server) dialTunnel(ctx context.Context, _, addr string) (net.Conn, erro
 		}
 		return nil, err
 	}
-	if err := socks5.WriteStreamHeader(stream, socks5.CmdTCP, addr); err != nil {
+	if err := tunnelproto.WriteStreamHeader(stream, tunnelproto.CmdTCP, addr); err != nil {
 		_ = stream.Close()
 		return nil, err
 	}
 	if s.cb.OnStreamOpen != nil {
 		s.cb.OnStreamOpen()
 	}
-	return &trackedConn{
-		Conn:    stream,
-		onClose: s.cb.OnStreamClose,
-	}, nil
+	return proxyutil.NewTrackedConn(stream, s.cb.OnStreamClose), nil
 }
 
 func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
@@ -359,7 +267,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	relayConn(&bufferedConn{Conn: clientConn, r: brw.Reader}, stream, s.cb.OnError)
+	proxyutil.Relay(proxyutil.NewBufferedConn(clientConn, brw.Reader), stream, "http<-tunnel", "tunnel<-http", s.cb.OnError)
 }
 
 func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
@@ -393,8 +301,8 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	copyHeader(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
 
-	bp := copyBufPool.Get().(*[]byte)
-	defer copyBufPool.Put(bp)
+	bp := proxyutil.CopyBufPool.Get().(*[]byte)
+	defer proxyutil.CopyBufPool.Put(bp)
 	buf := *bp
 	flusher, canFlush := w.(http.Flusher)
 	for {

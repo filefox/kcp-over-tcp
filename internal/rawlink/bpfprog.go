@@ -96,10 +96,10 @@ func buildFlowBPFShareServer(ports []uint16) []bpfInsn {
 	}
 
 	const (
-		jmpV6       = 0xFC
-		jmpSynAck   = 0xFD
-		jmpDrop     = 0xFE
-		jmpAccept   = 0xFF
+		jmpV6     = 0xFC
+		jmpSynAck = 0xFD
+		jmpDrop   = 0xFE
+		jmpAccept = 0xFF
 	)
 	var f []bpfInsn
 	// IPv4 branch

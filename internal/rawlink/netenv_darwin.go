@@ -106,119 +106,104 @@ func warmNeighborDarwin(ip netip.Addr, ifaceName string) {
 	}
 }
 
-func findInterfaceByIPDarwin(want netip.Addr) (*net.Interface, error) {
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return nil, err
+func discoverRouteDarwin(q netEnvQuery, ifaceOverride, gatewayMACOverride string) (routeIface string, nextHop netip.Addr, err error) {
+	if !q.needGateway && (ifaceOverride != "" || (q.hasLocalIP && !q.localIP.IsUnspecified())) {
+		return "", netip.Addr{}, nil
 	}
-	for i := range ifaces {
-		if interfaceHasIP(&ifaces[i], want) {
-			return &ifaces[i], nil
+	probe := q.targetIP
+	if !q.needGateway {
+		if q.isV6 {
+			probe = netip.MustParseAddr("2001:4860:4860::8888")
+		} else {
+			probe = netip.AddrFrom4([4]byte{8, 8, 8, 8})
 		}
 	}
-	return nil, fmt.Errorf("no interface has IP %s", want)
+	ri, nh, rErr := lookupRouteDarwin(probe)
+	if rErr == nil && !isEthernetIface(ri) {
+		// utun / VPN / Clash TUN default route: fall back to the physical NIC.
+		if pi, pgw, perr := physicalDefaultRouteDarwin(q.isV6); perr == nil {
+			ri, nh = pi, pgw
+		} else {
+			rErr = fmt.Errorf("route to %s uses non-Ethernet interface %q and %v", probe, ri, perr)
+		}
+	}
+	if rErr != nil {
+		if q.needGateway && (ifaceOverride == "" || gatewayMACOverride == "") {
+			return "", netip.Addr{}, fmt.Errorf("route discovery failed: %w (set interface/gateway_mac manually)", rErr)
+		}
+		return "", netip.Addr{}, nil
+	}
+	return ri, nh, nil
+}
+
+func selectInterfaceDarwin(q netEnvQuery, ifaceOverride, routeIface string) (*net.Interface, error) {
+	switch {
+	case ifaceOverride != "":
+		iface, err := net.InterfaceByName(ifaceOverride)
+		if err != nil {
+			return nil, fmt.Errorf("interface %q: %w", ifaceOverride, err)
+		}
+		return iface, nil
+	case q.hasLocalIP && !q.localIP.IsUnspecified():
+		iface, err := findInterfaceByIP(q.localIP)
+		if err != nil && routeIface != "" {
+			iface, err = net.InterfaceByName(routeIface)
+		}
+		return iface, err
+	case routeIface != "":
+		iface, err := net.InterfaceByName(routeIface)
+		if err != nil {
+			return nil, fmt.Errorf("interface %q: %w", routeIface, err)
+		}
+		return iface, nil
+	default:
+		return nil, errors.New("could not determine network interface; specify interface in config (e.g. en0)")
+	}
+}
+
+func resolveLocalIPDarwin(q netEnvQuery, iface *net.Interface) (netip.Addr, error) {
+	if q.hasLocalIP && !q.localIP.IsUnspecified() {
+		return q.localIP, nil
+	}
+	if q.isV6 {
+		if probed, ok := probeLocalIPv6(q.targetIP, iface); ok {
+			return probed, nil
+		}
+		return interfaceIPv6(iface, q.targetIP.IsLinkLocalUnicast())
+	}
+	return interfaceIPv4(iface)
 }
 
 // DiscoverNetEnv resolves local interface, IPv4/IPv6 & MAC and next-hop gateway MAC on
 // macOS (DEMO), honoring manual overrides from the config.
 func DiscoverNetEnv(targetIP netip.Addr, ifaceOverride, localIPOverride, gatewayMACOverride string) (*NetEnv, error) {
-	env := &NetEnv{}
-
-	var localIPVal netip.Addr
-	hasLocalIP := false
-	if localIPOverride != "" {
-		ip, err := parseOverrideIP(localIPOverride)
-		if err != nil {
-			return nil, err
-		}
-		localIPVal, hasLocalIP = ip, true
+	q, err := parseNetEnvQuery(targetIP, localIPOverride)
+	if err != nil {
+		return nil, err
+	}
+	routeIface, nextHop, err := discoverRouteDarwin(q, ifaceOverride, gatewayMACOverride)
+	if err != nil {
+		return nil, err
+	}
+	iface, err := selectInterfaceDarwin(q, ifaceOverride, routeIface)
+	if err != nil {
+		return nil, err
+	}
+	localIP, err := resolveLocalIPDarwin(q, iface)
+	if err != nil {
+		return nil, err
 	}
 
-	if targetIP.IsValid() {
-		targetIP = targetIP.Unmap()
+	env := &NetEnv{
+		InterfaceName: iface.Name,
+		LocalIP:       localIP,
 	}
-	isV6 := (targetIP.IsValid() && targetIP.Is6()) || (hasLocalIP && localIPVal.Is6())
-	needGateway := targetIP.IsValid() && !targetIP.IsUnspecified()
-
-	var routeIface string
-	var nextHop netip.Addr
-	if needGateway || (ifaceOverride == "" && (!hasLocalIP || localIPVal.IsUnspecified())) {
-		probe := targetIP
-		if !needGateway {
-			if isV6 {
-				probe = netip.MustParseAddr("2001:4860:4860::8888")
-			} else {
-				probe = netip.AddrFrom4([4]byte{8, 8, 8, 8})
-			}
-		}
-		ri, nh, err := lookupRouteDarwin(probe)
-		if err == nil && !isEthernetIface(ri) {
-			// utun / VPN / Clash TUN default route: fall back to the physical NIC.
-			if pi, pgw, perr := physicalDefaultRouteDarwin(isV6); perr == nil {
-				ri, nh = pi, pgw
-			} else {
-				err = fmt.Errorf("route to %s uses non-Ethernet interface %q and %v", probe, ri, perr)
-			}
-		}
-		if err != nil {
-			if needGateway && (ifaceOverride == "" || gatewayMACOverride == "") {
-				return nil, fmt.Errorf("route discovery failed: %w (set interface/gateway_mac manually)", err)
-			}
-		} else {
-			routeIface, nextHop = ri, nh
-		}
-	}
-	if needGateway {
+	if q.needGateway {
 		env.GatewayIP = nextHop
 	}
-
-	var iface *net.Interface
-	var err error
-	switch {
-	case ifaceOverride != "":
-		iface, err = net.InterfaceByName(ifaceOverride)
-		if err != nil {
-			return nil, fmt.Errorf("interface %q: %w", ifaceOverride, err)
-		}
-	case hasLocalIP && !localIPVal.IsUnspecified():
-		iface, err = findInterfaceByIPDarwin(localIPVal)
-		if err != nil && routeIface != "" {
-			iface, err = net.InterfaceByName(routeIface)
-		}
-		if err != nil {
-			return nil, err
-		}
-	case routeIface != "":
-		iface, err = net.InterfaceByName(routeIface)
-		if err != nil {
-			return nil, fmt.Errorf("interface %q: %w", routeIface, err)
-		}
-	default:
-		return nil, errors.New("could not determine network interface; specify interface in config (e.g. en0)")
-	}
-
-	env.InterfaceName = iface.Name
 	if len(iface.HardwareAddr) == 6 {
 		copy(env.LocalMAC[:], iface.HardwareAddr)
 	}
-	if hasLocalIP && !localIPVal.IsUnspecified() {
-		env.LocalIP = localIPVal
-	} else if isV6 {
-		if probed, ok := probeLocalIPv6(targetIP, iface); ok {
-			env.LocalIP = probed
-		} else if ip, err := interfaceIPv6(iface, targetIP.IsLinkLocalUnicast()); err == nil {
-			env.LocalIP = ip
-		} else {
-			return nil, err
-		}
-	} else {
-		ip, err := interfaceIPv4(iface)
-		if err != nil {
-			return nil, err
-		}
-		env.LocalIP = ip
-	}
-
 	if gatewayMACOverride != "" {
 		mac, err := parseOverrideMAC(gatewayMACOverride)
 		if err != nil {
@@ -227,23 +212,22 @@ func DiscoverNetEnv(targetIP netip.Addr, ifaceOverride, localIPOverride, gateway
 		env.GatewayMAC = mac
 		return env, nil
 	}
-	if !needGateway {
+	if !q.needGateway {
 		return env, nil
 	}
 	if !env.GatewayIP.IsValid() || env.GatewayIP.IsUnspecified() {
-		env.GatewayIP = targetIP
+		env.GatewayIP = q.targetIP
 	}
-	if mac, ok := lookupNeighborDarwin(env.GatewayIP, env.InterfaceName); ok {
-		env.GatewayMAC = mac
-		return env, nil
+	mac, ok, _ := pollNeighborMAC(10, 100*time.Millisecond,
+		func() { warmNeighborDarwin(env.GatewayIP, env.InterfaceName) },
+		func() ([6]byte, bool, error) {
+			m, found := lookupNeighborDarwin(env.GatewayIP, env.InterfaceName)
+			return m, found, nil
+		},
+	)
+	if !ok {
+		return nil, fmt.Errorf("could not resolve MAC for next hop %s on %s; set gateway_mac manually", env.GatewayIP, env.InterfaceName)
 	}
-	warmNeighborDarwin(env.GatewayIP, env.InterfaceName)
-	for i := 0; i < 10; i++ {
-		time.Sleep(100 * time.Millisecond)
-		if mac, ok := lookupNeighborDarwin(env.GatewayIP, env.InterfaceName); ok {
-			env.GatewayMAC = mac
-			return env, nil
-		}
-	}
-	return nil, fmt.Errorf("could not resolve MAC for next hop %s on %s; set gateway_mac manually", env.GatewayIP, env.InterfaceName)
+	env.GatewayMAC = mac
+	return env, nil
 }

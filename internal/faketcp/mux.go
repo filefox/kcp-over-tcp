@@ -1,12 +1,10 @@
 package faketcp
 
 import (
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"kcp-over-tcp/internal/crypto"
 	"kcp-over-tcp/internal/packet"
 	"kcp-over-tcp/internal/rawlink"
 )
@@ -14,10 +12,11 @@ import (
 const rxInlineFastPathMaxBytes = 256
 
 type muxPortHandler struct {
-	onFrame      func(*packet.ParsedFrame)
-	onOwnedFrame func(*packet.ParsedFrame, *[packet.MaxFrameSize]byte)
-	cipherHint   func() (tlsMode bool, hintSegLen int)
-	onAuthDrop   func()
+	onFrame       func(*packet.ParsedFrame)
+	onOwnedFrame  func(*packet.ParsedFrame, *[packet.MaxFrameSize]byte)
+	cipherHint    func() (tlsMode bool, hintSegLen int)
+	onAuthDrop    func()
+	onRxQueueDrop func()
 }
 
 type muxRXJob struct {
@@ -49,12 +48,7 @@ type ClientMux struct {
 }
 
 func NewClientMux(link rawlink.RawLink, verifyChecksum bool) *ClientMux {
-	nWorkers := runtime.NumCPU()
-	if nWorkers < 2 {
-		nWorkers = 0
-	} else if nWorkers > 4 {
-		nWorkers = 4
-	}
+	nWorkers := defaultRXWorkerCount()
 	var workers []chan muxRXJob
 	var inFlight []atomic.Int32
 	if nWorkers > 0 {
@@ -112,6 +106,29 @@ func (m *ClientMux) rxWorkerLoop(shard int, ch chan muxRXJob) {
 	}
 }
 
+func (m *ClientMux) enqueueWorker(shard int, h muxPortHandler, parsed packet.ParsedFrame, payload []byte) {
+	ch := m.rxWorkers[shard]
+	buf := m.pool.Get()
+	n := copy(buf[:], payload)
+	parsed.Payload = buf[:n]
+	job := muxRXJob{
+		onFrame: h.onFrame,
+		onOwned: h.onOwnedFrame,
+		parsed:  parsed,
+		buf:     buf,
+	}
+	m.rxInFlight[shard].Add(1)
+	select {
+	case ch <- job:
+	default:
+		m.rxInFlight[shard].Add(-1)
+		if h.onRxQueueDrop != nil {
+			h.onRxQueueDrop()
+		}
+		m.pool.Put(buf)
+	}
+}
+
 func (m *ClientMux) readLoop() {
 	defer func() {
 		for _, ch := range m.rxWorkers {
@@ -122,121 +139,53 @@ func (m *ClientMux) readLoop() {
 	}()
 	var parsed packet.ParsedFrame
 	var pktCount uint32
-	for {
-		raw, err := m.link.ZeroCopyReadPacketData()
-		if err != nil {
-			return
-		}
+	nWorkers := len(m.rxWorkers)
+	inFlightFn := func(sh int) int32 { return m.rxInFlight[sh].Load() }
+	readPacketLoop(m.link, func(raw []byte) {
 		if (pktCount & 31) == 0 {
 			m.coarseNowNs.Store(time.Now().UnixNano())
 		}
 		pktCount++
 		if err := packet.ParseFrameDataFast(raw, m.verifyChecksum, &parsed); err != nil {
-			continue
+			return
 		}
 		snap := m.handlersSnap.Load()
 		h, ok := (*snap)[parsed.DstPort]
 		if !ok || h.onFrame == nil {
-			continue
+			return
 		}
-		// Offload non-empty non-SYN/RST data payloads to per-port sharded workers so
-		// striped KCP pipes decrypt concurrently across CPU cores while preserving strict FIFO
-		// ordering per flow. When the shard queue is empty, tiny packets (e.g. KCP ACKs <=256B)
-		// run inline to avoid unnecessary copy + channel futex wakeups.
 		if len(parsed.Payload) > 0 && (parsed.Flags&(packet.FlagSYN|packet.FlagRST)) == 0 {
-			maxSeg := packet.MaxTCPPayload
-			if parsed.SrcIP.Is6() {
-				maxSeg = packet.MaxTCPPayloadV6
+			shard := 0
+			if nWorkers > 0 {
+				shard = int(parsed.DstPort) % nWorkers
 			}
-			// De-coalesce >MTU Linux NIC GRO frames into individual <=MaxFrameSize sub-frames
-			// dispatched sequentially onto the exact same per-flow RX worker shard.
-			if len(parsed.Payload) > maxSeg {
-				tlsMode := false
-				hintSeg := 0
-				if h.cipherHint != nil {
-					tlsMode, hintSeg = h.cipherHint()
-				}
-				var subBuf [64][]byte
-				subs, ok := crypto.SplitCoalescedFrames(parsed.Payload, tlsMode, hintSeg, subBuf[:])
-				if !ok {
-					if h.onAuthDrop != nil {
-						h.onAuthDrop()
-					}
-					continue
-				}
-				subSeq := parsed.Seq
-				for _, sub := range subs {
-					if len(sub) > packet.MaxFrameSize {
-						break
-					}
-					if nWorkers := len(m.rxWorkers); nWorkers > 0 {
-						shard := int(parsed.DstPort) % nWorkers
-						ch := m.rxWorkers[shard]
-						buf := m.pool.Get()
-						n := copy(buf[:], sub)
-						subParsed := parsed
-						subParsed.Seq = subSeq
-						subParsed.Payload = buf[:n]
-						job := muxRXJob{
-							onFrame: h.onFrame,
-							onOwned: h.onOwnedFrame,
-							parsed:  subParsed,
-							buf:     buf,
-						}
-						m.rxInFlight[shard].Add(1)
-						select {
-						case ch <- job:
-						default:
-							m.rxInFlight[shard].Add(-1)
-							m.pool.Put(buf)
-						}
-					} else {
-						subParsed := parsed
-						subParsed.Seq = subSeq
-						subParsed.Payload = sub
-						h.onFrame(&subParsed)
-					}
-					subSeq += uint32(len(sub))
-				}
-				continue
-			}
-
-			if nWorkers := len(m.rxWorkers); nWorkers > 0 && len(parsed.Payload) <= packet.MaxFrameSize {
-				shard := int(parsed.DstPort) % nWorkers
-				ch := m.rxWorkers[shard]
-				if len(parsed.Payload) <= rxInlineFastPathMaxBytes && m.rxInFlight[shard].Load() == 0 {
-					h.onFrame(&parsed)
-					continue
-				}
-				buf := m.pool.Get()
-				n := copy(buf[:], parsed.Payload)
-				job := muxRXJob{
-					onFrame: h.onFrame,
-					onOwned: h.onOwnedFrame,
-					parsed:  parsed,
-					buf:     buf,
-				}
-				job.parsed.Payload = buf[:n]
-				m.rxInFlight[shard].Add(1)
-				select {
-				case ch <- job:
-				default:
-					m.rxInFlight[shard].Add(-1)
-					m.pool.Put(buf)
-				}
-				continue
-			}
+			dispatchRXPayload(
+				parsed.Payload, parsed.Seq, parsed.SrcIP.Is6(), nWorkers, shard, inFlightFn,
+				h.cipherHint, h.onAuthDrop,
+				func(subSeq uint32, sub []byte) {
+					subParsed := parsed
+					subParsed.Seq = subSeq
+					subParsed.Payload = sub
+					h.onFrame(&subParsed)
+				},
+				func(sh int, subSeq uint32, sub []byte) {
+					subParsed := parsed
+					subParsed.Seq = subSeq
+					m.enqueueWorker(sh, h, subParsed, sub)
+				},
+			)
+			return
 		}
 		h.onFrame(&parsed)
-	}
+	})
 }
 
 func (m *ClientMux) AllocatePort(handler func(*packet.ParsedFrame)) (uint16, error) {
 	return m.allocatePortHandlers(muxPortHandler{onFrame: handler})
 }
 
-func (m *ClientMux) allocatePortOwned(onFrame func(*packet.ParsedFrame), onOwned func(*packet.ParsedFrame, *[packet.MaxFrameSize]byte), cipherHint func() (bool, int), onAuthDrop func()) (uint16, error) {
-	return m.allocatePortHandlers(muxPortHandler{onFrame: onFrame, onOwnedFrame: onOwned, cipherHint: cipherHint, onAuthDrop: onAuthDrop})
+func (m *ClientMux) allocatePortOwned(onFrame func(*packet.ParsedFrame), onOwned func(*packet.ParsedFrame, *[packet.MaxFrameSize]byte), cipherHint func() (bool, int), onAuthDrop, onRxQueueDrop func()) (uint16, error) {
+	return m.allocatePortHandlers(muxPortHandler{onFrame: onFrame, onOwnedFrame: onOwned, cipherHint: cipherHint, onAuthDrop: onAuthDrop, onRxQueueDrop: onRxQueueDrop})
 }
 
 func (m *ClientMux) allocatePortHandlers(h muxPortHandler) (uint16, error) {

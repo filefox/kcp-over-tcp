@@ -28,8 +28,9 @@ type Server struct {
 	paced    *PacedPacketConn
 	stripes  *stripeHub
 
-	capsMu       sync.RWMutex
-	hostReinject map[string]bool
+	capsMu         sync.RWMutex
+	hostReinject   map[string]bool
+	peerClientKeys map[string]string
 
 	sessMu   sync.Mutex
 	sessions map[string]*kcp.UDPSession
@@ -50,14 +51,15 @@ func NewServer(conn *faketcp.ServerConn, cfg *config.Config, handler func(stream
 		return nil, err
 	}
 	srv := &Server{
-		conn:         conn,
-		cfg:          cfg,
-		handler:      handler,
-		listener:     lis,
-		paced:        paced,
-		stripes:      newStripeHub(),
-		hostReinject: make(map[string]bool),
-		sessions:     make(map[string]*kcp.UDPSession),
+		conn:           conn,
+		cfg:            cfg,
+		handler:        handler,
+		listener:       lis,
+		paced:          paced,
+		stripes:        newStripeHub(),
+		hostReinject:   make(map[string]bool),
+		peerClientKeys: make(map[string]string),
+		sessions:       make(map[string]*kcp.UDPSession),
 	}
 	conn.SetPeerCloseHandler(srv.closePeerSession)
 	return srv, nil
@@ -79,9 +81,28 @@ func (s *Server) closePeerSession(addr net.Addr) {
 	}
 }
 
-func (s *Server) setHostReinject(addr net.Addr, enable bool) {
-	hk := hostKey(addr)
+func (s *Server) setPeerClientKey(addr net.Addr, clientKey string) {
+	if addr == nil || clientKey == "" {
+		return
+	}
 	s.capsMu.Lock()
+	s.peerClientKeys[addr.String()] = clientKey
+	s.capsMu.Unlock()
+}
+
+func (s *Server) clientKeyLocked(addr net.Addr) string {
+	if addr == nil {
+		return ""
+	}
+	if ck := s.peerClientKeys[addr.String()]; ck != "" {
+		return ck
+	}
+	return hostKey(addr)
+}
+
+func (s *Server) setHostReinject(addr net.Addr, enable bool) {
+	s.capsMu.Lock()
+	hk := s.clientKeyLocked(addr)
 	s.hostReinject[hk] = enable
 	s.capsMu.Unlock()
 }
@@ -90,8 +111,11 @@ func (s *Server) hostReinjectEnabled(addr net.Addr) bool {
 	if addr == nil {
 		return false
 	}
-	hk := hostKey(addr)
 	s.capsMu.RLock()
+	hk := s.peerClientKeys[addr.String()]
+	if hk == "" {
+		hk = hostKey(addr)
+	}
 	ok := s.hostReinject[hk]
 	s.capsMu.RUnlock()
 	return ok
@@ -104,11 +128,14 @@ func (s *Server) SetFECLogger(fn func(string, ...any)) {
 	}
 }
 
+func (s *Server) closeOnContextDone(ctx context.Context) {
+	<-ctx.Done()
+	_ = s.Close()
+}
+
+// Serve accepts incoming KCP sessions until ctx is canceled or the server is closed.
 func (s *Server) Serve(ctx context.Context) error {
-	go func() {
-		<-ctx.Done()
-		_ = s.Close()
-	}()
+	go s.closeOnContextDone(ctx)
 
 	for {
 		kcpSess, err := s.listener.AcceptKCP()
@@ -130,26 +157,67 @@ func (s *Server) Serve(ctx context.Context) error {
 	}
 }
 
+func (s *Server) registerSession(sessKey string, kcpSess *kcp.UDPSession) {
+	s.sessMu.Lock()
+	prev := s.sessions[sessKey]
+	s.sessions[sessKey] = kcpSess
+	s.sessMu.Unlock()
+	if prev != nil && prev != kcpSess {
+		_ = prev.Close()
+	}
+}
+
+func (s *Server) unregisterSession(sessKey string, kcpSess *kcp.UDPSession) {
+	s.sessMu.Lock()
+	if s.sessions[sessKey] == kcpSess {
+		delete(s.sessions, sessKey)
+	}
+	s.sessMu.Unlock()
+	s.capsMu.Lock()
+	delete(s.peerClientKeys, sessKey)
+	s.capsMu.Unlock()
+}
+
+func (s *Server) monitorSessionLiveness(ctx context.Context, peerAddr net.Addr, kcpSess *kcp.UDPSession, smuxSess *smux.Session) {
+	ticker := time.NewTicker(3 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			_ = smuxSess.Close()
+			return
+		case <-smuxSess.CloseChan():
+			return
+		case now := <-ticker.C:
+			if peerAddr == nil {
+				continue
+			}
+			lastRx := s.conn.PeerLastAuthRxNano(peerAddr)
+			if lastRx <= 0 {
+				continue
+			}
+			noRx := time.Duration(now.UnixNano() - lastRx)
+			if noRx < serverDeadNoRx {
+				continue
+			}
+			tm := kcpSess.GetTelemetry()
+			if tm.DeadLink || (tm.InFlight > 0 && tm.MaxXmit >= 12) || noRx >= serverSilentDeadNoRx {
+				_ = smuxSess.Close()
+				_ = kcpSess.Close()
+				s.conn.ClosePeer(peerAddr)
+				return
+			}
+		}
+	}
+}
+
 func (s *Server) serveSession(ctx context.Context, kcpSess *kcp.UDPSession) {
 	defer kcpSess.Close()
 	peerAddr := kcpSess.RemoteAddr()
-	var sessKey string
 	if peerAddr != nil {
-		sessKey = peerAddr.String()
-		s.sessMu.Lock()
-		prev := s.sessions[sessKey]
-		s.sessions[sessKey] = kcpSess
-		s.sessMu.Unlock()
-		if prev != nil && prev != kcpSess {
-			_ = prev.Close()
-		}
-		defer func() {
-			s.sessMu.Lock()
-			if s.sessions[sessKey] == kcpSess {
-				delete(s.sessions, sessKey)
-			}
-			s.sessMu.Unlock()
-		}()
+		sessKey := peerAddr.String()
+		s.registerSession(sessKey, kcpSess)
+		defer s.unregisterSession(sessKey, kcpSess)
 	}
 	if s.paced != nil && peerAddr != nil {
 		s.paced.RegisterKCPSession(peerAddr, kcpSess)
@@ -162,47 +230,9 @@ func (s *Server) serveSession(ctx context.Context, kcpSess *kcp.UDPSession) {
 	}
 	defer smuxSess.Close()
 
-	go func() {
-		ticker := time.NewTicker(3 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				_ = smuxSess.Close()
-				return
-			case <-smuxSess.CloseChan():
-				return
-			case now := <-ticker.C:
-				if peerAddr == nil {
-					continue
-				}
-				lastRx := s.conn.PeerLastAuthRxNano(peerAddr)
-				if lastRx <= 0 {
-					continue
-				}
-				noRx := time.Duration(now.UnixNano() - lastRx)
-				if noRx < serverDeadNoRx {
-					continue
-				}
-				tm := kcpSess.GetTelemetry()
-				if tm.DeadLink || (tm.InFlight > 0 && tm.MaxXmit >= 12) || noRx >= serverSilentDeadNoRx {
-					_ = smuxSess.Close()
-					_ = kcpSess.Close()
-					s.conn.ClosePeer(peerAddr)
-					return
-				}
-			}
-		}
-	}()
+	go s.monitorSessionLiveness(ctx, peerAddr, kcpSess, smuxSess)
 
-	var loadFn func() int
-	var metricFn func() PipeMetrics
-	if s.paced != nil && peerAddr != nil {
-		peerKey := peerAddr.String()
-		loadFn = func() int { return s.paced.InFlight(peerKey) }
-		metricFn = func() PipeMetrics { return s.paced.PeerPipeMetrics(peerKey) }
-	}
-
+	loadFn, metricFn := s.paced.PipeCallbacks(peerAddr)
 	for {
 		stream, err := smuxSess.AcceptStream()
 		if err != nil {
@@ -232,6 +262,13 @@ func (s *Server) dispatchStream(stream net.Conn, peerAddr net.Addr, kcpSess *kcp
 	}
 	if first[0] == CtrlMagic {
 		s.handleCtrlStream(stream, peerAddr, kcpSess)
+		return
+	}
+	if first[0] == StripeJoinMagic {
+		flowID, err := readStripeJoinHeaderRest(stream)
+		if err != nil || !s.stripes.joinPipe(flowID, stream, loadFn, metricFn) {
+			_ = stream.Close()
+		}
 		return
 	}
 	if first[0] == StripeMagic {

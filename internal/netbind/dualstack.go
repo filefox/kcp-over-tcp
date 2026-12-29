@@ -364,6 +364,33 @@ type dialRaceResult struct {
 	isPrimary bool
 }
 
+func (d *dualStackDialer) runFamilyDial(ctx context.Context, fam ipFamily, addrs []net.IPAddr, port string, isPrimary bool, results chan<- dialRaceResult) {
+	conn, err := d.dialSerial(ctx, fam, addrs, port)
+	if err == nil && ctx.Err() != nil {
+		_ = conn.Close()
+		err = ctx.Err()
+		conn = nil
+	}
+	results <- dialRaceResult{conn: conn, err: err, family: fam, isPrimary: isPrimary}
+}
+
+func drainLateDialResults(results <-chan dialRaceResult, remaining int) {
+	for i := 0; i < remaining; i++ {
+		if late := <-results; late.conn != nil {
+			_ = late.conn.Close()
+		}
+	}
+}
+
+func stopStaggerTimer(t *time.Timer) {
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+}
+
 func (d *dualStackDialer) dialParallel(
 	ctx context.Context,
 	primary ipFamily, primAddrs []net.IPAddr,
@@ -376,17 +403,7 @@ func (d *dualStackDialer) dialParallel(
 	defer cancelRace()
 
 	results := make(chan dialRaceResult, 2)
-	startDial := func(fam ipFamily, addrs []net.IPAddr, isPrimary bool) {
-		conn, err := d.dialSerial(raceCtx, fam, addrs, port)
-		if err == nil && raceCtx.Err() != nil {
-			_ = conn.Close()
-			err = raceCtx.Err()
-			conn = nil
-		}
-		results <- dialRaceResult{conn: conn, err: err, family: fam, isPrimary: isPrimary}
-	}
-
-	go startDial(primary, primAddrs, true)
+	go d.runFamilyDial(raceCtx, primary, primAddrs, port, true, results)
 
 	timer := time.NewTimer(stagger)
 	defer timer.Stop()
@@ -406,22 +423,19 @@ func (d *dualStackDialer) dialParallel(
 					return res.conn, nil
 				}
 				primErr = res.err
-				// Primary failed before stagger expired: start secondary immediately.
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
-				}
+				stopStaggerTimer(timer)
 				secondaryStarted = true
 				pending++
-				go startDial(secondary, secAddrs, false)
+				go d.runFamilyDial(raceCtx, secondary, secAddrs, port, false, results)
 			case <-timer.C:
 				secondaryStarted = true
 				pending++
-				go startDial(secondary, secAddrs, false)
+				go d.runFamilyDial(raceCtx, secondary, secAddrs, port, false, results)
 			case <-ctx.Done():
 				d.health.releaseProbe(probed)
+				if pending > 0 {
+					go drainLateDialResults(results, pending)
+				}
 				return nil, ctx.Err()
 			}
 			continue
@@ -434,21 +448,13 @@ func (d *dualStackDialer) dialParallel(
 				cancelRace()
 				loser := familyUnknown
 				if !res.isPrimary {
-					// Secondary won after primary either errored or stalled past stagger + secondary RTT.
 					loser = primary
 				} else if secErr != nil {
-					// Primary won after secondary already returned an error.
 					loser = secondary
 				}
 				d.health.recordWin(res.family, loser, probed, d.now())
-				// Drain any already-racing goroutine's late connection asynchronously to prevent leaks.
 				if pending > 0 {
-					go func() {
-						late := <-results
-						if late.conn != nil {
-							_ = late.conn.Close()
-						}
-					}()
+					go drainLateDialResults(results, pending)
 				}
 				return res.conn, nil
 			}
@@ -460,14 +466,7 @@ func (d *dualStackDialer) dialParallel(
 		case <-ctx.Done():
 			d.health.releaseProbe(probed)
 			if pending > 0 {
-				go func(rem int) {
-					for i := 0; i < rem; i++ {
-						late := <-results
-						if late.conn != nil {
-							_ = late.conn.Close()
-						}
-					}
-				}(pending)
+				go drainLateDialResults(results, pending)
 			}
 			if primErr != nil {
 				return nil, primErr
@@ -476,7 +475,6 @@ func (d *dualStackDialer) dialParallel(
 		}
 	}
 
-	// Both families failed (e.g. target port closed or unreachable): do not blame either family.
 	d.health.releaseProbe(probed)
 	if primErr != nil {
 		return nil, primErr

@@ -1,7 +1,6 @@
 package tunnel
 
 import (
-	"encoding/binary"
 	"math"
 	"time"
 )
@@ -11,27 +10,7 @@ const (
 	phaseMaxSamples  = 512.0
 	phaseMinSamples  = 24.0
 	phaseFreshWindow = 30 * time.Second
-
-	lossReportOOBLen        = 18
-	lossReportMagic0        = 'R'
-	lossReportMagic1        = 'L'
-	lossReportVersion       = 2
-	pathRTTOOBLen           = 6
-	pathRTTOOBMagic0        = 'R'
-	pathRTTOOBMagic1        = 'T'
-	pathRTTOOBVersion       = 1
-	lossReportFlagBurstMask = byte(0x03)
-	owdQueueInvalid         = uint16(0xFFFF)
-	owdMinFilterWindow      = 30 * time.Second
-	owdBucketDuration       = 200 * time.Millisecond
-	owdGradRingSize         = 8
 )
-
-var owdRefTime = time.Now()
-
-func owdNowMs() uint32 {
-	return uint32(time.Since(owdRefTime) / time.Millisecond)
-}
 
 // lossTracker maintains a 64-packet sliding-window loss estimator with
 // 3-sigma step-change detection and unbiased bootstrap.
@@ -49,6 +28,7 @@ type lossTracker struct {
 	seen       int
 	settle     int
 	snapDir    int8 // +1 after upward changepoint, -1 after downward changepoint
+	dnSoftHits uint8
 
 	slowLoss       float64
 	hasSample      bool
@@ -113,11 +93,23 @@ func (lt *lossTracker) Observe(delivered, lost uint64) {
 			if ones > lost {
 				ones = lost
 			}
-			for range ones {
-				lt.pushOutcome(1)
+			// Interleave losses and deliveries proportionally so a large jump
+			// does not synthesize an artificial consecutive burst in condBurstEWMA.
+			var errAcc uint64
+			pushedOnes := uint64(0)
+			for i := uint64(0); i < lossRingSize; i++ {
+				errAcc += ones
+				if pushedOnes < ones && errAcc >= lossRingSize {
+					errAcc -= lossRingSize
+					lt.pushOutcome(1)
+					pushedOnes++
+				} else {
+					lt.pushOutcome(0)
+				}
 			}
-			for range delivered {
-				lt.pushOutcome(0)
+			for pushedOnes < ones {
+				lt.pushOutcome(1)
+				pushedOnes++
 			}
 		}
 	} else {
@@ -155,14 +147,17 @@ func (lt *lossTracker) Observe(delivered, lost uint64) {
 		pVar = 0.015
 	}
 	sigma := math.Sqrt(pVar * (1.0 - pVar) / float64(lossRingSize))
-	up := recentP-lt.slowLoss > 3.0*sigma && lt.ringLost >= 3
-	dn := lt.slowLoss-recentP > 3.0*sigma
-	if up || dn {
+	diff := recentP - lt.slowLoss
+	up := diff > 3.0*sigma && lt.ringLost >= 3
+	dnHard := -diff > 4.0*sigma || (recentP == 0 && -diff > 3.0*sigma)
+	dnSoft := -diff > 3.0*sigma && !dnHard
+	if up || dnHard || (dnSoft && lt.dnSoftHits >= 1 && lt.sinceBlend >= 16) {
 		lt.slowLoss = recentP
 		lt.sinceBlend = 0
 		lt.seen = lossRingSize
 		lt.lastPubExp = lt.totalExp
 		lt.settle = lossRingSize
+		lt.dnSoftHits = 0
 		if up {
 			lt.snapDir = 1
 		} else {
@@ -170,6 +165,18 @@ func (lt *lossTracker) Observe(delivered, lost uint64) {
 		}
 		return
 	}
+	if dnSoft {
+		// Smoothly blend the first moderate 3-4 sigma drop; snap only if a
+		// second sustained window (>=16 packets later) confirms the improvement.
+		if lt.dnSoftHits == 0 {
+			lt.slowLoss = 0.60*lt.slowLoss + 0.40*recentP
+			lt.sinceBlend = 0
+			lt.dnSoftHits = 1
+			lt.lastPubExp = lt.totalExp
+		}
+		return
+	}
+	lt.dnSoftHits = 0
 	if lt.settle > 0 {
 		if step >= uint64(lt.settle) {
 			lt.settle = 0
@@ -505,453 +512,6 @@ func (pf *pacePhaseStats) JudgeProbe(probeGain, upDeliv, cruiseDeliv float64, sr
 		return false, false
 	}
 	return true, false
-}
-
-// encodeLossReportOOB encodes an 18-byte receiver->sender physical loss + OWD report.
-func encodeLossReportOOB(lossPermille uint16, flags byte, rxExpected, rxLost uint32, fwdQueueMs uint16, fwdSlopeMsPerSec float64, hasOWD bool) [lossReportOOBLen]byte {
-	var buf [lossReportOOBLen]byte
-	buf[0] = lossReportMagic0
-	buf[1] = lossReportMagic1
-	buf[2] = lossReportVersion
-	buf[3] = flags
-	binary.BigEndian.PutUint16(buf[4:6], lossPermille)
-	binary.BigEndian.PutUint32(buf[6:10], rxExpected)
-	binary.BigEndian.PutUint32(buf[10:14], rxLost)
-	if hasOWD {
-		binary.BigEndian.PutUint16(buf[14:16], fwdQueueMs)
-		scaled := math.Round(fwdSlopeMsPerSec * 10.0)
-		if scaled < -3000 {
-			scaled = -3000
-		} else if scaled > 3000 {
-			scaled = 3000
-		}
-		binary.BigEndian.PutUint16(buf[16:18], uint16(int16(scaled)))
-	} else {
-		binary.BigEndian.PutUint16(buf[14:16], owdQueueInvalid)
-		binary.BigEndian.PutUint16(buf[16:18], 0)
-	}
-	return buf
-}
-
-// decodeLossReportOOB decodes an 18-byte receiver->sender physical loss + OWD report.
-func decodeLossReportOOB(data []byte) (lossPermille uint16, flags byte, rxExpected, rxLost uint32, fwdQueueMs int32, fwdSlope float64, hasOWD bool, ok bool) {
-	if len(data) != lossReportOOBLen || data[0] != lossReportMagic0 || data[1] != lossReportMagic1 || data[2] != lossReportVersion {
-		return 0, 0, 0, 0, 0, 0, false, false
-	}
-	lossPermille = binary.BigEndian.Uint16(data[4:6])
-	flags = data[3]
-	rxExpected = binary.BigEndian.Uint32(data[6:10])
-	rxLost = binary.BigEndian.Uint32(data[10:14])
-	rawQ := binary.BigEndian.Uint16(data[14:16])
-	if rawQ != owdQueueInvalid {
-		fwdQueueMs = int32(rawQ)
-		fwdSlope = float64(int16(binary.BigEndian.Uint16(data[16:18]))) / 10.0
-		hasOWD = true
-	}
-	return lossPermille, flags, rxExpected, rxLost, fwdQueueMs, fwdSlope, hasOWD, true
-}
-
-// encodePathRTTOOB encodes a 6-byte sender->receiver bulk-packet min-SRTT hint.
-// Older peers that only understand the 18-byte lossReportOOB frame ignore it safely.
-func encodePathRTTOOB(minRTTMs uint16) [pathRTTOOBLen]byte {
-	var buf [pathRTTOOBLen]byte
-	buf[0] = pathRTTOOBMagic0
-	buf[1] = pathRTTOOBMagic1
-	buf[2] = pathRTTOOBVersion
-	buf[3] = 0
-	binary.BigEndian.PutUint16(buf[4:6], minRTTMs)
-	return buf
-}
-
-// decodePathRTTOOB decodes a 6-byte sender->receiver bulk-packet min-SRTT hint.
-func decodePathRTTOOB(data []byte) (minRTTMs int32, ok bool) {
-	if len(data) != pathRTTOOBLen || data[0] != pathRTTOOBMagic0 || data[1] != pathRTTOOBMagic1 || data[2] != pathRTTOOBVersion {
-		return 0, false
-	}
-	v := binary.BigEndian.Uint16(data[4:6])
-	if v == 0 || v > 10000 {
-		return 0, false
-	}
-	return int32(v), true
-}
-
-type owdMinSample struct {
-	t time.Time
-	v int32
-}
-
-type owdGradSample struct {
-	t time.Time
-	v float64
-}
-
-// owdTracker estimates relative forward one-way queueing delay and GCC-style
-// inter-arrival gradient using KCP's existing 32-bit sender timestamp (`ts`).
-// It stays clock-offset invariant and immune to NTP jumps (monotonic rx clock),
-// and relies on brutal.go's bidirectional RTT cross-guard against oscillator drift.
-type owdTracker struct {
-	hasAnchor    bool
-	anchor       uint32
-	minWin       [3]owdMinSample
-	queueEWMA    float64
-	hasSample    bool
-	bucketStart  time.Time
-	bucketMinRel int32
-	bucketHas    bool
-	gradBuf      [owdGradRingSize]owdGradSample
-	gradPos      int
-	gradLen      int
-	lastSlope    float64
-}
-
-func (o *owdTracker) Reset() {
-	*o = owdTracker{}
-}
-
-func (o *owdTracker) resetMinWin(now time.Time, v int32) {
-	s := owdMinSample{t: now, v: v}
-	o.minWin[0] = s
-	o.minWin[1] = s
-	o.minWin[2] = s
-}
-
-func (o *owdTracker) updateMinWin(now time.Time, v int32) int32 {
-	val := owdMinSample{t: now, v: v}
-	if o.minWin[0].t.IsZero() || v <= o.minWin[0].v || now.Sub(o.minWin[2].t) > owdMinFilterWindow {
-		o.resetMinWin(now, v)
-		return v
-	} else if v <= o.minWin[1].v {
-		o.minWin[1] = val
-		o.minWin[2] = val
-	} else if v <= o.minWin[2].v {
-		o.minWin[2] = val
-	}
-	dt := now.Sub(o.minWin[0].t)
-	if dt > owdMinFilterWindow {
-		o.minWin[0] = o.minWin[1]
-		o.minWin[1] = o.minWin[2]
-		o.minWin[2] = val
-		if now.Sub(o.minWin[0].t) > owdMinFilterWindow {
-			o.minWin[0] = o.minWin[1]
-			o.minWin[1] = o.minWin[2]
-			o.minWin[2] = val
-		}
-	} else if o.minWin[1].t.Equal(o.minWin[0].t) && dt > owdMinFilterWindow/4 {
-		o.minWin[1] = val
-		o.minWin[2] = val
-	} else if o.minWin[2].t.Equal(o.minWin[1].t) && dt > owdMinFilterWindow/2 {
-		o.minWin[2] = val
-	}
-	return o.minWin[0].v
-}
-
-func (o *owdTracker) computeSlopeLocked(now time.Time) {
-	var xs [owdGradRingSize]float64
-	var ys [owdGradRingSize]float64
-	n := 0
-	var t0 time.Time
-	for i := 0; i < o.gradLen; i++ {
-		s := o.gradBuf[i]
-		if s.t.IsZero() || now.Sub(s.t) > 4*time.Second {
-			continue
-		}
-		if n == 0 || s.t.Before(t0) {
-			t0 = s.t
-		}
-		n++
-	}
-	if n < 4 {
-		o.lastSlope = 0
-		return
-	}
-	minX, maxX := 0.0, 0.0
-	n = 0
-	for i := 0; i < o.gradLen; i++ {
-		s := o.gradBuf[i]
-		if s.t.IsZero() || now.Sub(s.t) > 4*time.Second {
-			continue
-		}
-		x := s.t.Sub(t0).Seconds()
-		xs[n] = x
-		ys[n] = s.v
-		if n == 0 || x < minX {
-			minX = x
-		}
-		if n == 0 || x > maxX {
-			maxX = x
-		}
-		n++
-	}
-	if n < 4 || maxX-minX < 0.4 {
-		o.lastSlope = 0
-		return
-	}
-	var sumX, sumY float64
-	for i := 0; i < n; i++ {
-		sumX += xs[i]
-		sumY += ys[i]
-	}
-	mx := sumX / float64(n)
-	my := sumY / float64(n)
-	var num, den float64
-	for i := 0; i < n; i++ {
-		dx := xs[i] - mx
-		num += dx * (ys[i] - my)
-		den += dx * dx
-	}
-	if den <= 1e-9 {
-		o.lastSlope = 0
-		return
-	}
-	o.lastSlope = num / den
-}
-
-func (o *owdTracker) Observe(now time.Time, rxNowMs, pktTS uint32) {
-	if now.IsZero() || pktTS == 0 {
-		return
-	}
-	raw := rxNowMs - pktTS
-	if !o.hasAnchor {
-		o.anchor = raw
-		o.hasAnchor = true
-		o.resetMinWin(now, 0)
-	}
-	rel := int32(raw - o.anchor)
-	if rel < -60_000 || rel > 60_000 {
-		o.Reset()
-		o.anchor = raw
-		o.hasAnchor = true
-		o.resetMinWin(now, 0)
-		rel = 0
-	}
-	minBase := o.updateMinWin(now, rel)
-	q := rel - minBase
-	if q < 0 {
-		q = 0
-	} else if q > 5000 {
-		q = 5000
-	}
-	if !o.hasSample {
-		o.queueEWMA = float64(q)
-		o.hasSample = true
-	} else {
-		o.queueEWMA = 0.75*o.queueEWMA + 0.25*float64(q)
-	}
-	if !o.bucketHas {
-		o.bucketStart = now
-		o.bucketMinRel = rel
-		o.bucketHas = true
-		return
-	}
-	if rel < o.bucketMinRel {
-		o.bucketMinRel = rel
-	}
-	if now.Sub(o.bucketStart) >= owdBucketDuration {
-		o.gradBuf[o.gradPos] = owdGradSample{t: now, v: float64(o.bucketMinRel)}
-		o.gradPos = (o.gradPos + 1) % owdGradRingSize
-		if o.gradLen < owdGradRingSize {
-			o.gradLen++
-		}
-		o.computeSlopeLocked(now)
-		o.bucketStart = now
-		o.bucketMinRel = rel
-	}
-}
-
-func (o *owdTracker) HasSample() bool {
-	return o.hasSample
-}
-
-func (o *owdTracker) QueueMs() int32 {
-	if !o.hasSample {
-		return 0
-	}
-	q := int32(math.Round(o.queueEWMA))
-	if q < 0 {
-		return 0
-	}
-	return q
-}
-
-func (o *owdTracker) SlopeMsPerSec() float64 {
-	return o.lastSlope
-}
-
-type winMaxSample struct {
-	t time.Time
-	v float64
-}
-
-// winMaxFilter implements a zero-allocation 3-sample Kathleen Nichols /
-// Van Jacobson windowed max-filter (modeled on Linux kernel win_minmax).
-type winMaxFilter struct {
-	s [3]winMaxSample
-}
-
-func (f *winMaxFilter) Reset(now time.Time, v float64) {
-	if v <= 0 || now.IsZero() {
-		f.s = [3]winMaxSample{}
-		return
-	}
-	sample := winMaxSample{t: now, v: v}
-	f.s[0] = sample
-	f.s[1] = sample
-	f.s[2] = sample
-}
-
-func (f *winMaxFilter) Update(now time.Time, v float64, win time.Duration) float64 {
-	if v <= 0 {
-		return f.Max(now, win)
-	}
-	val := winMaxSample{t: now, v: v}
-	if f.s[0].t.IsZero() || v >= f.s[0].v || now.Sub(f.s[2].t) > win {
-		f.Reset(now, v)
-		return v
-	} else if v >= f.s[1].v {
-		f.s[1] = val
-		f.s[2] = val
-	} else if v >= f.s[2].v {
-		f.s[2] = val
-	}
-	dt := now.Sub(f.s[0].t)
-	if dt > win {
-		f.s[0] = f.s[1]
-		f.s[1] = f.s[2]
-		f.s[2] = val
-		if now.Sub(f.s[0].t) > win {
-			f.s[0] = f.s[1]
-			f.s[1] = f.s[2]
-			f.s[2] = val
-		}
-	} else if f.s[1].t.Equal(f.s[0].t) && dt > win/4 {
-		f.s[1] = val
-		f.s[2] = val
-	} else if f.s[2].t.Equal(f.s[1].t) && dt > win/2 {
-		f.s[2] = val
-	}
-	return f.s[0].v
-}
-
-func (f *winMaxFilter) Max(now time.Time, win time.Duration) float64 {
-	for i := range f.s {
-		if !f.s[i].t.IsZero() && now.Sub(f.s[i].t) <= win {
-			return f.s[i].v
-		}
-	}
-	return 0
-}
-
-func (f *winMaxFilter) HasSample(now time.Time, win time.Duration) bool {
-	return f.Max(now, win) > 0
-}
-
-const rttTrendRingSize = 8
-
-type rttTrendSample struct {
-	t     time.Time
-	rttMs float64
-}
-
-// rttTrendEstimator tracks recent SRTT samples for GCC-style delay-gradient
-// slope estimation and Copa-style standing-RTT lookup.
-type rttTrendEstimator struct {
-	buf [rttTrendRingSize]rttTrendSample
-	pos int
-	len int
-}
-
-func (e *rttTrendEstimator) Observe(now time.Time, rttMs int32) {
-	if rttMs <= 0 || now.IsZero() {
-		return
-	}
-	e.buf[e.pos] = rttTrendSample{t: now, rttMs: float64(rttMs)}
-	e.pos = (e.pos + 1) % rttTrendRingSize
-	if e.len < rttTrendRingSize {
-		e.len++
-	}
-}
-
-func (e *rttTrendEstimator) Reset() {
-	e.pos = 0
-	e.len = 0
-}
-
-func (e *rttTrendEstimator) SlopeMsPerSec(now time.Time) (float64, bool) {
-	var xs [rttTrendRingSize]float64
-	var ys [rttTrendRingSize]float64
-	n := 0
-	minX := 0.0
-	maxX := 0.0
-	var t0 time.Time
-	for i := 0; i < e.len; i++ {
-		s := e.buf[i]
-		if s.t.IsZero() || now.Sub(s.t) > 4*time.Second {
-			continue
-		}
-		if n == 0 || s.t.Before(t0) {
-			t0 = s.t
-		}
-		n++
-	}
-	if n < 4 {
-		return 0, false
-	}
-	n = 0
-	for i := 0; i < e.len; i++ {
-		s := e.buf[i]
-		if s.t.IsZero() || now.Sub(s.t) > 4*time.Second {
-			continue
-		}
-		x := s.t.Sub(t0).Seconds()
-		xs[n] = x
-		ys[n] = s.rttMs
-		if n == 0 || x < minX {
-			minX = x
-		}
-		if n == 0 || x > maxX {
-			maxX = x
-		}
-		n++
-	}
-	if n < 4 || maxX-minX < 0.4 {
-		return 0, false
-	}
-	var sumX, sumY float64
-	for i := 0; i < n; i++ {
-		sumX += xs[i]
-		sumY += ys[i]
-	}
-	mx := sumX / float64(n)
-	my := sumY / float64(n)
-	var num, den float64
-	for i := 0; i < n; i++ {
-		dx := xs[i] - mx
-		num += dx * (ys[i] - my)
-		den += dx * dx
-	}
-	if den <= 1e-9 {
-		return 0, false
-	}
-	return num / den, true
-}
-
-func (e *rttTrendEstimator) StandingRTTMs(now time.Time, win time.Duration) (int32, bool) {
-	found := false
-	minRTT := 0.0
-	for i := 0; i < e.len; i++ {
-		s := e.buf[i]
-		if s.t.IsZero() || now.Sub(s.t) > win {
-			continue
-		}
-		if !found || s.rttMs < minRTT {
-			minRTT = s.rttMs
-			found = true
-		}
-	}
-	if !found {
-		return 0, false
-	}
-	return int32(minRTT), true
 }
 
 const (

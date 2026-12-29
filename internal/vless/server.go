@@ -11,10 +11,11 @@ import (
 	"net"
 	"strconv"
 	"sync"
-	"syscall"
+	"time"
 
 	"kcp-over-tcp/internal/config"
-	"kcp-over-tcp/internal/socks5"
+	"kcp-over-tcp/internal/proxyutil"
+	"kcp-over-tcp/internal/tunnelproto"
 )
 
 const (
@@ -36,77 +37,14 @@ var (
 	ErrInvalidDomain  = errors.New("invalid VLESS domain name")
 )
 
-func isValidDomainBytes(dom []byte) bool {
-	if len(dom) == 0 || len(dom) > 255 {
-		return false
-	}
-	for _, b := range dom {
-		if b <= 0x20 || b >= 0x7f || b == '[' || b == ']' || b == ':' || b == '/' || b == '\\' {
-			return false
-		}
-	}
-	return true
-}
-
-var copyBufPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, 64*1024)
-		return &b
-	},
-}
-
 type Callbacks struct {
 	OnStreamOpen  func()
 	OnStreamClose func()
 	OnError       func(dir string, err error)
 }
 
-type bufferedConn struct {
-	net.Conn
-	r *bufio.Reader
-}
-
-func (b *bufferedConn) Read(p []byte) (int, error) {
-	return b.r.Read(p)
-}
-
-func (b *bufferedConn) CloseWrite() error {
-	if cw, ok := b.Conn.(interface{ CloseWrite() error }); ok {
-		return cw.CloseWrite()
-	}
-	return b.Conn.Close()
-}
-
 func relayConn(a, b net.Conn, onErr func(string, error)) {
-	var wg sync.WaitGroup
-	wg.Add(2)
-	cp := func(dir string, dst, src net.Conn) {
-		defer wg.Done()
-		bp := copyBufPool.Get().(*[]byte)
-		_, err := io.CopyBuffer(dst, src, *bp)
-		copyBufPool.Put(bp)
-		if err != nil && !errors.Is(err, io.EOF) && onErr != nil {
-			onErr(dir, err)
-		}
-		if err != nil && !errors.Is(err, io.EOF) {
-			if errors.Is(err, syscall.ECONNRESET) {
-				if rc, ok := dst.(interface{ CloseWithReset() error }); ok {
-					_ = rc.CloseWithReset()
-					return
-				}
-			}
-			_ = dst.Close()
-			return
-		}
-		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
-		} else {
-			_ = dst.Close()
-		}
-	}
-	go cp("vless<-tunnel", a, b)
-	go cp("tunnel<-vless", b, a)
-	wg.Wait()
+	proxyutil.Relay(a, b, "vless<-tunnel", "tunnel<-vless", onErr)
 }
 
 type Request struct {
@@ -161,7 +99,7 @@ func ReadRequest(r io.Reader, expectedUUID [16]byte) (*Request, error) {
 		if _, err := io.ReadFull(r, dom); err != nil {
 			return nil, err
 		}
-		if !isValidDomainBytes(dom) {
+		if !proxyutil.IsValidDomainBytes(dom) {
 			return nil, ErrInvalidDomain
 		}
 		host = string(dom)
@@ -189,9 +127,7 @@ type Server struct {
 	openStream func(ctx context.Context) (net.Conn, error)
 	cb         Callbacks
 
-	mu       sync.Mutex
-	listener net.Listener
-	closed   bool
+	tcp proxyutil.TCPListener
 }
 
 func NewServer(listenAddr, uuidStr string, openStream func(ctx context.Context) (net.Conn, error), cb ...Callbacks) (*Server, error) {
@@ -210,59 +146,15 @@ func NewServer(listenAddr, uuidStr string, openStream func(ctx context.Context) 
 	return s, nil
 }
 
-func (s *Server) Addr() net.Addr {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.listener == nil {
-		return nil
-	}
-	return s.listener.Addr()
-}
+func (s *Server) Addr() net.Addr { return s.tcp.Addr() }
 
 func (s *Server) Serve(ctx context.Context) error {
-	ln, err := net.Listen("tcp", s.listenAddr)
-	if err != nil {
-		return err
-	}
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		_ = ln.Close()
-		return nil
-	}
-	s.listener = ln
-	s.mu.Unlock()
-
-	go func() {
-		<-ctx.Done()
-		_ = s.Close()
-	}()
-
-	for {
-		conn, err := ln.Accept()
-		if err != nil {
-			s.mu.Lock()
-			closed := s.closed
-			s.mu.Unlock()
-			if closed || ctx.Err() != nil {
-				return nil
-			}
-			return err
-		}
-		go s.handleConn(ctx, conn)
-	}
+	return s.tcp.Serve(ctx, s.listenAddr, s.handleConn)
 }
 
-func (s *Server) Close() error {
-	s.mu.Lock()
-	s.closed = true
-	ln := s.listener
-	s.mu.Unlock()
-	if ln != nil {
-		return ln.Close()
-	}
-	return nil
-}
+func (s *Server) Close() error { return s.tcp.Close() }
+
+const vlessUDPIdleTimeout = 60 * time.Second
 
 func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	defer conn.Close()
@@ -292,17 +184,33 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 
 	switch req.Cmd {
 	case CmdTCP:
-		if err := socks5.WriteStreamHeader(stream, socks5.CmdTCP, req.Target); err != nil {
+		// Coalesce stream header with any already-buffered initial client payload
+		// to eliminate a tiny seq=0 chunk and avoid leaking a fixed header length.
+		var hdrBuf [2 + 260 + 4096]byte
+		out, err := tunnelproto.EncodeStreamHeader(hdrBuf[:0], tunnelproto.CmdTCP, req.Target)
+		if err != nil {
+			return
+		}
+		if n := br.Buffered(); n > 0 {
+			if n > cap(hdrBuf)-len(out) {
+				n = cap(hdrBuf) - len(out)
+			}
+			if peek, perr := br.Peek(n); perr == nil && len(peek) > 0 {
+				out = append(out, peek...)
+				_, _ = br.Discard(len(peek))
+			}
+		}
+		if _, err := stream.Write(out); err != nil {
 			return
 		}
 		// Send VLESS v0 response header [version=0x00, addonsLen=0x00].
 		if _, err := conn.Write([]byte{Version0, 0x00}); err != nil {
 			return
 		}
-		relayConn(&bufferedConn{Conn: conn, r: br}, stream, s.cb.OnError)
+		relayConn(proxyutil.NewBufferedConn(conn, br), stream, s.cb.OnError)
 
 	case CmdUDP:
-		if err := socks5.WriteStreamHeader(stream, socks5.CmdUDP, "0.0.0.0:0"); err != nil {
+		if err := tunnelproto.WriteStreamHeader(stream, tunnelproto.CmdUDP, "0.0.0.0:0"); err != nil {
 			return
 		}
 		if _, err := conn.Write([]byte{Version0, 0x00}); err != nil {
@@ -312,51 +220,52 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	}
 }
 
+func relayVLESSUDPToTunnel(br *bufio.Reader, conn net.Conn, stream net.Conn, target string, wg *sync.WaitGroup) {
+	defer wg.Done()
+	defer stream.Close()
+	var lenBuf [2]byte
+	buf := make([]byte, tunnelproto.MaxUDPPayload)
+	for {
+		_ = conn.SetReadDeadline(time.Now().Add(vlessUDPIdleTimeout))
+		if _, err := io.ReadFull(br, lenBuf[:]); err != nil {
+			return
+		}
+		n := int(binary.BigEndian.Uint16(lenBuf[:]))
+		if n > tunnelproto.MaxUDPPayload {
+			return
+		}
+		if _, err := io.ReadFull(br, buf[:n]); err != nil {
+			return
+		}
+		if err := tunnelproto.WriteUDPFrame(stream, target, buf[:n]); err != nil {
+			return
+		}
+	}
+}
+
+func relayTunnelUDPToVLESS(stream, conn net.Conn, wg *sync.WaitGroup) {
+	defer wg.Done()
+	defer conn.Close()
+	buf := make([]byte, tunnelproto.MaxUDPPayload)
+	out := make([]byte, 2+tunnelproto.MaxUDPPayload)
+	for {
+		_ = stream.SetReadDeadline(time.Now().Add(vlessUDPIdleTimeout))
+		_, payload, err := tunnelproto.ReadUDPFrame(stream, buf)
+		if err != nil {
+			return
+		}
+		binary.BigEndian.PutUint16(out[0:2], uint16(len(payload)))
+		copy(out[2:], payload)
+		if _, err := conn.Write(out[:2+len(payload)]); err != nil {
+			return
+		}
+	}
+}
+
 func (s *Server) relayUDP(br *bufio.Reader, conn net.Conn, stream net.Conn, target string) {
 	var wg sync.WaitGroup
 	wg.Add(2)
-
-	// VLESS UDP frames ([2B len][payload]) -> tunnel UDP frames
-	go func() {
-		defer wg.Done()
-		defer stream.Close()
-		var lenBuf [2]byte
-		buf := make([]byte, socks5.MaxUDPPayload)
-		for {
-			if _, err := io.ReadFull(br, lenBuf[:]); err != nil {
-				return
-			}
-			n := int(binary.BigEndian.Uint16(lenBuf[:]))
-			if n > socks5.MaxUDPPayload {
-				return
-			}
-			if _, err := io.ReadFull(br, buf[:n]); err != nil {
-				return
-			}
-			if err := socks5.WriteUDPFrame(stream, target, buf[:n]); err != nil {
-				return
-			}
-		}
-	}()
-
-	// Tunnel UDP frames -> VLESS UDP frames ([2B len][payload])
-	go func() {
-		defer wg.Done()
-		defer conn.Close()
-		buf := make([]byte, socks5.MaxUDPPayload)
-		out := make([]byte, 2+socks5.MaxUDPPayload)
-		for {
-			_, payload, err := socks5.ReadUDPFrame(stream, buf)
-			if err != nil {
-				return
-			}
-			binary.BigEndian.PutUint16(out[0:2], uint16(len(payload)))
-			copy(out[2:], payload)
-			if _, err := conn.Write(out[:2+len(payload)]); err != nil {
-				return
-			}
-		}
-	}()
-
+	go relayVLESSUDPToTunnel(br, conn, stream, target, &wg)
+	go relayTunnelUDPToVLESS(stream, conn, &wg)
 	wg.Wait()
 }

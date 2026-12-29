@@ -114,6 +114,7 @@ type streamFECEncoder struct {
 	bypassMarker     atomic.Bool
 	tailFlushEnabled atomic.Bool
 	tailLossPermille atomic.Uint32
+	tailPolicerMode  atomic.Bool
 	ackedKCPSN       atomic.Uint32
 	hasAckedKCPSN    atomic.Bool
 	profileOverride  atomic.Uint32
@@ -131,9 +132,12 @@ type streamFECEncoder struct {
 	hasLastXOR   bool
 	nextCauchyID uint8
 	repairCredit int
-	unprotected  int
-	tailSealed   bool
-	seqAtSeal    uint32
+	unprotected       int
+	tailSealed        bool
+	seqAtSeal         uint32
+	inlineTailSent    int
+	deferredRepair    [maxPacketSize]byte
+	deferredRepairLen int
 
 	// Reusable scratch buffers returned by encode/flushTail (copied immediately by postProcess).
 	outBufs [streamMaxOutBufs][maxPacketSize]byte
@@ -181,6 +185,39 @@ func (enc *streamFECEncoder) SetTailLossPermille(permille uint32) {
 		permille = 750
 	}
 	enc.tailLossPermille.Store(permille)
+}
+
+// SetTailPolicerMode notifies StreamFEC when the host path is under a hard
+// policer or active congestion so tail-closing FEC relaxes its confidence and
+// caps burst amplification to avoid policer drop loops (F2).
+func (enc *streamFECEncoder) SetTailPolicerMode(active bool) {
+	enc.tailPolicerMode.Store(active)
+}
+
+func (enc *streamFECEncoder) tailParityTargetLocked(m int) int {
+	loss := float64(enc.tailLossPermille.Load()) / 1000.0
+	policer := enc.tailPolicerMode.Load()
+	conf := 0.995
+	maxTail := streamMaxOutBufs
+	switch {
+	case policer:
+		conf = 0.98
+		if m <= 3 {
+			conf = 0.99
+		}
+		maxTail = 3
+	case loss >= 0.18:
+		conf = 0.99
+		if m <= 3 {
+			conf = 0.992
+		}
+		maxTail = 4
+	default:
+		if m <= 3 {
+			conf = 0.999
+		}
+	}
+	return MinFECParityForConfidence(m, loss, conf, maxTail)
 }
 
 func (enc *streamFECEncoder) SetAckedKCPSN(una uint32) {
@@ -233,6 +270,8 @@ func (enc *streamFECEncoder) resetWindowLocked() {
 	enc.repairCredit = 0
 	enc.unprotected = 0
 	enc.tailSealed = true
+	enc.inlineTailSent = 0
+	enc.deferredRepairLen = 0
 }
 
 func (enc *streamFECEncoder) evictOldestLocked() {
@@ -411,6 +450,7 @@ func (enc *streamFECEncoder) encode(b []byte, maxOutSize int) [][]byte {
 			enc.repairCredit = 0
 			enc.unprotected = 0
 			enc.tailSealed = true
+			enc.deferredRepairLen = 0
 		}
 		enc.mu.Unlock()
 		return nil
@@ -485,44 +525,48 @@ func (enc *streamFECEncoder) encode(b []byte, maxOutSize int) [][]byte {
 	enc.winLen++
 	enc.unprotected++
 	enc.tailSealed = false
+	enc.inlineTailSent = 0
 
 	enc.repairCredit += pct
 	nOut := 0
-	for nOut < streamMaxOutBufs {
+	emittedCurrent := false
+	// Interleaved repair emission (F1): if the previous dual-Cauchy SIMD pass
+	// produced a deferred 2nd repair, emit it after this data packet so two
+	// repairs are never transmitted back-to-back into the same burst drop.
+	if enc.deferredRepairLen > 0 {
+		if enc.deferredRepairLen <= maxOutSize && enc.deferredRepairLen <= len(enc.outBufs[0]) {
+			copy(enc.outBufs[0][:enc.deferredRepairLen], enc.deferredRepair[:enc.deferredRepairLen])
+			nOut = 1
+		}
+		enc.deferredRepairLen = 0
+	}
+	if nOut == 0 {
 		canXOR := !enc.hasLastXOR || _itimediff(enc.lastXOREnd, enc.winStart) < 0
 		if pct >= 35 && !canXOR {
-			if enc.repairCredit >= 400 && nOut+3 < streamMaxOutBufs {
-				r0, r1, r2, r3 := enc.emit4CauchyRangeLocked(
-					enc.outBufs[nOut][:], enc.outBufs[nOut+1][:], enc.outBufs[nOut+2][:], enc.outBufs[nOut+3][:],
-					0, enc.winStart, enc.winLen, maxOutSize,
-				)
-				if r0 != nil && r1 != nil && r2 != nil && r3 != nil {
-					enc.repairCredit -= 400
-					nOut += 4
-					continue
+			if enc.repairCredit >= 200 {
+				r0, r1 := enc.emit2CauchyRangeLocked(enc.outBufs[0][:], enc.deferredRepair[:], 0, enc.winStart, enc.winLen, maxOutSize)
+				enc.repairCredit -= 200
+				if r0 != nil {
+					nOut = 1
+					emittedCurrent = true
+				}
+				if r1 != nil {
+					enc.deferredRepairLen = len(r1)
 				}
 			}
-			if enc.repairCredit < 200 || nOut+1 >= streamMaxOutBufs {
-				break
+		} else if enc.repairCredit >= 100 {
+			rep := enc.emitRepairLocked(enc.outBufs[0][:], 0, maxOutSize)
+			enc.repairCredit -= 100
+			if rep != nil {
+				nOut = 1
+				emittedCurrent = true
 			}
-			r0, r1 := enc.emit2CauchyRangeLocked(enc.outBufs[nOut][:], enc.outBufs[nOut+1][:], 0, enc.winStart, enc.winLen, maxOutSize)
-			enc.repairCredit -= 200
-			if r0 != nil && r1 != nil {
-				nOut += 2
-			}
-			continue
-		}
-		if enc.repairCredit < 100 {
-			break
-		}
-		rep := enc.emitRepairLocked(enc.outBufs[nOut][:], 0, maxOutSize)
-		enc.repairCredit -= 100
-		if rep != nil {
-			nOut++
 		}
 	}
-	if nOut > 0 {
+	if emittedCurrent {
 		enc.unprotected = 0
+	}
+	if nOut > 0 {
 		return enc.lastOutSlice(nOut)
 	}
 	return nil
@@ -543,9 +587,74 @@ func (enc *streamFECEncoder) HasPendingTail() bool {
 		return false
 	}
 	enc.mu.Lock()
-	pending := enc.winLen > 0 && !enc.tailSealed
+	pending := enc.winLen > 0 && (!enc.tailSealed || enc.deferredRepairLen > 0)
 	enc.mu.Unlock()
 	return pending
+}
+
+// CanInlineTailFlush reports whether the encoder currently holds a tiny
+// unsealed interactive burst (1..maxUnprotected source packets) eligible for
+// immediate 0ms inline tail-closing FEC without waiting for the 2ms timer.
+func (enc *streamFECEncoder) CanInlineTailFlush(maxUnprotected int) bool {
+	if enc.fecPct.Load() <= 0 {
+		return false
+	}
+	enc.mu.Lock()
+	ok := enc.winLen > 0 && !enc.tailSealed && enc.inlineTailSent == 0 && enc.unprotected > 0 && enc.unprotected <= maxUnprotected
+	enc.mu.Unlock()
+	return ok
+}
+
+// flushInlineTailOne emits a single immediate (0ms) tail repair for a tiny
+// interactive burst to recover single random drops without waiting 2ms, while
+// leaving any remaining required tail repairs for the 2ms timer (staggered to
+// survive short correlated micro-bursts at zero extra total bandwidth).
+func (enc *streamFECEncoder) flushInlineTailOne(maxOutSize int) ([]byte, bool) {
+	pct := int(enc.fecPct.Load())
+	if pct <= 0 {
+		return nil, false
+	}
+	enc.mu.Lock()
+	defer enc.mu.Unlock()
+	if enc.tailSealed || enc.winLen <= 0 || enc.inlineTailSent > 0 || enc.unprotected <= 0 {
+		return nil, false
+	}
+	m := enc.unprotected
+	want := enc.tailParityTargetLocked(m)
+	if want <= 0 {
+		enc.tailSealed = true
+		enc.seqAtSeal = enc.nextSeq
+		enc.unprotected = 0
+		enc.repairCredit = 0
+		enc.deferredRepairLen = 0
+		return nil, false
+	}
+	maxWin := enc.maxWindowForPct(pct)
+	enc.pruneWindowLocked(maxWin, false)
+	if enc.winLen <= 0 {
+		return nil, false
+	}
+	var rep []byte
+	if enc.deferredRepairLen > 0 && enc.deferredRepairLen <= maxOutSize && enc.deferredRepairLen <= len(enc.outBufs[0]) {
+		copy(enc.outBufs[0][:enc.deferredRepairLen], enc.deferredRepair[:enc.deferredRepairLen])
+		enc.deferredRepairLen = 0
+		rep = enc.lastOutSlice(1)[0]
+	} else if r := enc.emitRepairLocked(enc.outBufs[0][:], 0, maxOutSize); r != nil {
+		enc.tailRepairs.Add(1)
+		rep = enc.lastOutSlice(1)[0]
+	}
+	if rep == nil {
+		return nil, false
+	}
+	enc.inlineTailSent = 1
+	if want <= 1 {
+		enc.tailSealed = true
+		enc.seqAtSeal = enc.nextSeq
+		enc.unprotected = 0
+		enc.repairCredit = 0
+		return rep, false
+	}
+	return rep, true
 }
 
 func (enc *streamFECEncoder) emit2CauchyRangeLocked(dst0, dst1 []byte, flags uint8, startSeq uint32, winLen int, maxOutSize int) ([]byte, []byte) {
@@ -693,31 +802,38 @@ func (enc *streamFECEncoder) flushTail(maxOutSize int) [][]byte {
 	}
 	enc.mu.Lock()
 	defer enc.mu.Unlock()
-	if enc.tailSealed || enc.winLen <= 0 {
+	if enc.winLen <= 0 || (enc.tailSealed && enc.deferredRepairLen == 0) {
+		return nil
+	}
+	if enc.tailSealed {
+		n := enc.deferredRepairLen
+		enc.deferredRepairLen = 0
+		if n > 0 && n <= maxOutSize && n <= len(enc.outBufs[0]) {
+			copy(enc.outBufs[0][:n], enc.deferredRepair[:n])
+			return enc.lastOutSlice(1)
+		}
 		return nil
 	}
 	m := enc.unprotected
-	already := 0
+	already := enc.inlineTailSent
+	enc.inlineTailSent = 0
 	if m <= 0 {
 		// Last packet just emitted one proactive repair, leaving the burst tail
 		// without subsequent sliding coverage. Top up to target confidence.
-		already = 1
+		already++
 		m = enc.winLen
 		if m > 4 {
 			m = 4
 		}
 	}
-	loss := float64(enc.tailLossPermille.Load()) / 1000.0
-	conf := 0.995
-	if m <= 3 {
-		conf = 0.999
-	}
-	want := MinFECParityForConfidence(m, loss, conf, streamMaxOutBufs)
+	want := enc.tailParityTargetLocked(m)
 	nTail := want - already
 	enc.tailSealed = true
 	enc.seqAtSeal = enc.nextSeq
 	enc.unprotected = 0
 	enc.repairCredit = 0
+	deferredLen := enc.deferredRepairLen
+	enc.deferredRepairLen = 0
 	if nTail <= 0 {
 		return nil
 	}
@@ -727,6 +843,10 @@ func (enc *streamFECEncoder) flushTail(maxOutSize int) [][]byte {
 		return nil
 	}
 	nOut := 0
+	if deferredLen > 0 && deferredLen <= maxOutSize && deferredLen <= len(enc.outBufs[0]) {
+		copy(enc.outBufs[0][:deferredLen], enc.deferredRepair[:deferredLen])
+		nOut = 1
+	}
 	for nOut < nTail && nOut < streamMaxOutBufs {
 		canXOR := !enc.hasLastXOR || _itimediff(enc.lastXOREnd, enc.winStart) < 0
 		if nTail-nOut >= 4 && nOut+3 < streamMaxOutBufs && !canXOR {

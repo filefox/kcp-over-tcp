@@ -3,9 +3,9 @@ package vless
 import (
 	"context"
 	"net"
-	"sync"
 
-	"kcp-over-tcp/internal/socks5"
+	"kcp-over-tcp/internal/proxyutil"
+	"kcp-over-tcp/internal/tunnelproto"
 )
 
 // ForwardServer exposes a local TCP port whose connections are transparently
@@ -16,9 +16,7 @@ type ForwardServer struct {
 	openStream func(ctx context.Context) (net.Conn, error)
 	cb         Callbacks
 
-	mu       sync.Mutex
-	listener net.Listener
-	closed   bool
+	tcp proxyutil.TCPListener
 }
 
 func NewForwardServer(listenAddr, targetAddr string, openStream func(ctx context.Context) (net.Conn, error), cb ...Callbacks) *ForwardServer {
@@ -33,59 +31,13 @@ func NewForwardServer(listenAddr, targetAddr string, openStream func(ctx context
 	return f
 }
 
-func (f *ForwardServer) Addr() net.Addr {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.listener == nil {
-		return nil
-	}
-	return f.listener.Addr()
-}
+func (f *ForwardServer) Addr() net.Addr { return f.tcp.Addr() }
 
 func (f *ForwardServer) Serve(ctx context.Context) error {
-	ln, err := net.Listen("tcp", f.listenAddr)
-	if err != nil {
-		return err
-	}
-	f.mu.Lock()
-	if f.closed {
-		f.mu.Unlock()
-		_ = ln.Close()
-		return nil
-	}
-	f.listener = ln
-	f.mu.Unlock()
-
-	go func() {
-		<-ctx.Done()
-		_ = f.Close()
-	}()
-
-	for {
-		conn, err := ln.Accept()
-		if err != nil {
-			f.mu.Lock()
-			closed := f.closed
-			f.mu.Unlock()
-			if closed || ctx.Err() != nil {
-				return nil
-			}
-			return err
-		}
-		go f.handleConn(ctx, conn)
-	}
+	return f.tcp.Serve(ctx, f.listenAddr, f.handleConn)
 }
 
-func (f *ForwardServer) Close() error {
-	f.mu.Lock()
-	f.closed = true
-	ln := f.listener
-	f.mu.Unlock()
-	if ln != nil {
-		return ln.Close()
-	}
-	return nil
-}
+func (f *ForwardServer) Close() error { return f.tcp.Close() }
 
 func (f *ForwardServer) handleConn(ctx context.Context, conn net.Conn) {
 	defer conn.Close()
@@ -106,7 +58,7 @@ func (f *ForwardServer) handleConn(ctx context.Context, conn net.Conn) {
 		}
 	}()
 
-	if err := socks5.WriteStreamHeader(stream, socks5.CmdTCP, f.targetAddr); err != nil {
+	if err := tunnelproto.WriteStreamHeader(stream, tunnelproto.CmdTCP, f.targetAddr); err != nil {
 		return
 	}
 	relayConn(conn, stream, f.cb.OnError)

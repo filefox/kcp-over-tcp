@@ -128,6 +128,7 @@ func buildClientSYNOptions(dst []byte, p tcpStackProfile, isV6 bool, tsVal uint3
 // echoing only the options offered by the client's SYN (RFC 7323 / RFC 2018):
 //   - With TS (20B):    MSS -> [SACKPerm | NOP,NOP] -> TS(tsVal, peer.TSVal) -> [NOP, WScale(7)]
 //   - Without TS (<=12B): MSS -> [NOP, NOP, SACKPerm] -> [NOP, WScale(7)]
+//
 // Always returns a 4-byte-aligned slice of dst (length 4..20).
 func buildServerSYNACKOptions(dst []byte, peer packet.TCPOptions, isV6 bool, tsVal uint32) []byte {
 	mss := mssForFamily(isV6)
@@ -358,6 +359,37 @@ func (t *tcpRxSeqTracker) drainOOOLocked(cur *uint32) {
 	}
 }
 
+func dynamicTCPWindow(rxLen, rxCap int, seq uint32) uint16 {
+	// Vary window naturally like a real OS socket receive buffer (never frozen at 65535).
+	base := uint32(packet.DefaultWindow)
+	if rxCap > 0 && rxLen > 0 {
+		used := (uint32(rxLen) * 16384) / uint32(rxCap)
+		if used < base-8192 {
+			base -= used
+		}
+	}
+	// Add gentle low-order jitter (~0..2048) tied to sequence progression.
+	jitter := ((seq >> 4) ^ (seq >> 12)) & 0x07FF
+	if base > 4096+jitter {
+		base -= jitter
+	}
+	return uint16(base)
+}
+
+func (t *tcpRxSeqTracker) mergeForwardLocked(idx int) {
+	j := idx + 1
+	for j < t.oooLen && !SeqAfter(t.ooo[j].start, t.ooo[idx].end) {
+		if SeqAfter(t.ooo[j].end, t.ooo[idx].end) {
+			t.ooo[idx].end = t.ooo[j].end
+		}
+		j++
+	}
+	if j > idx+1 {
+		copy(t.ooo[idx+1:], t.ooo[j:t.oooLen])
+		t.oooLen -= (j - (idx + 1))
+	}
+}
+
 func (t *tcpRxSeqTracker) insertOOOLocked(start, end uint32) rxSeqSpan {
 	// Insert [start, end) into sorted, merged t.ooo[:t.oooLen] and return the merged span.
 	pos := 0
@@ -369,17 +401,7 @@ func (t *tcpRxSeqTracker) insertOOOLocked(start, end uint32) rxSeqSpan {
 		if SeqAfter(end, t.ooo[pos-1].end) {
 			t.ooo[pos-1].end = end
 		}
-		j := pos
-		for j < t.oooLen && !SeqAfter(t.ooo[j].start, t.ooo[pos-1].end) {
-			if SeqAfter(t.ooo[j].end, t.ooo[pos-1].end) {
-				t.ooo[pos-1].end = t.ooo[j].end
-			}
-			j++
-		}
-		if j > pos {
-			copy(t.ooo[pos:], t.ooo[j:t.oooLen])
-			t.oooLen -= (j - pos)
-		}
+		t.mergeForwardLocked(pos - 1)
 		return t.ooo[pos-1]
 	}
 	// Try merging with successor.
@@ -388,17 +410,7 @@ func (t *tcpRxSeqTracker) insertOOOLocked(start, end uint32) rxSeqSpan {
 		if SeqAfter(end, t.ooo[pos].end) {
 			t.ooo[pos].end = end
 		}
-		j := pos + 1
-		for j < t.oooLen && !SeqAfter(t.ooo[j].start, t.ooo[pos].end) {
-			if SeqAfter(t.ooo[j].end, t.ooo[pos].end) {
-				t.ooo[pos].end = t.ooo[j].end
-			}
-			j++
-		}
-		if j > pos+1 {
-			copy(t.ooo[pos+1:], t.ooo[j:t.oooLen])
-			t.oooLen -= (j - (pos + 1))
-		}
+		t.mergeForwardLocked(pos)
 		return t.ooo[pos]
 	}
 	if t.oooLen < rxSeqMaxOOO {
@@ -444,27 +456,27 @@ func (t *tcpRxSeqTracker) markSACKSent(ack, s1L, s1R uint32) {
 	t.mu.Unlock()
 }
 
+func (t *tcpRxSeqTracker) sackResultLocked(ackNum uint32) (uint32, int, uint32, uint32, uint32, uint32, bool) {
+	sackCount, s1L, s1R, s2L, s2R := t.currentSACKLocked()
+	sackChanged := sackCount > 0 && (!t.sentValid || t.sentAck != ackNum || t.sentS1L != s1L || t.sentS1R != s1R)
+	return ackNum, sackCount, s1L, s1R, s2L, s2R, sackChanged
+}
+
 // onData records a received TCP payload segment [seq, seq+length) and returns
 // the current contiguous ACK number, up to 2 RFC 2018 SACK blocks (newest block
 // first), and whether the SACK/ACK state changed since the last SACK pure ACK.
 func (t *tcpRxSeqTracker) onData(seq, length uint32, nowNs int64, winBytes uint32) (ackNum uint32, sackCount int, s1L, s1R, s2L, s2R uint32, sackChanged bool) {
 	if length == 0 {
 		t.mu.Lock()
-		ackNum = t.contig.Load()
-		sackCount, s1L, s1R, s2L, s2R = t.currentSACKLocked()
-		sackChanged = sackCount > 0 && (!t.sentValid || t.sentAck != ackNum || t.sentS1L != s1L || t.sentS1R != s1R)
-		t.mu.Unlock()
-		return ackNum, sackCount, s1L, s1R, s2L, s2R, sackChanged
+		defer t.mu.Unlock()
+		return t.sackResultLocked(t.contig.Load())
 	}
 	end := seq + length
 	t.mu.Lock()
+	defer t.mu.Unlock()
 	cur := t.contig.Load()
 	if !SeqAfter(end, cur) {
-		ackNum = cur
-		sackCount, s1L, s1R, s2L, s2R = t.currentSACKLocked()
-		sackChanged = sackCount > 0 && (!t.sentValid || t.sentAck != ackNum || t.sentS1L != s1L || t.sentS1R != s1R)
-		t.mu.Unlock()
-		return ackNum, sackCount, s1L, s1R, s2L, s2R, sackChanged
+		return t.sackResultLocked(cur)
 	}
 	if SeqAfter(end, t.highSeq) {
 		t.highSeq = end
@@ -500,9 +512,5 @@ func (t *tcpRxSeqTracker) onData(seq, length uint32, nowNs int64, winBytes uint3
 		}
 	}
 	t.contig.Store(cur)
-	ackNum = cur
-	sackCount, s1L, s1R, s2L, s2R = t.currentSACKLocked()
-	sackChanged = sackCount > 0 && (!t.sentValid || t.sentAck != ackNum || t.sentS1L != s1L || t.sentS1R != s1R)
-	t.mu.Unlock()
-	return ackNum, sackCount, s1L, s1R, s2L, s2R, sackChanged
+	return t.sackResultLocked(cur)
 }

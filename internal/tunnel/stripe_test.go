@@ -1990,8 +1990,12 @@ func TestStripedConnECFAndBLESTAvoidsSlowPipe(t *testing.T) {
 	defer s0b.Close()
 	defer s1b.Close()
 	symMetrics := []func() PipeMetrics{
-		func() PipeMetrics { return PipeMetrics{InFlight: 20, SRTTMs: 100, DelivBps: 10 * 1024 * 1024, LossRate: 0.02} },
-		func() PipeMetrics { return PipeMetrics{InFlight: 20, SRTTMs: 100, DelivBps: 10 * 1024 * 1024, LossRate: 0.02} },
+		func() PipeMetrics {
+			return PipeMetrics{InFlight: 20, SRTTMs: 100, DelivBps: 10 * 1024 * 1024, LossRate: 0.02}
+		},
+		func() PipeMetrics {
+			return PipeMetrics{InFlight: 20, SRTTMs: 100, DelivBps: 10 * 1024 * 1024, LossRate: 0.02}
+		},
 	}
 	scSym := NewStripedConnWithMetrics([]net.Conn{s0a, s1a}, nil, symMetrics)
 	defer scSym.Close()
@@ -2027,7 +2031,9 @@ func TestStripedConnECFAndBLESTAvoidsSlowPipe(t *testing.T) {
 	// Anti-starvation check: an unloaded comparable-RTT sibling whose DelivBps decayed
 	// during a brief pause must still be chosen ahead of a busy sibling (no winner-take-all spiral).
 	antiStarveMetrics := []func() PipeMetrics{
-		func() PipeMetrics { return PipeMetrics{InFlight: 150, SRTTMs: 100, DelivBps: 20 * 1024 * 1024, LossRate: 0.02} },
+		func() PipeMetrics {
+			return PipeMetrics{InFlight: 150, SRTTMs: 100, DelivBps: 20 * 1024 * 1024, LossRate: 0.02}
+		},
 		func() PipeMetrics { return PipeMetrics{InFlight: 0, SRTTMs: 105, DelivBps: 300 * 1024, LossRate: 0.02} },
 	}
 	scStarve := &StripedConn{

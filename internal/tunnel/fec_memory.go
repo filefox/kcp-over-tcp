@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 )
 
@@ -107,6 +108,9 @@ func SharedFECMemoryStore(path string) *FECMemoryStore {
 		return nil
 	}
 	if trimmed == "" {
+		if testing.Testing() {
+			return nil
+		}
 		trimmed = DefaultFECMemoryPath()
 	}
 	clean := filepath.Clean(trimmed)
@@ -178,6 +182,52 @@ func decayFECMemoryPct(pct int, age time.Duration, maxPct int) int {
 	return pct
 }
 
+func diurnalPriorSlot(entry NodeFECMemory, now time.Time) (DiurnalSlot, bool) {
+	if entry.Diurnal == nil {
+		return DiurnalSlot{}, false
+	}
+	slot, ok := entry.Diurnal[diurnalBucketKey(now)]
+	if !ok || slot.UpdatedAt <= 0 {
+		return DiurnalSlot{}, false
+	}
+	slotAge := now.Sub(time.Unix(slot.UpdatedAt, 0))
+	if slotAge < diurnalPriorMinAge || slotAge > fecMemMaxAge {
+		return DiurnalSlot{}, false
+	}
+	return slot, true
+}
+
+func (s *FECMemoryStore) mutateNodeLocked(
+	serverAddr string,
+	now time.Time,
+	updateDiurnal bool,
+	shouldWrite func(prev NodeFECMemory, exists bool, slot DiurnalSlot, slotExists bool, stale, slotStale bool) bool,
+	apply func(next *NodeFECMemory, slot *DiurnalSlot),
+) {
+	prev, exists := s.nodes[serverAddr]
+	nowUnix := now.Unix()
+	staleTs := !exists || nowUnix-prev.UpdatedAt >= 300
+	bk := diurnalBucketKey(now)
+	slot, slotExists := prev.Diurnal[bk]
+	slotStale := !slotExists || nowUnix-slot.UpdatedAt >= 300
+	if !shouldWrite(prev, exists, slot, slotExists, staleTs, slotStale) {
+		return
+	}
+	next := prev
+	apply(&next, &slot)
+	if updateDiurnal {
+		if next.Diurnal == nil {
+			next.Diurnal = make(map[string]DiurnalSlot)
+		}
+		slot.Samples++
+		slot.UpdatedAt = nowUnix
+		next.Diurnal[bk] = slot
+	}
+	next.UpdatedAt = nowUnix
+	s.nodes[serverAddr] = next
+	s.dirty = true
+}
+
 // ResolveInitial returns the time-decayed initial (downPct, upPct) FEC recommendation
 // for serverAddr, or hasMem=false if no valid non-expired entry exists.
 func (s *FECMemoryStore) ResolveInitial(serverAddr string, now time.Time, maxPct int) (downPct, upPct int, hasMem bool) {
@@ -202,15 +252,9 @@ func (s *FECMemoryStore) ResolveInitial(serverAddr string, now time.Time, maxPct
 	}
 	downPct = decayFECMemoryPct(entry.DownFECPct, age, maxPct)
 	upPct = decayFECMemoryPct(entry.UpFECPct, age, maxPct)
-	if age > fecMemFreshAge && entry.Diurnal != nil {
-		if slot, ok := entry.Diurnal[diurnalBucketKey(now)]; ok && slot.UpdatedAt > 0 {
-			slotAge := now.Sub(time.Unix(slot.UpdatedAt, 0))
-			if slotAge >= diurnalPriorMinAge && slotAge <= fecMemMaxAge && slot.DownFECPct > downPct {
-				downPct = slot.DownFECPct
-				if downPct > maxPct {
-					downPct = maxPct
-				}
-			}
+	if age > fecMemFreshAge {
+		if slot, ok := diurnalPriorSlot(entry, now); ok && slot.DownFECPct > downPct {
+			downPct = min(slot.DownFECPct, maxPct)
 		}
 	}
 	// Sanity-bound remembered downlink FEC against observed physical loss so legacy
@@ -233,47 +277,34 @@ func (s *FECMemoryStore) Update(serverAddr string, downPct, upPct int, hasDown, 
 	if s == nil || serverAddr == "" || (!hasDown && !hasUp) {
 		return
 	}
-	clamp := func(v int) int {
-		if v < 0 {
-			return 0
-		}
-		if v > extMaxFECPct {
-			return extMaxFECPct
-		}
-		return v
-	}
+	clampedDown := clampInt(downPct, 0, extMaxFECPct)
+	clampedUp := clampInt(upPct, 0, extMaxFECPct)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	prev, exists := s.nodes[serverAddr]
-	next := prev
-	if hasDown {
-		next.DownFECPct = clamp(downPct)
-	}
-	if hasUp {
-		next.UpFECPct = clamp(upPct)
-	}
-	nowUnix := now.Unix()
-	changed := !exists || next.DownFECPct != prev.DownFECPct || next.UpFECPct != prev.UpFECPct
-	staleTs := !exists || nowUnix-prev.UpdatedAt >= 300
-	bk := diurnalBucketKey(now)
-	slot, slotExists := prev.Diurnal[bk]
-	slotStale := !slotExists || nowUnix-slot.UpdatedAt >= 300
-	slotChanged := hasDown && (!slotExists || slot.DownFECPct != next.DownFECPct)
-	if changed || staleTs || (hasDown && (slotStale || slotChanged)) {
-		if hasDown {
-			if next.Diurnal == nil {
-				next.Diurnal = make(map[string]DiurnalSlot)
+	s.mutateNodeLocked(serverAddr, now, hasDown,
+		func(prev NodeFECMemory, exists bool, slot DiurnalSlot, slotExists bool, stale, slotStale bool) bool {
+			nextDown, nextUp := prev.DownFECPct, prev.UpFECPct
+			if hasDown {
+				nextDown = clampedDown
 			}
-			slot.DownFECPct = blendDiurnalInt(slot.DownFECPct, next.DownFECPct, slot.UpdatedAt, now)
-			slot.Samples++
-			slot.UpdatedAt = nowUnix
-			next.Diurnal[bk] = slot
-		}
-		next.UpdatedAt = nowUnix
-		s.nodes[serverAddr] = next
-		s.dirty = true
-	}
+			if hasUp {
+				nextUp = clampedUp
+			}
+			changed := !exists || nextDown != prev.DownFECPct || nextUp != prev.UpFECPct
+			slotChanged := hasDown && (!slotExists || slot.DownFECPct != nextDown)
+			return changed || stale || (hasDown && (slotStale || slotChanged))
+		},
+		func(next *NodeFECMemory, slot *DiurnalSlot) {
+			if hasDown {
+				next.DownFECPct = clampedDown
+				slot.DownFECPct = blendDiurnalInt(slot.DownFECPct, clampedDown, slot.UpdatedAt, now)
+			}
+			if hasUp {
+				next.UpFECPct = clampedUp
+			}
+		},
+	)
 }
 
 // ResolveInitialLoss returns a recently remembered pre-FEC downlink loss ratio
@@ -310,45 +341,25 @@ func (s *FECMemoryStore) UpdateLoss(serverAddr string, lossPct int, now time.Tim
 	if s == nil || serverAddr == "" {
 		return
 	}
-	if lossPct < 0 {
-		lossPct = 0
-	}
-	if lossPct > 100 {
-		lossPct = 100
-	}
+	val := clampInt(lossPct, 0, 100)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	prev, exists := s.nodes[serverAddr]
-	next := prev
-	val := lossPct
-	changed := !exists || prev.LossPct == nil || *prev.LossPct != val
-	nowUnix := now.Unix()
-	staleTs := !exists || nowUnix-prev.UpdatedAt >= 300
-	bk := diurnalBucketKey(now)
-	slot, slotExists := prev.Diurnal[bk]
-	slotStale := !slotExists || nowUnix-slot.UpdatedAt >= 300
-	slotChanged := !slotExists || slot.LossPct == nil || *slot.LossPct != val
-	if changed || staleTs || slotStale || slotChanged {
-		next.LossPct = &val
-		if next.Diurnal == nil {
-			next.Diurnal = make(map[string]DiurnalSlot)
-		}
-		prevLoss := 0
-		if slot.LossPct != nil {
-			prevLoss = *slot.LossPct
-		}
-		blendedLoss := blendDiurnalInt(prevLoss, val, slot.UpdatedAt, now)
-		if slot.LossPct == nil {
-			blendedLoss = val
-		}
-		slot.LossPct = &blendedLoss
-		slot.Samples++
-		slot.UpdatedAt = nowUnix
-		next.Diurnal[bk] = slot
-		next.UpdatedAt = nowUnix
-		s.nodes[serverAddr] = next
-		s.dirty = true
-	}
+	s.mutateNodeLocked(serverAddr, now, true,
+		func(prev NodeFECMemory, exists bool, slot DiurnalSlot, slotExists bool, stale, slotStale bool) bool {
+			changed := !exists || prev.LossPct == nil || *prev.LossPct != val
+			slotChanged := !slotExists || slot.LossPct == nil || *slot.LossPct != val
+			return changed || stale || slotStale || slotChanged
+		},
+		func(next *NodeFECMemory, slot *DiurnalSlot) {
+			v := val
+			next.LossPct = &v
+			blended := val
+			if slot.LossPct != nil {
+				blended = blendDiurnalInt(*slot.LossPct, val, slot.UpdatedAt, now)
+			}
+			slot.LossPct = &blended
+		},
+	)
 }
 
 // UpdatePathResume records observed downlink bandwidth (Mbps) and minimum RTT (ms)
@@ -357,42 +368,27 @@ func (s *FECMemoryStore) UpdatePathResume(serverAddr string, downBWMbps, minRTTM
 	if s == nil || serverAddr == "" || downBWMbps < 10 || minRTTMs <= 0 {
 		return
 	}
-	if downBWMbps > 10000 {
-		downBWMbps = 10000
-	}
-	if minRTTMs > 5000 {
-		minRTTMs = 5000
-	}
+	downBWMbps = clampInt(downBWMbps, 10, 10000)
+	minRTTMs = clampInt(minRTTMs, 1, 5000)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	prev, exists := s.nodes[serverAddr]
-	// Avoid persisting a transient heavy-loss stall as the node's remembered capacity.
-	if exists && prev.LossPct != nil && *prev.LossPct >= 50 && downBWMbps < 30 {
+	if prev, exists := s.nodes[serverAddr]; exists && prev.LossPct != nil && *prev.LossPct >= 50 && downBWMbps < 30 {
+		// Avoid persisting a transient heavy-loss stall as the node's remembered capacity.
 		return
 	}
-	next := prev
-	changed := !exists || prev.DownBWMbps != downBWMbps || prev.MinRTTMs != minRTTMs
-	nowUnix := now.Unix()
-	staleTs := !exists || nowUnix-prev.UpdatedAt >= 300
-	bk := diurnalBucketKey(now)
-	slot, slotExists := prev.Diurnal[bk]
-	slotStale := !slotExists || nowUnix-slot.UpdatedAt >= 300
-	slotChanged := !slotExists || slot.DownBWMbps != downBWMbps || slot.MinRTTMs != minRTTMs
-	if changed || staleTs || slotStale || slotChanged {
-		next.DownBWMbps = downBWMbps
-		next.MinRTTMs = minRTTMs
-		if next.Diurnal == nil {
-			next.Diurnal = make(map[string]DiurnalSlot)
-		}
-		slot.DownBWMbps = blendDiurnalInt(slot.DownBWMbps, downBWMbps, slot.UpdatedAt, now)
-		slot.MinRTTMs = blendDiurnalInt(slot.MinRTTMs, minRTTMs, slot.UpdatedAt, now)
-		slot.Samples++
-		slot.UpdatedAt = nowUnix
-		next.Diurnal[bk] = slot
-		next.UpdatedAt = nowUnix
-		s.nodes[serverAddr] = next
-		s.dirty = true
-	}
+	s.mutateNodeLocked(serverAddr, now, true,
+		func(prev NodeFECMemory, exists bool, slot DiurnalSlot, slotExists bool, stale, slotStale bool) bool {
+			changed := !exists || prev.DownBWMbps != downBWMbps || prev.MinRTTMs != minRTTMs
+			slotChanged := !slotExists || slot.DownBWMbps != downBWMbps || slot.MinRTTMs != minRTTMs
+			return changed || stale || slotStale || slotChanged
+		},
+		func(next *NodeFECMemory, slot *DiurnalSlot) {
+			next.DownBWMbps = downBWMbps
+			next.MinRTTMs = minRTTMs
+			slot.DownBWMbps = blendDiurnalInt(slot.DownBWMbps, downBWMbps, slot.UpdatedAt, now)
+			slot.MinRTTMs = blendDiurnalInt(slot.MinRTTMs, minRTTMs, slot.UpdatedAt, now)
+		},
+	)
 }
 
 // ResolveResume returns cached (downBWMbps, minRTTMs) if fresh (<= fecMemFreshAge),
@@ -414,13 +410,8 @@ func (s *FECMemoryStore) ResolveResume(serverAddr string, now time.Time) (downBW
 	if age <= fecMemFreshAge && entry.DownBWMbps >= 10 && entry.MinRTTMs > 0 {
 		return entry.DownBWMbps, entry.MinRTTMs, true
 	}
-	if entry.Diurnal != nil {
-		if slot, ok := entry.Diurnal[diurnalBucketKey(now)]; ok && slot.UpdatedAt > 0 && slot.DownBWMbps >= 10 && slot.MinRTTMs > 0 {
-			slotAge := now.Sub(time.Unix(slot.UpdatedAt, 0))
-			if slotAge >= diurnalPriorMinAge && slotAge <= fecMemMaxAge {
-				return slot.DownBWMbps, slot.MinRTTMs, true
-			}
-		}
+	if slot, ok := diurnalPriorSlot(entry, now); ok && slot.DownBWMbps >= 10 && slot.MinRTTMs > 0 {
+		return slot.DownBWMbps, slot.MinRTTMs, true
 	}
 	return 0, 0, false
 }

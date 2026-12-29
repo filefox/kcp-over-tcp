@@ -3,12 +3,48 @@ package socks5
 import (
 	"context"
 	"net"
+	"net/netip"
 	"strconv"
 	"sync"
 	"time"
 
 	"kcp-over-tcp/internal/netbind"
+	"kcp-over-tcp/internal/tunnelproto"
 )
+
+const udpCacheTTL = 30 * time.Second
+
+type udpCacheEntry struct {
+	target    string
+	addr      *net.UDPAddr
+	expiresAt time.Time
+}
+
+type udpAddrCache struct {
+	entries [4]udpCacheEntry
+	next    int
+}
+
+func (c *udpAddrCache) get(target string, now time.Time) *net.UDPAddr {
+	for i := range c.entries {
+		e := &c.entries[i]
+		if e.addr != nil && e.target == target && now.Before(e.expiresAt) {
+			return e.addr
+		}
+	}
+	return nil
+}
+
+func (c *udpAddrCache) put(target string, addr *net.UDPAddr, now time.Time) {
+	for i := range c.entries {
+		if c.entries[i].target == target {
+			c.entries[i] = udpCacheEntry{target: target, addr: addr, expiresAt: now.Add(udpCacheTTL)}
+			return
+		}
+	}
+	c.entries[c.next] = udpCacheEntry{target: target, addr: addr, expiresAt: now.Add(udpCacheTTL)}
+	c.next = (c.next + 1) % len(c.entries)
+}
 
 // ServerOptions configures server-side outbound dialing for relayed streams.
 type ServerOptions struct {
@@ -64,6 +100,51 @@ func normalizeUDPAddrString(addr net.Addr) string {
 	return net.JoinHostPort(ip.String(), strconv.Itoa(ua.Port))
 }
 
+func stopOnContextDone(ctx context.Context, stop func()) {
+	<-ctx.Done()
+	stop()
+}
+
+func relayRemoteUDPToStream(udpConn net.PacketConn, stream net.Conn, stop func(), wg *sync.WaitGroup) {
+	defer wg.Done()
+	defer stop()
+	buf := make([]byte, MaxUDPPayload)
+	uc, isUDPConn := udpConn.(*net.UDPConn)
+	for {
+		if isUDPConn {
+			n, fromAP, err := uc.ReadFromUDPAddrPort(buf)
+			if err != nil {
+				return
+			}
+			if err := tunnelproto.WriteUDPFrameAddrPort(stream, fromAP, buf[:n]); err != nil {
+				return
+			}
+			continue
+		}
+		n, from, err := udpConn.ReadFrom(buf)
+		if err != nil {
+			return
+		}
+		if err := tunnelproto.WriteUDPFrame(stream, normalizeUDPAddrString(from), buf[:n]); err != nil {
+			return
+		}
+	}
+}
+
+func canWriteAddrPortDirect(family string, ap netip.AddrPort) bool {
+	if !ap.IsValid() {
+		return false
+	}
+	switch family {
+	case "udp4":
+		return ap.Addr().Unmap().Is4()
+	case "udp6":
+		return ap.Addr().Unmap().Is6()
+	default:
+		return true
+	}
+}
+
 func handleServerUDP(ctx context.Context, stream net.Conn, outboundIface string) {
 	udpConn, family, err := netbind.ListenPacket(ctx, outboundIface)
 	if err != nil {
@@ -79,45 +160,40 @@ func handleServerUDP(ctx context.Context, stream net.Conn, outboundIface string)
 		})
 	}
 
-	go func() {
-		<-ctx.Done()
-		stop()
-	}()
+	go stopOnContextDone(ctx, stop)
 
 	var wg sync.WaitGroup
 	wg.Add(1)
-	// Remote UDP target -> tunnel stream
-	go func() {
-		defer wg.Done()
-		defer stop()
-		buf := make([]byte, MaxUDPPayload)
-		for {
-			n, from, err := udpConn.ReadFrom(buf)
-			if err != nil {
-				return
-			}
-			if err := WriteUDPFrame(stream, normalizeUDPAddrString(from), buf[:n]); err != nil {
-				return
-			}
-		}
-	}()
+	go relayRemoteUDPToStream(udpConn, stream, stop, &wg)
 
-	// Tunnel stream -> remote UDP target
+	uc, isUDPConn := udpConn.(*net.UDPConn)
+	var cache udpAddrCache
 	payloadBuf := make([]byte, MaxUDPPayload)
 	for {
-		target, payload, err := ReadUDPFrame(stream, payloadBuf)
+		ap, dom, payload, err := tunnelproto.ReadUDPFrameAddrPort(stream, payloadBuf)
 		if err != nil {
 			break
 		}
-		rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
-		raddr, err := netbind.ResolveUDPAddr(rctx, target, outboundIface, family)
-		rcancel()
-		if err != nil {
+		if isUDPConn && canWriteAddrPortDirect(family, ap) {
+			_, _ = uc.WriteToUDPAddrPort(payload, ap)
 			continue
 		}
-		if _, err := udpConn.WriteTo(payload, raddr); err != nil {
-			continue
+		target := dom
+		if ap.IsValid() {
+			target = ap.String()
 		}
+		now := time.Now()
+		raddr := cache.get(target, now)
+		if raddr == nil {
+			rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
+			raddr, err = netbind.ResolveUDPAddr(rctx, target, outboundIface, family)
+			rcancel()
+			if err != nil {
+				continue
+			}
+			cache.put(target, raddr, now)
+		}
+		_, _ = udpConn.WriteTo(payload, raddr)
 	}
 	stop()
 	wg.Wait()

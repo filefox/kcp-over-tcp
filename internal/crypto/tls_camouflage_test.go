@@ -1209,6 +1209,23 @@ func TestTLSClientFinishedLengthsAndWireCipherSuite(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Complete: %v", err)
 	}
+	if !IsTLSChangeCipherSpecRecord([]byte{0x14, 0x03, 0x03, 0x00, 0x01, 0x01}) {
+		t.Fatal("exact 6-byte CCS record should match")
+	}
+	if !IsTLSChangeCipherSpecRecord(BuildTLSClientFinishedFlightForCipher(tlsCipherAES128GCM)) {
+		t.Fatal("coalesced CCS+Finished flight should match")
+	}
+	for _, bogus := range [][]byte{
+		{},
+		{0x14},
+		{0x14, 0x03, 0x03, 0x00, 0x01},
+		{0x14, 0x9f, 0x12, 0xab, 0xcd, 0xef, 0x01, 0x02},
+		{0x14, 0x03, 0x03, 0x00, 0x01, 0x02},
+	} {
+		if IsTLSChangeCipherSpecRecord(bogus) {
+			t.Fatalf("non-CCS payload %x falsely matched IsTLSChangeCipherSpecRecord", bogus)
+		}
+	}
 	if srvCipher.Name() != CipherAES128GCM || cliCipher.Name() != CipherAES128GCM {
 		t.Fatalf("tunnel ciphers = (%s, %s), want aes-128-gcm", srvCipher.Name(), cliCipher.Name())
 	}

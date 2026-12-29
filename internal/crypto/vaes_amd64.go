@@ -129,10 +129,11 @@ func ghashMulReflected(a, b [2]uint64) [2]uint64 {
 
 // buildGHASHTable8 computes reflected H^1..H^8 (each in the 2*H domain) and packs
 // them with Karatsuba mid terms into 8 256-bit YMM table entries:
-//   tbl[0] = [H^8, H^7], tbl[1] = [H^8.mid, H^7.mid]
-//   tbl[2] = [H^6, H^5], tbl[3] = [H^6.mid, H^5.mid]
-//   tbl[4] = [H^4, H^3], tbl[5] = [H^4.mid, H^3.mid]
-//   tbl[6] = [H^2, H^1], tbl[7] = [H^2.mid, H^1.mid]
+//
+//	tbl[0] = [H^8, H^7], tbl[1] = [H^8.mid, H^7.mid]
+//	tbl[2] = [H^6, H^5], tbl[3] = [H^6.mid, H^5.mid]
+//	tbl[4] = [H^4, H^3], tbl[5] = [H^4.mid, H^3.mid]
+//	tbl[6] = [H^2, H^1], tbl[7] = [H^2.mid, H^1.mid]
 func buildGHASHTable8(hRaw [16]byte, tbl *[8][32]byte) {
 	// Byte-swap hRaw into little-endian 128-bit polynomial representation.
 	var h [2]uint64

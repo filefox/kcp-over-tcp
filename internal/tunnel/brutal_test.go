@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,12 +22,12 @@ import (
 )
 
 type stubPacketConn struct {
-	written int
+	written atomic.Int64
 }
 
 func (s *stubPacketConn) ReadFrom(p []byte) (int, net.Addr, error) { return 0, nil, nil }
 func (s *stubPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	s.written += len(p)
+	s.written.Add(int64(len(p)))
 	return len(p), nil
 }
 func (s *stubPacketConn) Close() error                       { return nil }
@@ -380,15 +381,15 @@ func TestAutoFECParityPruningAndHysteresis(t *testing.T) {
 	}
 
 	// 4. With activeFECPct == 0, all 3 parity shards (seqid 10, 11, 12 in shardSize=13) must be pruned!
-	beforeBytes := stub.written
+	beforeBytes := int(stub.written.Load())
 	for pIdx := uint32(0); pIdx < 3; pIdx++ {
 		_, err := pacer.WriteTo(makeFECParityPkt(10+pIdx, 1200), peer)
 		if err != nil {
 			t.Fatalf("WriteTo parity %d: %v", pIdx, err)
 		}
 	}
-	if stub.written != beforeBytes {
-		t.Fatalf("expected 0 parity bytes written when activeFECPct=0, wrote %d", stub.written-beforeBytes)
+	if int(stub.written.Load()) != beforeBytes {
+		t.Fatalf("expected 0 parity bytes written when activeFECPct=0, wrote %d", int(stub.written.Load())-beforeBytes)
 	}
 	if st := pacer.Stats(); st.PrunedFECPackets != 3 || st.ActiveFECPct != 0 || st.ActiveParityShards != 0 {
 		t.Fatalf("unexpected stats after pruning: pruned=%d activePct=%d activeParity=%d", st.PrunedFECPackets, st.ActiveFECPct, st.ActiveParityShards)
@@ -413,12 +414,12 @@ func TestAutoFECParityPruningAndHysteresis(t *testing.T) {
 	if got := hp.activeFECPct.Load(); got != 30 {
 		t.Fatalf("expected instant scale-up to activeFECPct=30%% on 50%% loss spike, got %d%%", got)
 	}
-	beforeBytes = stub.written
+	beforeBytes = int(stub.written.Load())
 	for pIdx := uint32(0); pIdx < 3; pIdx++ {
 		_, _ = pacer.WriteTo(makeFECParityPkt(23+pIdx, 1200), peer)
 	}
-	if stub.written-beforeBytes != 3*1200 {
-		t.Fatalf("expected all 3 parity shards sent after scale-up, wrote %d bytes", stub.written-beforeBytes)
+	if int(stub.written.Load())-beforeBytes != 3*1200 {
+		t.Fatalf("expected all 3 parity shards sent after scale-up, wrote %d bytes", int(stub.written.Load())-beforeBytes)
 	}
 
 	// 6. Verify auto_fec: false disables pruning completely.
@@ -443,9 +444,9 @@ func TestAutoFECParityPruningAndHysteresis(t *testing.T) {
 	if got := hp2.activeFECPct.Load(); got != 30 {
 		t.Fatalf("auto_fec=false should keep activeFECPct=30%%, got %d%%", got)
 	}
-	before2 := stub2.written
+	before2 := int(stub2.written.Load())
 	_, _ = pacerStatic.WriteTo(makeFECParityPkt(10, 1200), peer)
-	if stub2.written-before2 != 1200 || pacerStatic.Stats().PrunedFECPackets != 0 {
+	if int(stub2.written.Load())-before2 != 1200 || pacerStatic.Stats().PrunedFECPackets != 0 {
 		t.Fatalf("auto_fec=false must never prune parity packets")
 	}
 }
@@ -496,6 +497,7 @@ func TestAutoFECEndToEndKCPCompat(t *testing.T) {
 	// Force server sender to 0% FEC immediately to verify kcp-go FEC 10/3 decoder compatibility!
 	srv.paced.fecDownWarmup = 0
 	srv.paced.fecDownStep = time.Millisecond
+	srv.paced.fecIdleReset = 0
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() { _ = srv.Serve(ctx) }()
@@ -551,15 +553,24 @@ func TestAutoFECEndToEndKCPCompat(t *testing.T) {
 	// overwrite ActiveFECPct back to 30% mid-transfer.
 	deadline := time.Now().Add(500 * time.Millisecond)
 	for {
+		ctrlInFlight := false
+		for _, sl := range pool.slots {
+			if sl.ctrlStreams.Load() > 0 {
+				ctrlInFlight = true
+			}
+		}
+		if pool.expressSlot != nil && pool.expressSlot.ctrlStreams.Load() > 0 {
+			ctrlInFlight = true
+		}
 		srv.paced.peersMu.RLock()
 		if len(srv.paced.hosts) == 0 {
 			srv.paced.peersMu.RUnlock()
 			t.Fatal("expected server hostPacer to be registered after ping")
 		}
-		allReady := true
+		allReady := !ctrlInFlight
 		for _, hp := range srv.paced.hosts {
 			hp.mu.Lock()
-			ready := hp.fecColdFastConverge || hp.fecWarmupDone
+			ready := hp.dynamicFEC.Load() && (hp.fecColdFastConverge || hp.fecWarmupDone)
 			hp.mu.Unlock()
 			if !ready {
 				allReady = false
@@ -812,7 +823,7 @@ func TestAutoFECIdleRestoreAndSparseProtection(t *testing.T) {
 	time.Sleep(90 * time.Millisecond) // total ~140ms >= 120ms fecIdleReset without continuous flow
 
 	// Parity packet arriving right after idle must NOT be pruned and must restore full 10/3 (30%)!
-	beforeBytes := stub.written
+	beforeBytes := int(stub.written.Load())
 	for pIdx := uint32(0); pIdx < 3; pIdx++ {
 		_, err := pacer.WriteTo(makeFECParityPkt(36+pIdx, 1200), peer)
 		if err != nil {
@@ -822,8 +833,8 @@ func TestAutoFECIdleRestoreAndSparseProtection(t *testing.T) {
 	if got := hp.activeFECPct.Load(); got != 30 {
 		t.Fatalf("expected idle reset to restore activeFECPct=30%%, got %d%%", got)
 	}
-	if stub.written-beforeBytes != 3*1200 {
-		t.Fatalf("expected all 3 parity shards sent after idle reset, wrote %d bytes", stub.written-beforeBytes)
+	if int(stub.written.Load())-beforeBytes != 3*1200 {
+		t.Fatalf("expected all 3 parity shards sent after idle reset, wrote %d bytes", int(stub.written.Load())-beforeBytes)
 	}
 }
 
@@ -1471,10 +1482,10 @@ func (f *fakeAckPacketConn) Close() error {
 	f.once.Do(func() { close(f.closed) })
 	return nil
 }
-func (f *fakeAckPacketConn) LocalAddr() net.Addr                { return &net.UDPAddr{} }
-func (f *fakeAckPacketConn) SetDeadline(time.Time) error        { return nil }
-func (f *fakeAckPacketConn) SetReadDeadline(time.Time) error    { return nil }
-func (f *fakeAckPacketConn) SetWriteDeadline(time.Time) error   { return nil }
+func (f *fakeAckPacketConn) LocalAddr() net.Addr              { return &net.UDPAddr{} }
+func (f *fakeAckPacketConn) SetDeadline(time.Time) error      { return nil }
+func (f *fakeAckPacketConn) SetReadDeadline(time.Time) error  { return nil }
+func (f *fakeAckPacketConn) SetWriteDeadline(time.Time) error { return nil }
 
 func makeFECACKPkt(conv, ts, sn, una uint32) []byte {
 	pkt := make([]byte, 8+kcpMinHeader)
@@ -1789,7 +1800,7 @@ func TestHighLossPureACKRedundancy(t *testing.T) {
 
 	check := func(name string, loss float64, hasRX bool, congested bool, wantDup int32, wantPkts int) {
 		t.Helper()
-		stub.written = 0
+		stub.written.Store(0)
 		hp.mu.Lock()
 		hp.lossEWMA = loss
 		hp.rxLossHasSample.Store(hasRX)
@@ -1809,9 +1820,10 @@ func TestHighLossPureACKRedundancy(t *testing.T) {
 		if _, err := pacer.WriteTo(ackPkt, peer); err != nil {
 			t.Fatalf("%s: WriteTo: %v", name, err)
 		}
-		gotSent := stub.written / len(ackPkt)
-		if stub.written != wantPkts*len(ackPkt) {
-			t.Fatalf("%s: WriteTo emitted %d packets (%d bytes), want %d", name, gotSent, stub.written, wantPkts)
+		written := int(stub.written.Load())
+		gotSent := written / len(ackPkt)
+		if written != wantPkts*len(ackPkt) {
+			t.Fatalf("%s: WriteTo emitted %d packets (%d bytes), want %d", name, gotSent, written, wantPkts)
 		}
 	}
 
@@ -3968,11 +3980,11 @@ func TestLosslessRateProtectionBreaksFrozenLossEWMASpiral(t *testing.T) {
 	hp.minSRTTAt = now
 	hp.srttElevatedSince = now.Add(-time.Second)
 	hp.srttElevatedMinMs = 160
-	hp.lossEWMA = 0.03           // frozen elevated lossEWMA
+	hp.lossEWMA = 0.03 // frozen elevated lossEWMA
 	hp.peerRawLossValid = true
 	hp.peerRawLastAt = now
-	hp.peerRawLoss = 0.04        // mild FEC-covered physical loss
-	hp.cleanRetransStreak = 1    // prior clean KCP window
+	hp.peerRawLoss = 0.04     // mild FEC-covered physical loss
+	hp.cleanRetransStreak = 1 // prior clean KCP window
 	hp.rttBloatStreak = 2
 	hp.cruiseUntil = now.Add(10 * time.Second)
 	pacer.updateWireBpsLocked(hp)

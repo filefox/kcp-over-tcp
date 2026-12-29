@@ -99,11 +99,11 @@ func FuzzClientHelloReassembly(f *testing.F) {
 
 			seq := isnC + 1 + uint32(int32(off))
 			_, _, _, _, _ = pe.ingestTLSClientHello(seq, payload)
-			if len(pe.chBuf) > maxPendingTLSClientHello {
-				t.Fatalf("chBuf len %d > max %d", len(pe.chBuf), maxPendingTLSClientHello)
+			if len(pe.chReasm.buf) > maxPendingTLSClientHello {
+				t.Fatalf("chBuf len %d > max %d", len(pe.chReasm.buf), maxPendingTLSClientHello)
 			}
-			if len(pe.chOOO) > maxPendingTLSOOO {
-				t.Fatalf("chOOO len %d > max %d", len(pe.chOOO), maxPendingTLSOOO)
+			if len(pe.chReasm.ooo) > maxPendingTLSOOO {
+				t.Fatalf("chOOO len %d > max %d", len(pe.chReasm.ooo), maxPendingTLSOOO)
 			}
 		}
 	})
@@ -160,11 +160,11 @@ func FuzzServerHelloReassembly(f *testing.F) {
 
 			seq := isnS + 1 + uint32(int32(off))
 			_, _, _, _ = cli.ingestServerHelloLocked(seq, payload)
-			if len(cli.shBuf) > maxClientSHReasm {
-				t.Fatalf("shBuf len %d > max %d", len(cli.shBuf), maxClientSHReasm)
+			if len(cli.shReasm.buf) > maxClientSHReasm {
+				t.Fatalf("shBuf len %d > max %d", len(cli.shReasm.buf), maxClientSHReasm)
 			}
-			if len(cli.shOOO) > maxClientSHOOO {
-				t.Fatalf("shOOO len %d > max %d", len(cli.shOOO), maxClientSHOOO)
+			if len(cli.shReasm.ooo) > maxClientSHOOO {
+				t.Fatalf("shOOO len %d > max %d", len(cli.shReasm.ooo), maxClientSHOOO)
 			}
 		}
 	})
@@ -228,24 +228,24 @@ func FuzzServerHandleFrameUntrusted(f *testing.F) {
 	}
 	keyV2 := PeerKey{IP: cliIP, Port: 50001}
 	peerV2 := &activePeer{
-		key:       keyV2,
-		addr:      NewPeerAddr(cliIP, 50001),
-		srcMAC:    [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x55},
-		tpl:       packet.NewHeaderTemplate(srvMAC, cliMAC, srvIP, cliIP, 443, 50001),
-		cipher:    v2Cipher,
-		createdAt: time.Now(),
+		key:        keyV2,
+		addr:       NewPeerAddr(cliIP, 50001),
+		srcMAC:     [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x55},
+		tcpSession: tcpSession{tpl: packet.NewHeaderTemplate(srvMAC, cliMAC, srvIP, cliIP, 443, 50001)},
+		cipher:     v2Cipher,
+		createdAt:  time.Now(),
 	}
 	peerV2.rcvNxtAtomic.Store(1001)
 	peerV2.winTrack.init(serverProfileLinux.initWindow(false), serverProfileLinux.maxWin, serverProfileLinux.wscale)
 
 	keyRaw := PeerKey{IP: cliIP, Port: 50002}
 	peerRaw := &activePeer{
-		key:       keyRaw,
-		addr:      NewPeerAddr(cliIP, 50002),
-		srcMAC:    [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x55},
-		tpl:       packet.NewHeaderTemplate(srvMAC, cliMAC, srvIP, cliIP, 443, 50002),
-		cipher:    rawCipher,
-		createdAt: time.Now(),
+		key:        keyRaw,
+		addr:       NewPeerAddr(cliIP, 50002),
+		srcMAC:     [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x55},
+		tcpSession: tcpSession{tpl: packet.NewHeaderTemplate(srvMAC, cliMAC, srvIP, cliIP, 443, 50002)},
+		cipher:     rawCipher,
+		createdAt:  time.Now(),
 	}
 	peerRaw.rcvNxtAtomic.Store(3001)
 	peerRaw.winTrack.init(serverProfileLinux.initWindow(false), serverProfileLinux.maxWin, serverProfileLinux.wscale)

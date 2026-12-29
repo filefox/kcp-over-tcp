@@ -1,8 +1,8 @@
 package crypto
 
 const (
-	replayRingWords  = 128 // 128 * 64 = 8192 bits (1 KiB); power-of-two for bitmask indexing
-	replayRingMask   = replayRingWords - 1
+	replayRingWords = 128 // 128 * 64 = 8192 bits (1 KiB); power-of-two for bitmask indexing
+	replayRingMask  = replayRingWords - 1
 	// ReplayWindowSize is the exact RFC 6479 non-aliasing sliding window capacity:
 	// (replayRingWords - 1) * 64 = 8128 packets (~300ms reordering tolerance at 300 Mbps,
 	// ~90ms at 1000 Mbps) while keeping Check/Accept O(1) with 0 allocations.

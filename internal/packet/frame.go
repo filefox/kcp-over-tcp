@@ -28,8 +28,8 @@ const (
 	MaxTCPPayloadV6    = 1440 // 1500 - IPv6(40) - TCP(20)
 	AEADHeaderLen      = 9
 	AEADTagLen         = 16
-	MaxPlaintextLen    = MaxTCPPayload - AEADHeaderLen - AEADTagLen    // 1435
-	MaxPlaintextLenV6  = MaxTCPPayloadV6 - AEADHeaderLen - AEADTagLen  // 1415
+	MaxPlaintextLen    = MaxTCPPayload - AEADHeaderLen - AEADTagLen   // 1435
+	MaxPlaintextLenV6  = MaxTCPPayloadV6 - AEADHeaderLen - AEADTagLen // 1415
 	TLSRecordHeaderLen = 5
 	TLSDataHeaderLen   = TLSRecordHeaderLen + 8                          // 13 (5B TLS hdr + 8B masked counter)
 	MaxTLSPlaintextLen = MaxTCPPayload - TLSDataHeaderLen - AEADTagLen   // 1431
@@ -498,6 +498,17 @@ const (
 // When totalPayloadLen <= segPayloadLen, vnetDst is zeroed and a regular header is built
 // (with TCP checksum left to caller or callers should use BuildDataFrameWithOpts for singletons).
 func (t *HeaderTemplate) BuildGSOSuperHeader(hdrDst []byte, vnetDst *[10]byte, segPayloadLen, totalPayloadLen int, seq, ack uint32, flags uint8, window uint16, ipID uint16) (int, error) {
+	return t.buildGSOSuperHeaderInternal(hdrDst, vnetDst, segPayloadLen, totalPayloadLen, seq, ack, flags, window, false, 0, 0, ipID)
+}
+
+// BuildGSOSuperHeaderWithTS writes a 10-byte Linux virtio_net_hdr and an
+// Ethernet+IP+TCP(32B with RFC 7323 Timestamps) header into hdrDst for
+// zero-copy scatter-gather GSO TX on timestamp-enabled connections.
+func (t *HeaderTemplate) BuildGSOSuperHeaderWithTS(hdrDst []byte, vnetDst *[10]byte, segPayloadLen, totalPayloadLen int, seq, ack uint32, flags uint8, window uint16, tsVal, tsEcr uint32, ipID uint16) (int, error) {
+	return t.buildGSOSuperHeaderInternal(hdrDst, vnetDst, segPayloadLen, totalPayloadLen, seq, ack, flags, window, true, tsVal, tsEcr, ipID)
+}
+
+func (t *HeaderTemplate) buildGSOSuperHeaderInternal(hdrDst []byte, vnetDst *[10]byte, segPayloadLen, totalPayloadLen int, seq, ack uint32, flags uint8, window uint16, tsOn bool, tsVal, tsEcr uint32, ipID uint16) (int, error) {
 	if totalPayloadLen <= segPayloadLen || segPayloadLen <= 0 {
 		return 0, ErrPayloadTooLarge
 	}
@@ -505,11 +516,25 @@ func (t *HeaderTemplate) BuildGSOSuperHeader(hdrDst []byte, vnetDst *[10]byte, s
 		return 0, fmt.Errorf("%w: GSO total %d > 64000", ErrPayloadTooLarge, totalPayloadLen)
 	}
 	h := t.HeaderLen()
-	if len(hdrDst) < h {
+	optLen := 0
+	if tsOn {
+		optLen = 12
+	}
+	fullHdrLen := h + optLen
+	if len(hdrDst) < fullHdrLen {
 		return 0, ErrBufferTooSmall
 	}
 	copy(hdrDst[:h], t.hdr[:h])
-	tcpLen := TCPHeaderLen + totalPayloadLen
+	if tsOn {
+		hdrDst[h] = 0x01
+		hdrDst[h+1] = 0x01
+		hdrDst[h+2] = 0x08
+		hdrDst[h+3] = 0x0A
+		binary.BigEndian.PutUint32(hdrDst[h+4:h+8], tsVal)
+		binary.BigEndian.PutUint32(hdrDst[h+8:h+12], tsEcr)
+	}
+	tcpHdrLen := TCPHeaderLen + optLen
+	tcpLen := tcpHdrLen + totalPayloadLen
 	var gsoType uint8
 	var tcpOff int
 	if t.isV6 {
@@ -528,18 +553,18 @@ func (t *HeaderTemplate) BuildGSOSuperHeader(hdrDst []byte, vnetDst *[10]byte, s
 	}
 	binary.BigEndian.PutUint32(hdrDst[tcpOff+4:tcpOff+8], seq)
 	binary.BigEndian.PutUint32(hdrDst[tcpOff+8:tcpOff+12], ack)
-	hdrDst[tcpOff+12] = 5 << 4
+	hdrDst[tcpOff+12] = uint8(tcpHdrLen/4) << 4
 	hdrDst[tcpOff+13] = flags
 	binary.BigEndian.PutUint16(hdrDst[tcpOff+14:tcpOff+16], window)
 	binary.BigEndian.PutUint16(hdrDst[tcpOff+16:tcpOff+18], TCPPseudoHeaderChecksum(t.pseudoSum, tcpLen))
 
 	vnetDst[0] = virtioNetHdrFNeedsCsum
 	vnetDst[1] = gsoType
-	binary.LittleEndian.PutUint16(vnetDst[2:4], uint16(h))
+	binary.LittleEndian.PutUint16(vnetDst[2:4], uint16(fullHdrLen))
 	binary.LittleEndian.PutUint16(vnetDst[4:6], uint16(segPayloadLen))
 	binary.LittleEndian.PutUint16(vnetDst[6:8], uint16(tcpOff))
 	binary.LittleEndian.PutUint16(vnetDst[8:10], 16)
-	return h, nil
+	return fullHdrLen, nil
 }
 
 // TCPOptions holds parsed TCP SYN/SYN-ACK header options from a peer.
@@ -657,84 +682,93 @@ func parseFrameInternal(raw []byte, verifyChecksums bool, forceTCPChecksum bool,
 	return parseIPInternal(raw[l3Off:], etherType, verifyChecksums, forceTCPChecksum, out)
 }
 
-func parseIPInternal(ipHdr []byte, etherType uint16, verifyChecksums bool, forceTCPChecksum bool, out *ParsedFrame) error {
-	var tcpSeg []byte
-	var totalIPLen int
-	var pseudoSum uint32
+func parseIPv4Segment(ipHdr []byte, verifyChecksums bool, out *ParsedFrame) (tcpSeg []byte, totalIPLen int, pseudoSum uint32, err error) {
+	if len(ipHdr) < IPv4HeaderLen {
+		return nil, 0, 0, ErrFrameTruncated
+	}
+	version := ipHdr[0] >> 4
+	ihl := int(ipHdr[0]&0x0F) * 4
+	if version != 4 || ihl < IPv4HeaderLen {
+		return nil, 0, 0, ErrBadIPv4Header
+	}
+	totalIPLen = int(binary.BigEndian.Uint16(ipHdr[2:4]))
+	if totalIPLen < ihl+TCPHeaderLen || totalIPLen > len(ipHdr) {
+		return nil, 0, 0, ErrBadIPv4Header
+	}
+	if ipHdr[9] != ProtoTCP {
+		return nil, 0, 0, ErrNotTCP
+	}
+	if verifyChecksums && IPv4Checksum(ipHdr[:ihl]) != 0 {
+		return nil, 0, 0, ErrBadIPv4Checksum
+	}
+	var src4, dst4 [4]byte
+	copy(src4[:], ipHdr[12:16])
+	copy(dst4[:], ipHdr[16:20])
+	out.SrcIP = netip.AddrFrom4(src4)
+	out.DstIP = netip.AddrFrom4(dst4)
+	return ipHdr[ihl:totalIPLen], totalIPLen, PseudoHeaderSum(src4, dst4, ProtoTCP), nil
+}
 
+func parseIPv6Segment(ipHdr []byte, out *ParsedFrame) (tcpSeg []byte, totalIPLen int, pseudoSum uint32, err error) {
+	if len(ipHdr) < IPv6HeaderLen {
+		return nil, 0, 0, ErrFrameTruncated
+	}
+	if (ipHdr[0] >> 4) != 6 {
+		return nil, 0, 0, ErrBadIPv6Header
+	}
+	payloadLen := int(binary.BigEndian.Uint16(ipHdr[4:6]))
+	totalIPLen = IPv6HeaderLen + payloadLen
+	if payloadLen < TCPHeaderLen || totalIPLen > len(ipHdr) {
+		return nil, 0, 0, ErrBadIPv6Header
+	}
+	nextHdr := ipHdr[6]
+	off := IPv6HeaderLen
+	for hops := 0; nextHdr != ProtoTCP && hops < 4; hops++ {
+		switch nextHdr {
+		case ipv6NextHopByHop, ipv6NextRouting, ipv6NextDestOpts:
+			if off+2 > totalIPLen {
+				return nil, 0, 0, ErrBadIPv6Header
+			}
+			extLen := (int(ipHdr[off+1]) + 1) * 8
+			if off+extLen > totalIPLen {
+				return nil, 0, 0, ErrBadIPv6Header
+			}
+			nextHdr = ipHdr[off]
+			off += extLen
+		case ipv6NextFragment:
+			return nil, 0, 0, ErrBadIPv6Header
+		default:
+			return nil, 0, 0, ErrNotTCP
+		}
+	}
+	if nextHdr != ProtoTCP {
+		return nil, 0, 0, ErrNotTCP
+	}
+	var src16, dst16 [16]byte
+	copy(src16[:], ipHdr[8:24])
+	copy(dst16[:], ipHdr[24:40])
+	out.SrcIP = netip.AddrFrom16(src16)
+	out.DstIP = netip.AddrFrom16(dst16)
+	return ipHdr[off:totalIPLen], totalIPLen, PseudoHeaderSumV6(src16, dst16, ProtoTCP), nil
+}
+
+func parseIPInternal(ipHdr []byte, etherType uint16, verifyChecksums bool, forceTCPChecksum bool, out *ParsedFrame) error {
+	var (
+		tcpSeg     []byte
+		totalIPLen int
+		pseudoSum  uint32
+		err        error
+	)
 	switch etherType {
 	case EtherTypeIPv4:
-		if len(ipHdr) < IPv4HeaderLen {
-			return ErrFrameTruncated
-		}
-		version := ipHdr[0] >> 4
-		ihl := int(ipHdr[0]&0x0F) * 4
-		if version != 4 || ihl < IPv4HeaderLen {
-			return ErrBadIPv4Header
-		}
-		totalIPLen = int(binary.BigEndian.Uint16(ipHdr[2:4]))
-		if totalIPLen < ihl+TCPHeaderLen || totalIPLen > len(ipHdr) {
-			return ErrBadIPv4Header
-		}
-		if ipHdr[9] != ProtoTCP {
-			return ErrNotTCP
-		}
-		if verifyChecksums && IPv4Checksum(ipHdr[:ihl]) != 0 {
-			return ErrBadIPv4Checksum
-		}
-		var src4, dst4 [4]byte
-		copy(src4[:], ipHdr[12:16])
-		copy(dst4[:], ipHdr[16:20])
-		out.SrcIP = netip.AddrFrom4(src4)
-		out.DstIP = netip.AddrFrom4(dst4)
-		tcpSeg = ipHdr[ihl:totalIPLen]
-		pseudoSum = PseudoHeaderSum(src4, dst4, ProtoTCP)
-
+		tcpSeg, totalIPLen, pseudoSum, err = parseIPv4Segment(ipHdr, verifyChecksums, out)
 	case EtherTypeIPv6:
-		if len(ipHdr) < IPv6HeaderLen {
-			return ErrFrameTruncated
-		}
-		if (ipHdr[0] >> 4) != 6 {
-			return ErrBadIPv6Header
-		}
-		payloadLen := int(binary.BigEndian.Uint16(ipHdr[4:6]))
-		totalIPLen = IPv6HeaderLen + payloadLen
-		if payloadLen < TCPHeaderLen || totalIPLen > len(ipHdr) {
-			return ErrBadIPv6Header
-		}
-		nextHdr := ipHdr[6]
-		off := IPv6HeaderLen
-		for hops := 0; nextHdr != ProtoTCP && hops < 4; hops++ {
-			switch nextHdr {
-			case ipv6NextHopByHop, ipv6NextRouting, ipv6NextDestOpts:
-				if off+2 > totalIPLen {
-					return ErrBadIPv6Header
-				}
-				extLen := (int(ipHdr[off+1]) + 1) * 8
-				if off+extLen > totalIPLen {
-					return ErrBadIPv6Header
-				}
-				nextHdr = ipHdr[off]
-				off += extLen
-			case ipv6NextFragment:
-				return ErrBadIPv6Header
-			default:
-				return ErrNotTCP
-			}
-		}
-		if nextHdr != ProtoTCP {
-			return ErrNotTCP
-		}
-		var src16, dst16 [16]byte
-		copy(src16[:], ipHdr[8:24])
-		copy(dst16[:], ipHdr[24:40])
-		out.SrcIP = netip.AddrFrom16(src16)
-		out.DstIP = netip.AddrFrom16(dst16)
-		tcpSeg = ipHdr[off:totalIPLen]
-		pseudoSum = PseudoHeaderSumV6(src16, dst16, ProtoTCP)
-
+		tcpSeg, totalIPLen, pseudoSum, err = parseIPv6Segment(ipHdr, out)
 	default:
 		return ErrNotIPv4
+	}
+	if err != nil {
+		return err
 	}
 
 	if len(tcpSeg) < TCPHeaderLen {

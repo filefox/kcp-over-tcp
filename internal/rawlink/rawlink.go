@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"sort"
 	"strings"
+	"time"
 )
 
 // ErrGSOUnsupported is returned by GSOBatchWriter when the kernel/NIC rejects
@@ -18,6 +19,13 @@ type RawLink interface {
 	ZeroCopyReadPacketData() ([]byte, error)
 	WritePacketData(data []byte) error
 	Close() error
+}
+
+// ZeroCopyPacketReader is optionally implemented by RawLink backends (such as
+// Linux TPACKET_V3 mmap rings) that can invoke fn with a direct ring-buffer view
+// guaranteed valid for the duration of fn without an intermediate frame copy.
+type ZeroCopyPacketReader interface {
+	ReadPacketZeroCopy(fn func(raw []byte)) error
 }
 
 // BatchWriter is optionally implemented by RawLink backends that can transmit
@@ -300,6 +308,64 @@ func parseOverrideIP(s string) (netip.Addr, error) {
 		return netip.Addr{}, fmt.Errorf("invalid IP %q", s)
 	}
 	return ip.Unmap(), nil
+}
+
+type netEnvQuery struct {
+	targetIP    netip.Addr
+	localIP     netip.Addr
+	hasLocalIP  bool
+	isV6        bool
+	needGateway bool
+}
+
+func parseNetEnvQuery(targetIP netip.Addr, localIPOverride string) (netEnvQuery, error) {
+	var q netEnvQuery
+	if localIPOverride != "" {
+		ip, err := parseOverrideIP(localIPOverride)
+		if err != nil {
+			return q, err
+		}
+		q.localIP = ip
+		q.hasLocalIP = true
+	}
+	if targetIP.IsValid() {
+		targetIP = targetIP.Unmap()
+	}
+	q.targetIP = targetIP
+	q.isV6 = (targetIP.IsValid() && targetIP.Is6()) || (q.hasLocalIP && q.localIP.Is6())
+	q.needGateway = targetIP.IsValid() && !targetIP.IsUnspecified()
+	return q, nil
+}
+
+func findInterfaceByIP(want netip.Addr) (*net.Interface, error) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	for i := range ifaces {
+		if interfaceHasIP(&ifaces[i], want) {
+			return &ifaces[i], nil
+		}
+	}
+	return nil, fmt.Errorf("no interface has IP %s", want)
+}
+
+func pollNeighborMAC(attempts int, interval time.Duration, warm func(), lookup func() ([6]byte, bool, error)) ([6]byte, bool, error) {
+	mac, ok, err := lookup()
+	if err != nil || ok {
+		return mac, ok, err
+	}
+	if warm != nil {
+		warm()
+	}
+	for i := 0; i < attempts; i++ {
+		time.Sleep(interval)
+		mac, ok, err = lookup()
+		if err == nil && ok {
+			return mac, true, nil
+		}
+	}
+	return [6]byte{}, false, nil
 }
 
 func interfaceIPv4(iface *net.Interface) (netip.Addr, error) {

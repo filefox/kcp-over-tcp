@@ -2,7 +2,6 @@ package faketcp
 
 import (
 	"context"
-	"io"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -126,10 +125,8 @@ func (s *ServerConn) startFallback(key PeerKey, pe *pendingEntry, pkt *packet.Pa
 		doneCh:   make(chan struct{}),
 	}
 	fp.peerTS.Store(pe.peerOffer.TSVal)
-	if fp.tsOn && len(pkt.Options) > 0 {
-		if opt := packet.ParseTCPOptions(pkt.Options); opt.TS {
-			fp.peerTS.Store(opt.TSVal)
-		}
+	if fp.tsOn {
+		updatePeerTS(&fp.peerTS, pkt.Options)
 	}
 	fp.ipID.Store(pe.ipID.Load())
 	fp.winTrack.init(serverProfileLinux.initWindow(pe.tpl.IsIPv6()), serverProfileLinux.maxWin, serverProfileLinux.wscale)
@@ -158,10 +155,8 @@ func (s *ServerConn) handleFallbackFrame(fp *fallbackPeer, pkt *packet.ParsedFra
 		fp.close()
 		return
 	}
-	if fp.tsOn && len(pkt.Options) > 0 {
-		if opt := packet.ParseTCPOptions(pkt.Options); opt.TS {
-			fp.peerTS.Store(opt.TSVal)
-		}
+	if fp.tsOn {
+		updatePeerTS(&fp.peerTS, pkt.Options)
 	}
 	hasFIN := (pkt.Flags & packet.FlagFIN) != 0
 	if len(pkt.Payload) == 0 && !hasFIN {
@@ -264,6 +259,48 @@ func (s *ServerConn) sendFallbackData(fp *fallbackPeer, data []byte) {
 	}
 }
 
+func (s *ServerConn) cancelFallbackDialOnClose(fp *fallbackPeer, dialCtx context.Context, dialCancel context.CancelFunc) {
+	select {
+	case <-fp.doneCh:
+		dialCancel()
+	case <-s.doneCh:
+		dialCancel()
+	case <-dialCtx.Done():
+	}
+}
+
+func (s *ServerConn) forwardFallbackToUpstream(fp *fallbackPeer, up net.Conn) {
+	for {
+		select {
+		case <-fp.doneCh:
+			return
+		case <-s.doneCh:
+			_ = up.Close()
+			return
+		case <-fp.finCh:
+			for {
+				select {
+				case chunk := <-fp.inCh:
+					if _, err := up.Write(chunk); err != nil {
+						_ = up.Close()
+						return
+					}
+				default:
+					if tc, ok := up.(*net.TCPConn); ok {
+						_ = tc.CloseWrite()
+					}
+					return
+				}
+			}
+		case chunk := <-fp.inCh:
+			if _, err := up.Write(chunk); err != nil {
+				_ = up.Close()
+				return
+			}
+		}
+	}
+}
+
 func (s *ServerConn) runFallback(fp *fallbackPeer) {
 	defer func() {
 		fp.close()
@@ -273,8 +310,6 @@ func (s *ServerConn) runFallback(fp *fallbackPeer) {
 		s.mu.Unlock()
 	}()
 
-	// Wait for first in-order byte from prober (immediate in normal case; waits for
-	// missing segment 1 if segment 2 arrived out-of-order first).
 	var initial []byte
 	select {
 	case initial = <-fp.inCh:
@@ -287,15 +322,8 @@ func (s *ServerConn) runFallback(fp *fallbackPeer) {
 	}
 
 	dialCtx, dialCancel := context.WithTimeout(context.Background(), fallbackDialTimeout)
-	go func() {
-		select {
-		case <-fp.doneCh:
-			dialCancel()
-		case <-s.doneCh:
-			dialCancel()
-		case <-dialCtx.Done():
-		}
-	}()
+	go s.cancelFallbackDialOnClose(fp, dialCtx, dialCancel)
+
 	dialer := netbind.NewDialer(fallbackDialTimeout, s.cfg.OutboundInterface)
 	up, err := dialer.DialContext(dialCtx, "tcp", s.cfg.FallbackAddr)
 	dialCancel()
@@ -311,41 +339,8 @@ func (s *ServerConn) runFallback(fp *fallbackPeer) {
 		return
 	}
 
-	// Forward subsequent prober payloads (e.g. TLS CCS+Finished+HTTP GET) to fallback server.
-	go func() {
-		for {
-			select {
-			case <-fp.doneCh:
-				return
-			case <-s.doneCh:
-				_ = up.Close()
-				return
-			case <-fp.finCh:
-				// Drain any queued in-order chunks before half-closing upstream.
-				for {
-					select {
-					case chunk := <-fp.inCh:
-						if _, err := up.Write(chunk); err != nil {
-							_ = up.Close()
-							return
-						}
-					default:
-						if tc, ok := up.(*net.TCPConn); ok {
-							_ = tc.CloseWrite()
-						}
-						return
-					}
-				}
-			case chunk := <-fp.inCh:
-				if _, err := up.Write(chunk); err != nil {
-					_ = up.Close()
-					return
-				}
-			}
-		}
-	}()
+	go s.forwardFallbackToUpstream(fp, up)
 
-	// Stream real fallback server responses (ServerHello, real X.509 cert chain, HTTP) back to prober.
 	rbuf := make([]byte, 8192)
 	for {
 		n, err := up.Read(rbuf)
@@ -353,9 +348,6 @@ func (s *ServerConn) runFallback(fp *fallbackPeer) {
 			s.sendFallbackData(fp, rbuf[:n])
 		}
 		if err != nil {
-			if err != io.EOF {
-				// Graceful close regardless of upstream timeout/reset.
-			}
 			break
 		}
 	}

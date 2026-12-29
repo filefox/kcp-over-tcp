@@ -14,6 +14,10 @@ func registerPprofFlag(fs *flag.FlagSet) *string {
 	return fs.String("pprof", "", "optional pprof HTTP listen address (debug build only, e.g. 127.0.0.1:6060)")
 }
 
+func servePprofHTTP(srv *http.Server, ln net.Listener) {
+	_ = srv.Serve(ln)
+}
+
 func startPprofServer(addr string, logger *log.Logger) (func(), bool) {
 	if addr == "" {
 		return func() {}, true
@@ -31,6 +35,6 @@ func startPprofServer(addr string, logger *log.Logger) (func(), bool) {
 		return func() {}, false
 	}
 	logger.Printf("pprof HTTP listening on http://%s/debug/pprof/", ln.Addr().String())
-	go func() { _ = srv.Serve(ln) }()
+	go servePprofHTTP(srv, ln)
 	return func() { _ = srv.Close() }, true
 }

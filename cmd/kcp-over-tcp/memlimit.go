@@ -9,11 +9,11 @@ import (
 )
 
 const (
-	memMiB                = int64(1024 * 1024)
-	memGiB                = int64(1024) * memMiB
-	constrainedHostCap    = 2 * memGiB
-	minSoftMemoryLimit    = 128 * memMiB
-	maxSoftMemoryLimit    = 512 * memMiB
+	memMiB             = int64(1024 * 1024)
+	memGiB             = int64(1024) * memMiB
+	constrainedHostCap = 2 * memGiB
+	minSoftMemoryLimit = 128 * memMiB
+	maxSoftMemoryLimit = 512 * memMiB
 )
 
 // applyDefaultMemoryLimit sets a soft Go runtime memory ceiling via debug.SetMemoryLimit

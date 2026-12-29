@@ -237,6 +237,111 @@ func (a *afPacketLink) readTpacketV3() ([]byte, error) {
 	}
 }
 
+func (a *afPacketLink) ReadPacketZeroCopy(fn func(raw []byte)) error {
+	if a.ring == nil {
+		raw, err := a.ZeroCopyReadPacketData()
+		if err != nil {
+			return err
+		}
+		fn(raw)
+		return nil
+	}
+	pollFds := [1]unix.PollFd{{Fd: int32(a.fd), Events: unix.POLLIN}}
+	for {
+		if a.closed.Load() {
+			return io.EOF
+		}
+
+		a.readMu.Lock()
+		if a.closed.Load() || a.ring == nil {
+			a.readMu.Unlock()
+			return io.EOF
+		}
+
+		if a.blockActive && a.curPktIdx >= a.curPktCount {
+			blkOff := a.curBlock * tpacketBlockSize
+			statusPtr := (*uint32)(unsafe.Pointer(&a.ring[blkOff+8]))
+			atomic.StoreUint32(statusPtr, unix.TP_STATUS_KERNEL)
+			a.curBlock = (a.curBlock + 1) % a.blockNr
+			a.blockActive = false
+		}
+
+		if !a.blockActive {
+			blkOff := a.curBlock * tpacketBlockSize
+			statusPtr := (*uint32)(unsafe.Pointer(&a.ring[blkOff+8]))
+			status := atomic.LoadUint32(statusPtr)
+			if (status & unix.TP_STATUS_USER) == 0 {
+				a.readMu.Unlock()
+				_, err := unix.Poll(pollFds[:], 100)
+				if err != nil && err != unix.EINTR {
+					if a.closed.Load() {
+						return io.EOF
+					}
+					return err
+				}
+				continue
+			}
+			numPkts := binary.LittleEndian.Uint32(a.ring[blkOff+12 : blkOff+16])
+			firstOff := binary.LittleEndian.Uint32(a.ring[blkOff+16 : blkOff+20])
+			if numPkts == 0 || firstOff >= tpacketBlockSize {
+				atomic.StoreUint32(statusPtr, unix.TP_STATUS_KERNEL)
+				a.curBlock = (a.curBlock + 1) % a.blockNr
+				a.readMu.Unlock()
+				continue
+			}
+			a.blockActive = true
+			a.curPktIdx = 0
+			a.curPktCount = numPkts
+			a.curPktOff = firstOff
+		}
+
+		// Drain ready packets directly from the mmap ring under readMu (guarding Munmap)
+		// without copying into rxBuf. Check closed between packets for prompt shutdown.
+		blkOff := a.curBlock * tpacketBlockSize
+		delivered := false
+		for a.curPktIdx < a.curPktCount {
+			if a.closed.Load() {
+				a.readMu.Unlock()
+				return io.EOF
+			}
+			pktBase := blkOff + int(a.curPktOff)
+			if pktBase+int(unsafe.Sizeof(unix.Tpacket3Hdr{})) > blkOff+tpacketBlockSize {
+				a.curPktIdx = a.curPktCount
+				break
+			}
+			hdr := (*unix.Tpacket3Hdr)(unsafe.Pointer(&a.ring[pktBase]))
+			snapLen := int(hdr.Snaplen)
+			macOff := int(hdr.Mac)
+			nextOff := hdr.Next_offset
+
+			a.curPktIdx++
+			if nextOff == 0 {
+				a.curPktIdx = a.curPktCount
+			} else {
+				a.curPktOff += nextOff
+			}
+
+			dataStart := pktBase + macOff
+			dataEnd := dataStart + snapLen
+			if dataStart < pktBase || dataEnd > blkOff+tpacketBlockSize || snapLen <= 0 {
+				continue
+			}
+			fn(a.ring[dataStart:dataEnd])
+			delivered = true
+		}
+		if a.curPktIdx >= a.curPktCount {
+			statusPtr := (*uint32)(unsafe.Pointer(&a.ring[blkOff+8]))
+			atomic.StoreUint32(statusPtr, unix.TP_STATUS_KERNEL)
+			a.curBlock = (a.curBlock + 1) % a.blockNr
+			a.blockActive = false
+		}
+		a.readMu.Unlock()
+		if delivered {
+			return nil
+		}
+	}
+}
+
 func (a *afPacketLink) ZeroCopyReadPacketData() ([]byte, error) {
 	if a.ring != nil {
 		return a.readTpacketV3()

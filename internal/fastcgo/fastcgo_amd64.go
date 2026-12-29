@@ -1,5 +1,7 @@
 //go:build amd64
 
+// Package fastcgo invokes non-blocking C leaf functions directly on the current
+// goroutine stack on amd64 without standard cgo scheduler transitions.
 package fastcgo
 
 import "unsafe"

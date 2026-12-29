@@ -246,9 +246,9 @@ func TestDynamicMultiTierFECScaleUpAndColdFastConverge(t *testing.T) {
 	hp.fecFloorPct = 0
 	hp.fecFloorUntil = time.Time{}
 	t0 := time.Now()
-	_ = pacer.updateAutoFECLocked(hp, t0, 0, true, false, true)                         // starts timer
-	_ = pacer.updateAutoFECLocked(hp, t0.Add(3*time.Second), 0, true, false, true)      // completes 3s warmup
-	chg = pacer.updateAutoFECLocked(hp, t0.Add(4*time.Second), 0, true, false, true)    // -5% step
+	_ = pacer.updateAutoFECLocked(hp, t0, 0, true, false, true)                      // starts timer
+	_ = pacer.updateAutoFECLocked(hp, t0.Add(3*time.Second), 0, true, false, true)   // completes 3s warmup
+	chg = pacer.updateAutoFECLocked(hp, t0.Add(4*time.Second), 0, true, false, true) // -5% step
 	hp.mu.Unlock()
 	if chg.newPct != 25 || chg.reason != "cold-converge" {
 		t.Fatalf("cold fast converge step = %+v, want newPct=25 reason=cold-converge", chg)
@@ -830,5 +830,81 @@ func TestStreamFECCapNegotiationAndPacketInspection(t *testing.T) {
 	}
 	if got := pacer.SessionMaxFECPct(peer, sessLegacy); got != pacer.maxFECPct {
 		t.Fatalf("legacy sibling max FEC = %d%%, want %d%%", got, pacer.maxFECPct)
+	}
+}
+
+func TestSeededRXLossDoesNotLeakIntoOOBOrObservedLoss(t *testing.T) {
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 88), Port: 443}
+	mc := newFakeAckPacketConn(peer)
+	defer mc.Close()
+	autoFEC := true
+	cfg := config.KCPConfig{
+		Mode:          "brutal",
+		BandwidthMbps: 200,
+		DataShards:    10,
+		ParityShards:  3,
+		AutoFEC:       &autoFEC,
+	}
+	pacer := WrapBrutalPacketConn(mc, cfg).(*PacedPacketConn)
+	defer pacer.Close()
+
+	sess, err := kcp.NewConn2(peer, nil, 10, 3, mc)
+	if err != nil {
+		t.Fatalf("NewConn2: %v", err)
+	}
+	defer sess.Close()
+	pacer.RegisterKCPSession(peer, sess)
+
+	// Drain any initial session packets.
+	for {
+		select {
+		case <-mc.txCh:
+		default:
+			goto drainedInit
+		}
+	}
+drainedInit:
+
+	// Seed 15% historical RX loss from persistent node memory.
+	pacer.SeedHostRXLoss(peer, 0.15)
+	if pct, ok := pacer.HostObservedLossPct(peer); ok {
+		t.Fatalf("HostObservedLossPct must not report unverified seeded loss, got (%d%%, %v)", pct, ok)
+	}
+
+	ps := pacer.getPeer(peer)
+	nowNs := time.Now().UnixNano()
+
+	// First 8 clean packets (< 16 threshold for rxLossTracker.HasSample()):
+	// applyFlushedRxLoss runs, but maybeSendOOBLossReport must NOT transmit seeded 15% loss.
+	pacer.applyFlushedRxLoss(ps, rxLossFlush{exp: 8, miss: 0}, nowNs)
+	if pct, ok := pacer.HostObservedLossPct(peer); ok {
+		t.Fatalf("HostObservedLossPct after 8 pkts must still wait for live sample, got (%d%%, %v)", pct, ok)
+	}
+	select {
+	case pkt := <-mc.txCh:
+		if len(pkt) >= 12+lossReportOOBLen {
+			if permille, _, _, _, _, _, _, ok := decodeLossReportOOB(pkt[12:]); ok {
+				t.Fatalf("maybeSendOOBLossReport leaked seeded loss (%d permille) before 16 live packets", permille)
+			}
+		}
+	default:
+	}
+
+	// Next 8 clean packets (total 16 >= 16): rxLossTracker now has a real 0% sample.
+	pacer.applyFlushedRxLoss(ps, rxLossFlush{exp: 8, miss: 0}, nowNs+200_000_000)
+	if pct, ok := pacer.HostObservedLossPct(peer); !ok || pct != 0 {
+		t.Fatalf("HostObservedLossPct after 16 clean pkts = (%d%%, %v), want (0%%, true)", pct, ok)
+	}
+	select {
+	case pkt := <-mc.txCh:
+		if len(pkt) < 12+lossReportOOBLen {
+			t.Fatalf("expected OOB loss report after 16 pkts, got short pkt len=%d", len(pkt))
+		}
+		permille, _, exp, lost, _, _, _, ok := decodeLossReportOOB(pkt[12:])
+		if !ok || permille != 0 || exp != 16 || lost != 0 {
+			t.Fatalf("OOB after 16 clean pkts = (permille=%d exp=%d lost=%d ok=%v), want (0, 16, 0, true)", permille, exp, lost, ok)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for OOB loss report after 16 clean packets")
 	}
 }

@@ -1,0 +1,252 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"strings"
+)
+
+func checkIntRange(name string, v, lo, hi int) error {
+	if v < lo || v > hi {
+		return fmt.Errorf("%s %d out of range [%d, %d]", name, v, lo, hi)
+	}
+	return nil
+}
+
+func (c *Config) Validate(mode string) error {
+	if mode == "" {
+		mode = c.Mode
+	}
+	if mode != "client" && mode != "server" {
+		return fmt.Errorf("invalid mode %q: must be client or server", mode)
+	}
+	if c.SharePort != nil && *c.SharePort && mode != "server" {
+		return errors.New("share_port is only supported in server mode")
+	}
+	if c.OutboundInterface != "" {
+		if mode != "server" {
+			return errors.New("outbound_interface is only supported in server mode; use interface in client mode")
+		}
+		if strings.ContainsRune(c.OutboundInterface, 0) {
+			return errors.New("outbound_interface must not contain NUL byte")
+		}
+	}
+	if c.ClashProvider.Listen != "" {
+		if _, _, err := net.SplitHostPort(c.ClashProvider.Listen); err != nil {
+			return fmt.Errorf("invalid clash_provider.listen %q: %w", c.ClashProvider.Listen, err)
+		}
+	}
+	if mode == "client" && len(c.Endpoints) > 0 {
+		seenListen := make(map[string]string)
+		if c.ClashProvider.Listen != "" {
+			seenListen[c.ClashProvider.Listen] = "clash_provider"
+		}
+		for _, ep := range c.ResolvedEndpoints() {
+			if err := ep.validateSingle("client"); err != nil {
+				return fmt.Errorf("endpoint %q: %w", ep.Name, err)
+			}
+			for _, in := range ep.inboundListeners() {
+				if in.addr == "" {
+					continue
+				}
+				if prev, dup := seenListen[in.addr]; dup {
+					return fmt.Errorf("duplicate inbound listen address %q shared by %q and %q", in.addr, prev, ep.Name)
+				}
+				seenListen[in.addr] = ep.Name
+			}
+		}
+		return nil
+	}
+	return c.validateSingle(mode)
+}
+
+func (c *Config) validateSingle(mode string) error {
+	if strings.TrimSpace(c.PSK) == "" {
+		return errors.New("psk is required")
+	}
+	switch c.Cipher {
+	case "auto", "aes-128-gcm", "aes-256-gcm", "chacha20-poly1305":
+	default:
+		return fmt.Errorf("unsupported cipher %q: must be auto, aes-128-gcm, aes-256-gcm, or chacha20-poly1305", c.Cipher)
+	}
+	if err := c.validateKCP(); err != nil {
+		return err
+	}
+	tunnelIP, err := c.validateTunnelAddr(mode)
+	if err != nil {
+		return err
+	}
+	maxMTU := c.maxAllowedMTU(tunnelIP.Is6())
+	if err := checkIntRange("kcp.mtu", c.KCP.MTU, MinKCPMTU, maxMTU); err != nil {
+		return err
+	}
+	if err := c.validateTLS(mode); err != nil {
+		return err
+	}
+	if err := c.validateNetwork(tunnelIP); err != nil {
+		return err
+	}
+	if mode == "client" {
+		return c.validateInbounds()
+	}
+	return nil
+}
+
+func (c *Config) validateKCP() error {
+	switch c.KCP.Mode {
+	case "fast", "fast2", "fast3", "normal", "brutal":
+	default:
+		return fmt.Errorf("unsupported kcp.mode %q: must be fast, fast2, fast3, normal, or brutal", c.KCP.Mode)
+	}
+	ranges := []struct {
+		name      string
+		v, lo, hi int
+	}{
+		{"stripe_conns", int(c.StripeConns), 0, 8},
+		{"kcp.interval", c.KCP.Interval, 0, 1000},
+		{"kcp.bandwidth_mbps", c.KCP.BandwidthMbps, 0, 10000},
+		{"kcp.max_bandwidth_mbps", c.KCP.MaxBandwidthMbps, 0, 10000},
+		{"kcp.max_down_bandwidth_mbps", c.KCP.MaxDownBandwidthMbps, 0, 10000},
+		{"kcp.max_up_bandwidth_mbps", c.KCP.MaxUpBandwidthMbps, 0, 10000},
+		{"kcp.brutal_burst_kb", c.KCP.BrutalBurstKB, 0, 4096},
+	}
+	for _, r := range ranges {
+		if err := checkIntRange(r.name, r.v, r.lo, r.hi); err != nil {
+			return err
+		}
+	}
+	if c.KCP.BrutalMaxLoss < 0 || c.KCP.BrutalMaxLoss > 0.80 {
+		return fmt.Errorf("kcp.brutal_max_loss %.2f out of range [0, 0.80]", c.KCP.BrutalMaxLoss)
+	}
+	if c.KCP.DataShards < 0 || c.KCP.ParityShards < 0 {
+		return errors.New("kcp.data_shards and kcp.parity_shards must be >= 0")
+	}
+	if (c.KCP.DataShards == 0) != (c.KCP.ParityShards == 0) {
+		return errors.New("kcp.data_shards and kcp.parity_shards must both be 0 or both > 0")
+	}
+	if c.KCP.SndWnd <= 0 || c.KCP.RcvWnd <= 0 {
+		return errors.New("kcp.sndwnd and kcp.rcvwnd must be > 0")
+	}
+	return nil
+}
+
+func (c *Config) validateTunnelAddr(mode string) (netip.Addr, error) {
+	if mode == "client" {
+		_, port, ip, err := ParseServerAddr(c.ServerAddr)
+		if err != nil {
+			return netip.Addr{}, fmt.Errorf("invalid server_addr: %w", err)
+		}
+		if len(c.ServerPorts) > 0 {
+			if _, err := c.ResolvedServerPorts(port); err != nil {
+				return netip.Addr{}, fmt.Errorf("invalid server_ports: %w", err)
+			}
+		}
+		return ip, nil
+	}
+	ip, _, err := c.ResolvedListenAddrPorts()
+	if err != nil {
+		return netip.Addr{}, fmt.Errorf("invalid listen config: %w", err)
+	}
+	return ip, nil
+}
+
+func (c *Config) validateTLS(mode string) error {
+	switch c.TLS.Fingerprint {
+	case "chrome", "firefox", "safari":
+	default:
+		return fmt.Errorf("unsupported tls.fingerprint %q: must be chrome, firefox, or safari", c.TLS.Fingerprint)
+	}
+	if c.TLS.Enabled && mode == "client" {
+		if len(c.TLS.SNI) == 0 || len(c.TLS.SNI) > 253 {
+			return fmt.Errorf("invalid tls.sni %q", c.TLS.SNI)
+		}
+	}
+	return nil
+}
+
+func (c *Config) validateNetwork(tunnelIP netip.Addr) error {
+	if c.KeepaliveInterval <= 0 {
+		return errors.New("keepalive_interval must be > 0")
+	}
+	if c.SessionTimeout <= 0 {
+		return errors.New("session_timeout must be > 0")
+	}
+	if c.PendingLimit <= 0 {
+		return errors.New("pending_limit must be > 0")
+	}
+	if c.PendingTimeout <= 0 {
+		return errors.New("pending_timeout must be > 0")
+	}
+	if c.DNSRefreshInterval <= 0 {
+		return errors.New("dns_refresh_interval must be > 0")
+	}
+	if c.ConnNum <= 0 {
+		return errors.New("conn_num must be > 0")
+	}
+	if c.LocalIP != "" {
+		ip, err := netip.ParseAddr(c.LocalIP)
+		if err != nil || ip.Zone() != "" {
+			return fmt.Errorf("local_ip %q must be a valid IPv4 or IPv6 address", c.LocalIP)
+		}
+		ip = ip.Unmap()
+		if tunnelIP.IsValid() && ip.Is6() != tunnelIP.Is6() {
+			return fmt.Errorf("local_ip %q address family does not match tunnel address %s", c.LocalIP, tunnelIP)
+		}
+	}
+	if c.GatewayMAC != "" {
+		mac, err := net.ParseMAC(c.GatewayMAC)
+		if err != nil || len(mac) != 6 {
+			return fmt.Errorf("gateway_mac %q must be a valid 6-byte MAC address", c.GatewayMAC)
+		}
+	}
+	if (c.SOCKS5.Username == "") != (c.SOCKS5.Password == "") {
+		return errors.New("socks5.username and socks5.password must both be set or both be empty")
+	}
+	if (c.HTTP.Username == "") != (c.HTTP.Password == "") {
+		return errors.New("http.username and http.password must both be set or both be empty")
+	}
+	return nil
+}
+
+func (c *Config) validateInbounds() error {
+	listeners := c.inboundListeners()
+	seenLocal := make(map[string]string, len(listeners))
+	for _, in := range listeners {
+		if in.addr == "" {
+			continue
+		}
+		if _, _, err := net.SplitHostPort(in.addr); err != nil {
+			return fmt.Errorf("invalid %s %q: %w", in.name, in.addr, err)
+		}
+		if prev, dup := seenLocal[in.addr]; dup {
+			return fmt.Errorf("duplicate inbound listen address %q shared by %s and %s", in.addr, prev, in.name)
+		}
+		seenLocal[in.addr] = in.name
+	}
+	if len(seenLocal) == 0 {
+		return errors.New("at least one inbound (socks5.listen, http.listen, vless.listen, or forward.listen) must be configured")
+	}
+	if c.VLESS.Listen != "" {
+		if _, err := ParseUUID(c.VLESS.UUID); err != nil {
+			return fmt.Errorf("invalid vless.uuid: %w", err)
+		}
+	}
+	if c.Forward.Listen != "" {
+		if _, _, err := net.SplitHostPort(c.Forward.Target); err != nil {
+			return fmt.Errorf("invalid forward.target %q: %w", c.Forward.Target, err)
+		}
+	}
+	return nil
+}
+
+// ValidateResolvedMTU checks kcp.mtu against the resolved server IP family
+// (needed when a domain endpoint resolves to IPv6, which has a smaller max MTU).
+func (c *Config) ValidateResolvedMTU(serverIP netip.Addr) error {
+	maxMTU := c.maxAllowedMTU(serverIP.IsValid() && serverIP.Unmap().Is6())
+	if c.KCP.MTU < MinKCPMTU || c.KCP.MTU > maxMTU {
+		return fmt.Errorf("kcp.mtu %d out of range [%d, %d] for resolved server %s", c.KCP.MTU, MinKCPMTU, maxMTU, serverIP)
+	}
+	return nil
+}
