@@ -82,20 +82,32 @@ func (hp *hostPacer) syncSessionPeerMetricsLocked(s *kcp.UDPSession, cur kcp.Ses
 		}
 	}
 	if ps := hp.sessPeer[s]; ps != nil {
+		nowNs := now.UnixNano()
 		if cur.SRTTMs > 0 {
 			ps.srttMsAtomic.Store(cur.SRTTMs)
+			if dBytes > 0 || dSegs > 0 {
+				ps.srttSampleAtNs.Store(nowNs)
+			}
 		}
 		if cur.RTTVarMs > 0 {
 			ps.rttVarMsAtomic.Store(cur.RTTVarMs)
 		}
 		ps.delivBpsAtomic.Store(int64(hp.sessTxBps[s]))
 		ps.stalledAtomic.Store(cur.DeadLink || (cur.InFlight > 0 && cur.MaxXmit >= 5))
-		if segTot := dSegs + dSessLost + dSessFast; segTot >= 20 {
-			sampleMilli := clampInt32(int32(((dSessLost+dSessFast)*1000)/segTot), 0, 1000)
-			if prevMilli := ps.lossMilliAtomic.Load(); prevMilli == 0 {
-				ps.lossMilliAtomic.Store(sampleMilli)
-			} else {
-				ps.lossMilliAtomic.Store((prevMilli*7 + sampleMilli*3) / 10)
+		if segTot := dSegs + dSessLost + dSessFast; segTot > 0 {
+			ps.txLossAccSegs += segTot
+			ps.txLossAccLost += dSessLost + dSessFast
+			lastAt := ps.lossSampleAtNs.Load()
+			if ps.txLossAccSegs >= 16 || (ps.txLossAccSegs >= 4 && nowNs-lastAt >= int64(2*time.Second)) {
+				sampleMilli := clampInt32(int32((ps.txLossAccLost*1000)/ps.txLossAccSegs), 0, 1000)
+				if prevMilli := ps.lossMilliAtomic.Load(); prevMilli == 0 {
+					ps.lossMilliAtomic.Store(sampleMilli)
+				} else {
+					ps.lossMilliAtomic.Store((prevMilli*7 + sampleMilli*3) / 10)
+				}
+				ps.lossSampleAtNs.Store(nowNs)
+				ps.txLossAccSegs = 0
+				ps.txLossAccLost = 0
 			}
 		}
 	}

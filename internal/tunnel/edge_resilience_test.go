@@ -3,6 +3,7 @@ package tunnel
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -17,6 +18,8 @@ import (
 	"kcp-over-tcp/internal/crypto"
 	"kcp-over-tcp/internal/faketcp"
 	"kcp-over-tcp/internal/rawlink"
+	"kcp-over-tcp/internal/socks5"
+	"kcp-over-tcp/internal/tunnelproto"
 )
 
 type portDropLink struct {
@@ -339,5 +342,168 @@ func TestZeroLossStrayRTODoesNotTriggerPolicerOverrun(t *testing.T) {
 	hp.mu.Unlock()
 	if !w2.rtoDominated || !overrunExit2 {
 		t.Fatalf("real 25%% RTO policer collapse must still trigger policer-overrun: rtoDominated=%v overrunExit=%v", w2.rtoDominated, overrunExit2)
+	}
+}
+
+func TestPeerLossDecayAndDrainAbortBackoff(t *testing.T) {
+	now := time.Now()
+	nowNs := now.UnixNano()
+
+	if got := decayedLossMilli(479, 0, nowNs); got != 479 {
+		t.Fatalf("decayedLossMilli without timestamp = %d, want 479", got)
+	}
+	if got := decayedLossMilli(479, nowNs-int64(4*time.Second), nowNs); got != 479 {
+		t.Fatalf("decayedLossMilli fresh (4s) = %d, want 479", got)
+	}
+	if got := decayedLossMilli(479, nowNs-int64(15*time.Second), nowNs); got < 230 || got > 250 {
+		t.Fatalf("decayedLossMilli 15s (1 half-life past 5s) = %d, want ~239", got)
+	}
+	if got := decayedLossMilli(479, nowNs-int64(46*time.Second), nowNs); got != 0 {
+		t.Fatalf("decayedLossMilli expired (46s) = %d, want 0", got)
+	}
+
+	origHold, origMinAge, origCooldown, origAbort, origBackoff := slotOutlierHold, slotOutlierMinAge, slotOutlierCooldown, slotDrainAbortAfter, slotDrainBackoff
+	slotOutlierHold = 0
+	slotOutlierMinAge = 0
+	slotOutlierCooldown = 0
+	slotDrainAbortAfter = 50 * time.Millisecond
+	slotDrainBackoff = 2 * time.Minute
+	t.Cleanup(func() {
+		slotOutlierHold, slotOutlierMinAge, slotOutlierCooldown, slotDrainAbortAfter, slotDrainBackoff = origHold, origMinAge, origCooldown, origAbort, origBackoff
+	})
+
+	cfg, err := config.Parse([]byte("psk: decay-test\nserver_addr: 203.0.113.10:443\nstripe_conns: 2\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := NewClientPool(func(context.Context) (*faketcp.ClientConn, error) {
+		return nil, errors.New("unused")
+	}, cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+
+	// Spin up a real healthy mock slot pair so isHealthyLocked() returns true.
+	cliLink, srvLink := rawlink.NewMockPair()
+	defer srvLink.Close()
+	cliEnv := rawlink.NetEnv{InterfaceName: "eth0", LocalIP: netip.MustParseAddr("192.168.100.10"), LocalMAC: [6]byte{2, 1, 2, 3, 4, 5}, GatewayMAC: [6]byte{2, 9, 8, 7, 6, 5}}
+	srvEnv := rawlink.NetEnv{InterfaceName: "eth0", LocalIP: netip.MustParseAddr("203.0.113.10"), LocalMAC: [6]byte{2, 9, 8, 7, 6, 5}}
+	srv, err := faketcp.ListenServer(srvLink, faketcp.ServerConfig{Env: srvEnv, ListenPort: 443, PSK: []byte("decay-test")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	dctx, dcancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer dcancel()
+	fc, err := faketcp.DialClient(dctx, cliLink, faketcp.ClientConfig{Env: cliEnv, ServerIP: srvEnv.LocalIP, ServerPort: 443, PSK: []byte("decay-test")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fc.Close()
+	ks, err := kcp.NewConn2(fc.RemoteAddr(), nil, 0, 0, fc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ks.Close()
+	ss, err := smux.Client(ks, NewSmuxConfig(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.Close()
+
+	sl0 := pool.slots[0]
+	sl1 := pool.slots[1]
+	sl1.mu.Lock()
+	sl1.fakeConn = fc
+	sl1.kcpSess = ks
+	sl1.smuxSess = ss
+	sl1.port = 40443
+	sl1.dialedAt = now.Add(-time.Minute)
+	sl1.mu.Unlock()
+
+	// 1. Idle 0%-loss slot with RTT spread (159ms vs 47ms) must NOT rotate.
+	qualsIdle := []slotQualitySample{
+		{idx: 0, slot: sl0, port: 443, srttMs: 47, loss: 0, age: time.Minute, numStream: 0, lastActiveNs: nowNs},
+		{idx: 1, slot: sl1, port: 40443, srttMs: 159, loss: 0, age: time.Minute, numStream: 0, lastActiveNs: nowNs},
+	}
+	pool.rotateWorstOutlierSlot(qualsIdle, now)
+	if sl1.draining.Load() {
+		t.Fatal("idle 0%-loss slot with 159ms vs 47ms RTT spread must not be rotated")
+	}
+
+	// 2. Stale slot (>15s inactive) with frozen 47.9% loss must NOT rotate.
+	qualsStale := []slotQualitySample{
+		{idx: 0, slot: sl0, port: 443, srttMs: 120, loss: 0.05, age: time.Minute, numStream: 2, lastActiveNs: nowNs},
+		{idx: 1, slot: sl1, port: 40443, srttMs: 140, loss: 0.479, age: time.Minute, numStream: 2, lastActiveNs: nowNs - int64(20*time.Second)},
+	}
+	pool.rotateWorstOutlierSlot(qualsStale, now)
+	if sl1.draining.Load() {
+		t.Fatal("stale (>15s) slot with frozen loss must not be rotated")
+	}
+
+	// 3. advanceDrainingSlot abort must install drainBackoffUntil so subsequent rotation skips it.
+	// Open a dummy stream so userStreamCountLocked() > 0 keeps the slot draining until abort.
+	st, err := ss.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sl1.mu.Lock()
+	sl1.draining.Store(true)
+	sl1.drainSince = now.Add(-100 * time.Millisecond)
+	sl1.mu.Unlock()
+	pool.advanceDrainingSlot(sl1, 1, 2, now)
+
+	sl1.mu.Lock()
+	draining := sl1.draining.Load()
+	backoff := sl1.drainBackoffUntil
+	sl1.mu.Unlock()
+	if draining || !backoff.After(now.Add(time.Minute)) {
+		t.Fatalf("expected drain abort with backoff: draining=%v backoff=%v", draining, backoff)
+	}
+	qualsBackoff := []slotQualitySample{
+		{idx: 0, slot: sl0, port: 443, srttMs: 120, loss: 0.05, age: time.Minute, numStream: 2, lastActiveNs: nowNs},
+		{idx: 1, slot: sl1, port: 40443, srttMs: 140, loss: 0.479, age: time.Minute, numStream: 2, lastActiveNs: nowNs, drainBackoffUntil: backoff},
+	}
+	pool.rotateWorstOutlierSlot(qualsBackoff, now)
+	if sl1.draining.Load() {
+		t.Fatal("slot in drain backoff must not re-enter draining")
+	}
+}
+
+func TestHandleServerTCPDialFailCleanEOFOnStripedConn(t *testing.T) {
+	// Reserve and immediately close a localhost TCP port so dialing fails reliably.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedAddr := ln.Addr().String()
+	_ = ln.Close()
+
+	c0a, c0b := net.Pipe()
+	c1a, c1b := net.Pipe()
+	scClient := NewStripedConn([]net.Conn{c0a, c1a})
+	scServer := NewStripedConn([]net.Conn{c0b, c1b})
+	defer scClient.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		socks5.HandleServerStream(context.Background(), scServer, 2*time.Second)
+	}()
+
+	if err := tunnelproto.WriteStreamHeader(scClient, tunnelproto.CmdTCP, closedAddr); err != nil {
+		t.Fatalf("WriteStreamHeader: %v", err)
+	}
+	var buf [64]byte
+	_, rerr := scClient.Read(buf[:])
+	if !errors.Is(rerr, io.EOF) {
+		t.Fatalf("expected clean io.EOF when server TCP dial fails on StripedConn, got %v", rerr)
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("HandleServerStream did not exit")
 	}
 }

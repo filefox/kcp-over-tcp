@@ -138,7 +138,14 @@ func normalizeClientConfig(cfg ClientConfig) ClientConfig {
 
 func (c *ClientConn) bindTransport(link rawlink.RawLink, mux *ClientMux) error {
 	if mux != nil {
-		port, err := mux.allocatePortOwned(c.handleFrame, c.handleFrameOwned, c.cipherHint, c.cfg.Hooks.OnAuthDrop, c.cfg.Hooks.OnRxQueueDrop)
+		port, err := mux.allocatePortHandlers(muxPortHandler{
+			onFrame:       c.handleFrame,
+			onOwnedFrame:  c.handleFrameOwned,
+			cipherHint:    c.cipherHint,
+			onOversized:   c.handleOversizedUnSplitFrame,
+			onAuthDrop:    c.cfg.Hooks.OnAuthDrop,
+			onRxQueueDrop: c.cfg.Hooks.OnRxQueueDrop,
+		})
 		if err != nil {
 			return err
 		}
@@ -212,6 +219,7 @@ func dialClientInternal(ctx context.Context, link rawlink.RawLink, mux *ClientMu
 
 	if mux == nil {
 		go c.directReadLoop()
+		go c.coarseClockLoop()
 	}
 
 	hsCtx, cancel := context.WithTimeout(ctx, cfg.HandshakeTimeout)
@@ -230,10 +238,23 @@ func dialClientInternal(ctx context.Context, link rawlink.RawLink, mux *ClientMu
 	return c, nil
 }
 
+func (c *ClientConn) coarseClockLoop() {
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.doneCh:
+			return
+		case now := <-ticker.C:
+			c.coarseNowNs.Store(now.UnixNano())
+		}
+	}
+}
+
 func (c *ClientConn) cipherHint() (tlsMode bool, hintSegLen int) {
 	sc := c.cipherAtomic.Load()
 	if sc == nil {
-		return c.cfg.TLS.Enabled, 0
+		return c.cfg.TLS.Enabled, -1
 	}
 	return sc.IsTLSMode(), sc.LastRxContLen()
 }
@@ -288,6 +309,10 @@ func (c *ClientConn) directReadLoop() {
 		}
 		if len(parsed.Payload) > maxSeg && (parsed.Flags&(packet.FlagSYN|packet.FlagRST)) == 0 {
 			tlsMode, hintSeg := c.cipherHint()
+			if hintSeg < 0 {
+				c.handleFrame(&parsed)
+				continue
+			}
 			if subs, ok := crypto.SplitCoalescedFrames(parsed.Payload, tlsMode, hintSeg, subBuf[:]); ok {
 				subSeq := parsed.Seq
 				for _, sub := range subs {
@@ -300,6 +325,9 @@ func (c *ClientConn) directReadLoop() {
 					c.handleFrame(&sp)
 					subSeq += uint32(len(sub))
 				}
+				continue
+			}
+			if c.handleOversizedUnSplitFrame(&parsed) {
 				continue
 			}
 			if c.cfg.Hooks.OnAuthDrop != nil {
@@ -578,6 +606,36 @@ func (c *ClientConn) handleClosingFrame(pkt *packet.ParsedFrame, ownedBuf *[pack
 	}
 }
 
+func (c *ClientConn) isTrailingServerHelloCert(pkt *packet.ParsedFrame) bool {
+	if !c.cfg.TLS.Enabled {
+		return false
+	}
+	c.stateMu.Lock()
+	ok := !c.establishedAt.IsZero() && time.Since(c.establishedAt) < 3*time.Second &&
+		uint32(pkt.Seq-(c.isnS+1)) < 32768
+	c.stateMu.Unlock()
+	return ok
+}
+
+func (c *ClientConn) handleOversizedUnSplitFrame(pkt *packet.ParsedFrame) bool {
+	if !c.cfg.TLS.Enabled || pkt.SrcIP != c.cfg.ServerIP || pkt.SrcPort != c.cfg.ServerPort || pkt.DstPort != c.localPort {
+		return false
+	}
+	phase := c.phaseAtomic.Load()
+	if phase == clientPhaseAuthSent {
+		c.handleFrame(pkt)
+		return true
+	}
+	if phase == clientPhaseEstablished && c.isTrailingServerHelloCert(pkt) {
+		c.advanceRcvNxtDirect(pkt.Seq + uint32(len(pkt.Payload)))
+		if (pkt.Flags & packet.FlagPSH) != 0 {
+			c.shFlightDoneOnce.Do(func() { close(c.shFlightDoneCh) })
+		}
+		return true
+	}
+	return false
+}
+
 func (c *ClientConn) handleDecryptError(
 	cipher *crypto.SessionCipher,
 	pkt *packet.ParsedFrame,
@@ -589,7 +647,7 @@ func (c *ClientConn) handleDecryptError(
 	defer c.pool.Put(outBuf)
 	payloadLen := uint32(len(pkt.Payload))
 	if errors.Is(err, crypto.ErrV2KeepalivePing) || errors.Is(err, crypto.ErrV2KeepalivePong) {
-		nowNs := c.rxNowNs()
+		nowNs := time.Now().UnixNano()
 		c.recordRxData(pkt.Seq, payloadLen, nowNs)
 		c.lastRxNano.Store(nowNs)
 		if errors.Is(err, crypto.ErrV2KeepalivePing) {
@@ -606,19 +664,13 @@ func (c *ClientConn) handleDecryptError(
 			return
 		}
 	}
-	if c.cfg.TLS.Enabled {
+	if c.isTrailingServerHelloCert(pkt) {
 		endSeq := pkt.Seq + payloadLen
-		c.stateMu.Lock()
-		isTrailingCert := !c.establishedAt.IsZero() && time.Since(c.establishedAt) < 3*time.Second &&
-			uint32(pkt.Seq-c.serverAuthEndSeq) < 16384
-		c.stateMu.Unlock()
-		if isTrailingCert {
-			c.advanceRcvNxtDirect(endSeq)
-			if (pkt.Flags & packet.FlagPSH) != 0 {
-				c.shFlightDoneOnce.Do(func() { close(c.shFlightDoneCh) })
-			}
-			return
+		c.advanceRcvNxtDirect(endSeq)
+		if (pkt.Flags & packet.FlagPSH) != 0 {
+			c.shFlightDoneOnce.Do(func() { close(c.shFlightDoneCh) })
 		}
+		return
 	}
 	if c.cfg.Hooks.OnAuthDrop != nil {
 		c.cfg.Hooks.OnAuthDrop()
@@ -689,6 +741,13 @@ func (c *ClientConn) handleEstablishedData(pkt *packet.ParsedFrame, ownedBuf *[p
 			if delivered {
 				c.recordRxData(pkt.Seq, uint32(len(pkt.Payload)), nowNs)
 				c.lastRxNano.Store(nowNs)
+				return
+			}
+			if c.isTrailingServerHelloCert(pkt) {
+				c.advanceRcvNxtDirect(pkt.Seq + uint32(len(pkt.Payload)))
+				if (pkt.Flags & packet.FlagPSH) != 0 {
+					c.shFlightDoneOnce.Do(func() { close(c.shFlightDoneCh) })
+				}
 				return
 			}
 			if c.cfg.Hooks.OnAuthDrop != nil {

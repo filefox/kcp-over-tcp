@@ -52,6 +52,20 @@ func (p *PacedPacketConn) PeerTxBps(addr string) float64 {
 	return peerTxBpsFromPS(ps, time.Now().UnixNano())
 }
 
+func decayedLossMilli(raw int32, sampleAtNs, nowNs int64) int32 {
+	if raw <= 0 || sampleAtNs <= 0 {
+		return raw
+	}
+	age := nowNs - sampleAtNs
+	if age <= int64(5*time.Second) {
+		return raw
+	}
+	if age >= int64(45*time.Second) {
+		return 0
+	}
+	return int32(float64(raw) * math.Exp2(-float64(age-int64(5*time.Second))/float64(10*time.Second)))
+}
+
 // PeerPipeMetrics returns lock-free per-pipe path telemetry for ECF/BLEST multipath
 // chunk scheduling in StripedConn and outlier slot detection in ClientPool.
 func (p *PacedPacketConn) PeerPipeMetrics(addr string) PipeMetrics {
@@ -61,25 +75,30 @@ func (p *PacedPacketConn) PeerPipeMetrics(addr string) PipeMetrics {
 	if ps == nil {
 		return PipeMetrics{}
 	}
+	nowNs := time.Now().UnixNano()
 	inFlight := 0
 	if ps.hasRxUNA.Load() {
 		if diff := int32(ps.txMaxSN.Load() - ps.rxUNA.Load()); diff > 0 {
 			inFlight = int(diff)
 		}
 	}
-	lossMilli := max(ps.lossMilliAtomic.Load(), ps.rxLossMilliAtomic.Load())
+	txLoss := decayedLossMilli(ps.lossMilliAtomic.Load(), ps.lossSampleAtNs.Load(), nowNs)
+	rxLoss := decayedLossMilli(ps.rxLossMilliAtomic.Load(), ps.rxLossSampleAtNs.Load(), nowNs)
+	lossMilli := max(txLoss, rxLoss)
 	fecPct := 0
 	if ps.host != nil {
 		fecPct = int(ps.host.activeFECPct.Load())
 	}
+	lastActiveNs := max(ps.lastActiveNs.Load(), max(ps.srttSampleAtNs.Load(), max(ps.lossSampleAtNs.Load(), ps.rxLossSampleAtNs.Load())))
 	return PipeMetrics{
-		InFlight: inFlight,
-		SRTTMs:   ps.srttMsAtomic.Load(),
-		RTTVarMs: ps.rttVarMsAtomic.Load(),
-		DelivBps: float64(ps.delivBpsAtomic.Load()),
-		LossRate: float64(lossMilli) / 1000.0,
-		FECPct:   fecPct,
-		Stalled:  ps.stalledAtomic.Load(),
+		InFlight:     inFlight,
+		SRTTMs:       ps.srttMsAtomic.Load(),
+		RTTVarMs:     ps.rttVarMsAtomic.Load(),
+		DelivBps:     float64(ps.delivBpsAtomic.Load()),
+		LossRate:     float64(lossMilli) / 1000.0,
+		FECPct:       fecPct,
+		Stalled:      ps.stalledAtomic.Load(),
+		LastActiveNs: lastActiveNs,
 	}
 }
 

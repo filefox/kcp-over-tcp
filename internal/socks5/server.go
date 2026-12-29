@@ -82,6 +82,9 @@ func HandleServerStreamWithOptions(ctx context.Context, stream net.Conn, opts Se
 func handleServerTCP(ctx context.Context, stream net.Conn, target string, dialTimeout time.Duration, outboundIface string) {
 	targetConn, err := netbind.DialContext(ctx, "tcp", target, dialTimeout, outboundIface)
 	if err != nil {
+		if cw, ok := stream.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
 		return
 	}
 	defer targetConn.Close()

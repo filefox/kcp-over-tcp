@@ -801,6 +801,24 @@ func (p *ClientPool) openBondedStripePipeWorker(ctx context.Context, slot *poolS
 	metricFns[pipeIdx] = metricFn
 }
 
+func (s *poolSlot) isDegradedForStripe() bool {
+	if !s.hasSession.Load() {
+		return false
+	}
+	s.mu.Lock()
+	paced := s.paced
+	var addr string
+	if s.fakeConn != nil && s.fakeConn.RemoteAddr() != nil {
+		addr = s.fakeConn.RemoteAddr().String()
+	}
+	s.mu.Unlock()
+	if paced == nil || addr == "" {
+		return false
+	}
+	m := paced.PeerPipeMetrics(addr)
+	return m.Stalled || m.LossRate >= 0.35
+}
+
 // OpenStream opens a multiplexed smux stream, dialing or reconnecting Fake-TCP+KCP slot(s) as needed.
 func (p *ClientPool) OpenStream(ctx context.Context) (net.Conn, error) {
 	if p.isClosed() {
@@ -835,7 +853,7 @@ func (p *ClientPool) OpenStream(ctx context.Context) (net.Conn, error) {
 		if len(fallbackSlots) < stripeN {
 			fallbackSlots = append(fallbackSlots, sl)
 		}
-		if !sl.isSilentSuspect() && len(freshSlots) < stripeN {
+		if !sl.isSilentSuspect() && !sl.isDegradedForStripe() && len(freshSlots) < stripeN {
 			freshSlots = append(freshSlots, sl)
 		}
 	}

@@ -190,7 +190,10 @@ type peerRateMetrics struct {
 	rttVarMsAtomic    atomic.Int32
 	delivBpsAtomic    atomic.Int64
 	lossMilliAtomic   atomic.Int32 // smoothed per-session TX loss in [0..1000]
+	lossSampleAtNs    atomic.Int64
 	rxLossMilliAtomic atomic.Int32 // smoothed per-session RX raw loss in [0..1000]
+	rxLossSampleAtNs  atomic.Int64
+	srttSampleAtNs    atomic.Int64
 	stalledAtomic     atomic.Bool
 }
 
@@ -200,7 +203,9 @@ type peerSession struct {
 	peerTxSeqState
 	peerRxReorderState
 	peerRateMetrics
-	host *hostPacer
+	txLossAccSegs uint64 // guarded by host.mu
+	txLossAccLost uint64 // guarded by host.mu
+	host          *hostPacer
 }
 
 type hostRateState struct {

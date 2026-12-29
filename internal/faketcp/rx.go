@@ -42,6 +42,7 @@ func dispatchRXPayload(
 	shard int,
 	shardInFlight func(int) int32,
 	cipherHint func() (tlsMode bool, hintSegLen int),
+	onUnsplit func() bool,
 	onAuthDrop func(),
 	runInline func(subSeq uint32, sub []byte),
 	enqueue func(shard int, subSeq uint32, sub []byte),
@@ -55,9 +56,16 @@ func dispatchRXPayload(
 		if cipherHint != nil {
 			tlsMode, hintSeg = cipherHint()
 		}
+		if hintSeg < 0 {
+			runInline(seq, payload)
+			return
+		}
 		var subBuf [64][]byte
 		subs, ok := crypto.SplitCoalescedFrames(payload, tlsMode, hintSeg, subBuf[:])
 		if !ok {
+			if onUnsplit != nil && onUnsplit() {
+				return
+			}
 			if onAuthDrop != nil {
 				onAuthDrop()
 			}

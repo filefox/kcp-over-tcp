@@ -804,13 +804,15 @@ func (p *PacedPacketConn) applyFlushedRxLoss(ps *peerSession, fl rxLossFlush, no
 		hp.rxLossTracker.Observe(deliv, fMiss)
 		ps.rxLossAccExp += fl.exp
 		ps.rxLossAccMiss += fMiss
-		if ps.rxLossAccExp >= 16 {
+		lastRxAt := ps.rxLossSampleAtNs.Load()
+		if ps.rxLossAccExp >= 16 || (ps.rxLossAccExp >= 4 && nowNs-lastRxAt >= int64(2*time.Second)) {
 			sampleMilli := clampInt32(int32((ps.rxLossAccMiss*1000)/ps.rxLossAccExp), 0, 1000)
 			if prevMilli := ps.rxLossMilliAtomic.Load(); prevMilli == 0 {
 				ps.rxLossMilliAtomic.Store(sampleMilli)
 			} else {
 				ps.rxLossMilliAtomic.Store((prevMilli*7 + sampleMilli*3) / 10)
 			}
+			ps.rxLossSampleAtNs.Store(nowNs)
 			ps.rxLossAccExp = 0
 			ps.rxLossAccMiss = 0
 		}

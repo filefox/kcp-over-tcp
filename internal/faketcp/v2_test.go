@@ -745,3 +745,322 @@ func TestV2SmallBatchCoalescingAndMultiRecordDelivery(t *testing.T) {
 		}
 	}
 }
+
+func TestIdleCoarseClockStaysFreshOnClientMuxAndServer(t *testing.T) {
+	cliLink, srvLink := rawlink.NewMockPair()
+	defer srvLink.Close()
+	cliEnv, srvEnv := testEnvs()
+
+	srv, err := ListenServer(srvLink, ServerConfig{
+		Env: srvEnv, ListenPort: 443, PSK: []byte("v2-idle-clk-psk"), Cipher: "auto",
+		TLS:            crypto.TLSOptions{Enabled: true, ServerNames: []string{"www.microsoft.com"}},
+		VerifyChecksum: true,
+		SessionTimeout: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	mux := NewClientMux(cliLink, true)
+	defer mux.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cli, err := DialClientOnMux(ctx, mux, ClientConfig{
+		Env: cliEnv, ServerIP: srvEnv.LocalIP, ServerPort: 443, PSK: []byte("v2-idle-clk-psk"), Cipher: "auto",
+		TLS:            crypto.TLSOptions{Enabled: true, SNI: "www.microsoft.com", Fingerprint: "chrome"},
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	// Wait >600ms with zero packets (far fewer than 32/64 packet refresh threshold).
+	time.Sleep(650 * time.Millisecond)
+	cli.sendV2Keepalive(false)
+	time.Sleep(100 * time.Millisecond)
+
+	nowNs := time.Now().UnixNano()
+	cliAge := time.Duration(nowNs - cli.LastRxNano())
+	srvAge := time.Duration(nowNs - srv.PeerLastAuthRxNano(cli.LocalAddr()))
+	if cliAge > 400*time.Millisecond {
+		t.Fatalf("cli.LastRxNano() stale after idle keepalive: age=%v (want <400ms)", cliAge)
+	}
+	if srvAge > 400*time.Millisecond {
+		t.Fatalf("srv.PeerLastAuthRxNano() stale after idle keepalive: age=%v (want <400ms)", srvAge)
+	}
+}
+
+func TestV2TrailingCertMultiRecordNoAuthDrop(t *testing.T) {
+	cliLink, srvLink := rawlink.NewMockPair()
+	defer cliLink.Close()
+	defer srvLink.Close()
+	cliEnv, srvEnv := testEnvs()
+
+	var authDrops atomic.Int32
+	srv, err := ListenServer(srvLink, ServerConfig{
+		Env: srvEnv, ListenPort: 443, PSK: []byte("v2-trail-psk"), Cipher: "auto",
+		TLS:            crypto.TLSOptions{Enabled: true, ServerNames: []string{"www.microsoft.com"}},
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cli, err := DialClient(ctx, cliLink, ClientConfig{
+		Env: cliEnv, ServerIP: srvEnv.LocalIP, ServerPort: 443, PSK: []byte("v2-trail-psk"), Cipher: "auto",
+		TLS:            crypto.TLSOptions{Enabled: true, SNI: "www.microsoft.com", Fingerprint: "chrome"},
+		VerifyChecksum: true,
+		Hooks:          Hooks{OnAuthDrop: func() { authDrops.Add(1) }},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	// Build a coalesced multi-record TLS 1.3 Application Data tail (281B + 69B, matching sampled cert tail).
+	rec1 := make([]byte, 5+276)
+	rec1[0], rec1[1], rec1[2], rec1[3], rec1[4] = crypto.TLSRecordAppData, 0x03, 0x03, 0x01, 0x14 // 276
+	rec2 := make([]byte, 5+64)
+	rec2[0], rec2[1], rec2[2], rec2[3], rec2[4] = crypto.TLSRecordAppData, 0x03, 0x03, 0x00, 0x40 // 64
+	tail := append(rec1, rec2...)
+	if !crypto.IsMultiTLSAppData(tail) {
+		t.Fatal("expected IsMultiTLSAppData=true for constructed trailing cert flight")
+	}
+
+	cli.stateMu.Lock()
+	tailSeq := cli.serverAuthEndSeq
+	cli.stateMu.Unlock()
+	pkt := &packet.ParsedFrame{
+		SrcIP:   srvEnv.LocalIP,
+		DstIP:   cliEnv.LocalIP,
+		SrcPort: 443,
+		DstPort: cli.localPort,
+		Seq:     tailSeq,
+		Flags:   packet.FlagPSH | packet.FlagACK,
+		Payload: tail,
+	}
+	cli.handleEstablishedData(pkt, nil)
+	if authDrops.Load() != 0 {
+		t.Fatalf("expected 0 authDrops for trailing multi-record TLS cert, got %d", authDrops.Load())
+	}
+	select {
+	case <-cli.shFlightDoneCh:
+	default:
+		t.Fatal("expected shFlightDoneCh to close on FlagPSH trailing cert flight")
+	}
+
+	// Duplicate retransmitted ServerHello Seg 1 (seq = isnS+1 < serverAuthEndSeq) must not increment authDrops.
+	cli.stateMu.Lock()
+	dupSeq := cli.isnS + 1
+	cli.stateMu.Unlock()
+	dupPay := make([]byte, 1200)
+	dupPay[0], dupPay[1], dupPay[2], dupPay[3], dupPay[4] = crypto.TLSRecordHandshake, 0x03, 0x03, 0x04, 0xab
+	dupSH := &packet.ParsedFrame{
+		SrcIP:   srvEnv.LocalIP,
+		DstIP:   cliEnv.LocalIP,
+		SrcPort: 443,
+		DstPort: cli.localPort,
+		Seq:     dupSeq,
+		Flags:   packet.FlagACK,
+		Payload: dupPay,
+	}
+	cli.handleEstablishedData(dupSH, nil)
+	if authDrops.Load() != 0 {
+		t.Fatalf("expected 0 authDrops for retransmitted ServerHello Seg 1, got %d", authDrops.Load())
+	}
+}
+
+func buildGROIPv4TCPFrame(baseFrame []byte, seq uint32, flags uint8, payload []byte) []byte {
+	ihl := int(baseFrame[14]&0x0f) * 4
+	tcpOff := 14 + ihl
+	tcphLen := int((baseFrame[tcpOff+12]>>4)&0x0f) * 4
+	hdrLen := tcpOff + tcphLen
+	out := make([]byte, hdrLen+len(payload))
+	copy(out[:hdrLen], baseFrame[:hdrLen])
+	copy(out[hdrLen:], payload)
+
+	ipTotal := ihl + tcphLen + len(payload)
+	out[16] = byte(ipTotal >> 8)
+	out[17] = byte(ipTotal)
+	out[24], out[25] = 0, 0
+	var ipSum uint32
+	for i := 14; i < 14+ihl; i += 2 {
+		ipSum += uint32(out[i])<<8 | uint32(out[i+1])
+	}
+	for ipSum>>16 != 0 {
+		ipSum = (ipSum & 0xffff) + (ipSum >> 16)
+	}
+	ipCS := ^uint16(ipSum)
+	out[24] = byte(ipCS >> 8)
+	out[25] = byte(ipCS)
+
+	out[tcpOff+4] = byte(seq >> 24)
+	out[tcpOff+5] = byte(seq >> 16)
+	out[tcpOff+6] = byte(seq >> 8)
+	out[tcpOff+7] = byte(seq)
+	out[tcpOff+13] = flags
+	out[tcpOff+16], out[tcpOff+17] = 0, 0
+	tcpLen := tcphLen + len(payload)
+	var tcpSum uint32
+	for i := 26; i < 34; i += 2 {
+		tcpSum += uint32(out[i])<<8 | uint32(out[i+1])
+	}
+	tcpSum += 6 + uint32(tcpLen)
+	for i := tcpOff; i+1 < len(out); i += 2 {
+		tcpSum += uint32(out[i])<<8 | uint32(out[i+1])
+	}
+	if len(out)%2 == 1 {
+		tcpSum += uint32(out[len(out)-1]) << 8
+	}
+	for tcpSum>>16 != 0 {
+		tcpSum = (tcpSum & 0xffff) + (tcpSum >> 16)
+	}
+	tcpCS := ^uint16(tcpSum)
+	out[tcpOff+16] = byte(tcpCS >> 8)
+	out[tcpOff+17] = byte(tcpCS)
+	return out
+}
+
+type groAuthCoalesceLink struct {
+	rawlink.RawLink
+	mu         sync.Mutex
+	shHdr      []byte
+	shSeq      uint32
+	shNeed     int
+	shBuf      []byte
+	shEmitted  bool
+	savedFrame []byte
+}
+
+func (l *groAuthCoalesceLink) WritePacketData(data []byte) error {
+	if len(data) >= 54 && data[12] == 0x08 && data[13] == 0x00 && data[23] == 6 {
+		ihl := int(data[14]&0x0f) * 4
+		tcpOff := 14 + ihl
+		tcphLen := int((data[tcpOff+12]>>4)&0x0f) * 4
+		payOff := tcpOff + tcphLen
+		ipTotal := int(data[16])<<8 | int(data[17])
+		end := 14 + ipTotal
+		if end > len(data) {
+			end = len(data)
+		}
+		if end > payOff {
+			pay := data[payOff:end]
+			seq := uint32(data[tcpOff+4])<<24 | uint32(data[tcpOff+5])<<16 | uint32(data[tcpOff+6])<<8 | uint32(data[tcpOff+7])
+			l.mu.Lock()
+			if !l.shEmitted {
+				if l.shNeed == 0 && len(pay) > 5 && pay[0] == crypto.TLSRecordHandshake {
+					recLen := int(pay[3])<<8 | int(pay[4])
+					l.shNeed = 5 + recLen
+					l.shSeq = seq
+					l.shHdr = append([]byte(nil), data[:payOff]...)
+					l.shBuf = append(l.shBuf[:0], pay...)
+				} else if l.shNeed > 0 {
+					l.shBuf = append(l.shBuf, pay...)
+				}
+				if l.shNeed > 0 && len(l.shBuf) >= l.shNeed {
+					l.shEmitted = true
+					// Append a dummy trailing cert chunk so the single frame exceeds maxSeg (1460B)
+					// and fails SplitCoalescedFrames (leading byte is 0x16, not 0x17).
+					cert := make([]byte, 1600)
+					for i := range cert {
+						cert[i] = 0x55
+					}
+					coalesced := append(append([]byte(nil), l.shBuf...), cert...)
+					frame := buildGROIPv4TCPFrame(l.shHdr, l.shSeq, packet.FlagACK, coalesced)
+					l.savedFrame = append([]byte(nil), frame...)
+					l.mu.Unlock()
+					return l.RawLink.WritePacketData(frame)
+				}
+				if l.shNeed > 0 {
+					l.mu.Unlock()
+					return nil
+				}
+			} else {
+				l.mu.Unlock()
+				return nil
+			}
+			l.mu.Unlock()
+		}
+	}
+	return l.RawLink.WritePacketData(data)
+}
+
+func TestV2GROCoalescedServerHelloAndTrailingCertNoAuthDrop(t *testing.T) {
+	cliLink, srvLinkRaw := rawlink.NewMockPair()
+	defer srvLinkRaw.Close()
+	srvLink := &groAuthCoalesceLink{RawLink: srvLinkRaw}
+	cliEnv, srvEnv := testEnvs()
+
+	var authDrops atomic.Int32
+	srv, err := ListenServer(srvLink, ServerConfig{
+		Env: srvEnv, ListenPort: 443, PSK: []byte("v2-gro-psk"), Cipher: "auto",
+		TLS:            crypto.TLSOptions{Enabled: true, ServerNames: []string{"www.microsoft.com"}},
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	mux := NewClientMux(cliLink, true)
+	defer mux.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cli, err := DialClientOnMux(ctx, mux, ClientConfig{
+		Env: cliEnv, ServerIP: srvEnv.LocalIP, ServerPort: 443, PSK: []byte("v2-gro-psk"), Cipher: "auto",
+		TLS:            crypto.TLSOptions{Enabled: true, SNI: "www.microsoft.com", Fingerprint: "chrome"},
+		VerifyChecksum: true,
+		Hooks:          Hooks{OnAuthDrop: func() { authDrops.Add(1) }},
+	})
+	if err != nil {
+		t.Fatalf("DialClientOnMux with GRO-coalesced ServerHello failed: %v", err)
+	}
+	defer cli.Close()
+
+	srvLink.mu.Lock()
+	baseFrame := append([]byte(nil), srvLink.savedFrame...)
+	srvLink.mu.Unlock()
+	if len(baseFrame) == 0 {
+		t.Fatal("expected groAuthCoalesceLink to capture and coalesce ServerHello")
+	}
+	if got := authDrops.Load(); got != 0 {
+		t.Fatalf("expected 0 authDrops after GRO ServerHello handshake, got %d", got)
+	}
+
+	// Inject a >1460B GRO-coalesced www.microsoft.com Certificate record (recLen=8268) + continuation bytes with FlagPSH.
+	cli.stateMu.Lock()
+	tailSeq := cli.serverAuthEndSeq
+	cli.stateMu.Unlock()
+	midCert := make([]byte, 2400)
+	midCert[0], midCert[1], midCert[2], midCert[3], midCert[4] = crypto.TLSRecordAppData, 0x03, 0x03, 0x20, 0x4c
+	for i := 5; i < len(midCert); i++ {
+		midCert[i] = 0xbb
+	}
+	if _, ok := crypto.SplitCoalescedFrames(midCert, true, 0, make([][]byte, 8)); ok {
+		t.Fatal("expected SplitCoalescedFrames to return ok=false for partial 8268B cert record")
+	}
+	groTail := buildGROIPv4TCPFrame(baseFrame, tailSeq, packet.FlagPSH|packet.FlagACK, midCert)
+	if err := srvLinkRaw.WritePacketData(groTail); err != nil {
+		t.Fatalf("write groTail: %v", err)
+	}
+
+	select {
+	case <-cli.shFlightDoneCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected shFlightDoneCh to close on GRO-coalesced mid-cert FlagPSH frame")
+	}
+	wantSeq := tailSeq + uint32(len(midCert))
+	if gotSeq := cli.rcvNxtAtomic.Load(); gotSeq != wantSeq {
+		t.Fatalf("rcvNxt=%d, want %d after GRO mid-cert continuation", gotSeq, wantSeq)
+	}
+	if got := authDrops.Load(); got != 0 {
+		t.Fatalf("expected 0 authDrops after GRO mid-cert continuation, got %d", got)
+	}
+}

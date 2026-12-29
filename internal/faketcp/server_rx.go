@@ -3,6 +3,7 @@ package faketcp
 import (
 	"bytes"
 	"errors"
+	"time"
 
 	"kcp-over-tcp/internal/crypto"
 	"kcp-over-tcp/internal/packet"
@@ -107,6 +108,10 @@ func (s *ServerConn) clearCachedAuth(peer *activePeer) {
 
 func (s *ServerConn) noteKeepaliveMeta(peer *activePeer, nowNs int64, isPing bool) {
 	s.clearCachedAuth(peer)
+	liveNow := time.Now().UnixNano()
+	if liveNow > nowNs {
+		nowNs = liveNow
+	}
 	peer.lastSeen.Store(nowNs)
 	peer.lastAuthRx.Store(nowNs)
 	if isPing {
@@ -228,6 +233,7 @@ func (s *ServerConn) handleDataPeer(key PeerKey, peer *activePeer, pkt *packet.P
 		pkt.Payload, pkt.Seq, pkt.SrcIP.Is6(), nWorkers, shard,
 		func(sh int) int32 { return s.rxInFlight[sh].Load() },
 		func() (bool, int) { return peer.cipher.IsTLSMode(), peer.cipher.LastRxContLen() },
+		nil,
 		s.cfg.Hooks.OnAuthDrop,
 		func(subSeq uint32, sub []byte) { s.decryptAndDeliver(peer, subSeq, sub, nil, nowNs) },
 		func(_ int, subSeq uint32, sub []byte) { s.enqueuePeerDecrypt(key, peer, subSeq, sub, nowNs) },

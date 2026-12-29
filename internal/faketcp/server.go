@@ -358,6 +358,10 @@ func (s *ServerConn) readLoop() {
 		}
 		pktCount++
 		if (pktCount & 63) == 0 {
+			s.coarseNowNs.Store(time.Now().UnixNano())
+		}
+		nowNs := s.coarseNowNs.Load()
+		if nowNs == 0 {
 			nowNs = time.Now().UnixNano()
 			s.coarseNowNs.Store(nowNs)
 		}
@@ -500,8 +504,8 @@ func (s *ServerConn) gcLoop() {
 	if interval < 20*time.Millisecond {
 		interval = 20 * time.Millisecond
 	}
-	if interval > time.Second {
-		interval = time.Second
+	if interval > 250*time.Millisecond {
+		interval = 250 * time.Millisecond
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()

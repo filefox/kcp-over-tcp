@@ -33,9 +33,10 @@ type poolSlot struct {
 	slotIdx       int
 	port          uint16
 	hasSession    atomic.Bool
-	draining      atomic.Bool
-	drainSince    time.Time
-	outlierSince  time.Time
+	draining          atomic.Bool
+	drainSince        time.Time
+	drainBackoffUntil time.Time
+	outlierSince      time.Time
 	fakeConn      *faketcp.ClientConn
 	paced         *PacedPacketConn
 	kcpSess       *kcp.UDPSession
@@ -108,6 +109,7 @@ var (
 	slotOutlierMinAge   = 15 * time.Second
 	slotOutlierCooldown = 30 * time.Second
 	slotDrainAbortAfter = 60 * time.Second
+	slotDrainBackoff    = 5 * time.Minute
 )
 
 func effectiveSilentSuspectNoRx() time.Duration {
@@ -170,6 +172,7 @@ func (s *poolSlot) closeLocked() {
 	s.hasSession.Store(false)
 	s.draining.Store(false)
 	s.drainSince = time.Time{}
+	s.drainBackoffUntil = time.Time{}
 	s.outlierSince = time.Time{}
 	s.port = 0
 	if s.smuxSess != nil {
@@ -784,6 +787,7 @@ func (p *ClientPool) dialSlotWithExcludeLocked(ctx context.Context, slot *poolSl
 		slot.port = dialedPort
 		slot.draining.Store(false)
 		slot.drainSince = time.Time{}
+		slot.drainBackoffUntil = time.Time{}
 		slot.outlierSince = time.Time{}
 		slot.hasSession.Store(true)
 		slot.dialedAt = nowDial
@@ -1053,18 +1057,21 @@ func (p *ClientPool) advanceDrainingSlot(slot *poolSlot, idx, wantStripe int, no
 		slot.draining.Store(false)
 		slot.drainSince = time.Time{}
 		slot.outlierSince = time.Time{}
+		slot.drainBackoffUntil = now.Add(slotDrainBackoff)
 	}
 	slot.mu.Unlock()
 }
 
 type slotQualitySample struct {
-	idx       int
-	slot      *poolSlot
-	port      uint16
-	srttMs    int32
-	loss      float64
-	age       time.Duration
-	numStream int
+	idx               int
+	slot              *poolSlot
+	port              uint16
+	srttMs            int32
+	loss              float64
+	age               time.Duration
+	numStream         int
+	lastActiveNs      int64
+	drainBackoffUntil time.Time
 }
 
 func sampleSlotQuality(slot *poolSlot, idx int, pt *portTracker, now time.Time) (slotQualitySample, bool) {
@@ -1080,17 +1087,19 @@ func sampleSlotQuality(slot *poolSlot, idx int, pt *portTracker, now time.Time) 
 	if m.SRTTMs <= 0 {
 		return slotQualitySample{}, false
 	}
-	if pt != nil && slot.port != 0 {
+	if pt != nil && slot.port != 0 && (m.LastActiveNs == 0 || now.UnixNano()-m.LastActiveNs <= int64(15*time.Second)) {
 		pt.observe(slot.port, m.SRTTMs, m.LossRate, now)
 	}
 	return slotQualitySample{
-		idx:       idx,
-		slot:      slot,
-		port:      slot.port,
-		srttMs:    m.SRTTMs,
-		loss:      m.LossRate,
-		age:       now.Sub(slot.dialedAt),
-		numStream: slot.userStreamCountLocked(),
+		idx:               idx,
+		slot:              slot,
+		port:              slot.port,
+		srttMs:            m.SRTTMs,
+		loss:              m.LossRate,
+		age:               now.Sub(slot.dialedAt),
+		numStream:         slot.userStreamCountLocked(),
+		lastActiveNs:      m.LastActiveNs,
+		drainBackoffUntil: slot.drainBackoffUntil,
 	}, true
 }
 
@@ -1098,6 +1107,7 @@ func (p *ClientPool) rotateWorstOutlierSlot(quals []slotQualitySample, now time.
 	if !p.lastOutlierRotate.IsZero() && now.Sub(p.lastOutlierRotate) < slotOutlierCooldown {
 		return
 	}
+	nowNs := now.UnixNano()
 	// Single-pipe multi-port escape: when only 1 pipe is active on a multi-port
 	// endpoint and sustained severe loss/latency appears, drain and hop to an
 	// alternate port rather than staying pinned to a QoS-throttled port.
@@ -1107,7 +1117,9 @@ func (p *ClientPool) rotateWorstOutlierSlot(quals []slotQualitySample, now time.
 			return
 		}
 		q := &quals[0]
-		degraded := q.loss >= 0.25 || q.srttMs >= 450
+		inBackoff := !q.drainBackoffUntil.IsZero() && now.Before(q.drainBackoffUntil)
+		stale := q.lastActiveNs > 0 && nowNs-q.lastActiveNs > int64(15*time.Second)
+		degraded := !inBackoff && !stale && (q.loss >= 0.25 || q.srttMs >= 450)
 		q.slot.mu.Lock()
 		if !degraded || q.age < slotOutlierMinAge {
 			q.slot.outlierSince = time.Time{}
@@ -1154,7 +1166,11 @@ func (p *ClientPool) rotateWorstOutlierSlot(quals []slotQualitySample, now time.
 	worstScore := 0.0
 	for i := range quals {
 		q := &quals[i]
-		isOutlier := q.srttMs > rttCut || (q.loss >= 0.25 && q.loss > bestLoss+0.15)
+		inBackoff := !q.drainBackoffUntil.IsZero() && now.Before(q.drainBackoffUntil)
+		stale := q.lastActiveNs > 0 && nowNs-q.lastActiveNs > int64(15*time.Second)
+		rttOutlier := q.srttMs > rttCut && (q.numStream > 0 || q.loss >= 0.15 || q.srttMs >= 450)
+		lossOutlier := q.loss >= 0.25 && q.loss > bestLoss+0.15
+		isOutlier := !inBackoff && !stale && (rttOutlier || lossOutlier)
 		q.slot.mu.Lock()
 		if !isOutlier || q.age < slotOutlierMinAge {
 			q.slot.outlierSince = time.Time{}

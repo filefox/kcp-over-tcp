@@ -15,6 +15,7 @@ type muxPortHandler struct {
 	onFrame       func(*packet.ParsedFrame)
 	onOwnedFrame  func(*packet.ParsedFrame, *[packet.MaxFrameSize]byte)
 	cipherHint    func() (tlsMode bool, hintSegLen int)
+	onOversized   func(*packet.ParsedFrame) bool
 	onAuthDrop    func()
 	onRxQueueDrop func()
 }
@@ -44,6 +45,7 @@ type ClientMux struct {
 	handlers     map[uint16]muxPortHandler
 	handlersSnap atomic.Pointer[map[uint16]muxPortHandler]
 	closed       bool
+	clockStop    chan struct{}
 	done         chan struct{}
 }
 
@@ -71,16 +73,33 @@ func NewClientMux(link rawlink.RawLink, verifyChecksum bool) *ClientMux {
 		rxWorkers:      workers,
 		rxInFlight:     inFlight,
 		handlers:       make(map[uint16]muxPortHandler),
+		clockStop:      make(chan struct{}),
 		done:           make(chan struct{}),
 	}
 	m.coarseNowNs.Store(time.Now().UnixNano())
 	m.handlersSnap.Store(&initMap)
+	m.workerWG.Add(1)
+	go m.coarseClockLoop()
 	for i, ch := range m.rxWorkers {
 		m.workerWG.Add(1)
 		go m.rxWorkerLoop(i, ch)
 	}
 	go m.readLoop()
 	return m
+}
+
+func (m *ClientMux) coarseClockLoop() {
+	defer m.workerWG.Done()
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-m.clockStop:
+			return
+		case now := <-ticker.C:
+			m.coarseNowNs.Store(now.UnixNano())
+		}
+	}
 }
 
 func (m *ClientMux) publishHandlersLocked() {
@@ -131,6 +150,7 @@ func (m *ClientMux) enqueueWorker(shard int, h muxPortHandler, parsed packet.Par
 
 func (m *ClientMux) readLoop() {
 	defer func() {
+		close(m.clockStop)
 		for _, ch := range m.rxWorkers {
 			close(ch)
 		}
@@ -161,7 +181,9 @@ func (m *ClientMux) readLoop() {
 			}
 			dispatchRXPayload(
 				parsed.Payload, parsed.Seq, parsed.SrcIP.Is6(), nWorkers, shard, inFlightFn,
-				h.cipherHint, h.onAuthDrop,
+				h.cipherHint,
+				func() bool { return h.onOversized != nil && h.onOversized(&parsed) },
+				h.onAuthDrop,
 				func(subSeq uint32, sub []byte) {
 					subParsed := parsed
 					subParsed.Seq = subSeq

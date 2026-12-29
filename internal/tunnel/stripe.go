@@ -42,7 +42,7 @@ const (
 )
 
 var (
-	stripeOrphanTTL          = 5 * time.Second
+	stripeOrphanTTL          = 15 * time.Second
 	errStripeClosed          = errors.New("striped connection closed")
 	errStripeProto           = errors.New("invalid striped chunk header")
 	ErrStreamReset           = errors.New("stream reset by peer")
@@ -193,8 +193,9 @@ type PipeMetrics struct {
 	RTTVarMs int32   // RTT variance (jitter) of this pipe's KCP session in milliseconds (0 if unknown)
 	DelivBps float64 // recent ACKed/delivered throughput on this pipe in bytes/s (0 if unknown)
 	LossRate float64 // recent loss/retransmit ratio on this pipe in [0, 1]
-	FECPct   int     // active FEC overhead percentage on this pipe (0..95)
-	Stalled  bool    // true if pipe is DeadLink or experiencing severe retransmission stall
+	FECPct       int     // active FEC overhead percentage on this pipe (0..95)
+	Stalled      bool    // true if pipe is DeadLink or experiencing severe retransmission stall
+	LastActiveNs int64   // Unix ns timestamp of last real traffic/SRTT/loss sample (0 if unknown)
 }
 
 // StripedConn bonds N independent net.Conn pipes (typically N smux streams on N
