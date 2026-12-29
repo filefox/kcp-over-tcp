@@ -530,3 +530,234 @@ inner_cauchy4_neon:
 
 done_cauchy4_neon:
 	RET
+
+// func gfCauchy1EOR3(dst *byte, srcs **byte, c0 *byte, tbl *byte, nSrc, nBytes int)
+// ARMv8.2 SHA-3 EOR3 variant of gfCauchy1NEON (32B tiled): fuses each double VEOR
+// into a single VEOR3 instruction (Apple Silicon M1-M4, Graviton 3+, modern Android).
+TEXT ·gfCauchy1EOR3(SB), NOSPLIT, $0-48
+	MOVD dst+0(FP), R0
+	MOVD srcs+8(FP), R1
+	MOVD c0+16(FP), R2
+	MOVD tbl+24(FP), R3
+	MOVD nSrc+32(FP), R4
+	MOVD nBytes+40(FP), R5
+
+	CBZ R4, done_cauchy1_eor3
+	CBZ R5, done_cauchy1_eor3
+
+	MOVD $0x0f, R12
+	VMOV R12, V8.B[0]
+	VDUP V8.B[0], V8.B16
+	MOVD $0, R12
+
+outer_cauchy1_eor3:
+	VEOR V0.B16, V0.B16, V0.B16
+	VEOR V1.B16, V1.B16, V1.B16
+	MOVD $0, R13
+
+inner_cauchy1_eor3:
+	MOVD  (R1)(R13<<3), R14
+	ADD   R12, R14, R14
+	VLD1  (R14), [V16.B16, V17.B16]
+	VUSHR $4, V16.B16, V18.B16
+	VAND  V8.B16, V16.B16, V16.B16
+	VUSHR $4, V17.B16, V19.B16
+	VAND  V8.B16, V17.B16, V17.B16
+
+	MOVBU (R2)(R13), R15
+	ADD   R15<<5, R3, R15
+	VLD1  (R15), [V20.B16, V21.B16]
+	VTBL  V16.B16, [V20.B16], V22.B16
+	VTBL  V18.B16, [V21.B16], V23.B16
+	VEOR3 V23.B16, V22.B16, V0.B16, V0.B16
+
+	VTBL  V17.B16, [V20.B16], V24.B16
+	VTBL  V19.B16, [V21.B16], V25.B16
+	VEOR3 V25.B16, V24.B16, V1.B16, V1.B16
+
+	ADD  $1, R13, R13
+	CMP  R4, R13
+	BLT  inner_cauchy1_eor3
+
+	ADD  R12, R0, R16
+	VST1 [V0.B16, V1.B16], (R16)
+	ADD  $32, R12, R12
+	CMP  R5, R12
+	BLT  outer_cauchy1_eor3
+
+done_cauchy1_eor3:
+	RET
+
+// func gfCauchy2EOR3(dst0, dst1 *byte, srcs **byte, c0, c1 *byte, tbl *byte, nSrc, nBytes int)
+// ARMv8.2 SHA-3 EOR3 variant of gfCauchy2NEON (32B tiled).
+TEXT ·gfCauchy2EOR3(SB), NOSPLIT, $0-64
+	MOVD dst0+0(FP), R0
+	MOVD dst1+8(FP), R1
+	MOVD srcs+16(FP), R2
+	MOVD c0+24(FP), R3
+	MOVD c1+32(FP), R4
+	MOVD tbl+40(FP), R5
+	MOVD nSrc+48(FP), R6
+	MOVD nBytes+56(FP), R7
+
+	CBZ R6, done_cauchy2_eor3
+	CBZ R7, done_cauchy2_eor3
+
+	MOVD $0x0f, R12
+	VMOV R12, V8.B[0]
+	VDUP V8.B[0], V8.B16
+	MOVD $0, R12
+
+outer_cauchy2_eor3:
+	VEOR V0.B16, V0.B16, V0.B16
+	VEOR V1.B16, V1.B16, V1.B16
+	VEOR V2.B16, V2.B16, V2.B16
+	VEOR V3.B16, V3.B16, V3.B16
+	MOVD $0, R13
+
+inner_cauchy2_eor3:
+	MOVD  (R2)(R13<<3), R14
+	ADD   R12, R14, R14
+	VLD1  (R14), [V16.B16, V17.B16]
+	VUSHR $4, V16.B16, V18.B16
+	VAND  V8.B16, V16.B16, V16.B16
+	VUSHR $4, V17.B16, V19.B16
+	VAND  V8.B16, V17.B16, V17.B16
+
+	MOVBU (R3)(R13), R15
+	ADD   R15<<5, R5, R15
+	VLD1  (R15), [V20.B16, V21.B16]
+	VTBL  V16.B16, [V20.B16], V22.B16
+	VTBL  V18.B16, [V21.B16], V23.B16
+	VEOR3 V23.B16, V22.B16, V0.B16, V0.B16
+	VTBL  V17.B16, [V20.B16], V24.B16
+	VTBL  V19.B16, [V21.B16], V25.B16
+	VEOR3 V25.B16, V24.B16, V1.B16, V1.B16
+
+	MOVBU (R4)(R13), R15
+	ADD   R15<<5, R5, R15
+	VLD1  (R15), [V20.B16, V21.B16]
+	VTBL  V16.B16, [V20.B16], V22.B16
+	VTBL  V18.B16, [V21.B16], V23.B16
+	VEOR3 V23.B16, V22.B16, V2.B16, V2.B16
+	VTBL  V17.B16, [V20.B16], V24.B16
+	VTBL  V19.B16, [V21.B16], V25.B16
+	VEOR3 V25.B16, V24.B16, V3.B16, V3.B16
+
+	ADD  $1, R13, R13
+	CMP  R6, R13
+	BLT  inner_cauchy2_eor3
+
+	ADD  R12, R0, R16
+	VST1 [V0.B16, V1.B16], (R16)
+	ADD  R12, R1, R16
+	VST1 [V2.B16, V3.B16], (R16)
+	ADD  $32, R12, R12
+	CMP  R7, R12
+	BLT  outer_cauchy2_eor3
+
+done_cauchy2_eor3:
+	RET
+
+// func gfCauchy4EOR3(dst0, dst1, dst2, dst3 *byte, srcs **byte, c0, c1, c2, c3 *byte, tbl *byte, nSrc, nBytes int)
+// ARMv8.2 SHA-3 EOR3 variant of gfCauchy4NEON (32B tiled, 4x32B accumulators live in V0..V7).
+TEXT ·gfCauchy4EOR3(SB), NOSPLIT, $0-96
+	MOVD dst0+0(FP), R0
+	MOVD dst1+8(FP), R1
+	MOVD dst2+16(FP), R2
+	MOVD dst3+24(FP), R3
+	MOVD srcs+32(FP), R4
+	MOVD c0+40(FP), R5
+	MOVD c1+48(FP), R6
+	MOVD c2+56(FP), R7
+	MOVD c3+64(FP), R8
+	MOVD tbl+72(FP), R9
+	MOVD nSrc+80(FP), R10
+	MOVD nBytes+88(FP), R11
+
+	CBZ R10, done_cauchy4_eor3
+	CBZ R11, done_cauchy4_eor3
+
+	MOVD $0x0f, R12
+	VMOV R12, V8.B[0]
+	VDUP V8.B[0], V8.B16
+	MOVD $0, R12
+
+outer_cauchy4_eor3:
+	VEOR V0.B16, V0.B16, V0.B16
+	VEOR V1.B16, V1.B16, V1.B16
+	VEOR V2.B16, V2.B16, V2.B16
+	VEOR V3.B16, V3.B16, V3.B16
+	VEOR V4.B16, V4.B16, V4.B16
+	VEOR V5.B16, V5.B16, V5.B16
+	VEOR V6.B16, V6.B16, V6.B16
+	VEOR V7.B16, V7.B16, V7.B16
+	MOVD $0, R13
+
+inner_cauchy4_eor3:
+	MOVD  (R4)(R13<<3), R14
+	ADD   R12, R14, R14
+	VLD1  (R14), [V16.B16, V17.B16]
+	VUSHR $4, V16.B16, V18.B16
+	VAND  V8.B16, V16.B16, V16.B16
+	VUSHR $4, V17.B16, V19.B16
+	VAND  V8.B16, V17.B16, V17.B16
+
+	MOVBU (R5)(R13), R15
+	ADD   R15<<5, R9, R15
+	VLD1  (R15), [V20.B16, V21.B16]
+	VTBL  V16.B16, [V20.B16], V22.B16
+	VTBL  V18.B16, [V21.B16], V23.B16
+	VEOR3 V23.B16, V22.B16, V0.B16, V0.B16
+	VTBL  V17.B16, [V20.B16], V24.B16
+	VTBL  V19.B16, [V21.B16], V25.B16
+	VEOR3 V25.B16, V24.B16, V1.B16, V1.B16
+
+	MOVBU (R6)(R13), R15
+	ADD   R15<<5, R9, R15
+	VLD1  (R15), [V20.B16, V21.B16]
+	VTBL  V16.B16, [V20.B16], V22.B16
+	VTBL  V18.B16, [V21.B16], V23.B16
+	VEOR3 V23.B16, V22.B16, V2.B16, V2.B16
+	VTBL  V17.B16, [V20.B16], V24.B16
+	VTBL  V19.B16, [V21.B16], V25.B16
+	VEOR3 V25.B16, V24.B16, V3.B16, V3.B16
+
+	MOVBU (R7)(R13), R15
+	ADD   R15<<5, R9, R15
+	VLD1  (R15), [V20.B16, V21.B16]
+	VTBL  V16.B16, [V20.B16], V22.B16
+	VTBL  V18.B16, [V21.B16], V23.B16
+	VEOR3 V23.B16, V22.B16, V4.B16, V4.B16
+	VTBL  V17.B16, [V20.B16], V24.B16
+	VTBL  V19.B16, [V21.B16], V25.B16
+	VEOR3 V25.B16, V24.B16, V5.B16, V5.B16
+
+	MOVBU (R8)(R13), R15
+	ADD   R15<<5, R9, R15
+	VLD1  (R15), [V20.B16, V21.B16]
+	VTBL  V16.B16, [V20.B16], V22.B16
+	VTBL  V18.B16, [V21.B16], V23.B16
+	VEOR3 V23.B16, V22.B16, V6.B16, V6.B16
+	VTBL  V17.B16, [V20.B16], V24.B16
+	VTBL  V19.B16, [V21.B16], V25.B16
+	VEOR3 V25.B16, V24.B16, V7.B16, V7.B16
+
+	ADD  $1, R13, R13
+	CMP  R10, R13
+	BLT  inner_cauchy4_eor3
+
+	ADD  R12, R0, R16
+	VST1 [V0.B16, V1.B16], (R16)
+	ADD  R12, R1, R16
+	VST1 [V2.B16, V3.B16], (R16)
+	ADD  R12, R2, R16
+	VST1 [V4.B16, V5.B16], (R16)
+	ADD  R12, R3, R16
+	VST1 [V6.B16, V7.B16], (R16)
+	ADD  $32, R12, R12
+	CMP  R11, R12
+	BLT  outer_cauchy4_eor3
+
+done_cauchy4_eor3:
+	RET

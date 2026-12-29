@@ -37,6 +37,15 @@ func gfCauchy2NEON(dst0, dst1 *byte, srcs **byte, c0, c1 *byte, tbl *byte, nSrc,
 //go:noescape
 func gfCauchy4NEON(dst0, dst1, dst2, dst3 *byte, srcs **byte, c0, c1, c2, c3 *byte, tbl *byte, nSrc, nBytes int)
 
+//go:noescape
+func gfCauchy1EOR3(dst *byte, srcs **byte, c0 *byte, tbl *byte, nSrc, nBytes int)
+
+//go:noescape
+func gfCauchy2EOR3(dst0, dst1 *byte, srcs **byte, c0, c1 *byte, tbl *byte, nSrc, nBytes int)
+
+//go:noescape
+func gfCauchy4EOR3(dst0, dst1, dst2, dst3 *byte, srcs **byte, c0, c1, c2, c3 *byte, tbl *byte, nSrc, nBytes int)
+
 var arm64HasSHA3 = hasARM64SHA3()
 
 func gf256SIMDLevel() int {
@@ -177,7 +186,11 @@ func gfCauchy1Slice(dst []byte, srcs []*byte, c0 []byte, nBytes int) {
 	}
 	if !gf256ForceScalar.Load() && nBytes >= 32 {
 		vn := nBytes &^ 31
-		gfCauchy1NEON(&dst[0], &srcs[0], &c0[0], &gfSplitPair[0][0], len(srcs), vn)
+		if arm64HasSHA3 {
+			gfCauchy1EOR3(&dst[0], &srcs[0], &c0[0], &gfSplitPair[0][0], len(srcs), vn)
+		} else {
+			gfCauchy1NEON(&dst[0], &srcs[0], &c0[0], &gfSplitPair[0][0], len(srcs), vn)
+		}
 		if vn < nBytes {
 			tailLen := nBytes - vn
 			s0 := unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(srcs[0]), vn)), tailLen)
@@ -202,7 +215,11 @@ func gfCauchy2Slice(dst0, dst1 []byte, srcs []*byte, c0, c1 []byte, nBytes int) 
 	}
 	if !gf256ForceScalar.Load() && nBytes >= 32 {
 		vn := nBytes &^ 31
-		gfCauchy2NEON(&dst0[0], &dst1[0], &srcs[0], &c0[0], &c1[0], &gfSplitPair[0][0], len(srcs), vn)
+		if arm64HasSHA3 {
+			gfCauchy2EOR3(&dst0[0], &dst1[0], &srcs[0], &c0[0], &c1[0], &gfSplitPair[0][0], len(srcs), vn)
+		} else {
+			gfCauchy2NEON(&dst0[0], &dst1[0], &srcs[0], &c0[0], &c1[0], &gfSplitPair[0][0], len(srcs), vn)
+		}
 		if vn < nBytes {
 			tailLen := nBytes - vn
 			s0 := unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(srcs[0]), vn)), tailLen)
@@ -230,7 +247,11 @@ func gfCauchy4Slice(dst0, dst1, dst2, dst3 []byte, srcs []*byte, c0, c1, c2, c3 
 	}
 	if !gf256ForceScalar.Load() && nBytes >= 32 {
 		vn := nBytes &^ 31
-		gfCauchy4NEON(&dst0[0], &dst1[0], &dst2[0], &dst3[0], &srcs[0], &c0[0], &c1[0], &c2[0], &c3[0], &gfSplitPair[0][0], len(srcs), vn)
+		if arm64HasSHA3 {
+			gfCauchy4EOR3(&dst0[0], &dst1[0], &dst2[0], &dst3[0], &srcs[0], &c0[0], &c1[0], &c2[0], &c3[0], &gfSplitPair[0][0], len(srcs), vn)
+		} else {
+			gfCauchy4NEON(&dst0[0], &dst1[0], &dst2[0], &dst3[0], &srcs[0], &c0[0], &c1[0], &c2[0], &c3[0], &gfSplitPair[0][0], len(srcs), vn)
+		}
 		if vn < nBytes {
 			tailLen := nBytes - vn
 			s0 := unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(srcs[0]), vn)), tailLen)
