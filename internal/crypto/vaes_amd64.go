@@ -19,8 +19,10 @@ var (
 		cpuid.CPU.Has(cpuid.VPCLMULQDQ) &&
 		cpuid.CPU.Has(cpuid.SSSE3) &&
 		cpuid.CPU.Has(cpuid.SSE4)
-	vaesForceFallback atomic.Bool
-	errAuthOpen       = errors.New("cipher: message authentication failed")
+	aesniHasHP         = cpuid.CPU.Has(cpuid.AESNI)
+	vaesForceFallback  atomic.Bool
+	aesniForceFallback atomic.Bool
+	errAuthOpen        = errors.New("cipher: message authentication failed")
 )
 
 //go:noescape
@@ -28,6 +30,9 @@ func vaesCTRBlocksAsm(rk256 *[15][32]byte, nr int, nonce *[12]byte, tagMask *[16
 
 //go:noescape
 func vaesECBMultiBlocksAsm(rk256 *[15][32]byte, nr int, dst, src *byte, nBlocks int)
+
+//go:noescape
+func aesniECBMultiBlocksAsm(rk256 *[15][32]byte, nr int, dst, src *byte, nBlocks int)
 
 //go:noescape
 func vpclmulGHASHUpdateAsm(tbl *[8][32]byte, state *[16]byte, data *byte, n int)
@@ -303,9 +308,10 @@ func (g *vaesGCM) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, e
 }
 
 type vaesBlockCipher struct {
-	rk256 [15][32]byte
-	nr    int
-	std   cipher.Block
+	rk256   [15][32]byte
+	nr      int
+	useVAES bool
+	std     cipher.Block
 }
 
 func newFastAESHP(key []byte) (cipher.Block, *vaesBlockCipher, error) {
@@ -313,24 +319,38 @@ func newFastAESHP(key []byte) (cipher.Block, *vaesBlockCipher, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	if !vaesHasGCM || vaesForceFallback.Load() || (len(key) != 16 && len(key) != 32) {
+	if len(key) != 16 && len(key) != 32 {
 		return std, nil, nil
 	}
-	mb := &vaesBlockCipher{std: std}
+	useVAES := vaesHasGCM && !vaesForceFallback.Load()
+	useAESNI := !useVAES && aesniHasHP && !aesniForceFallback.Load()
+	if !useVAES && !useAESNI {
+		return std, nil, nil
+	}
+	mb := &vaesBlockCipher{std: std, useVAES: useVAES}
 	mb.nr = expandAESRoundKeys(key, &mb.rk256)
 	var zero, want, got [16]byte
 	std.Encrypt(want[:], zero[:])
-	vaesECBMultiBlocksAsm(&mb.rk256, mb.nr, &got[0], &zero[0], 1)
+	if useVAES {
+		vaesECBMultiBlocksAsm(&mb.rk256, mb.nr, &got[0], &zero[0], 1)
+	} else {
+		aesniECBMultiBlocksAsm(&mb.rk256, mb.nr, &got[0], &zero[0], 1)
+	}
 	if got != want {
 		return std, nil, nil
 	}
 	return std, mb, nil
 }
 
-// EncryptBlocks encrypts n contiguous 16-byte blocks from src into dst using 256-bit VAES.
+// EncryptBlocks encrypts n contiguous 16-byte blocks from src into dst using
+// 256-bit VAES when available, or 4-way pipelined 128-bit AES-NI on older x86-64 CPUs.
 func (m *vaesBlockCipher) EncryptBlocks(dst, src []byte, n int) {
 	if n <= 0 {
 		return
 	}
-	vaesECBMultiBlocksAsm(&m.rk256, m.nr, &dst[0], &src[0], n)
+	if m.useVAES {
+		vaesECBMultiBlocksAsm(&m.rk256, m.nr, &dst[0], &src[0], n)
+	} else {
+		aesniECBMultiBlocksAsm(&m.rk256, m.nr, &dst[0], &src[0], n)
+	}
 }

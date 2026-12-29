@@ -1059,3 +1059,95 @@ inner_cauchy4_avx2:
 done_cauchy4_avx2:
 	VZEROUPPER
 	RET
+
+// func gfCauchy4SSSE3(dst0, dst1, dst2, dst3 *byte, srcs **byte, c0, c1, c2, c3 *byte, tbl *byte, nSrc, nBytes int)
+// Tiled (16B) multi-source Cauchy 1-to-4 fused output kernel using SSSE3 PSHUFB only (no AVX/AVX2).
+// Reads each source 16B vector once and updates all 4 repair accumulators in X0..X3.
+// nBytes must be a positive multiple of 16.
+TEXT ·gfCauchy4SSSE3(SB), NOSPLIT, $0-96
+	MOVQ dst0+0(FP), DI
+	MOVQ dst1+8(FP), SI
+	MOVQ dst2+16(FP), R14
+	MOVQ dst3+24(FP), R15
+	MOVQ srcs+32(FP), R8
+	MOVQ c0+40(FP), R9
+	MOVQ c1+48(FP), R10
+	MOVQ tbl+72(FP), R11
+	MOVQ nSrc+80(FP), R12
+	MOVQ nBytes+88(FP), R13
+
+	TESTQ R12, R12
+	JZ    done_cauchy4_ssse3
+	TESTQ R13, R13
+	JZ    done_cauchy4_ssse3
+	LEAQ  ·gf16MaskInit(SB), AX
+	MOVOU (AX), X15
+	XORQ  BX, BX
+
+outer_cauchy4_ssse3:
+	PXOR X0, X0
+	PXOR X1, X1
+	PXOR X2, X2
+	PXOR X3, X3
+	XORQ CX, CX
+
+inner_cauchy4_ssse3:
+	MOVQ  (R8)(CX*8), DX
+	MOVOU (DX)(BX*1), X4
+	MOVO  X4, X5
+	PSRLQ $4, X5
+	PAND  X15, X4
+	PAND  X15, X5
+
+	MOVBLZX (R9)(CX*1), AX
+	SHLQ    $5, AX
+	MOVOU   (R11)(AX*1), X6
+	MOVOU   16(R11)(AX*1), X7
+	PSHUFB  X4, X6
+	PSHUFB  X5, X7
+	PXOR    X7, X6
+	PXOR    X6, X0
+
+	MOVBLZX (R10)(CX*1), AX
+	SHLQ    $5, AX
+	MOVOU   (R11)(AX*1), X6
+	MOVOU   16(R11)(AX*1), X7
+	PSHUFB  X4, X6
+	PSHUFB  X5, X7
+	PXOR    X7, X6
+	PXOR    X6, X1
+
+	MOVQ    c2+56(FP), DX
+	MOVBLZX (DX)(CX*1), AX
+	SHLQ    $5, AX
+	MOVOU   (R11)(AX*1), X6
+	MOVOU   16(R11)(AX*1), X7
+	PSHUFB  X4, X6
+	PSHUFB  X5, X7
+	PXOR    X7, X6
+	PXOR    X6, X2
+
+	MOVQ    c3+64(FP), DX
+	MOVBLZX (DX)(CX*1), AX
+	SHLQ    $5, AX
+	MOVOU   (R11)(AX*1), X6
+	MOVOU   16(R11)(AX*1), X7
+	PSHUFB  X4, X6
+	PSHUFB  X5, X7
+	PXOR    X7, X6
+	PXOR    X6, X3
+
+	INCQ CX
+	CMPQ CX, R12
+	JB   inner_cauchy4_ssse3
+
+	MOVOU X0, (DI)(BX*1)
+	MOVOU X1, (SI)(BX*1)
+	MOVOU X2, (R14)(BX*1)
+	MOVOU X3, (R15)(BX*1)
+	ADDQ  $16, BX
+	CMPQ  BX, R13
+	JB    outer_cauchy4_ssse3
+
+done_cauchy4_ssse3:
+	RET

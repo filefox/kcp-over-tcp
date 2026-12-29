@@ -332,6 +332,84 @@ ecb_done:
 	VZEROUPPER
 	RET
 
+// func aesniECBMultiBlocksAsm(rk256 *[15][32]byte, nr int, dst, src *byte, nBlocks int)
+// 128-bit AES-NI (SSE2 + AES-NI only, no AVX/AVX2/VAES required) 4-way pipelined
+// ECB batch encryption for Header Protection on older x86-64 CPUs (Westmere/Haswell/Skylake/Zen 1-3).
+// Reuses the rk256 layout where each 16-byte round key sits at offset r*32.
+TEXT ·aesniECBMultiBlocksAsm(SB), NOSPLIT, $0-40
+	MOVQ rk256+0(FP), R8
+	MOVQ nr+8(FP), R9
+	MOVQ dst+16(FP), DI
+	MOVQ src+24(FP), SI
+	MOVQ nBlocks+32(FP), CX
+
+	TESTQ CX, CX
+	JLE   aesni_ecb_done
+
+aesni_ecb_loop_4:
+	CMPQ  CX, $4
+	JB    aesni_ecb_loop_1
+	MOVOU (SI), X0
+	MOVOU 16(SI), X1
+	MOVOU 32(SI), X2
+	MOVOU 48(SI), X3
+	MOVOU (R8), X8
+	PXOR  X8, X0
+	PXOR  X8, X1
+	PXOR  X8, X2
+	PXOR  X8, X3
+	LEAQ  32(R8), R12
+	MOVQ  R9, R13
+	DECQ  R13
+aesni_ecb_4_rounds:
+	MOVOU  (R12), X8
+	AESENC X8, X0
+	AESENC X8, X1
+	AESENC X8, X2
+	AESENC X8, X3
+	ADDQ   $32, R12
+	DECQ   R13
+	JNZ    aesni_ecb_4_rounds
+	MOVOU      (R12), X8
+	AESENCLAST X8, X0
+	AESENCLAST X8, X1
+	AESENCLAST X8, X2
+	AESENCLAST X8, X3
+	MOVOU X0, (DI)
+	MOVOU X1, 16(DI)
+	MOVOU X2, 32(DI)
+	MOVOU X3, 48(DI)
+	ADDQ  $64, SI
+	ADDQ  $64, DI
+	SUBQ  $4, CX
+	JMP   aesni_ecb_loop_4
+
+aesni_ecb_loop_1:
+	TESTQ CX, CX
+	JZ    aesni_ecb_done
+	MOVOU (SI), X0
+	MOVOU (R8), X8
+	PXOR  X8, X0
+	LEAQ  32(R8), R12
+	MOVQ  R9, R13
+	DECQ  R13
+aesni_ecb_1_rounds:
+	MOVOU  (R12), X8
+	AESENC X8, X0
+	ADDQ   $32, R12
+	DECQ   R13
+	JNZ    aesni_ecb_1_rounds
+	MOVOU      (R12), X8
+	AESENCLAST X8, X0
+	MOVOU X0, (DI)
+	ADDQ  $16, SI
+	ADDQ  $16, DI
+	DECQ  CX
+	JMP   aesni_ecb_loop_1
+
+aesni_ecb_done:
+	RET
+
 // func vpclmulGHASHUpdateAsm(tbl *[8][32]byte, state *[16]byte, data *byte, n int)
 // Updates reflected GHASH state in-place over n bytes (must be a multiple of 16).
 // Processes 8 blocks (128B) per iteration using 256-bit VPCLMULQDQ Karatsuba reduction.

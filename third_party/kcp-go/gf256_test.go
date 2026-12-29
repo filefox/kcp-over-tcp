@@ -621,4 +621,5 @@ func BenchmarkGF256Cauchy28(b *testing.B) {
 	}
 	run4("Cauchy4_GFNI", hasGFNI(), false, false, false)
 	run4("Cauchy4_AVX2", hasAVX2(), false, false, true)
+	run4("Cauchy4_SSSE3", hasSSSE3(), false, true, false)
 }
