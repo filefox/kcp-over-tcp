@@ -46,6 +46,23 @@ server_addr: "203.0.113.10:443"
 #   proxy: ""                  # optional HTTP/HTTPS/SOCKS5 proxy URL (falls back to HTTP(S)_PROXY env)
 #   insecure_skip_verify: true # inner X25519+PSK AEAD authenticates both peers
 #   plain_http: false
+#   # Optional Cloudflare wildcard Worker dynamic origin routing (Tier-3 XHTTP only; see docs/cloudflare-xhttp.md)
+#   cf_dynamic:
+#     enabled: false           # true routes Tier-3 XHTTP via Cloudflare wildcard Worker
+#     domain: ""               # wildcard base domain managed on Cloudflare (e.g. "example.com")
+#     auth_token: ""           # required shared HMAC secret (separate from psk; prevents open-proxy abuse)
+#     auth_header: "X-Client-Signature" # optional custom neutral header name
+#     host_format: "masked"    # "masked" (default, keyed 8-hex opaque label) or "dashed" (a-b-c-d)
+#     # Optional Cloudflare preferred edge IP(s) / domain(s) (accepts IPv4, IPv6, or domain, optional :port)
+#     preferred_ips: []        # e.g. ["104.16.132.229", "172.64.155.209", "cf.example.com:443"]
+#     auto_select_ip: true     # race parallel TCP+TLS handshake across preferred_ips and cache fastest for 5m
+#     # Optional multi-domain pool across multiple Cloudflare accounts for daily Worker quota (429) failover.
+#     # Entries may be bare domain strings (inheriting fields above) or objects with per-domain overrides:
+#     # domains:
+#     #   - domain: "acct1.example.com"
+#     #     auth_token: "token-1"
+#     #   - domain: "acct2.example.com"
+#     #     auth_token: "token-2"
 
 # Optional manual overrides (leave empty for automatic route/ARP discovery; Fake-TCP only)
 interface: ""

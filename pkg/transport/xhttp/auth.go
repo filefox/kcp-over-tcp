@@ -10,6 +10,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -27,13 +28,19 @@ import (
 )
 
 const (
-	authHeaderName = "X-Kot-Auth"
-	authBucketSec  = 30
+	authHeaderName       = "X-Request-Token"
+	legacyAuthHeaderName = "X-Kot-Auth"
+	defaultCFAuthHeader  = "X-Client-Signature"
+	authBucketSec        = 30
 
 	domainReqAuth = "kot-xhttp-v1-req"
+	domainCFAuth  = "edge-gw-v1"
+	domainCFMask  = "hm-v1"
 	domainHSC     = "kot-xhttp-v1-hs-c"
 	domainHSS     = "kot-xhttp-v1-hs-s"
 	domainStream  = "kot-xhttp-v1-stream"
+
+	cfAuthRawLen = 4 + 12 + 32 // 4B bucket BE + 12B nonce + 32B HMAC-SHA256 -> 64 base64url chars
 
 	// Client HS frame: [1B ver=1][1B cipherPref][32B cliPub][16B cliNonce][32B HMAC]
 	hsClientLen = 1 + 1 + 32 + 16 + 32 // 82
@@ -163,6 +170,70 @@ func verifyReqAuthHeader(psk []byte, method, streamID, header string, now time.T
 	return true
 }
 
+func cfHostMask(token string) [4]byte {
+	h := sha256.New()
+	h.Write([]byte(domainCFMask))
+	h.Write([]byte{0})
+	h.Write([]byte(token))
+	var sum [32]byte
+	h.Sum(sum[:0])
+	var mask [4]byte
+	copy(mask[:], sum[:4])
+	return mask
+}
+
+func maskCFIPv4Hex(octets [4]byte, token string) string {
+	mask := cfHostMask(token)
+	var out [4]byte
+	for i := 0; i < 4; i++ {
+		out[i] = octets[i] ^ mask[i]
+	}
+	return hex.EncodeToString(out[:])
+}
+
+func cfAuthMAC(token, method, hostname, path string, prefix16 []byte) [32]byte {
+	m := hmac.New(sha256.New, []byte(token))
+	m.Write([]byte(domainCFAuth))
+	m.Write([]byte{0})
+	m.Write([]byte(strings.ToUpper(method)))
+	m.Write([]byte{0})
+	m.Write([]byte(strings.ToLower(hostname)))
+	m.Write([]byte{0})
+	m.Write([]byte(path))
+	m.Write([]byte{0})
+	m.Write(prefix16)
+	var sum [32]byte
+	m.Sum(sum[:0])
+	return sum
+}
+
+func makeCFAuthHeader(token, method, hostname, path string, now time.Time) string {
+	var raw [cfAuthRawLen]byte
+	bucket := uint32(now.Unix() / authBucketSec)
+	binary.BigEndian.PutUint32(raw[0:4], bucket)
+	_, _ = rand.Read(raw[4:16])
+	mac := cfAuthMAC(token, method, hostname, path, raw[0:16])
+	copy(raw[16:48], mac[:])
+	return base64.RawURLEncoding.EncodeToString(raw[:])
+}
+
+func verifyCFAuthHeader(token, method, hostname, path, header string, now time.Time) bool {
+	if token == "" || hostname == "" || header == "" {
+		return false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(header)
+	if err != nil || len(raw) != cfAuthRawLen {
+		return false
+	}
+	bucket := int64(binary.BigEndian.Uint32(raw[0:4]))
+	curBucket := now.Unix() / authBucketSec
+	if bucket < curBucket-1 || bucket > curBucket+1 {
+		return false
+	}
+	wantMAC := cfAuthMAC(token, method, hostname, path, raw[0:16])
+	return hmac.Equal(raw[16:48], wantMAC[:])
+}
+
 type reqNonceCache struct {
 	mu      sync.Mutex
 	entries map[string]time.Time
@@ -248,25 +319,26 @@ func deriveStreamAEAD(shared, psk, cliNonce, srvNonce []byte, cipherID byte, isC
 	return
 }
 
-func clientStreamHandshake(r io.Reader, w io.Writer, psk []byte, streamID, cipherPrefName string) (*aeadStreamConn, error) {
+func prepareClientHandshake(psk []byte, streamID, cipherPrefName string) (*ecdh.PrivateKey, [16]byte, [hsClientLen]byte, error) {
+	var cliNonce [16]byte
+	var cFrame [hsClientLen]byte
 	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
-		return nil, err
+		return nil, cliNonce, cFrame, err
 	}
-	var cliNonce [16]byte
 	if _, err := io.ReadFull(rand.Reader, cliNonce[:]); err != nil {
-		return nil, err
+		return nil, cliNonce, cFrame, err
 	}
-	var cFrame [hsClientLen]byte
 	cFrame[0] = 0x01
 	cFrame[1] = cipherIDFromName(cipherPrefName)
 	copy(cFrame[2:34], priv.PublicKey().Bytes())
 	copy(cFrame[34:50], cliNonce[:])
 	mac := streamHSMAC(psk, domainHSC, streamID, cFrame[:50], nil)
 	copy(cFrame[50:82], mac[:])
-	if _, err := w.Write(cFrame[:]); err != nil {
-		return nil, err
-	}
+	return priv, cliNonce, cFrame, nil
+}
+
+func finishClientHandshake(r io.Reader, w io.Writer, psk []byte, streamID string, priv *ecdh.PrivateKey, cliNonce [16]byte) (*aeadStreamConn, error) {
 	var sFrame [hsServerLen]byte
 	if _, err := io.ReadFull(r, sFrame[:]); err != nil {
 		return nil, err
@@ -291,6 +363,17 @@ func clientStreamHandshake(r io.Reader, w io.Writer, psk []byte, streamID, ciphe
 		return nil, err
 	}
 	return newAEADStreamConn(r, w, txAEAD, txIV, rxAEAD, rxIV, cname), nil
+}
+
+func clientStreamHandshake(r io.Reader, w io.Writer, psk []byte, streamID, cipherPrefName string) (*aeadStreamConn, error) {
+	priv, cliNonce, cFrame, err := prepareClientHandshake(psk, streamID, cipherPrefName)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := w.Write(cFrame[:]); err != nil {
+		return nil, err
+	}
+	return finishClientHandshake(r, w, psk, streamID, priv, cliNonce)
 }
 
 func serverStreamHandshake(r io.Reader, w io.Writer, psk []byte, streamID, srvCipherPref string) (*aeadStreamConn, error) {

@@ -161,6 +161,76 @@ func (r *clientRuntime) effectiveUDPObfs(ep *config.Config) string {
 	return obfs
 }
 
+func (r *clientRuntime) buildXHTTPClientConfig(item *resolvedClientEndpoint, serverIP netip.Addr) xhttp.ClientConfig {
+	ep := item.ep
+	host := strings.TrimSpace(ep.XHTTP.Host)
+	if host == "" {
+		host = ep.TLS.SNI
+	}
+	cfDomain := ""
+	cfAuthToken := ""
+	cfAuthHeader := ""
+	cfHostFormat := ""
+	var cfPreferredIPs []string
+	var cfAutoSelectIP *bool
+	var cfDomains []xhttp.CFDomainEntry
+	timeout := ep.PendingTimeout
+	if ep.XHTTP.CFDynamic.IsEnabled() {
+		cfDomain = ep.XHTTP.CFDynamic.Domain
+		cfAuthToken = ep.XHTTP.CFDynamic.AuthToken
+		cfAuthHeader = ep.XHTTP.CFDynamic.AuthHeader
+		cfHostFormat = ep.XHTTP.CFDynamic.HostFormat
+		cfPreferredIPs = append([]string(nil), ep.XHTTP.CFDynamic.PreferredIPs...)
+		cfAutoSelectIP = ep.XHTTP.CFDynamic.AutoSelectIP
+		for _, d := range ep.XHTTP.CFDynamic.ResolvedDomains() {
+			cfDomains = append(cfDomains, xhttp.CFDomainEntry{
+				Domain:       d.Domain,
+				AuthToken:    d.AuthToken,
+				AuthHeader:   d.AuthHeader,
+				HostFormat:   d.HostFormat,
+				PreferredIPs: append([]string(nil), d.PreferredIPs...),
+				AutoSelectIP: d.AutoSelectIP,
+			})
+		}
+		if timeout < 10*time.Second {
+			timeout = 10 * time.Second
+		}
+	}
+	return xhttp.ClientConfig{
+		ServerIP:       serverIP,
+		ServerPort:     item.serverPort,
+		Host:           host,
+		Path:           ep.XHTTP.Path,
+		ProxyURL:       ep.XHTTP.Proxy,
+		CFDomain:       cfDomain,
+		CFAuthToken:    cfAuthToken,
+		CFAuthHeader:   cfAuthHeader,
+		CFHostFormat:   cfHostFormat,
+		CFPreferredIPs: cfPreferredIPs,
+		CFAutoSelectIP: cfAutoSelectIP,
+		CFDomains:      cfDomains,
+		PSK:            []byte(ep.PSK),
+		Cipher:         ep.Cipher,
+		UseTLS:         !ep.XHTTP.PlainHTTP,
+		SkipVerify:     ep.XHTTP.SkipVerifyEnabled(),
+		Timeout:        timeout,
+		Control:        netbind.BypassDialControl(ep.Interface),
+	}
+}
+
+func (r *clientRuntime) buildXHTTPCandidate(item *resolvedClientEndpoint, serverIP netip.Addr) transport.Candidate {
+	return transport.Candidate{
+		Name: "xhttp",
+		Dial: func(dctx context.Context, _ uint16) (*transport.DialResult, error) {
+			sess, err := xhttp.DialClient(dctx, r.buildXHTTPClientConfig(item, serverIP))
+			if err != nil {
+				return nil, err
+			}
+			return &transport.DialResult{Stream: sess, Caps: sess.Capabilities(), Port: item.serverPort}, nil
+		},
+	}
+}
+
 func (r *clientRuntime) buildUnprivilegedDialer(item *resolvedClientEndpoint, serverIP netip.Addr) transport.Dialer {
 	ep := item.ep
 	mode := ep.ResolvedTransport()
@@ -189,32 +259,7 @@ func (r *clientRuntime) buildUnprivilegedDialer(item *resolvedClientEndpoint, se
 			return &transport.DialResult{Packet: conn, Caps: conn.Capabilities(), Port: port}, nil
 		},
 	}
-	xhttpCand := transport.Candidate{
-		Name: "xhttp",
-		Dial: func(dctx context.Context, _ uint16) (*transport.DialResult, error) {
-			host := strings.TrimSpace(ep.XHTTP.Host)
-			if host == "" {
-				host = ep.TLS.SNI
-			}
-			sess, err := xhttp.DialClient(dctx, xhttp.ClientConfig{
-				ServerIP:   serverIP,
-				ServerPort: item.serverPort,
-				Host:       host,
-				Path:       ep.XHTTP.Path,
-				ProxyURL:   ep.XHTTP.Proxy,
-				PSK:        []byte(ep.PSK),
-				Cipher:     ep.Cipher,
-				UseTLS:     !ep.XHTTP.PlainHTTP,
-				SkipVerify: ep.XHTTP.SkipVerifyEnabled(),
-				Timeout:    ep.PendingTimeout,
-				Control:    netbind.BypassDialControl(ep.Interface),
-			})
-			if err != nil {
-				return nil, err
-			}
-			return &transport.DialResult{Stream: sess, Caps: sess.Capabilities(), Port: item.serverPort}, nil
-		},
-	}
+	xhttpCand := r.buildXHTTPCandidate(item, serverIP)
 	var he *transport.HappyEyeballsDialer
 	switch mode {
 	case "udp":
@@ -275,32 +320,7 @@ func (r *clientRuntime) buildClientDialer(item *resolvedClientEndpoint, mm *mana
 			return &transport.DialResult{Packet: conn, Caps: conn.Capabilities(), Port: port}, nil
 		},
 	}
-	xhttpCand := transport.Candidate{
-		Name: "xhttp",
-		Dial: func(dctx context.Context, _ uint16) (*transport.DialResult, error) {
-			host := strings.TrimSpace(ep.XHTTP.Host)
-			if host == "" {
-				host = ep.TLS.SNI
-			}
-			sess, err := xhttp.DialClient(dctx, xhttp.ClientConfig{
-				ServerIP:   serverIP,
-				ServerPort: item.serverPort,
-				Host:       host,
-				Path:       ep.XHTTP.Path,
-				ProxyURL:   ep.XHTTP.Proxy,
-				PSK:        []byte(ep.PSK),
-				Cipher:     ep.Cipher,
-				UseTLS:     !ep.XHTTP.PlainHTTP,
-				SkipVerify: ep.XHTTP.SkipVerifyEnabled(),
-				Timeout:    ep.PendingTimeout,
-				Control:    netbind.BypassDialControl(ep.Interface),
-			})
-			if err != nil {
-				return nil, err
-			}
-			return &transport.DialResult{Stream: sess, Caps: sess.Capabilities(), Port: item.serverPort}, nil
-		},
-	}
+	xhttpCand := r.buildXHTTPCandidate(item, serverIP)
 	he := transport.NewHappyEyeballsDialer("auto", []transport.Candidate{fakeCand, udpCand, xhttpCand}, 650*time.Millisecond)
 	epName := ep.Name
 	he.SetOnSelect(func(winner string) {
@@ -671,6 +691,9 @@ func (r *clientRuntime) initPool(item *resolvedClientEndpoint) error {
 		pool.SetFECLogger(func(format string, args ...any) {
 			r.logger.Printf("[%s] "+format, append([]any{epName}, args...)...)
 		})
+		if ep.XHTTP.CFDynamic.IsEnabled() {
+			r.logger.Printf("[%s] xhttp Cloudflare dynamic wildcard enabled: domains=%d (auth=hmac-sha256, auto-failover=429)", ep.Name, len(ep.XHTTP.CFDynamic.ResolvedDomains()))
+		}
 		if ep.ResolvedTransport() == "auto" {
 			r.logger.Printf("[%s] auto 3-tier transport ready (unprivileged): Tier-2 udp-h3masq -> Tier-3 xhttp (Tier-1 faketcp skipped)", ep.Name)
 		} else {
@@ -721,6 +744,9 @@ func (r *clientRuntime) initPool(item *resolvedClientEndpoint) error {
 
 	var pool *tunnel.ClientPool
 	var err error
+	if ep.XHTTP.CFDynamic.IsEnabled() {
+		r.logger.Printf("[%s] xhttp Cloudflare dynamic wildcard enabled: *.%s (auth=hmac-sha256)", ep.Name, ep.XHTTP.CFDynamic.Domain)
+	}
 	if ep.ResolvedTransport() == "auto" {
 		dialer := r.buildClientDialer(item, item.mux, env, serverIP)
 		pool, err = tunnel.NewClientPoolWithTransport(dialer, ep, r.counters.IncReconnect)

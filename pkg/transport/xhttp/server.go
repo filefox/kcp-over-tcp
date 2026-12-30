@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -49,6 +50,8 @@ type pendingPair struct {
 	createdAt     time.Time
 	hasGet        bool
 	hasPost       bool
+	packetUp      bool
+	pktStream     *packetUpStream
 	postBody      io.ReadCloser
 	postReady     chan struct{}
 	postReadyOnce sync.Once
@@ -211,7 +214,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	streamID := r.URL.Query().Get("s")
-	if !verifyReqAuthHeader(rt.psk, r.Method, streamID, r.Header.Get(authHeaderName), time.Now(), s.nonces) {
+	reqAuth := r.Header.Get(authHeaderName)
+	if reqAuth == "" {
+		reqAuth = r.Header.Get(legacyAuthHeaderName)
+	}
+	if !verifyReqAuthHeader(rt.psk, r.Method, streamID, reqAuth, time.Now(), s.nonces) {
 		s.serveFallback(w, r)
 		return
 	}
@@ -244,6 +251,10 @@ func (s *Server) getOrCreatePending(streamID, remote string) (*pendingPair, bool
 }
 
 func (s *Server) handlePost(w http.ResponseWriter, r *http.Request, streamID string) {
+	if seqStr := r.URL.Query().Get("seq"); seqStr != "" {
+		s.handlePacketUpPost(w, r, streamID, seqStr)
+		return
+	}
 	p, ok := s.getOrCreatePending(streamID, r.RemoteAddr)
 	if !ok {
 		http.Error(w, "busy", http.StatusServiceUnavailable)
@@ -270,6 +281,45 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request, streamID str
 		delete(s.pending, streamID)
 	}
 	s.mu.Unlock()
+	w.WriteHeader(http.StatusOK)
+}
+
+func (s *Server) handlePacketUpPost(w http.ResponseWriter, r *http.Request, streamID, seqStr string) {
+	seq, err := strconv.ParseUint(seqStr, 10, 64)
+	if err != nil {
+		s.serveFallback(w, r)
+		return
+	}
+	data, err := io.ReadAll(io.LimitReader(r.Body, maxPacketUpBody+1))
+	if err != nil || len(data) > maxPacketUpBody {
+		http.Error(w, "bad body", http.StatusBadRequest)
+		return
+	}
+	p, ok := s.getOrCreatePending(streamID, r.RemoteAddr)
+	if !ok {
+		http.Error(w, "busy", http.StatusServiceUnavailable)
+		return
+	}
+	s.mu.Lock()
+	if !p.packetUp && p.hasPost {
+		s.mu.Unlock()
+		s.serveFallback(w, r)
+		return
+	}
+	if p.pktStream == nil {
+		p.pktStream = newPacketUpStream()
+		p.packetUp = true
+		p.hasPost = true
+		p.postBody = p.pktStream.pr
+		p.postReadyOnce.Do(func() { close(p.postReady) })
+	}
+	ps := p.pktStream
+	s.mu.Unlock()
+
+	if err := ps.push(seq, data); err != nil {
+		http.Error(w, "busy", http.StatusServiceUnavailable)
+		return
+	}
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -332,6 +382,7 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request, streamID stri
 	}
 	s.mu.Lock()
 	postBody := p.postBody
+	pktStream := p.pktStream
 	s.mu.Unlock()
 
 	flusher, _ := w.(http.Flusher)
@@ -347,6 +398,9 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request, streamID stri
 	ac, err := serverStreamHandshake(postBody, fw, rt.psk, streamID, rt.cipher)
 	if err != nil {
 		p.postDoneOnce.Do(func() { close(p.postDone) })
+		if pktStream != nil {
+			pktStream.close()
+		}
 		s.cleanupPending(streamID, p)
 		return
 	}
@@ -354,8 +408,13 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request, streamID stri
 	ac.setCloseFn(func() error {
 		p.postDoneOnce.Do(func() {
 			close(p.postDone)
-			_ = postBody.Close()
+			if pktStream != nil {
+				pktStream.close()
+			} else {
+				_ = postBody.Close()
+			}
 		})
+		s.cleanupPending(streamID, p)
 		return nil
 	})
 	select {
@@ -394,6 +453,9 @@ func (s *Server) gcLoop() {
 			s.mu.Lock()
 			for k, p := range s.pending {
 				if p.createdAt.Before(cutoff) && (!p.hasGet || !p.hasPost) {
+					if p.pktStream != nil {
+						p.pktStream.close()
+					}
 					delete(s.pending, k)
 				}
 			}

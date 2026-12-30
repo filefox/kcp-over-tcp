@@ -310,6 +310,107 @@ func (c *Config) validateTransports(mode string) error {
 			return fmt.Errorf("unsupported xhttp.proxy scheme %q: must be http, https, socks5, or socks5h", u.Scheme)
 		}
 	}
+	if mode == "client" {
+		if err := validateCFDynamicConfig(c.XHTTP.CFDynamic); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func isValidHTTPHeaderName(name string) bool {
+	if name == "" || len(name) > 64 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		ch := name[i]
+		isAlpha := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+		isDigit := ch >= '0' && ch <= '9'
+		if !isAlpha && !isDigit && ch != '-' && ch != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+func validateCFDomainName(raw string) error {
+	domain := NormalizeWildcardDomain(raw)
+	if len(domain) > 237 {
+		return fmt.Errorf("invalid xhttp.cf_dynamic.domain %q: exceeds maximum length 237", raw)
+	}
+	if strings.ContainsAny(domain, " \t\r\n/:*@?#") || !strings.Contains(domain, ".") {
+		return fmt.Errorf("invalid xhttp.cf_dynamic.domain %q: must be a bare domain name (e.g. \"example.com\")", raw)
+	}
+	for _, label := range strings.Split(domain, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return fmt.Errorf("invalid xhttp.cf_dynamic.domain %q: invalid label length", raw)
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return fmt.Errorf("invalid xhttp.cf_dynamic.domain %q: label cannot start or end with '-'", raw)
+		}
+		for i := 0; i < len(label); i++ {
+			ch := label[i]
+			if !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-') {
+				return fmt.Errorf("invalid xhttp.cf_dynamic.domain %q: invalid character %q", raw, ch)
+			}
+		}
+	}
+	return nil
+}
+
+func validateCFDynamicFields(hostFormat, authHeader string, preferredIPs []string) error {
+	switch strings.ToLower(strings.TrimSpace(hostFormat)) {
+	case "", "masked", "dashed":
+	default:
+		return fmt.Errorf("unsupported xhttp.cf_dynamic.host_format %q: must be masked or dashed", hostFormat)
+	}
+	if h := strings.TrimSpace(authHeader); h != "" && !isValidHTTPHeaderName(h) {
+		return fmt.Errorf("invalid xhttp.cf_dynamic.auth_header %q: must contain only [A-Za-z0-9-_]", authHeader)
+	}
+	for _, raw := range preferredIPs {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		if _, _, _, err := ParseServerAddr(entry); err != nil {
+			return fmt.Errorf("invalid xhttp.cf_dynamic.preferred_ips entry %q: %w", raw, err)
+		}
+	}
+	return nil
+}
+
+func validateCFDynamicConfig(cf XHTTPCloudflareConfig) error {
+	if err := validateCFDynamicFields(cf.HostFormat, cf.AuthHeader, cf.PreferredIPs); err != nil {
+		return err
+	}
+	if d := NormalizeWildcardDomain(cf.Domain); d != "" {
+		if err := validateCFDomainName(cf.Domain); err != nil {
+			return err
+		}
+	}
+	for _, item := range cf.Domains {
+		if err := validateCFDynamicFields(item.HostFormat, item.AuthHeader, item.PreferredIPs); err != nil {
+			return err
+		}
+		if err := validateCFDomainName(item.Domain); err != nil {
+			return err
+		}
+	}
+	if !cf.IsEnabled() {
+		return nil
+	}
+	resolved := cf.ResolvedDomains()
+	if len(resolved) == 0 {
+		return errors.New("xhttp.cf_dynamic.domain (or domains) is required when xhttp.cf_dynamic.enabled is true")
+	}
+	for _, item := range resolved {
+		if err := validateCFDomainName(item.Domain); err != nil {
+			return err
+		}
+		if strings.TrimSpace(item.AuthToken) == "" {
+			return fmt.Errorf("xhttp.cf_dynamic.auth_token is required for domain %q when xhttp.cf_dynamic.enabled is true", item.Domain)
+		}
+	}
 	return nil
 }
 

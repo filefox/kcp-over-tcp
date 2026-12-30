@@ -203,14 +203,147 @@ type UDPTransportConfig struct {
 	MaxBindPorts   int    `yaml:"max_bind_ports,omitempty"`  // max deterministic UDP sockets bound across port ranges
 }
 
+// XHTTPCloudflareDomain represents a single Cloudflare wildcard Worker domain
+// inside xhttp.cf_dynamic.domains for multi-account daily quota failover.
+// It unmarshals from either a bare domain string (inheriting parent auth fields)
+// or a mapping with per-domain overrides.
+type XHTTPCloudflareDomain struct {
+	Domain       string   `yaml:"domain"`
+	AuthToken    string   `yaml:"auth_token,omitempty"`
+	AuthHeader   string   `yaml:"auth_header,omitempty"`
+	HostFormat   string   `yaml:"host_format,omitempty"`
+	PreferredIPs []string `yaml:"preferred_ips,omitempty"`
+	AutoSelectIP *bool    `yaml:"auto_select_ip,omitempty"`
+}
+
+func (d *XHTTPCloudflareDomain) UnmarshalYAML(value *yaml.Node) error {
+	if value == nil {
+		return nil
+	}
+	if value.Kind == yaml.ScalarNode && value.Tag == "!!str" {
+		d.Domain = value.Value
+		return nil
+	}
+	type rawDomain XHTTPCloudflareDomain
+	var raw rawDomain
+	if err := value.Decode(&raw); err != nil {
+		return err
+	}
+	*d = XHTTPCloudflareDomain(raw)
+	return nil
+}
+
+// XHTTPCloudflareConfig configures Cloudflare wildcard Worker dynamic origin
+// routing for Tier-3 XHTTP. When enabled, kot encodes the target IPv4 server
+// address into an opaque subdomain label under Domain (masked 8-hex by default,
+// or dashed a-b-c-d when host_format is "dashed"), signs each request with a
+// compact base64url time-windowed HMAC-SHA256 header using AuthToken, and dials
+// through Cloudflare's edge instead of hitting the origin IP directly.
+// Multiple wildcard domains across different Cloudflare accounts can be listed
+// in Domains to fail over automatically when a Worker hits its daily quota (429).
+type XHTTPCloudflareConfig struct {
+	Enabled      *bool                   `yaml:"enabled,omitempty"`
+	Domain       string                  `yaml:"domain,omitempty"`
+	AuthToken    string                  `yaml:"auth_token,omitempty"`
+	AuthHeader   string                  `yaml:"auth_header,omitempty"`    // optional custom auth header name (default "X-Client-Signature")
+	HostFormat   string                  `yaml:"host_format,omitempty"`    // "masked" (default, opaque 8-hex) or "dashed" (a-b-c-d)
+	PreferredIPs []string                `yaml:"preferred_ips,omitempty"`  // optional Cloudflare edge IPs/domains (optional :port)
+	AutoSelectIP *bool                   `yaml:"auto_select_ip,omitempty"` // default true: race TCP+TLS handshake across preferred_ips and cache fastest
+	Domains      []XHTTPCloudflareDomain `yaml:"domains,omitempty"`        // optional multi-domain pool for automatic daily-quota failover
+}
+
+// AutoSelectIPEnabled reports whether automatic fastest-edge selection is enabled.
+func (x XHTTPCloudflareConfig) AutoSelectIPEnabled() bool {
+	return x.AutoSelectIP == nil || *x.AutoSelectIP
+}
+
+// ResolvedDomains returns the normalized, deduplicated pool of Cloudflare
+// wildcard domains, inheriting unset per-domain fields from parent defaults.
+func (x XHTTPCloudflareConfig) ResolvedDomains() []XHTTPCloudflareDomain {
+	rawList := make([]XHTTPCloudflareDomain, 0, len(x.Domains)+1)
+	if d := NormalizeWildcardDomain(x.Domain); d != "" {
+		rawList = append(rawList, XHTTPCloudflareDomain{
+			Domain:       d,
+			AuthToken:    strings.TrimSpace(x.AuthToken),
+			AuthHeader:   strings.TrimSpace(x.AuthHeader),
+			HostFormat:   strings.ToLower(strings.TrimSpace(x.HostFormat)),
+			PreferredIPs: append([]string(nil), x.PreferredIPs...),
+			AutoSelectIP: x.AutoSelectIP,
+		})
+	}
+	for _, entry := range x.Domains {
+		d := NormalizeWildcardDomain(entry.Domain)
+		if d == "" {
+			continue
+		}
+		tok := strings.TrimSpace(entry.AuthToken)
+		if tok == "" {
+			tok = strings.TrimSpace(x.AuthToken)
+		}
+		hdr := strings.TrimSpace(entry.AuthHeader)
+		if hdr == "" {
+			hdr = strings.TrimSpace(x.AuthHeader)
+		}
+		fmtMode := strings.ToLower(strings.TrimSpace(entry.HostFormat))
+		if fmtMode == "" {
+			fmtMode = strings.ToLower(strings.TrimSpace(x.HostFormat))
+		}
+		prefs := normalizePreferredIPList(entry.PreferredIPs)
+		if len(prefs) == 0 && len(x.PreferredIPs) > 0 {
+			prefs = normalizePreferredIPList(x.PreferredIPs)
+		}
+		autoSel := entry.AutoSelectIP
+		if autoSel == nil {
+			autoSel = x.AutoSelectIP
+		}
+		rawList = append(rawList, XHTTPCloudflareDomain{
+			Domain:       d,
+			AuthToken:    tok,
+			AuthHeader:   hdr,
+			HostFormat:   fmtMode,
+			PreferredIPs: prefs,
+			AutoSelectIP: autoSel,
+		})
+	}
+	if len(rawList) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(rawList))
+	out := make([]XHTTPCloudflareDomain, 0, len(rawList))
+	for _, item := range rawList {
+		if _, dup := seen[item.Domain]; dup {
+			continue
+		}
+		seen[item.Domain] = struct{}{}
+		out = append(out, item)
+	}
+	return out
+}
+
+// IsEnabled reports whether Cloudflare wildcard dynamic origin routing is turned on.
+func (x XHTTPCloudflareConfig) IsEnabled() bool {
+	return x.Enabled != nil && *x.Enabled
+}
+
+// NormalizeWildcardDomain lowercases a wildcard base domain and strips optional
+// whitespace, leading "*.", and leading/trailing dots.
+func NormalizeWildcardDomain(domain string) string {
+	d := strings.ToLower(strings.TrimSpace(domain))
+	for strings.HasPrefix(d, "*.") {
+		d = d[2:]
+	}
+	return strings.Trim(d, ".")
+}
+
 // XHTTPTransportConfig configures the zero-privilege Tier-3 split-stream HTTP/HTTPS transport.
 type XHTTPTransportConfig struct {
-	Listen             string `yaml:"listen,omitempty"`
-	Path               string `yaml:"path,omitempty"`
-	Host               string `yaml:"host,omitempty"`
-	Proxy              string `yaml:"proxy,omitempty"`
-	InsecureSkipVerify *bool  `yaml:"insecure_skip_verify,omitempty"`
-	PlainHTTP          bool   `yaml:"plain_http,omitempty"`
+	Listen             string                `yaml:"listen,omitempty"`
+	Path               string                `yaml:"path,omitempty"`
+	Host               string                `yaml:"host,omitempty"`
+	Proxy              string                `yaml:"proxy,omitempty"`
+	InsecureSkipVerify *bool                 `yaml:"insecure_skip_verify,omitempty"`
+	PlainHTTP          bool                  `yaml:"plain_http,omitempty"`
+	CFDynamic          XHTTPCloudflareConfig `yaml:"cf_dynamic,omitempty"`
 }
 
 // SkipVerifyEnabled defaults to true so ephemeral self-signed certs work seamlessly

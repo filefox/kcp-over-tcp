@@ -287,6 +287,18 @@ func (c *Config) applyDefaults() {
 	}
 	c.XHTTP.Host = strings.TrimSpace(c.XHTTP.Host)
 	c.XHTTP.Proxy = strings.TrimSpace(c.XHTTP.Proxy)
+	c.XHTTP.CFDynamic.Domain = NormalizeWildcardDomain(c.XHTTP.CFDynamic.Domain)
+	c.XHTTP.CFDynamic.AuthToken = strings.TrimSpace(c.XHTTP.CFDynamic.AuthToken)
+	c.XHTTP.CFDynamic.AuthHeader = strings.TrimSpace(c.XHTTP.CFDynamic.AuthHeader)
+	c.XHTTP.CFDynamic.HostFormat = strings.ToLower(strings.TrimSpace(c.XHTTP.CFDynamic.HostFormat))
+	c.XHTTP.CFDynamic.PreferredIPs = normalizePreferredIPList(c.XHTTP.CFDynamic.PreferredIPs)
+	for i := range c.XHTTP.CFDynamic.Domains {
+		c.XHTTP.CFDynamic.Domains[i].Domain = NormalizeWildcardDomain(c.XHTTP.CFDynamic.Domains[i].Domain)
+		c.XHTTP.CFDynamic.Domains[i].AuthToken = strings.TrimSpace(c.XHTTP.CFDynamic.Domains[i].AuthToken)
+		c.XHTTP.CFDynamic.Domains[i].AuthHeader = strings.TrimSpace(c.XHTTP.CFDynamic.Domains[i].AuthHeader)
+		c.XHTTP.CFDynamic.Domains[i].HostFormat = strings.ToLower(strings.TrimSpace(c.XHTTP.CFDynamic.Domains[i].HostFormat))
+		c.XHTTP.CFDynamic.Domains[i].PreferredIPs = normalizePreferredIPList(c.XHTTP.CFDynamic.Domains[i].PreferredIPs)
+	}
 	c.Mixed.Listen = strings.TrimSpace(c.Mixed.Listen)
 	c.Mixed.UUID = strings.TrimSpace(c.Mixed.UUID)
 	c.TUN.Name = strings.TrimSpace(c.TUN.Name)
@@ -374,6 +386,29 @@ func (c *Config) applyDefaults() {
 	if len(c.TLS.ALPN) == 0 {
 		c.TLS.ALPN = []string{"h2", "http/1.1"}
 	}
+}
+
+func normalizePreferredIPList(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			continue
+		}
+		if _, dup := seen[v]; dup {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // ResolvedEndpoints expands multi-endpoint client configurations into fully
@@ -489,6 +524,42 @@ func (c *Config) ResolvedEndpoints() []*Config {
 			}
 			if x.InsecureSkipVerify == nil {
 				x.InsecureSkipVerify = c.XHTTP.InsecureSkipVerify
+			}
+			x.CFDynamic.Domain = NormalizeWildcardDomain(x.CFDynamic.Domain)
+			x.CFDynamic.AuthToken = strings.TrimSpace(x.CFDynamic.AuthToken)
+			x.CFDynamic.AuthHeader = strings.TrimSpace(x.CFDynamic.AuthHeader)
+			x.CFDynamic.HostFormat = strings.ToLower(strings.TrimSpace(x.CFDynamic.HostFormat))
+			x.CFDynamic.PreferredIPs = normalizePreferredIPList(x.CFDynamic.PreferredIPs)
+			if x.CFDynamic.Enabled == nil {
+				x.CFDynamic.Enabled = c.XHTTP.CFDynamic.Enabled
+			}
+			if x.CFDynamic.Domain == "" {
+				x.CFDynamic.Domain = c.XHTTP.CFDynamic.Domain
+			}
+			if x.CFDynamic.AuthToken == "" {
+				x.CFDynamic.AuthToken = c.XHTTP.CFDynamic.AuthToken
+			}
+			if x.CFDynamic.AuthHeader == "" {
+				x.CFDynamic.AuthHeader = c.XHTTP.CFDynamic.AuthHeader
+			}
+			if x.CFDynamic.HostFormat == "" {
+				x.CFDynamic.HostFormat = c.XHTTP.CFDynamic.HostFormat
+			}
+			if len(x.CFDynamic.PreferredIPs) == 0 && len(c.XHTTP.CFDynamic.PreferredIPs) > 0 {
+				x.CFDynamic.PreferredIPs = append([]string(nil), c.XHTTP.CFDynamic.PreferredIPs...)
+			}
+			if x.CFDynamic.AutoSelectIP == nil {
+				x.CFDynamic.AutoSelectIP = c.XHTTP.CFDynamic.AutoSelectIP
+			}
+			if len(x.CFDynamic.Domains) == 0 && len(c.XHTTP.CFDynamic.Domains) > 0 {
+				x.CFDynamic.Domains = append([]XHTTPCloudflareDomain(nil), c.XHTTP.CFDynamic.Domains...)
+			}
+			for i := range x.CFDynamic.Domains {
+				x.CFDynamic.Domains[i].Domain = NormalizeWildcardDomain(x.CFDynamic.Domains[i].Domain)
+				x.CFDynamic.Domains[i].AuthToken = strings.TrimSpace(x.CFDynamic.Domains[i].AuthToken)
+				x.CFDynamic.Domains[i].AuthHeader = strings.TrimSpace(x.CFDynamic.Domains[i].AuthHeader)
+				x.CFDynamic.Domains[i].HostFormat = strings.ToLower(strings.TrimSpace(x.CFDynamic.Domains[i].HostFormat))
+				x.CFDynamic.Domains[i].PreferredIPs = normalizePreferredIPList(x.CFDynamic.Domains[i].PreferredIPs)
 			}
 			ec.XHTTP = x
 		}

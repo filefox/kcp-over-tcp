@@ -25,13 +25,68 @@ type ClientConfig struct {
 	ServerPort uint16
 	Host       string // optional Host/SNI override
 	Path       string // defaults to /api/v2/stream
-	ProxyURL   string // optional HTTP/HTTPS/SOCKS5 proxy URL (falls back to HTTP(S)_PROXY env)
-	PSK        []byte
+	ProxyURL    string // optional HTTP/HTTPS/SOCKS5 proxy URL (falls back to HTTP(S)_PROXY env)
+	CFDomain       string          // optional Cloudflare wildcard base domain; when set, dials encoded subdomain under domain
+	CFAuthToken    string          // required shared secret for edge HMAC header when CFDomain is set
+	CFAuthHeader   string          // optional custom auth header name (defaults to "X-Client-Signature")
+	CFHostFormat   string          // "masked" (default, keyed 8-hex) or "dashed" (a-b-c-d)
+	CFPreferredIPs []string        // optional Cloudflare preferred edge IPs/domains (optional :port)
+	CFAutoSelectIP *bool           // default true when multiple CFPreferredIPs are provided
+	CFDomains      []CFDomainEntry // optional multi-domain pool for automatic daily-quota (429) failover
+	PSK            []byte
 	Cipher     string
 	UseTLS     bool
 	SkipVerify bool
 	Timeout    time.Duration
 	Control    func(network, address string, c syscall.RawConn) error
+}
+
+// NormalizeCFDomain lowercases a wildcard base domain and strips optional
+// whitespace, leading "*.", and leading/trailing dots.
+func NormalizeCFDomain(domain string) string {
+	d := strings.ToLower(strings.TrimSpace(domain))
+	for strings.HasPrefix(d, "*.") {
+		d = d[2:]
+	}
+	return strings.Trim(d, ".")
+}
+
+// FormatCFDynamicHost encodes an IPv4 origin address into a dashed Cloudflare
+// wildcard Worker hostname such as "203-0-113-10.example.com".
+func FormatCFDynamicHost(serverIP netip.Addr, domain string) (string, error) {
+	return FormatCFDynamicHostWithMode(serverIP, domain, "", "dashed")
+}
+
+// FormatCFDynamicHostWithMode encodes an IPv4 origin address using either:
+//   - "masked" (default): 8 lowercase hex chars XOR-masked by SHA-256("hm-v1\0"+authToken)
+//   - "dashed": legacy "a-b-c-d" label
+func FormatCFDynamicHostWithMode(serverIP netip.Addr, domain, authToken, format string) (string, error) {
+	ip := serverIP.Unmap()
+	if !ip.IsValid() || !ip.Is4() {
+		return "", fmt.Errorf("xhttp: cf_dynamic requires a valid IPv4 server address, got %s", serverIP)
+	}
+	d := NormalizeCFDomain(domain)
+	if d == "" {
+		return "", errors.New("xhttp: cf_dynamic domain is required")
+	}
+	octets := ip.As4()
+	var label string
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "dashed":
+		label = fmt.Sprintf("%d-%d-%d-%d", octets[0], octets[1], octets[2], octets[3])
+	case "", "masked":
+		if strings.TrimSpace(authToken) == "" {
+			return "", errors.New("xhttp: cf_dynamic auth_token is required for masked host format")
+		}
+		label = maskCFIPv4Hex(octets, strings.TrimSpace(authToken))
+	default:
+		return "", fmt.Errorf("xhttp: unsupported cf_dynamic host_format %q", format)
+	}
+	host := fmt.Sprintf("%s.%s", label, d)
+	if len(host) > 253 {
+		return "", fmt.Errorf("xhttp: cf_dynamic hostname %q exceeds 253 bytes", host)
+	}
+	return host, nil
 }
 
 // ClientSession implements transport.StreamSession over split GET/POST HTTP streams.
@@ -76,11 +131,58 @@ func DialClient(ctx context.Context, cfg ClientConfig) (*ClientSession, error) {
 	if cfg.UseTLS {
 		scheme = "https"
 	}
-	addr := net.JoinHostPort(cfg.ServerIP.Unmap().String(), fmt.Sprintf("%d", cfg.ServerPort))
-	return dialClientClean(ctx, cfg, addr, path, scheme, timeout)
+	cfPool := buildCFDomainPool(cfg)
+	if len(cfPool) == 0 {
+		dialHost := cfg.ServerIP.Unmap().String()
+		reqHost := strings.TrimSpace(cfg.Host)
+		addr := net.JoinHostPort(dialHost, fmt.Sprintf("%d", cfg.ServerPort))
+		sess, _, err := dialClientClean(ctx, cfg, addr, reqHost, path, scheme, timeout, false, "", defaultCFAuthHeader, cfg.ServerPort, nil)
+		return sess, err
+	}
+
+	ordered := orderedCFDomains(cfPool, time.Now())
+	var lastErr error
+	for _, entry := range ordered {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if entry.AuthToken == "" {
+			lastErr = errors.New("xhttp: cf_dynamic auth_token is required")
+			markCFDomainFailure(cfPool, entry.Domain, 0)
+			continue
+		}
+		cfHost, err := FormatCFDynamicHostWithMode(cfg.ServerIP, entry.Domain, entry.AuthToken, entry.HostFormat)
+		if err != nil {
+			lastErr = err
+			markCFDomainFailure(cfPool, entry.Domain, 0)
+			continue
+		}
+		effectivePort := EffectiveCFEdgePort(cfg.ServerPort, cfg.UseTLS)
+		addr := net.JoinHostPort(cfHost, fmt.Sprintf("%d", effectivePort))
+		attemptCfg := cfg
+		attemptCfg.CFDomain = entry.Domain
+		attemptCfg.CFAuthToken = entry.AuthToken
+		attemptCfg.CFAuthHeader = entry.AuthHeader
+		attemptCfg.CFHostFormat = entry.HostFormat
+		attemptCfg.CFPreferredIPs = entry.PreferredIPs
+		attemptCfg.CFAutoSelectIP = entry.AutoSelectIP
+		onQuota := func(statusCode int) {
+			if statusCode == http.StatusTooManyRequests {
+				markCFDomainFailure(cfPool, entry.Domain, statusCode)
+			}
+		}
+		sess, statusCode, dialErr := dialClientClean(ctx, attemptCfg, addr, cfHost, path, scheme, timeout, true, entry.AuthToken, entry.AuthHeader, effectivePort, onQuota)
+		if dialErr == nil {
+			markCFDomainSuccess(cfPool, entry.Domain)
+			return sess, nil
+		}
+		lastErr = dialErr
+		markCFDomainFailure(cfPool, entry.Domain, statusCode)
+	}
+	return nil, fmt.Errorf("xhttp: all %d cf_dynamic domains failed: %w", len(ordered), lastErr)
 }
 
-func dialClientClean(ctx context.Context, cfg ClientConfig, addr, path, scheme string, timeout time.Duration) (*ClientSession, error) {
+func dialClientClean(ctx context.Context, cfg ClientConfig, addr, reqHost, path, scheme string, timeout time.Duration, useCFDynamic bool, cfAuthToken, cfAuthHeader string, effectivePort uint16, onPostStatus func(int)) (*ClientSession, int, error) {
 	var sidRaw [12]byte
 	_, _ = rand.Read(sidRaw[:])
 	streamID := hex.EncodeToString(sidRaw[:])
@@ -91,11 +193,11 @@ func dialClientClean(ctx context.Context, cfg ClientConfig, addr, path, scheme s
 	if explicitProxy {
 		pu, err := url.Parse(strings.TrimSpace(cfg.ProxyURL))
 		if err != nil {
-			return nil, fmt.Errorf("xhttp: invalid proxy URL %q: %w", cfg.ProxyURL, err)
+			return nil, 0, fmt.Errorf("xhttp: invalid proxy URL %q: %w", cfg.ProxyURL, err)
 		}
 		proxyFn = http.ProxyURL(pu)
 	}
-	if cfg.Host != "" {
+	if !useCFDynamic && reqHost != "" {
 		useHostInURL := explicitProxy
 		if !useHostInURL {
 			if testReq, err := http.NewRequest(http.MethodGet, urlStr, nil); err == nil {
@@ -105,24 +207,55 @@ func dialClientClean(ctx context.Context, cfg ClientConfig, addr, path, scheme s
 			}
 		}
 		if useHostInURL {
-			hostAddr := net.JoinHostPort(cfg.Host, fmt.Sprintf("%d", cfg.ServerPort))
+			hostAddr := net.JoinHostPort(reqHost, fmt.Sprintf("%d", cfg.ServerPort))
 			urlStr = fmt.Sprintf("%s://%s%s?s=%s", scheme, hostAddr, path, streamID)
+		}
+	}
+
+	var cfTargets []string
+	var selectedCFEdge string
+	cfAutoSelect := cfg.CFAutoSelectIP == nil || *cfg.CFAutoSelectIP
+	sni := reqHost
+	if sni == "" {
+		sni = cfg.ServerIP.Unmap().String()
+	}
+	if useCFDynamic && !explicitProxy && len(cfg.CFPreferredIPs) > 0 {
+		var terr error
+		cfTargets, terr = NormalizeCFPreferredTargets(cfg.CFPreferredIPs, effectivePort)
+		if terr != nil {
+			return nil, 0, terr
+		}
+		selectedCFEdge, terr = selectCFEdge(ctx, cfTargets, cfAutoSelect, cfg.UseTLS, sni, cfg.SkipVerify, timeout, cfg.Control)
+		if terr != nil {
+			return nil, 0, terr
+		}
+		// Connect directly to the selected Cloudflare edge IP without routing through
+		// ambient HTTP(S)_PROXY env vars (which would send plaintext CONNECT to the edge).
+		proxyFn = nil
+	}
+
+	netDialer := &net.Dialer{
+		Timeout: timeout,
+		Control: cfg.Control,
+	}
+	dialCtxFn := netDialer.DialContext
+	if selectedCFEdge != "" {
+		edgeAddr := selectedCFEdge
+		dialCtxFn = func(dctx context.Context, network, _ string) (net.Conn, error) {
+			conn, derr := netDialer.DialContext(dctx, network, edgeAddr)
+			if derr != nil {
+				invalidateCFEdge(cfTargets, cfg.UseTLS, edgeAddr)
+			}
+			return conn, derr
 		}
 	}
 
 	tr := &http.Transport{
 		Proxy:             proxyFn,
 		ForceAttemptHTTP2: cfg.UseTLS,
-		DialContext: (&net.Dialer{
-			Timeout: timeout,
-			Control: cfg.Control,
-		}).DialContext,
+		DialContext:       dialCtxFn,
 	}
 	if cfg.UseTLS {
-		sni := strings.TrimSpace(cfg.Host)
-		if sni == "" {
-			sni = cfg.ServerIP.Unmap().String()
-		}
 		tr.TLSClientConfig = &tls.Config{
 			ServerName:         sni,
 			InsecureSkipVerify: cfg.SkipVerify,
@@ -144,27 +277,68 @@ func dialClientClean(ctx context.Context, cfg ClientConfig, addr, path, scheme s
 	}()
 
 	pr, pw := io.Pipe()
-	postReq, err := http.NewRequestWithContext(sessCtx, http.MethodPost, urlStr, pr)
+	usePacketUp := useCFDynamic
+	baseURL := urlStr
+	if usePacketUp {
+		urlStr = baseURL + "&m=p"
+	}
+
+	var sendSeqFn packetUpSendFunc
+	if usePacketUp {
+		sendSeqFn = func(pctx context.Context, seq uint64, payload []byte) error {
+			err := doPacketUpPost(pctx, client, baseURL, reqHost, cfg.PSK, streamID, useCFDynamic, cfAuthToken, cfAuthHeader, path, seq, payload)
+			if err != nil && onPostStatus != nil {
+				if se, ok := err.(*httpStatusError); ok {
+					onPostStatus(se.code)
+				}
+			}
+			return err
+		}
+	} else {
+		postReq, err := http.NewRequestWithContext(sessCtx, http.MethodPost, urlStr, pr)
+		if err != nil {
+			close(hsDone)
+			hsTimer.Stop()
+			cancel()
+			tr.CloseIdleConnections()
+			return nil, 0, err
+		}
+		if reqHost != "" {
+			postReq.Host = reqHost
+		}
+		postReq.Header.Set("Content-Type", "application/octet-stream")
+		now := time.Now()
+		postReq.Header.Set(authHeaderName, makeReqAuthHeader(cfg.PSK, http.MethodPost, streamID, now))
+		go func() {
+			resp, err := client.Do(postReq)
+			if err != nil {
+				_ = pr.CloseWithError(err)
+				return
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}()
+	}
+
+	priv, cliNonce, cFrame, err := prepareClientHandshake(cfg.PSK, streamID, cfg.Cipher)
 	if err != nil {
 		close(hsDone)
 		hsTimer.Stop()
 		cancel()
+		_ = pw.Close()
 		tr.CloseIdleConnections()
-		return nil, err
+		return nil, 0, fmt.Errorf("xhttp: prepare handshake: %w", err)
 	}
-	if cfg.Host != "" {
-		postReq.Host = cfg.Host
-	}
-	postReq.Header.Set("Content-Type", "application/octet-stream")
-	postReq.Header.Set(authHeaderName, makeReqAuthHeader(cfg.PSK, http.MethodPost, streamID, time.Now()))
+	// Stream the 82-byte client handshake frame immediately on POST so reverse
+	// proxies and CDNs (e.g. Cloudflare Workers) do not deadlock GET pairing.
+	cFrameDone := make(chan error, 1)
 	go func() {
-		resp, err := client.Do(postReq)
-		if err != nil {
-			_ = pr.CloseWithError(err)
+		if usePacketUp {
+			cFrameDone <- sendSeqFn(sessCtx, 0, cFrame[:])
 			return
 		}
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
+		_, werr := pw.Write(cFrame[:])
+		cFrameDone <- werr
 	}()
 
 	getReq, err := http.NewRequestWithContext(sessCtx, http.MethodGet, urlStr, nil)
@@ -174,12 +348,16 @@ func dialClientClean(ctx context.Context, cfg ClientConfig, addr, path, scheme s
 		cancel()
 		_ = pw.Close()
 		tr.CloseIdleConnections()
-		return nil, err
+		return nil, 0, err
 	}
-	if cfg.Host != "" {
-		getReq.Host = cfg.Host
+	if reqHost != "" {
+		getReq.Host = reqHost
 	}
-	getReq.Header.Set(authHeaderName, makeReqAuthHeader(cfg.PSK, http.MethodGet, streamID, time.Now()))
+	now := time.Now()
+	getReq.Header.Set(authHeaderName, makeReqAuthHeader(cfg.PSK, http.MethodGet, streamID, now))
+	if useCFDynamic {
+		getReq.Header.Set(cfAuthHeader, makeCFAuthHeader(cfAuthToken, http.MethodGet, reqHost, path, now))
+	}
 	getResp, err := client.Do(getReq)
 	if err != nil {
 		close(hsDone)
@@ -187,7 +365,10 @@ func dialClientClean(ctx context.Context, cfg ClientConfig, addr, path, scheme s
 		cancel()
 		_ = pw.Close()
 		tr.CloseIdleConnections()
-		return nil, fmt.Errorf("xhttp: GET downlink: %w", err)
+		if selectedCFEdge != "" {
+			invalidateCFEdge(cfTargets, cfg.UseTLS, selectedCFEdge)
+		}
+		return nil, 0, fmt.Errorf("xhttp: GET downlink: %w", err)
 	}
 	if getResp.StatusCode != http.StatusOK {
 		_ = getResp.Body.Close()
@@ -196,25 +377,56 @@ func dialClientClean(ctx context.Context, cfg ClientConfig, addr, path, scheme s
 		cancel()
 		_ = pw.Close()
 		tr.CloseIdleConnections()
-		return nil, fmt.Errorf("xhttp: GET status %d", getResp.StatusCode)
+		if selectedCFEdge != "" && getResp.StatusCode >= 500 {
+			invalidateCFEdge(cfTargets, cfg.UseTLS, selectedCFEdge)
+		}
+		return nil, getResp.StatusCode, fmt.Errorf("xhttp: GET status %d", getResp.StatusCode)
 	}
 
-	ac, err := clientStreamHandshake(getResp.Body, pw, cfg.PSK, streamID, cfg.Cipher)
-	if err != nil {
+	// Ensure cFrame finished writing before transferring uplink writer ownership.
+	select {
+	case werr := <-cFrameDone:
+		if werr != nil {
+			_ = getResp.Body.Close()
+			close(hsDone)
+			hsTimer.Stop()
+			cancel()
+			_ = pw.Close()
+			tr.CloseIdleConnections()
+			return nil, 0, fmt.Errorf("xhttp: write client handshake: %w", werr)
+		}
+	case <-sessCtx.Done():
 		_ = getResp.Body.Close()
 		close(hsDone)
 		hsTimer.Stop()
 		cancel()
 		_ = pw.Close()
 		tr.CloseIdleConnections()
-		return nil, fmt.Errorf("xhttp: inner handshake: %w", err)
+		return nil, 0, fmt.Errorf("xhttp: write client handshake: %w", sessCtx.Err())
+	}
+
+	var uplink io.WriteCloser = pw
+	if usePacketUp {
+		_ = pw.Close()
+		_ = pr.Close()
+		uplink = newPacketUpWriter(sessCtx, 1, sendSeqFn)
+	}
+	ac, err := finishClientHandshake(getResp.Body, uplink, cfg.PSK, streamID, priv, cliNonce)
+	if err != nil {
+		_ = getResp.Body.Close()
+		close(hsDone)
+		hsTimer.Stop()
+		cancel()
+		_ = uplink.Close()
+		tr.CloseIdleConnections()
+		return nil, 0, fmt.Errorf("xhttp: inner handshake: %w", err)
 	}
 	hsTimer.Stop()
 	close(hsDone)
 
 	ac.setAddrs(dummyAddr("xhttp-client"), dummyAddr(addr))
 	ac.setCloseFn(func() error {
-		_ = pw.Close()
+		_ = uplink.Close()
 		_ = getResp.Body.Close()
 		cancel()
 		tr.CloseIdleConnections()
@@ -223,5 +435,5 @@ func dialClientClean(ctx context.Context, cfg ClientConfig, addr, path, scheme s
 	return &ClientSession{
 		aeadStreamConn: ac,
 		peerKey:        addr,
-	}, nil
+	}, http.StatusOK, nil
 }

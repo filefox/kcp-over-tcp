@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -250,5 +251,487 @@ func TestXHTTPViaHTTPProxy(t *testing.T) {
 	}
 	if !bytes.Equal(got, msg) {
 		t.Fatalf("got %q, want %q", string(got), string(msg))
+	}
+}
+
+func TestFormatCFDynamicHost(t *testing.T) {
+	got, err := FormatCFDynamicHost(netip.MustParseAddr("203.0.113.10"), "  *.XX.COM. ")
+	if err != nil {
+		t.Fatalf("FormatCFDynamicHost IPv4: %v", err)
+	}
+	if got != "203-0-113-10.xx.com" {
+		t.Fatalf("got %q, want %q", got, "203-0-113-10.xx.com")
+	}
+
+	got, err = FormatCFDynamicHost(netip.MustParseAddr("::ffff:198.51.100.7"), "p.example.org")
+	if err != nil {
+		t.Fatalf("FormatCFDynamicHost mapped IPv4: %v", err)
+	}
+	if got != "198-51-100-7.p.example.org" {
+		t.Fatalf("got %q, want %q", got, "198-51-100-7.p.example.org")
+	}
+
+	if _, err := FormatCFDynamicHost(netip.MustParseAddr("2001:db8::1"), "xx.com"); err == nil {
+		t.Fatal("expected error for IPv6 address")
+	}
+	if _, err := FormatCFDynamicHost(netip.MustParseAddr("203.0.113.10"), ""); err == nil {
+		t.Fatal("expected error for empty domain")
+	}
+}
+
+func TestXHTTPCFDynamicViaHTTPProxy(t *testing.T) {
+	psk := []byte("kot-cf-dynamic-xhttp-psk")
+	cfToken := "cf-worker-shared-secret-token"
+	customHdr := "X-Edge-Sig"
+	srv, err := ListenServer(ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		Path:       "/api/v2/stream",
+		PSK:        psk,
+		UseTLS:     true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	// Wrap xhttp.Server with a simulated edge Worker auth gate verifying customHdr
+	// (compact base64url HMAC, no "kot" header) on both GET and POST and stripping it.
+	var verifiedGet, verifiedPost, sawKotHeader atomic.Bool
+	workerHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(legacyAuthHeaderName) != "" || r.Header.Get("X-Kot-CF-Auth") != "" {
+			sawKotHeader.Store(true)
+		}
+		hdr := r.Header.Get(customHdr)
+		if !verifyCFAuthHeader(cfToken, r.Method, r.Host, r.URL.Path, hdr, time.Now()) {
+			http.Error(w, "Not Found", http.StatusNotFound)
+			return
+		}
+		if r.Method == http.MethodGet {
+			verifiedGet.Store(true)
+		} else if r.Method == http.MethodPost {
+			verifiedPost.Store(true)
+		}
+		r.Header.Del(customHdr)
+		srv.ServeHTTP(w, r)
+	})
+	workerSrv := httptest.NewUnstartedServer(workerHandler)
+	workerSrv.EnableHTTP2 = true
+	workerSrv.StartTLS()
+	defer workerSrv.Close()
+
+	_, srvPortStr, _ := net.SplitHostPort(workerSrv.Listener.Addr().String())
+	srvPort, _ := strconv.Atoi(srvPortStr)
+	targetAddr := workerSrv.Listener.Addr().String()
+
+	var connectHost atomic.Pointer[string]
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h := r.Host
+		connectHost.Store(&h)
+		up, err := net.DialTimeout("tcp", targetAddr, 3*time.Second)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			_ = up.Close()
+			http.Error(w, "no hijack", http.StatusInternalServerError)
+			return
+		}
+		cliConn, buf, err := hj.Hijack()
+		if err != nil {
+			_ = up.Close()
+			return
+		}
+		_, _ = buf.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n")
+		_ = buf.Flush()
+		go func() {
+			defer up.Close()
+			defer cliConn.Close()
+			_, _ = io.Copy(up, cliConn)
+		}()
+		go func() {
+			defer up.Close()
+			defer cliConn.Close()
+			_, _ = io.Copy(cliConn, up)
+		}()
+	}))
+	defer proxySrv.Close()
+
+	// Missing CFAuthToken is rejected immediately.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := DialClient(ctx, ClientConfig{
+		ServerIP:   netip.MustParseAddr("198.51.100.42"),
+		ServerPort: uint16(srvPort),
+		CFDomain:   "*.cf-test.example",
+		Path:       "/api/v2/stream",
+		ProxyURL:   proxySrv.URL,
+		PSK:        psk,
+		UseTLS:     true,
+		SkipVerify: true,
+	}); err == nil {
+		t.Fatal("expected error when CFAuthToken is empty")
+	}
+
+	// Wrong CFAuthToken is rejected by the Worker auth gate (403).
+	if _, err := DialClient(ctx, ClientConfig{
+		ServerIP:    netip.MustParseAddr("198.51.100.42"),
+		ServerPort:  uint16(srvPort),
+		CFDomain:    "*.cf-test.example",
+		CFAuthToken: "wrong-token",
+		Path:        "/api/v2/stream",
+		ProxyURL:    proxySrv.URL,
+		PSK:         psk,
+		UseTLS:      true,
+		SkipVerify:  true,
+	}); err == nil {
+		t.Fatal("expected 403 error when CFAuthToken is wrong")
+	}
+
+	// Need server accept loop for the valid connection.
+	go func() {
+		for {
+			c, err := srv.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	cli, err := DialClient(ctx, ClientConfig{
+		ServerIP:     netip.MustParseAddr("198.51.100.42"),
+		ServerPort:   uint16(srvPort),
+		Host:         "ignored-when-cf-dynamic.example",
+		CFDomain:     "*.cf-test.example",
+		CFAuthToken:  cfToken,
+		CFAuthHeader: customHdr,
+		CFHostFormat: "masked",
+		Path:         "/api/v2/stream",
+		ProxyURL:     proxySrv.URL,
+		PSK:          psk,
+		UseTLS:       true,
+		SkipVerify:   true,
+	})
+	if err != nil {
+		t.Fatalf("DialClient cf_dynamic: %v", err)
+	}
+	defer cli.Close()
+
+	wantLabel, err := FormatCFDynamicHostWithMode(netip.MustParseAddr("198.51.100.42"), "cf-test.example", cfToken, "masked")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantHost := net.JoinHostPort(wantLabel, "443")
+	gotHost := ""
+	if p := connectHost.Load(); p != nil {
+		gotHost = *p
+	}
+	if gotHost != wantHost {
+		t.Fatalf("CONNECT host = %q, want %q", gotHost, wantHost)
+	}
+	if cli.PeerKey() != wantHost {
+		t.Fatalf("PeerKey = %q, want %q", cli.PeerKey(), wantHost)
+	}
+	if sawKotHeader.Load() {
+		t.Fatal("client must not emit legacy X-Kot-* headers")
+	}
+
+	msg := []byte("cf-dynamic-wildcard-ok")
+	if _, err := cli.Write(msg); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, len(msg))
+	if _, err := io.ReadFull(cli, got); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, msg) {
+		t.Fatalf("got %q, want %q", string(got), string(msg))
+	}
+	if !verifiedGet.Load() || !verifiedPost.Load() {
+		t.Fatalf("expected both GET and POST verified by Worker auth gate (get=%v post=%v)", verifiedGet.Load(), verifiedPost.Load())
+	}
+}
+
+func TestCFAuthHeaderBindingAndWindow(t *testing.T) {
+	tok := "cf-worker-binding-test-secret"
+	now := time.Unix(1_700_000_000, 0)
+	hdr := makeCFAuthHeader(tok, http.MethodPost, "203-0-113-10.xx.com", "/api/v2/stream", now)
+
+	if !verifyCFAuthHeader(tok, http.MethodPost, "203-0-113-10.xx.com", "/api/v2/stream", hdr, now) {
+		t.Fatal("expected valid token accepted")
+	}
+	// Adjacent buckets (±30s) accepted for clock skew.
+	if !verifyCFAuthHeader(tok, http.MethodPost, "203-0-113-10.xx.com", "/api/v2/stream", hdr, now.Add(25*time.Second)) {
+		t.Fatal("expected adjacent bucket accepted")
+	}
+	// Expired token (>1 bucket) rejected.
+	if verifyCFAuthHeader(tok, http.MethodPost, "203-0-113-10.xx.com", "/api/v2/stream", hdr, now.Add(90*time.Second)) {
+		t.Fatal("expected expired token rejected")
+	}
+	// Tampering method, hostname, path, or secret must fail.
+	if verifyCFAuthHeader(tok, http.MethodGet, "203-0-113-10.xx.com", "/api/v2/stream", hdr, now) {
+		t.Fatal("expected method mismatch rejected")
+	}
+	if verifyCFAuthHeader(tok, http.MethodPost, "203-0-113-11.xx.com", "/api/v2/stream", hdr, now) {
+		t.Fatal("expected hostname mismatch rejected")
+	}
+	if verifyCFAuthHeader(tok, http.MethodPost, "203-0-113-10.xx.com", "/other", hdr, now) {
+		t.Fatal("expected path mismatch rejected")
+	}
+	if verifyCFAuthHeader("other-secret", http.MethodPost, "203-0-113-10.xx.com", "/api/v2/stream", hdr, now) {
+		t.Fatal("expected wrong secret rejected")
+	}
+}
+
+func TestXHTTPCFPreferredIPSelectionAndDial(t *testing.T) {
+	psk := []byte("kot-cf-preferred-ip-psk")
+	cfToken := "cf-preferred-edge-secret"
+	customHdr := "X-Edge-Sig"
+	srv, err := ListenServer(ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		Path:       "/api/v2/stream",
+		PSK:        psk,
+		UseTLS:     true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	go func() {
+		for {
+			c, err := srv.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	var sawHost atomic.Pointer[string]
+	edgeSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := r.Host
+		sawHost.Store(&h)
+		if !verifyCFAuthHeader(cfToken, r.Method, r.Host, r.URL.Path, r.Header.Get(customHdr), time.Now()) {
+			http.Error(w, "Not Found", http.StatusNotFound)
+			return
+		}
+		r.Header.Del(customHdr)
+		srv.ServeHTTP(w, r)
+	}))
+	edgeSrv.EnableHTTP2 = true
+	edgeSrv.StartTLS()
+	defer edgeSrv.Close()
+
+	// Simulate a fast-TCP-SYN but slow/stalled-TLS edge (must lose to healthy edgeSrv).
+	slowTLSLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slowTLSLn.Close()
+	go func() {
+		for {
+			c, aerr := slowTLSLn.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				time.Sleep(400 * time.Millisecond)
+				_ = conn.Close()
+			}(c)
+		}
+	}()
+	slowTLSAddr := slowTLSLn.Addr().String()
+
+	// Pick an unused local port to verify dead preferred edge is skipped automatically.
+	deadLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadAddr := deadLn.Addr().String()
+	_ = deadLn.Close()
+
+	clearCFEdgeCache()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cli, err := DialClient(ctx, ClientConfig{
+		ServerIP:       netip.MustParseAddr("198.51.100.42"),
+		ServerPort:     443,
+		CFDomain:       "nonexistent-wildcard.invalid", // must NOT be resolved via DNS
+		CFAuthToken:    cfToken,
+		CFAuthHeader:   customHdr,
+		CFHostFormat:   "masked",
+		CFPreferredIPs: []string{deadAddr, slowTLSAddr, edgeSrv.Listener.Addr().String()},
+		Path:           "/api/v2/stream",
+		PSK:            psk,
+		UseTLS:         true,
+		SkipVerify:     true,
+	})
+	if err != nil {
+		t.Fatalf("DialClient with CFPreferredIPs: %v", err)
+	}
+	defer cli.Close()
+
+	wantHost, err := FormatCFDynamicHostWithMode(netip.MustParseAddr("198.51.100.42"), "nonexistent-wildcard.invalid", cfToken, "masked")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotHost := ""
+	if p := sawHost.Load(); p != nil {
+		gotHost = *p
+	}
+	if !strings.HasPrefix(gotHost, wantHost) {
+		t.Fatalf("edge received Host=%q, want prefix %q", gotHost, wantHost)
+	}
+
+	msg := []byte("cf-preferred-edge-echo-ok")
+	if _, err := cli.Write(msg); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, len(msg))
+	if _, err := io.ReadFull(cli, got); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, msg) {
+		t.Fatalf("got %q, want %q", string(got), string(msg))
+	}
+}
+
+func TestEffectiveCFEdgePort(t *testing.T) {
+	cases := []struct {
+		port   uint16
+		useTLS bool
+		want   uint16
+	}{
+		{443, true, 443},
+		{8443, true, 8443},
+		{2053, true, 2053},
+		{40443, true, 443},
+		{8080, true, 443},
+		{80, false, 80},
+		{8080, false, 8080},
+		{40443, false, 80},
+		{443, false, 80},
+	}
+	for _, tc := range cases {
+		if got := EffectiveCFEdgePort(tc.port, tc.useTLS); got != tc.want {
+			t.Errorf("EffectiveCFEdgePort(%d, %v) = %d, want %d", tc.port, tc.useTLS, got, tc.want)
+		}
+	}
+}
+
+func TestXHTTPCFMultiDomainFailoverOnQuota429(t *testing.T) {
+	clearCFPoolStates()
+	clearCFEdgeCache()
+
+	psk := []byte("kot-cf-multidomain-psk")
+	tokA, tokB := "secret-account-a", "secret-account-b"
+	hdrA, hdrB := "X-Acct-A", "X-Acct-B"
+
+	srv, err := ListenServer(ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		Path:       "/api/v2/stream",
+		PSK:        psk,
+		UseTLS:     true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	go func() {
+		for {
+			c, err := srv.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	var hitsA, hitsB atomic.Int32
+	edgeSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.Host, ".acct-a.invalid"):
+			hitsA.Add(1)
+			http.Error(w, "error code: 1027", http.StatusTooManyRequests)
+			return
+		case strings.Contains(r.Host, ".acct-b.invalid"):
+			hitsB.Add(1)
+			if !verifyCFAuthHeader(tokB, r.Method, r.Host, r.URL.Path, r.Header.Get(hdrB), time.Now()) {
+				http.Error(w, "Not Found", http.StatusNotFound)
+				return
+			}
+			r.Header.Del(hdrB)
+			srv.ServeHTTP(w, r)
+		default:
+			http.Error(w, "Not Found", http.StatusNotFound)
+		}
+	}))
+	edgeSrv.EnableHTTP2 = true
+	edgeSrv.StartTLS()
+	defer edgeSrv.Close()
+
+	edgeAddr := edgeSrv.Listener.Addr().String()
+	cfg := ClientConfig{
+		ServerIP:   netip.MustParseAddr("198.51.100.55"),
+		ServerPort: 443,
+		Path:       "/api/v2/stream",
+		PSK:        psk,
+		UseTLS:     true,
+		SkipVerify: true,
+		CFDomains: []CFDomainEntry{
+			{Domain: "acct-a.invalid", AuthToken: tokA, AuthHeader: hdrA, HostFormat: "masked", PreferredIPs: []string{edgeAddr}},
+			{Domain: "acct-b.invalid", AuthToken: tokB, AuthHeader: hdrB, HostFormat: "masked", PreferredIPs: []string{edgeAddr}},
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cli1, err := DialClient(ctx, cfg)
+	if err != nil {
+		t.Fatalf("first DialClient failover failed: %v", err)
+	}
+	msg := []byte("failover-to-acct-b-ok")
+	if _, err := cli1.Write(msg); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, len(msg))
+	if _, err := io.ReadFull(cli1, got); err != nil {
+		t.Fatal(err)
+	}
+	_ = cli1.Close()
+	if !bytes.Equal(got, msg) {
+		t.Fatalf("got %q, want %q", string(got), string(msg))
+	}
+	if !strings.Contains(cli1.PeerKey(), ".acct-b.invalid") {
+		t.Fatalf("expected failover to acct-b.invalid, got PeerKey=%q", cli1.PeerKey())
+	}
+
+	// Second dial MUST skip exhausted acct-a.invalid directly (zero extra hits on A!).
+	hitsABefore := hitsA.Load()
+	cli2, err := DialClient(ctx, cfg)
+	if err != nil {
+		t.Fatalf("second DialClient failed: %v", err)
+	}
+	_ = cli2.Close()
+	if hitsA.Load() != hitsABefore {
+		t.Fatalf("expected cooled-down acct-a.invalid to be skipped, hitsA went %d -> %d", hitsABefore, hitsA.Load())
+	}
+	if hitsB.Load() == 0 {
+		t.Fatal("expected hits on acct-b.invalid")
 	}
 }
