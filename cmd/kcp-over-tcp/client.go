@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"kcp-over-tcp/internal/clash"
@@ -21,8 +22,12 @@ import (
 )
 
 type managedClientMux struct {
-	mux  *faketcp.ClientMux
-	refs int
+	mux            *faketcp.ClientMux
+	refs           int
+	consecTimeouts atomic.Int32
+	rebuilding     atomic.Bool
+	lastRebuildNs  atomic.Int64
+	onDialResult   func(err error)
 }
 
 type resolvedClientEndpoint struct {
@@ -44,6 +49,9 @@ type clientRuntime struct {
 	cfgPath           string
 	counters          *stats.Counters
 	logger            *log.Logger
+	rootCtx           context.Context
+	stateMu           sync.RWMutex
+	rebindMu          sync.Mutex
 	resolved          []*resolvedClientEndpoint
 	resolvedAddrs     []string
 	hasDomainEndpoint bool
@@ -52,6 +60,10 @@ type clientRuntime struct {
 	muxMu             sync.Mutex
 	activeMuxes       map[*managedClientMux]struct{}
 	drainingMuxes     []*managedClientMux
+	shuttingDown      atomic.Bool
+	lastMuxRebuildNs  atomic.Int64
+	discoverNetEnvFn  func(targetIP netip.Addr, ifaceOverride, localIPOverride, gatewayMACOverride string) (*rawlink.NetEnv, error)
+	openLiveFn        func(ifaceName string, spec rawlink.FilterSpec) (rawlink.RawLink, error)
 }
 
 type statusSnapshot struct {
@@ -166,7 +178,26 @@ func (r *clientRuntime) resolveEndpoints(ctx context.Context) ([]firewall.Target
 	return fwTargets, nil
 }
 
+func (r *clientRuntime) discoverNetEnv(targetIP netip.Addr, ifaceOverride, localIPOverride, gatewayMACOverride string) (*rawlink.NetEnv, error) {
+	if r.discoverNetEnvFn != nil {
+		return r.discoverNetEnvFn(targetIP, ifaceOverride, localIPOverride, gatewayMACOverride)
+	}
+	return rawlink.DiscoverNetEnv(targetIP, ifaceOverride, localIPOverride, gatewayMACOverride)
+}
+
+func (r *clientRuntime) openLive(ifaceName string, spec rawlink.FilterSpec) (rawlink.RawLink, error) {
+	if r.openLiveFn != nil {
+		return r.openLiveFn(ifaceName, spec)
+	}
+	return rawlink.OpenLive(ifaceName, spec)
+}
+
 func (r *clientRuntime) initSharedMuxes() error {
+	_, err := r.openSharedMuxGroups(r.resolved)
+	return err
+}
+
+func (r *clientRuntime) openSharedMuxGroups(items []*resolvedClientEndpoint) ([]*managedClientMux, error) {
 	type muxGroupKey struct {
 		iface          string
 		localIP        netip.Addr
@@ -186,13 +217,21 @@ func (r *clientRuntime) initSharedMuxes() error {
 	)
 	muxGroups := make(map[muxGroupKey]*sharedMuxGroup)
 
-	for _, item := range r.resolved {
+	for _, item := range items {
 		ep := item.ep
-		env, err := rawlink.DiscoverNetEnv(item.serverIP, ep.Interface, ep.LocalIP, ep.GatewayMAC)
-		if err != nil {
-			return fmt.Errorf("[%s] network environment discovery failed: %w", ep.Name, err)
+		r.stateMu.RLock()
+		env := item.env
+		r.stateMu.RUnlock()
+		if env == nil {
+			var err error
+			env, err = r.discoverNetEnv(item.serverIP, ep.Interface, ep.LocalIP, ep.GatewayMAC)
+			if err != nil {
+				return nil, fmt.Errorf("[%s] network environment discovery failed: %w", ep.Name, err)
+			}
+			r.stateMu.Lock()
+			item.env = env
+			r.stateMu.Unlock()
 		}
-		item.env = env
 
 		vchk := ep.VerifyChecksumEnabled()
 		maxPeersPerMux := maxPeersPerMuxV4
@@ -222,6 +261,7 @@ func (r *clientRuntime) initSharedMuxes() error {
 		grp.items = append(grp.items, item)
 	}
 
+	var created []*managedClientMux
 	for key, grp := range muxGroups {
 		spec := rawlink.FilterSpec{
 			IsServer: false,
@@ -230,24 +270,35 @@ func (r *clientRuntime) initSharedMuxes() error {
 			Port:     grp.peers[0].Port,
 			Peers:    grp.peers,
 		}
-		link, err := rawlink.OpenLive(key.iface, spec)
+		link, err := r.openLive(key.iface, spec)
 		if err != nil {
-			return fmt.Errorf("open rawlink(%s) failed: %w", key.iface, err)
+			for _, mm := range created {
+				_ = mm.mux.Close()
+			}
+			return nil, fmt.Errorf("open rawlink(%s) failed: %w", key.iface, err)
 		}
 		mm := &managedClientMux{
 			mux:  faketcp.NewClientMux(link, grp.verifyChecksum),
 			refs: len(grp.items),
 		}
-		r.activeMuxes[mm] = struct{}{}
+		r.attachMuxRecovery(mm)
+		created = append(created, mm)
 		epNames := make([]string, len(grp.items))
+		r.stateMu.Lock()
 		for i, item := range grp.items {
 			item.mux = mm
 			epNames[i] = item.ep.Name
 		}
+		r.stateMu.Unlock()
 		r.logger.Printf("shared rawlink iface=%s local=%s endpoints=%d (%v) bpf=%q",
 			key.iface, grp.env.LocalIP, len(grp.items), epNames, spec.BPFString())
 	}
-	return nil
+	r.muxMu.Lock()
+	for _, mm := range created {
+		r.activeMuxes[mm] = struct{}{}
+	}
+	r.muxMu.Unlock()
+	return created, nil
 }
 
 func makeDialPortFn(item *resolvedClientEndpoint, mm *managedClientMux, env rawlink.NetEnv, serverIP netip.Addr) tunnel.DialFakeTCPPortFunc {
@@ -255,7 +306,7 @@ func makeDialPortFn(item *resolvedClientEndpoint, mm *managedClientMux, env rawl
 	hooks := item.hooks
 	tlsOpts := item.tlsOpts
 	return func(dctx context.Context, serverPort uint16) (*faketcp.ClientConn, error) {
-		return faketcp.DialClientOnMux(dctx, mm.mux, faketcp.ClientConfig{
+		conn, err := faketcp.DialClientOnMux(dctx, mm.mux, faketcp.ClientConfig{
 			Env:               env,
 			ServerIP:          serverIP,
 			ServerPort:        serverPort,
@@ -267,6 +318,10 @@ func makeDialPortFn(item *resolvedClientEndpoint, mm *managedClientMux, env rawl
 			HandshakeTimeout:  ep.PendingTimeout,
 			Hooks:             hooks,
 		})
+		if mm != nil && mm.onDialResult != nil {
+			mm.onDialResult(err)
+		}
+		return conn, err
 	}
 }
 
@@ -339,6 +394,7 @@ func (r *clientRuntime) initPool(item *resolvedClientEndpoint) error {
 }
 
 func (r *clientRuntime) closeResources() {
+	r.shuttingDown.Store(true)
 	for _, item := range r.resolved {
 		if item != nil && item.pool != nil {
 			_ = item.pool.Close()
@@ -358,6 +414,7 @@ func runClient(ctx context.Context, cfg *config.Config, cfgPath string, autoFW b
 		cfgPath:     cfgPath,
 		counters:    counters,
 		logger:      logger,
+		rootCtx:     ctx,
 		activeMuxes: make(map[*managedClientMux]struct{}),
 	}
 

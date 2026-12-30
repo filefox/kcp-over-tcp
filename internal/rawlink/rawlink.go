@@ -14,11 +14,23 @@ import (
 // PACKET_VNET_HDR TCP GSO super-frames; callers must fall back to WritePacketBatch.
 var ErrGSOUnsupported = errors.New("rawlink GSO unsupported")
 
+// ErrTXCongested wraps transient local TX buffer/queue errors (EAGAIN, EWOULDBLOCK,
+// ENOBUFS) returned by StrictPacketWriter so callers can distinguish local TX drops
+// from missing peer replies without swallowing errors as nil.
+var ErrTXCongested = errors.New("rawlink tx congested")
+
 // RawLink abstracts L2 Ethernet frame capture and injection (AF_PACKET/BPF/libpcap/Npcap or MockLink).
 type RawLink interface {
 	ZeroCopyReadPacketData() ([]byte, error)
 	WritePacketData(data []byte) error
 	Close() error
+}
+
+// StrictPacketWriter is optionally implemented by RawLink backends to transmit
+// critical control frames (such as Fake-TCP SYN) without silently swallowing
+// transient EAGAIN/EWOULDBLOCK/ENOBUFS drops as nil.
+type StrictPacketWriter interface {
+	WritePacketDataStrict(data []byte) error
 }
 
 // ZeroCopyPacketReader is optionally implemented by RawLink backends (such as

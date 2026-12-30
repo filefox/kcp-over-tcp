@@ -31,9 +31,10 @@ type ClientConfig struct {
 }
 
 type ClientConn struct {
-	cfg         ClientConfig
-	writer      func([]byte) error
-	batchWriter rawlink.BatchWriter
+	cfg          ClientConfig
+	writer       func([]byte) error
+	strictWriter func([]byte) error
+	batchWriter  rawlink.BatchWriter
 	gsoWriter   rawlink.GSOBatchWriter
 	link        rawlink.RawLink
 	mux         *ClientMux
@@ -151,6 +152,7 @@ func (c *ClientConn) bindTransport(link rawlink.RawLink, mux *ClientMux) error {
 		}
 		c.localPort = port
 		c.writer = mux.WritePacketData
+		c.strictWriter = mux.WritePacketDataStrict
 		c.batchWriter = mux
 		if mux.linkGSO != nil {
 			c.gsoWriter = mux
@@ -159,6 +161,11 @@ func (c *ClientConn) bindTransport(link rawlink.RawLink, mux *ClientMux) error {
 	}
 	c.localPort = randomEphemeralPort()
 	c.writer = link.WritePacketData
+	if sw, ok := link.(rawlink.StrictPacketWriter); ok {
+		c.strictWriter = sw.WritePacketDataStrict
+	} else {
+		c.strictWriter = c.writer
+	}
 	if bw, ok := link.(rawlink.BatchWriter); ok {
 		c.batchWriter = bw
 	}
@@ -341,9 +348,19 @@ func (c *ClientConn) directReadLoop() {
 
 func (c *ClientConn) waitHandshakeSYNACK(ctx context.Context) (uint32, error) {
 	backoff := 200 * time.Millisecond
+	txSent := 0
+	txDrops := 0
+	var lastTXErr error
 	for {
 		if err := c.sendSYN(); err != nil {
-			return 0, fmt.Errorf("%w: send SYN: %v", ErrHandshakeFail, err)
+			if errors.Is(err, rawlink.ErrTXCongested) {
+				txDrops++
+				lastTXErr = err
+			} else {
+				return 0, fmt.Errorf("%w: send SYN: %v", ErrHandshakeFail, err)
+			}
+		} else {
+			txSent++
 		}
 		timer := time.NewTimer(backoff)
 		select {
@@ -355,7 +372,10 @@ func (c *ClientConn) waitHandshakeSYNACK(ctx context.Context) (uint32, error) {
 			return 0, ErrConnClosed
 		case <-ctx.Done():
 			timer.Stop()
-			return 0, fmt.Errorf("%w: SYN-ACK timeout: %v", ErrHandshakeFail, ctx.Err())
+			if txDrops > 0 {
+				return 0, fmt.Errorf("%w: %w (tx_sent=%d tx_drops=%d last_tx_err=%v): %v", ErrHandshakeFail, ErrSYNACKTimeout, txSent, txDrops, lastTXErr, ctx.Err())
+			}
+			return 0, fmt.Errorf("%w: %w (tx_sent=%d tx_drops=0): %v", ErrHandshakeFail, ErrSYNACKTimeout, txSent, ctx.Err())
 		case <-timer.C:
 			backoff = min(backoff+100*time.Millisecond, 400*time.Millisecond)
 		}
@@ -464,7 +484,11 @@ func (c *ClientConn) sendSYN() error {
 	var optBuf [24]byte
 	opts := buildClientSYNOptions(optBuf[:], c.stackProfile, c.tpl.IsIPv6(), tcpTimestampMs(c.tsOffset))
 	n := c.tpl.BuildSYNWithOpts(buf[:], c.isnC, c.stackProfile.synWindow(c.tpl.IsIPv6()), opts, c.nextIPID())
-	err := c.writer(buf[:n])
+	wf := c.strictWriter
+	if wf == nil {
+		wf = c.writer
+	}
+	err := wf(buf[:n])
 	c.pool.Put(buf)
 	if err == nil {
 		c.lastTxNano.Store(time.Now().UnixNano())

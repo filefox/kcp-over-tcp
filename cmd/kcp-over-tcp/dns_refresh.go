@@ -149,6 +149,7 @@ func (r *clientRuntime) refreshEndpointDNS(ctx context.Context, idx int, item *r
 	_ = probeConn.Close()
 
 	oldMM := item.mux
+	r.attachMuxRecovery(newMM)
 	r.muxMu.Lock()
 	r.activeMuxes[newMM] = struct{}{}
 	r.muxMu.Unlock()
