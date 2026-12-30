@@ -338,6 +338,13 @@ func (s *ServerConn) readLoop(sock *net.UDPConn) {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
 				continue
 			}
+			// Transient errors retry briefly; fatal socket errors close the server
+			// so Serve/ReadFrom never hang silently as zombies.
+			if ne, ok := err.(net.Error); ok && ne.Temporary() {
+				time.Sleep(10 * time.Millisecond)
+				continue
+			}
+			_ = s.Close()
 			return
 		}
 	}

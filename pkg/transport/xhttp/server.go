@@ -171,7 +171,9 @@ func ListenServer(cfg ServerConfig) (*Server, error) {
 	}
 	go s.gcLoop()
 	go func() {
-		_ = s.httpSrv.Serve(ln)
+		if err := s.httpSrv.Serve(ln); err != nil && !s.closed.Load() && !errors.Is(err, http.ErrServerClosed) {
+			_ = s.Close()
+		}
 	}()
 	return s, nil
 }

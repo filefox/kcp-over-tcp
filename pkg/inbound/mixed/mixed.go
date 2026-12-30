@@ -94,7 +94,6 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	br := bufio.NewReaderSize(conn, 4096)
 	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
 	first, err := br.Peek(1)
-	_ = conn.SetReadDeadline(time.Time{})
 	if err != nil || len(first) == 0 {
 		return
 	}
@@ -184,6 +183,7 @@ func (s *Server) handleSOCKS5(ctx context.Context, conn net.Conn) {
 		_ = writeS5Reply(conn, 0x08, "0.0.0.0:0")
 		return
 	}
+	_ = conn.SetReadDeadline(time.Time{})
 	switch req[1] {
 	case 0x01: // CONNECT
 		if err := writeS5Reply(conn, 0x00, "0.0.0.0:0"); err != nil {
@@ -308,6 +308,7 @@ func (s *Server) handleSOCKS4(ctx context.Context, conn net.Conn) {
 	if _, err := conn.Write([]byte{0x00, 0x5A, hdr[2], hdr[3], hdr[4], hdr[5], hdr[6], hdr[7]}); err != nil {
 		return
 	}
+	_ = conn.SetReadDeadline(time.Time{})
 	_ = s.cfg.Dispatcher.HandleTCP(ctx, conn, net.JoinHostPort(host, strconv.Itoa(int(port))))
 }
 
@@ -334,6 +335,7 @@ func (s *Server) handleVLESS(ctx context.Context, br *bufio.Reader, conn net.Con
 	if _, err := conn.Write([]byte{vless.Version0, 0x00}); err != nil {
 		return
 	}
+	_ = conn.SetReadDeadline(time.Time{})
 	switch req.Cmd {
 	case vless.CmdTCP:
 		_ = s.cfg.Dispatcher.HandleTCP(ctx, proxyutil.NewBufferedConn(conn, br), req.Target)
@@ -392,6 +394,7 @@ func (s *Server) handleHTTP(ctx context.Context, br *bufio.Reader, conn net.Conn
 	if err != nil {
 		return
 	}
+	_ = conn.SetReadDeadline(time.Time{})
 	defer req.Body.Close()
 	if !s.checkHTTPAuth(req) {
 		_, _ = conn.Write([]byte("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"kot\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))

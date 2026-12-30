@@ -73,6 +73,7 @@ func watchOSNetEvents(ctx context.Context, rawCh chan<- NetChangeReason) error {
 			if ctx.Err() != nil {
 				return
 			}
+			pollFds[0].Revents = 0
 			nReady, err := unix.Poll(pollFds[:], 100)
 			if err != nil {
 				if errors.Is(err, unix.EINTR) {
@@ -82,6 +83,19 @@ func watchOSNetEvents(ctx context.Context, rawCh chan<- NetChangeReason) error {
 			}
 			if nReady == 0 {
 				continue
+			}
+			if (pollFds[0].Revents & (unix.POLLNVAL | unix.POLLHUP)) != 0 {
+				return
+			}
+			if (pollFds[0].Revents & unix.POLLERR) != 0 {
+				soErr, gErr := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_ERROR)
+				if gErr == nil && soErr != 0 && unix.Errno(soErr) == unix.ENOBUFS {
+					emitNetReasonNonBlock(rawCh, NetChangeOSNotify)
+					continue
+				}
+				if gErr == nil && soErr != 0 {
+					return
+				}
 			}
 			n, _, err := unix.Recvfrom(fd, buf, unix.MSG_DONTWAIT)
 			if err != nil {

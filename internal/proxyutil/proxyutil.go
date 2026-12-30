@@ -11,6 +11,7 @@ import (
 	"net"
 	"sync"
 	"syscall"
+	"time"
 )
 
 // CopyBufPool provides shared 64 KiB buffers for bidirectional stream relaying
@@ -173,6 +174,7 @@ func (l *TCPListener) Serve(ctx context.Context, addr string, handleConn func(co
 
 	go CloseOnContextDone(ctx, l)
 
+	backoff := 5 * time.Millisecond
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -182,8 +184,14 @@ func (l *TCPListener) Serve(ctx context.Context, addr string, handleConn func(co
 			if closed || ctx.Err() != nil {
 				return nil
 			}
+			if ne, ok := err.(net.Error); ok && (ne.Timeout() || ne.Temporary()) {
+				time.Sleep(backoff)
+				backoff = min(backoff*2, 100*time.Millisecond)
+				continue
+			}
 			return err
 		}
+		backoff = 5 * time.Millisecond
 		go handleConn(ctx, conn)
 	}
 }

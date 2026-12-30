@@ -157,6 +157,7 @@ func resolveFallbackAddr(cfg *config.Config, useSharePort bool, dedicatedPorts [
 
 func runNFQueueLoop(ctx context.Context, nfq *nfqueue.Queue, srvConn *faketcp.ServerConn, logger *log.Logger) {
 	buf := make([]byte, 16384)
+	backoff := 10 * time.Millisecond
 	for {
 		if ctx.Err() != nil {
 			return
@@ -166,9 +167,18 @@ func runNFQueueLoop(ctx context.Context, nfq *nfqueue.Queue, srvConn *faketcp.Se
 			if ctx.Err() != nil {
 				return
 			}
-			logger.Printf("nfqueue read error: %v", err)
-			return
+			logger.Printf("nfqueue read error (retrying in %s): %v", backoff, err)
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			backoff = min(backoff*2, 2*time.Second)
+			continue
 		}
+		backoff = 10 * time.Millisecond
 		if !ok {
 			continue
 		}

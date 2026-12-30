@@ -234,6 +234,7 @@ func resolveWindowsPcapDeviceByIP(localIP netip.Addr) (string, error) {
 
 type wpcapLink struct {
 	handle  uintptr
+	readMu  sync.Mutex
 	writeMu sync.Mutex
 	closed  atomic.Bool
 	closeMu sync.Mutex
@@ -340,7 +341,9 @@ func (p *wpcapLink) ZeroCopyReadPacketData() ([]byte, error) {
 	var hdr *winPcapPkthdr
 	var dataPtr *byte
 	for {
-		if p.closed.Load() {
+		p.readMu.Lock()
+		if p.closed.Load() || p.handle == 0 {
+			p.readMu.Unlock()
 			return nil, io.EOF
 		}
 		r, _, _ := procPcapNextEx.Call(
@@ -351,17 +354,24 @@ func (p *wpcapLink) ZeroCopyReadPacketData() ([]byte, error) {
 		rc := int32(r)
 		if rc == 1 {
 			if hdr == nil || dataPtr == nil || hdr.Caplen == 0 {
+				p.readMu.Unlock()
 				continue
 			}
-			return unsafe.Slice(dataPtr, hdr.Caplen), nil
+			out := unsafe.Slice(dataPtr, hdr.Caplen)
+			p.readMu.Unlock()
+			return out, nil
 		}
 		if rc == 0 {
+			p.readMu.Unlock()
 			continue // read timeout expired
 		}
 		if rc == -2 || p.closed.Load() {
+			p.readMu.Unlock()
 			return nil, io.EOF
 		}
-		return nil, errors.New(winPcapError(p.handle))
+		errMsg := winPcapError(p.handle)
+		p.readMu.Unlock()
+		return nil, errors.New(errMsg)
 	}
 }
 
@@ -405,9 +415,13 @@ func (p *wpcapLink) Close() error {
 	if procPcapBreakLoop != nil && procPcapBreakLoop.Find() == nil {
 		procPcapBreakLoop.Call(p.handle)
 	}
+	p.readMu.Lock()
 	p.writeMu.Lock()
-	procPcapClose.Call(p.handle)
-	p.handle = 0
+	if p.handle != 0 {
+		procPcapClose.Call(p.handle)
+		p.handle = 0
+	}
 	p.writeMu.Unlock()
+	p.readMu.Unlock()
 	return nil
 }

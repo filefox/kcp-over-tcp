@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"kot/internal/crypto"
+	"kot/internal/firewall"
 	"kot/internal/packet"
 )
 
@@ -88,18 +89,28 @@ func (s *ServerConn) promotePendingPeer(p peerPromoteParams) (*activePeer, uint3
 }
 
 func (s *ServerConn) handleSYN(key PeerKey, pkt *packet.ParsedFrame, now time.Time) {
+	var flushPass []nfqHeldPkt
 	s.mu.Lock()
 	pe, exists := s.pending[key]
 	if !exists {
 		if len(s.pending) >= s.cfg.PendingLimit {
-			// Evict expired pending entries first.
+			// Evict expired pending entries first, releasing any held NFQUEUE packets.
 			for k, v := range s.pending {
 				if now.Sub(v.createdAt) >= s.cfg.PendingTimeout {
+					v.mu.Lock()
+					if len(v.nfqHeld) > 0 {
+						flushPass = append(flushPass, v.nfqHeld...)
+						v.nfqHeld = nil
+					}
+					v.mu.Unlock()
 					delete(s.pending, k)
 				}
 			}
 			if len(s.pending) >= s.cfg.PendingLimit {
 				s.mu.Unlock()
+				if len(flushPass) > 0 {
+					s.releaseHeldNFQ(flushPass, firewall.MarkSharePass)
+				}
 				if s.cfg.Hooks.OnAuthDrop != nil {
 					s.cfg.Hooks.OnAuthDrop()
 				}
@@ -136,17 +147,24 @@ func (s *ServerConn) handleSYN(key PeerKey, pkt *packet.ParsedFrame, now time.Ti
 		pe.tpl.SetTTL(serverProfileLinux.ttl)
 		s.pending[key] = pe
 	} else {
+		pe.mu.Lock()
 		pe.isnC = pkt.Seq
 		pe.srcMAC = pkt.SrcMAC
 		pe.peerOffer = packet.ParseTCPOptions(pkt.Options)
 		pe.createdAt = now
+		pe.mu.Unlock()
 	}
+	pe.mu.Lock()
 	tpl := pe.tpl
 	peerOffer := pe.peerOffer
 	tsOffset := pe.tsOffset
 	isnS := pe.isnS
 	ackNum := pe.isnC + 1
+	pe.mu.Unlock()
 	s.mu.Unlock()
+	if len(flushPass) > 0 {
+		s.releaseHeldNFQ(flushPass, firewall.MarkSharePass)
+	}
 
 	if s.isSharePort(pkt.DstPort) {
 		// Kernel TCP stack replies SYN-ACK natively in share_port mode.
@@ -215,11 +233,21 @@ func (s *ServerConn) sendPendingACK(pe *pendingEntry, pkt *packet.ParsedFrame, a
 }
 
 func (s *ServerConn) evictPending(key PeerKey, pe *pendingEntry) {
+	var flush []nfqHeldPkt
 	s.mu.Lock()
 	if cur, ok := s.pending[key]; ok && cur == pe {
+		pe.mu.Lock()
+		if len(pe.nfqHeld) > 0 {
+			flush = pe.nfqHeld
+			pe.nfqHeld = nil
+		}
+		pe.mu.Unlock()
 		delete(s.pending, key)
 	}
 	s.mu.Unlock()
+	if len(flush) > 0 {
+		s.releaseHeldNFQ(flush, firewall.MarkSharePass)
+	}
 }
 
 func (s *ServerConn) recordAuthDrop() {

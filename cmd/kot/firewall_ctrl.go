@@ -255,6 +255,11 @@ func (s *clientFirewallState) reapply() error {
 		_ = s.mgr.Cleanup()
 	}
 	if err := newMgr.Apply(); err != nil {
+		if backend == "iptables" || backend == "netsh" {
+			if rbErr := s.mgr.Apply(); rbErr != nil {
+				s.logger.Printf("ERROR: firewall reapply rollback failed: %v", rbErr)
+			}
+		}
 		return err
 	}
 	s.mgr = newMgr
@@ -289,6 +294,11 @@ func (s *clientFirewallState) update(targets []firewall.Target) error {
 		_ = s.mgr.Cleanup()
 	}
 	if err := newMgr.Apply(); err != nil {
+		if backend == "iptables" || backend == "netsh" {
+			if rbErr := s.mgr.Apply(); rbErr != nil {
+				s.logger.Printf("ERROR: firewall reapply rollback failed: %v", rbErr)
+			}
+		}
 		return err
 	}
 	s.mgr = newMgr

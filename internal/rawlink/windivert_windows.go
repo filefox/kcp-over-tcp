@@ -158,6 +158,10 @@ func (w *winDivertLink) WritePacketData(data []byte) error {
 
 	var sendLen uint32
 	w.writeMu.Lock()
+	if w.closed.Load() {
+		w.writeMu.Unlock()
+		return io.EOF
+	}
 	r1, _, err := procWDSend.Call(
 		w.handle,
 		uintptr(unsafe.Pointer(&ipPkt[0])),
@@ -182,6 +186,8 @@ func (w *winDivertLink) Close() error {
 		return nil
 	}
 	activeWinDivertCount.Add(-1)
+	w.writeMu.Lock()
 	_, _, _ = procWDClose.Call(w.handle)
+	w.writeMu.Unlock()
 	return nil
 }

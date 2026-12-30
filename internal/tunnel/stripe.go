@@ -213,10 +213,11 @@ type StripedConn struct {
 	reinjectPolicy atomic.Pointer[func() (bool, time.Duration)]
 	dupPolicy      atomic.Pointer[func() bool]
 
-	headMu     sync.Mutex
-	pipeHeads  []*stripeFrameRef // latest non-FIN chunk dispatched on each pipe (for MPTCP-style stall reinject)
-	lastChkNs  atomic.Int64
-	reinjCount atomic.Uint64
+	headMu               sync.Mutex
+	pipeHeads            []*stripeFrameRef // latest non-FIN chunk dispatched on each pipe (for MPTCP-style stall reinject)
+	lastChkNs            atomic.Int64
+	blestWithholdSinceNs atomic.Int64
+	reinjCount           atomic.Uint64
 
 	writeMu       sync.Mutex
 	txSeq         uint32
@@ -627,6 +628,14 @@ func (sc *StripedConn) maybeReinjectStalledPipe(bestIdx int, bestInFlight int) {
 	// Also rescue interactive (<256 KiB) or explicitly stalled pipes whose small
 	// webpage/API chunks never reach the bulk 256-segment threshold.
 	interactiveFlow := sc.decayedAttainedLocked(nowNs) < 256*1024
+	// Skip reinjection when RX reorder buffer is backpressured to avoid placing
+	// missing rxNext behind future chunks already queued on a sibling pipe.
+	sc.rxMu.Lock()
+	bp := sc.rxBackpressured || sc.rxBuffered >= sc.maxReorderBytesLocked(nowNs)/2
+	sc.rxMu.Unlock()
+	if bp {
+		return
+	}
 	for i := range sc.pipes {
 		if i == bestIdx || i >= len(sc.loadFns) || sc.loadFns[i] == nil {
 			continue
@@ -816,9 +825,19 @@ func (sc *StripedConn) pickPipeWithECF(n, chunkBytes int, interactive bool) (idx
 			mets[bestAvailIdx].RTTVarMs >= mets[bestAllIdx].RTTVarMs*3+20 &&
 			bestAvailEst > bestAllEst+20.0
 		if rttSkew || lossSkew || jitterSkew {
-			return -1, true
+			nowNs := time.Now().UnixNano()
+			since := sc.blestWithholdSinceNs.Load()
+			if since == 0 {
+				sc.blestWithholdSinceNs.CompareAndSwap(0, nowNs)
+				return -1, true
+			}
+			// Never withhold indefinitely if fast pipe stalls before Stalled flips true.
+			if nowNs-since < int64(200*time.Millisecond) {
+				return -1, true
+			}
 		}
 	}
+	sc.blestWithholdSinceNs.Store(0)
 	if bestAvailIdx >= 0 {
 		sc.rrCursor = (bestAvailIdx + 1) % n
 		sc.maybeReinjectStalledPipe(bestAvailIdx, bestAvailInFlight)
@@ -959,6 +978,20 @@ func (sc *StripedConn) enqueueChunk(chunk stripeChunk, dupIfLossy bool, interact
 			default:
 			}
 		}
+		if sc.blestWithholdSinceNs.Load() > 0 {
+			wt := time.NewTimer(50 * time.Millisecond)
+			select {
+			case <-sc.txReady:
+				wt.Stop()
+			case <-wt.C:
+			case <-sc.doneCh:
+				wt.Stop()
+				sc.releaseChunk(chunk)
+				sc.decTxPending()
+				return errStripeClosed
+			}
+			continue
+		}
 		select {
 		case <-sc.txReady:
 		case <-sc.doneCh:
@@ -1025,8 +1058,8 @@ func (sc *StripedConn) Write(p []byte) (int, error) {
 // the FIN frame to be handed to the underlying pipes, without closing reads.
 func (sc *StripedConn) CloseWrite() error {
 	sc.writeMu.Lock()
-	defer sc.writeMu.Unlock()
 	if sc.txClosed {
+		sc.writeMu.Unlock()
 		return nil
 	}
 	sc.txClosed = true
@@ -1035,15 +1068,24 @@ func (sc *StripedConn) CloseWrite() error {
 	frame := getStripeFrame(0)
 	binary.BigEndian.PutUint32(frame[0:4], seq)
 	binary.BigEndian.PutUint32(frame[4:8], 0)
-	if err := sc.enqueueChunk(stripeChunk{frame: frame, fin: true}, false, false); err != nil {
+	err := sc.enqueueChunk(stripeChunk{frame: frame, fin: true}, false, false)
+	sc.writeMu.Unlock()
+	if err != nil {
 		return err
 	}
-	// Wait until all queued chunks + FIN are flushed to the underlying pipes (or Close() aborts).
+	// Wait outside writeMu (bounded to 10s) so Close() can abort without AB-BA deadlock.
+	timer := time.AfterFunc(10*time.Second, func() {
+		sc.txFlushMu.Lock()
+		sc.txFlushCond.Broadcast()
+		sc.txFlushMu.Unlock()
+	})
+	deadline := time.Now().Add(10 * time.Second)
 	sc.txFlushMu.Lock()
-	for sc.txPending > 0 && !sc.txAborted {
+	for sc.txPending > 0 && !sc.txAborted && time.Now().Before(deadline) {
 		sc.txFlushCond.Wait()
 	}
 	sc.txFlushMu.Unlock()
+	timer.Stop()
 	return nil
 }
 
@@ -1258,6 +1300,7 @@ func (sc *StripedConn) Close() error {
 		if clean {
 			sc.writeMu.Lock()
 			needFlush := !sc.txClosed
+			var enqErr error
 			if needFlush {
 				sc.txClosed = true
 				seq := sc.txSeq
@@ -1265,22 +1308,23 @@ func (sc *StripedConn) Close() error {
 				frame := getStripeFrame(0)
 				binary.BigEndian.PutUint32(frame[0:4], seq)
 				binary.BigEndian.PutUint32(frame[4:8], 0)
-				if sc.enqueueChunk(stripeChunk{frame: frame, fin: true}, false, false) == nil {
-					timer := time.AfterFunc(100*time.Millisecond, func() {
-						sc.txFlushMu.Lock()
-						sc.txAborted = true
-						sc.txFlushCond.Broadcast()
-						sc.txFlushMu.Unlock()
-					})
-					sc.txFlushMu.Lock()
-					for sc.txPending > 0 && !sc.txAborted {
-						sc.txFlushCond.Wait()
-					}
-					sc.txFlushMu.Unlock()
-					timer.Stop()
-				}
+				enqErr = sc.enqueueChunk(stripeChunk{frame: frame, fin: true}, false, false)
 			}
 			sc.writeMu.Unlock()
+			if needFlush && enqErr == nil {
+				timer := time.AfterFunc(100*time.Millisecond, func() {
+					sc.txFlushMu.Lock()
+					sc.txAborted = true
+					sc.txFlushCond.Broadcast()
+					sc.txFlushMu.Unlock()
+				})
+				sc.txFlushMu.Lock()
+				for sc.txPending > 0 && !sc.txAborted {
+					sc.txFlushCond.Wait()
+				}
+				sc.txFlushMu.Unlock()
+				timer.Stop()
+			}
 		}
 	}
 	sc.abortTx()
@@ -1385,22 +1429,26 @@ func (h *stripeHub) gcLoop() {
 		case <-h.doneCh:
 			return
 		case now := <-t.C:
+			var orphanPipes []net.Conn
 			h.mu.Lock()
 			for id, ps := range h.pending {
 				if now.Sub(ps.createdAt) >= stripeOrphanTTL {
-					var rstHdr [stripeChunkHdrLen]byte
-					binary.BigEndian.PutUint32(rstHdr[4:8], stripeChunkRST)
-					for _, p := range ps.pipes {
-						if p != nil {
-							_ = p.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
-							_, _ = p.Write(rstHdr[:])
-							_ = p.Close()
-						}
-					}
+					orphanPipes = append(orphanPipes, ps.pipes...)
 					delete(h.pending, id)
 				}
 			}
 			h.mu.Unlock()
+			if len(orphanPipes) > 0 {
+				var rstHdr [stripeChunkHdrLen]byte
+				binary.BigEndian.PutUint32(rstHdr[4:8], stripeChunkRST)
+				for _, p := range orphanPipes {
+					if p != nil {
+						_ = p.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+						_, _ = p.Write(rstHdr[:])
+						_ = p.Close()
+					}
+				}
+			}
 		}
 	}
 }

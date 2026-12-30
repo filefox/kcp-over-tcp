@@ -315,6 +315,9 @@ func (t *datagramNATTable) sendToRemote(b *natBinding, ap netip.AddrPort, domain
 	if v, ok := b.addrCache.Load(target); ok {
 		ce := v.(*natCachedAddr)
 		if now.Before(ce.expiresAt) {
+			if ce.addr == nil {
+				return
+			}
 			raddr = ce.addr
 		}
 	}
@@ -323,14 +326,21 @@ func (t *datagramNATTable) sendToRemote(b *natBinding, ap netip.AddrPort, domain
 		if t.outboundFn != nil {
 			iface = t.outboundFn()
 		}
-		rctx, cancel := context.WithTimeout(t.ctx, 4*time.Second)
-		resolved, err := netbind.ResolveUDPAddr(rctx, target, iface, b.family)
-		cancel()
-		if err != nil {
-			return
-		}
-		raddr = resolved
-		b.addrCache.Store(target, &natCachedAddr{addr: raddr, expiresAt: now.Add(30 * time.Second)})
+		// Copy payload before resolving asynchronously so caller can safely reuse its buffer.
+		cp := make([]byte, len(payload))
+		copy(cp, payload)
+		go func() {
+			rctx, cancel := context.WithTimeout(t.ctx, 4*time.Second)
+			resolved, err := netbind.ResolveUDPAddr(rctx, target, iface, b.family)
+			cancel()
+			if err != nil {
+				b.addrCache.Store(target, &natCachedAddr{addr: nil, expiresAt: time.Now().Add(10 * time.Second)})
+				return
+			}
+			b.addrCache.Store(target, &natCachedAddr{addr: resolved, expiresAt: time.Now().Add(30 * time.Second)})
+			_, _ = b.pc.WriteTo(cp, resolved)
+		}()
+		return
 	}
 	_, _ = b.pc.WriteTo(payload, raddr)
 }

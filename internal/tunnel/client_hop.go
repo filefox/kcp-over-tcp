@@ -28,6 +28,10 @@ func (d *drainingSlotSession) close() {
 		_ = d.kcpSess.Close()
 		d.kcpSess = nil
 	}
+	if d.paced != nil {
+		d.paced.stopGC()
+		d.paced = nil
+	}
 	if d.pktSess != nil {
 		_ = d.pktSess.Close()
 		d.pktSess = nil
@@ -164,9 +168,11 @@ func (p *ClientPool) maybeHopSingleSlot(ctx context.Context, target *poolTarget,
 		if err == nil {
 			target.ports.recordSuccess(nextPort, now)
 			slot.mu.Lock()
-			slot.port = nextPort
-			slot.hopBytes.Store(0)
-			slot.hopAt, slot.hopByteLimit = p.scheduleSlotHop(time.Now())
+			if !p.isClosed() && slot.pktSess == pktSess {
+				slot.port = nextPort
+				slot.hopBytes.Store(0)
+				slot.hopAt, slot.hopByteLimit = p.scheduleSlotHop(time.Now())
+			}
 			slot.mu.Unlock()
 			p.logf("[port-hop] node=%s slot[%d] in-place hop %d -> %d", p.currentServerAddr(), slot.slotIdx, curPort, nextPort)
 			return
@@ -198,6 +204,18 @@ func (p *ClientPool) maybeHopSingleSlot(ctx context.Context, target *poolTarget,
 	p.drainWarmEntriesForSlot(slot)
 	nowSwap := time.Now()
 	slot.mu.Lock()
+	if p.isClosed() || p.target.Load() != target {
+		slot.mu.Unlock()
+		if paced != nil {
+			paced.stopGC()
+		}
+		_ = smuxSess.Close()
+		if kcpSess != nil {
+			_ = kcpSess.Close()
+		}
+		_ = res.Close()
+		return
+	}
 	old := drainingSlotSession{
 		pktSess:    slot.pktSess,
 		streamSess: slot.streamSess,

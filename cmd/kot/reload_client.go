@@ -206,6 +206,12 @@ func (r *clientRuntime) applyClientConfig(ctx context.Context, newCfg *config.Co
 			}
 			newInb, err := startEndpointInboundsManaged(parentCtx, cand.ep, old.openStream, r.counters, r.logger, r.errCh, old.openDatagram)
 			if err != nil {
+				// Best-effort rollback so endpoint inbounds are not left stopped.
+				if rbInb, rbErr := startEndpointInboundsManaged(parentCtx, old.ep, old.openStream, r.counters, r.logger, r.errCh, old.openDatagram); rbErr == nil {
+					r.stateMu.Lock()
+					old.inbounds = rbInb
+					r.stateMu.Unlock()
+				}
 				return err
 			}
 			r.stateMu.Lock()
@@ -300,6 +306,11 @@ func (r *clientRuntime) applyClientConfig(ctx context.Context, newCfg *config.Co
 				}
 				newInb, err := startEndpointInboundsManaged(parentCtx, cand.ep, old.openStream, r.counters, r.logger, r.errCh, old.openDatagram)
 				if err != nil {
+					if rbInb, rbErr := startEndpointInboundsManaged(parentCtx, old.ep, old.openStream, r.counters, r.logger, r.errCh, old.openDatagram); rbErr == nil {
+						r.stateMu.Lock()
+						old.inbounds = rbInb
+						r.stateMu.Unlock()
+					}
 					return err
 				}
 				r.stateMu.Lock()
@@ -352,7 +363,7 @@ func (r *clientRuntime) applyClientConfig(ctx context.Context, newCfg *config.Co
 		if oldPool != nil {
 			deferredClosePools = append(deferredClosePools, oldPool)
 		}
-		if needNewMux && oldMM != nil && oldMM != newMM {
+		if (needNewMux || !wantFakeTCP) && oldMM != nil && oldMM != newMM {
 			deferredCloseMuxes = append(deferredCloseMuxes, oldMM)
 		}
 		statsUpdated++

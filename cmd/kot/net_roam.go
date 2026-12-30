@@ -15,7 +15,10 @@ var roamRetryDelays = []time.Duration{
 	200 * time.Millisecond,
 	500 * time.Millisecond,
 	1 * time.Second,
-	1 * time.Second,
+	2 * time.Second,
+	3 * time.Second,
+	4 * time.Second,
+	5 * time.Second,
 }
 
 func (r *clientRuntime) runNetRoamWatcher(ctx context.Context) {
@@ -189,10 +192,14 @@ func (r *clientRuntime) handleLocalNetChange(ctx context.Context, ev rawlink.Net
 	// Full rebind path: NIC/LocalIP/LocalMAC changed or sleep/wake transition.
 	rebindItems := make([]*resolvedClientEndpoint, len(fullRebind))
 	savedEnvs := make([]*rawlink.NetEnv, len(fullRebind))
+	savedMuxes := make([]*managedClientMux, len(fullRebind))
+	savedFakeTCP := make([]bool, len(fullRebind))
 	for i, chg := range fullRebind {
 		rebindItems[i] = chg.item
 		r.stateMu.Lock()
 		savedEnvs[i] = chg.item.env
+		savedMuxes[i] = chg.item.mux
+		savedFakeTCP[i] = chg.item.useFakeTCP
 		chg.item.env = chg.newEnv
 		r.stateMu.Unlock()
 	}
@@ -201,6 +208,8 @@ func (r *clientRuntime) handleLocalNetChange(ctx context.Context, ev rawlink.Net
 		for i, chg := range fullRebind {
 			r.stateMu.Lock()
 			chg.item.env = savedEnvs[i]
+			chg.item.mux = savedMuxes[i]
+			chg.item.useFakeTCP = savedFakeTCP[i]
 			r.stateMu.Unlock()
 		}
 		r.logger.Printf("[roam] open new rawlink mux failed (%s): %v", ev.Reason, err)

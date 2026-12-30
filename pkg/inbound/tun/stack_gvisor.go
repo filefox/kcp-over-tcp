@@ -36,6 +36,7 @@ type Stack struct {
 	dev    PacketDevice
 	ipSt   *stack.Stack
 	linkEP *channel.Endpoint
+	logger func(string, ...any)
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 	once   sync.Once
@@ -134,6 +135,7 @@ func NewStackWithDevice(parentCtx context.Context, dev PacketDevice, cfg StackCo
 		dev:    dev,
 		ipSt:   ipSt,
 		linkEP: ep,
+		logger: cfg.Logger,
 		cancel: cancel,
 	}
 	st.wg.Add(2)
@@ -183,14 +185,25 @@ func handleTUNUDP(ctx context.Context, conn *gonet.UDPConn, dstPort uint16, targ
 
 func (s *Stack) pumpDeviceToStack(ctx context.Context, mtu int) {
 	buf := make([]byte, mtu+64)
+	errStreak := 0
 	for {
 		n, err := s.dev.ReadPacket(buf)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
-			return
+			errStreak++
+			if errStreak >= 10 {
+				if s.logger != nil {
+					s.logger("[tun] fatal device read error after %d attempts: %v", errStreak, err)
+				}
+				_ = s.Close()
+				return
+			}
+			time.Sleep(time.Duration(errStreak) * 10 * time.Millisecond)
+			continue
 		}
+		errStreak = 0
 		if n < 20 {
 			continue
 		}

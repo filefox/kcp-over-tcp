@@ -335,11 +335,25 @@ func Start(parentCtx context.Context, cfg Config) (*Server, error) {
 }
 
 func (s *Server) serveTCP(ctx context.Context, ln net.Listener) {
+	backoff := 5 * time.Millisecond
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if ne, ok := err.(net.Error); ok && (ne.Timeout() || ne.Temporary()) {
+				time.Sleep(backoff)
+				backoff = min(backoff*2, 100*time.Millisecond)
+				continue
+			}
+			if s.cfg.Logger != nil {
+				s.cfg.Logger("[tproxy][tcp] fatal accept error: %v", err)
+			}
+			s.cancel()
 			return
 		}
+		backoff = 5 * time.Millisecond
 		go func(c net.Conn) {
 			defer c.Close()
 			target := c.LocalAddr().String()
@@ -378,21 +392,62 @@ func (s *Server) serveUDP(ctx context.Context, uc *net.UDPConn, isV6 bool) {
 	}
 	var mu sync.Mutex
 	sessions := make(map[string]*udpSess)
+	done := make(chan struct{})
 	defer func() {
+		close(done)
 		mu.Lock()
 		for _, se := range sessions {
 			_ = se.relay.Close()
 		}
 		mu.Unlock()
 	}()
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			case now := <-ticker.C:
+				var expired []*routing.UDPRelay
+				mu.Lock()
+				for k, se := range sessions {
+					if now.Sub(se.lastSeen) > 2*time.Minute {
+						expired = append(expired, se.relay)
+						delete(sessions, k)
+					}
+				}
+				mu.Unlock()
+				for _, r := range expired {
+					_ = r.Close()
+				}
+			}
+		}
+	}()
 
 	buf := make([]byte, 65535)
 	oob := make([]byte, 128)
+	backoff := 5 * time.Millisecond
 	for {
 		n, oobn, _, clientAddr, err := uc.ReadMsgUDP(buf, oob)
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if ne, ok := err.(net.Error); ok && (ne.Timeout() || ne.Temporary()) {
+				time.Sleep(backoff)
+				backoff = min(backoff*2, 100*time.Millisecond)
+				continue
+			}
+			if s.cfg.Logger != nil {
+				s.cfg.Logger("[tproxy][udp] fatal read error: %v", err)
+			}
+			s.cancel()
 			return
 		}
+		backoff = 5 * time.Millisecond
 		origDst, ok := parseOrigDst(oob[:oobn])
 		if !ok {
 			continue

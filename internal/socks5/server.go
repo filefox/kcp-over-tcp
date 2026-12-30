@@ -66,7 +66,9 @@ func HandleServerStreamWithOptions(ctx context.Context, stream net.Conn, opts Se
 		dialTimeout = 10 * time.Second
 	}
 
+	_ = stream.SetReadDeadline(time.Now().Add(15 * time.Second))
 	cmd, target, err := ReadStreamHeader(stream)
+	_ = stream.SetReadDeadline(time.Time{})
 	if err != nil {
 		return
 	}
@@ -103,9 +105,12 @@ func normalizeUDPAddrString(addr net.Addr) string {
 	return net.JoinHostPort(ip.String(), strconv.Itoa(ua.Port))
 }
 
-func stopOnContextDone(ctx context.Context, stop func()) {
-	<-ctx.Done()
-	stop()
+func stopOnContextDone(ctx context.Context, done <-chan struct{}, stop func()) {
+	select {
+	case <-ctx.Done():
+		stop()
+	case <-done:
+	}
 }
 
 func relayRemoteUDPToStream(udpConn net.PacketConn, stream net.Conn, stop func(), wg *sync.WaitGroup) {
@@ -163,7 +168,9 @@ func handleServerUDP(ctx context.Context, stream net.Conn, outboundIface string)
 		})
 	}
 
-	go stopOnContextDone(ctx, stop)
+	done := make(chan struct{})
+	defer close(done)
+	go stopOnContextDone(ctx, done, stop)
 
 	var wg sync.WaitGroup
 	wg.Add(1)

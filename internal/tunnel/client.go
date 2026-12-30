@@ -227,6 +227,10 @@ func (s *poolSlot) closeLocked() {
 		_ = s.kcpSess.Close()
 		s.kcpSess = nil
 	}
+	if s.paced != nil {
+		s.paced.stopGC()
+		s.paced = nil
+	}
 	if s.pktSess != nil {
 		_ = s.pktSess.Close()
 		s.pktSess = nil
@@ -925,6 +929,9 @@ func (p *ClientPool) buildSlotSessionFromResult(res *transport.DialResult) (*Pac
 	paced, _ := pktConn.(*PacedPacketConn)
 	kcpSess, err := kcp.NewConn2(pktSess.RemoteAddr(), nil, kcpCfg.DataShards, kcpCfg.ParityShards, pktConn)
 	if err != nil {
+		if paced != nil {
+			paced.stopGC()
+		}
 		return nil, nil, nil, err
 	}
 	ApplyKCPConfig(kcpSess, kcpCfg)
@@ -948,6 +955,7 @@ func (p *ClientPool) buildSlotSessionFromResult(res *transport.DialResult) (*Pac
 	if err != nil {
 		if paced != nil {
 			paced.UnregisterKCPSession(pktSess.RemoteAddr(), kcpSess)
+			paced.stopGC()
 		}
 		_ = kcpSess.Close()
 		return nil, nil, nil, err
@@ -1226,7 +1234,7 @@ func (p *ClientPool) dialSlotWithExcludeLocked(ctx context.Context, slot *poolSl
 		p.launchSlotInitAndWatch(slot, res, paced, kcpSess, smuxSess)
 
 		if isReconnect && p.onReconnect != nil {
-			p.onReconnect()
+			go p.onReconnect()
 		}
 		return nil
 	}
@@ -1241,7 +1249,7 @@ func (p *ClientPool) openSlotStream(ctx context.Context, slot *poolSlot) (net.Co
 		return nil, nil, nil, ErrPoolClosed
 	}
 
-	if slot.isHealthyLocked() && !slot.isStalledLocked(time.Now().UnixNano()) {
+	if slot.isHealthyLocked() && !slot.draining.Load() && !slot.isStalledLocked(time.Now().UnixNano()) {
 		if st, err := slot.smuxSess.OpenStream(); err == nil {
 			slot.noteStreamOpen(time.Now().UnixNano())
 			lf, mf := slot.pipeCallbacksLocked()
@@ -1276,7 +1284,7 @@ func (p *ClientPool) ensureSlotDialed(ctx context.Context, slot *poolSlot) error
 	if p.isClosed() {
 		return ErrPoolClosed
 	}
-	if slot.isHealthyLocked() {
+	if slot.isHealthyLocked() && !slot.draining.Load() {
 		return nil
 	}
 	wasPreviouslyDialed := slot.pktSess != nil || slot.streamSess != nil || slot.smuxSess != nil
@@ -1550,7 +1558,7 @@ func (p *ClientPool) rotateWorstOutlierSlot(quals []slotQualitySample, now time.
 		q.slot.mu.Unlock()
 		p.logf("[port-hunt] node=%s escaping degraded port %d (srtt=%dms loss=%.1f%%)",
 			p.currentServerAddr(), q.port, q.srttMs, q.loss*100)
-		if target.dialPortFn != nil {
+		if target.dialPortFn != nil || target.dialer != nil {
 			p.kickDialSlots(max(p.activeStripeConns(), 1))
 		}
 		return

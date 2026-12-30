@@ -493,9 +493,28 @@ func (c *aeadStreamConn) RemoteAddr() net.Addr {
 	}
 	return dummyAddr("xhttp-remote")
 }
-func (c *aeadStreamConn) SetDeadline(_ time.Time) error      { return nil }
-func (c *aeadStreamConn) SetReadDeadline(_ time.Time) error  { return nil }
-func (c *aeadStreamConn) SetWriteDeadline(_ time.Time) error { return nil }
+func (c *aeadStreamConn) SetDeadline(t time.Time) error {
+	e1 := c.SetReadDeadline(t)
+	e2 := c.SetWriteDeadline(t)
+	if e1 != nil {
+		return e1
+	}
+	return e2
+}
+
+func (c *aeadStreamConn) SetReadDeadline(t time.Time) error {
+	if d, ok := c.r.(interface{ SetReadDeadline(time.Time) error }); ok {
+		return d.SetReadDeadline(t)
+	}
+	return nil
+}
+
+func (c *aeadStreamConn) SetWriteDeadline(t time.Time) error {
+	if d, ok := c.w.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		return d.SetWriteDeadline(t)
+	}
+	return nil
+}
 func (c *aeadStreamConn) LastAuthRxUnixNano() int64          { return c.lastRx.Load() }
 func (c *aeadStreamConn) NegotiatedCipher() string           { return c.cipherName }
 func (c *aeadStreamConn) Done() <-chan struct{}              { return c.doneCh }

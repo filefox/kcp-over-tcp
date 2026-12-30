@@ -54,6 +54,10 @@ func (r *clientRuntime) scheduleMuxRebuild(oldMM *managedClientMux, reason strin
 	nowNs := time.Now().UnixNano()
 	if isDead {
 		if last := oldMM.lastRebuildNs.Load(); last > 0 && nowNs-last < int64(muxDeadRebuildMinInterval) {
+			wait := time.Duration(int64(muxDeadRebuildMinInterval) - (nowNs - last))
+			time.AfterFunc(wait+10*time.Millisecond, func() {
+				r.scheduleMuxRebuild(oldMM, reason+" (deferred)", true)
+			})
 			return
 		}
 	} else {
@@ -62,6 +66,13 @@ func (r *clientRuntime) scheduleMuxRebuild(oldMM *managedClientMux, reason strin
 		}
 	}
 	if !oldMM.rebuilding.CompareAndSwap(false, true) {
+		if isDead {
+			// Single-shot SetOnDead collided with an in-flight rebuild: retry shortly
+			// so recovery is never silently dropped if the in-flight rebuild fails.
+			time.AfterFunc(muxDeadRebuildMinInterval, func() {
+				r.scheduleMuxRebuild(oldMM, reason+" (retry)", true)
+			})
+		}
 		return
 	}
 	ctx := r.rootCtx
@@ -103,14 +114,20 @@ func (r *clientRuntime) rebuildManagedMux(ctx context.Context, oldMM *managedCli
 	}
 
 	savedEnvs := make([]*rawlink.NetEnv, len(affected))
+	savedMuxes := make([]*managedClientMux, len(affected))
+	savedFakeTCP := make([]bool, len(affected))
 	epNames := make([]string, len(affected))
 	for i, item := range affected {
 		r.stateMu.RLock()
 		oldEnv := item.env
+		oldMux := item.mux
+		oldFake := item.useFakeTCP
 		ep := item.ep
 		serverIP := item.serverIP
 		r.stateMu.RUnlock()
 		savedEnvs[i] = oldEnv
+		savedMuxes[i] = oldMux
+		savedFakeTCP[i] = oldFake
 		epNames[i] = ep.Name
 		if env, err := r.discoverNetEnv(serverIP, ep.Interface, ep.LocalIP, ep.GatewayMAC); err == nil && env != nil {
 			r.stateMu.Lock()
@@ -124,6 +141,8 @@ func (r *clientRuntime) rebuildManagedMux(ctx context.Context, oldMM *managedCli
 		for i, item := range affected {
 			r.stateMu.Lock()
 			item.env = savedEnvs[i]
+			item.mux = savedMuxes[i]
+			item.useFakeTCP = savedFakeTCP[i]
 			r.stateMu.Unlock()
 		}
 		oldMM.lastRebuildNs.Store(time.Now().UnixNano())

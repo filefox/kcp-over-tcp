@@ -27,6 +27,7 @@ func watchOSNetEvents(ctx context.Context, rawCh chan<- NetChangeReason) error {
 		return err
 	}
 	unix.CloseOnExec(fd)
+	_ = unix.SetNonblock(fd, true)
 	go func() {
 		defer unix.Close(fd)
 		pollFds := [1]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
@@ -35,6 +36,7 @@ func watchOSNetEvents(ctx context.Context, rawCh chan<- NetChangeReason) error {
 			if ctx.Err() != nil {
 				return
 			}
+			pollFds[0].Revents = 0
 			nReady, err := unix.Poll(pollFds[:], 100)
 			if err != nil {
 				if errors.Is(err, unix.EINTR) {
@@ -45,9 +47,32 @@ func watchOSNetEvents(ctx context.Context, rawCh chan<- NetChangeReason) error {
 			if nReady == 0 {
 				continue
 			}
+			if (pollFds[0].Revents & (unix.POLLNVAL | unix.POLLHUP)) != 0 {
+				return
+			}
+			if (pollFds[0].Revents & unix.POLLERR) != 0 {
+				soErr, gErr := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_ERROR)
+				if gErr == nil && soErr != 0 && unix.Errno(soErr) == unix.ENOBUFS {
+					select {
+					case rawCh <- NetChangeOSNotify:
+					default:
+					}
+					continue
+				}
+				if gErr == nil && soErr != 0 {
+					return
+				}
+			}
 			n, err := unix.Read(fd, buf)
 			if err != nil {
-				if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EINTR) {
+				if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EINTR) {
+					continue
+				}
+				if errors.Is(err, unix.ENOBUFS) {
+					select {
+					case rawCh <- NetChangeOSNotify:
+					default:
+					}
 					continue
 				}
 				return

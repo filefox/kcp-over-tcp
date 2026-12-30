@@ -36,12 +36,13 @@ var gsoBatchPool = sync.Pool{
 // with PACKET_VNET_HDR so equal-sized Fake-TCP segments can be submitted via
 // scatter-gather SYS_SENDMMSG for kernel/NIC TSO segmentation with zero memcpy.
 type linuxGSOTX struct {
-	fd       int
-	ifindex  int
-	ready    atomic.Bool
-	disabled atomic.Bool
-	closeMu  sync.RWMutex
-	closed   atomic.Bool
+	fd              int
+	ifindex         int
+	ready           atomic.Bool
+	disabled        atomic.Bool
+	disabledUntilNs atomic.Int64
+	closeMu         sync.RWMutex
+	closed          atomic.Bool
 }
 
 func openLinuxGSOTX(ifindex int) *linuxGSOTX {
@@ -83,7 +84,16 @@ func openLinuxGSOTX(ifindex int) *linuxGSOTX {
 }
 
 func (g *linuxGSOTX) GSOEnabled() bool {
-	return g != nil && g.ready.Load() && !g.disabled.Load() && !g.closed.Load()
+	if g == nil || !g.ready.Load() || g.disabled.Load() || g.closed.Load() {
+		return false
+	}
+	if until := g.disabledUntilNs.Load(); until > 0 {
+		if time.Now().UnixNano() < until {
+			return false
+		}
+		g.disabledUntilNs.CompareAndSwap(until, 0)
+	}
+	return true
 }
 
 func (g *linuxGSOTX) prepareGSOBatchChunk(st *gsoBatchPoolState, items []GSOBatchItem) int {
@@ -178,8 +188,13 @@ func (g *linuxGSOTX) sendGSOBatchChunk(st *gsoBatchPoolState, items []GSOBatchIt
 			attempt++
 			continue
 		}
-		if errno == syscall.EINVAL || errno == syscall.EMSGSIZE || errno == syscall.EIO || errno == syscall.ENOTSUP || errno == syscall.EOPNOTSUPP {
+		if errno == syscall.EINVAL || errno == syscall.ENOTSUP || errno == syscall.EOPNOTSUPP {
 			g.disabled.Store(true)
+			return sentInChunk, ErrGSOUnsupported
+		}
+		if errno == syscall.EMSGSIZE || errno == syscall.EIO {
+			// Transient NIC/driver reset or MTU dip: cool down 60s instead of disabling forever.
+			g.disabledUntilNs.Store(time.Now().Add(60 * time.Second).UnixNano())
 			return sentInChunk, ErrGSOUnsupported
 		}
 		if g.closed.Load() {
@@ -220,8 +235,8 @@ func (g *linuxGSOTX) WriteGSOBatch(items []GSOBatchItem) (int, error) {
 				g.closeMu.RUnlock()
 				return totalSent + sentInChunk, err
 			}
+			totalSent += sentInChunk
 		}
-		totalSent += batchEnd - offset
 		offset = batchEnd
 	}
 	g.closeMu.RUnlock()

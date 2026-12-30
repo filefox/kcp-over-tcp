@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"kot/internal/proxyutil"
 	"kot/internal/tunnelproto"
@@ -83,6 +84,7 @@ func (s *ClientServer) Close() error { return s.tcp.Close() }
 func (s *ClientServer) handleConn(ctx context.Context, conn net.Conn) {
 	defer conn.Close()
 
+	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
 	if err := s.negotiateAuth(conn); err != nil {
 		return
 	}
@@ -96,6 +98,7 @@ func (s *ClientServer) handleConn(ctx context.Context, conn net.Conn) {
 		return
 	}
 	target, err := readAddress(conn)
+	_ = conn.SetReadDeadline(time.Time{})
 	if err != nil {
 		_ = writeSOCKS5Reply(conn, repAddrNotSupported, "0.0.0.0:0")
 		return
@@ -315,6 +318,7 @@ func (s *ClientServer) serveUDPAssociateDatagram(tcpConn net.Conn, udpConn *net.
 			close(done)
 			_ = udpConn.Close()
 			_ = dgram.Close()
+			_ = tcpConn.Close()
 		})
 	}
 	go func() {

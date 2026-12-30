@@ -152,8 +152,11 @@ type ServerConn struct {
 	peerCloseFn     atomic.Pointer[func(net.Addr)]
 	datagramHandler atomic.Pointer[transport.DatagramHandler]
 	closeMu         sync.Mutex
-	closed      bool
-	doneCh      chan struct{}
+	closed          bool
+	closedAtomic    atomic.Bool
+	readErr         error
+	onDead          atomic.Pointer[func(error)]
+	doneCh          chan struct{}
 }
 
 func buildServerPortConfig(listenPort uint16, listenPorts []uint16, listenRanges []rawlink.PortRange, sharePorts []uint16, shareRanges []rawlink.PortRange, sharePort, shareDestroyOrphan bool, shareVerdict func(uint32, uint32, uint32)) (*serverPortConfig, uint16) {
@@ -289,6 +292,11 @@ func (s *ServerConn) SwapListenRangesConfig(
 			primaryPort = prev.singleListenPort
 		}
 	}
+	if newLink == nil {
+		s.portCfg.Store(pc)
+		s.closeMu.Unlock()
+		return
+	}
 	bw, _ := newLink.(rawlink.BatchWriter)
 	gso, _ := newLink.(rawlink.GSOBatchWriter)
 	newLB := &serverLinkBundle{link: newLink, batch: bw, gso: gso}
@@ -296,7 +304,9 @@ func (s *ServerConn) SwapListenRangesConfig(
 	s.portCfg.Store(pc)
 	s.closeMu.Unlock()
 
-	go s.readLoop(newLB)
+	if oldLB == nil || oldLB.link != newLink {
+		go s.readLoop(newLB)
+	}
 	if oldLB != nil && oldLB.link != nil && oldLB.link != newLink {
 		_ = oldLB.link.Close()
 	}
@@ -507,7 +517,7 @@ func (s *ServerConn) readLoop(lb *serverLinkBundle) {
 	var pktCount uint32
 	nowNs := time.Now().UnixNano()
 	s.coarseNowNs.Store(nowNs)
-	readPacketLoop(lb.link, func(raw []byte) {
+	exitErr := readPacketLoopErr(lb.link, func(raw []byte) {
 		err := packet.ParseFrameDataFast(raw, s.cfg.VerifyChecksum, &parsed)
 		if err != nil && !(s.currentPortCfg().sharePort && errors.Is(err, packet.ErrBadTCPChecksum)) {
 			return
@@ -541,7 +551,22 @@ func (s *ServerConn) readLoop(lb *serverLinkBundle) {
 	// Only shut down the ServerConn when the currently active link exits;
 	// closing a replaced link after SwapListenConfig must leave ServerConn running.
 	if s.linkSnap.Load() == lb {
+		unexpected := false
+		s.closeMu.Lock()
+		if !s.closed {
+			unexpected = true
+			if exitErr == nil {
+				exitErr = ErrConnClosed
+			}
+			s.readErr = exitErr
+		}
+		s.closeMu.Unlock()
 		_ = s.Close()
+		if unexpected {
+			if fnPtr := s.onDead.Load(); fnPtr != nil && *fnPtr != nil {
+				go (*fnPtr)(exitErr)
+			}
+		}
 	}
 }
 
@@ -761,18 +786,66 @@ func (s *ServerConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	return n, err
 }
 
+// Done is closed when ServerConn shuts down.
+func (s *ServerConn) Done() <-chan struct{} {
+	return s.doneCh
+}
+
+// IsClosed reports whether ServerConn has been closed.
+func (s *ServerConn) IsClosed() bool {
+	return s.closedAtomic.Load()
+}
+
+// Err returns the unexpected readLoop exit error, if any.
+func (s *ServerConn) Err() error {
+	s.closeMu.Lock()
+	err := s.readErr
+	s.closeMu.Unlock()
+	return err
+}
+
+// SetOnDead registers a callback invoked asynchronously once if readLoop exits unexpectedly.
+func (s *ServerConn) SetOnDead(fn func(error)) {
+	if fn == nil {
+		s.onDead.Store(nil)
+		return
+	}
+	s.onDead.Store(&fn)
+}
+
 func (s *ServerConn) Close() error {
+	var flushPass []nfqHeldPkt
+	var activeLink rawlink.RawLink
 	s.closeMu.Lock()
 	if !s.closed {
 		s.closed = true
+		s.closedAtomic.Store(true)
 		close(s.doneCh)
+		if lb := s.linkSnap.Load(); lb != nil && lb.link != nil {
+			activeLink = lb.link
+		}
 		s.mu.Lock()
 		for _, fp := range s.fallbacks {
 			fp.close()
 		}
+		for k, pe := range s.pending {
+			pe.mu.Lock()
+			if len(pe.nfqHeld) > 0 {
+				flushPass = append(flushPass, pe.nfqHeld...)
+				pe.nfqHeld = nil
+			}
+			pe.mu.Unlock()
+			delete(s.pending, k)
+		}
 		s.mu.Unlock()
 	}
 	s.closeMu.Unlock()
+	if activeLink != nil {
+		_ = activeLink.Close()
+	}
+	if len(flushPass) > 0 {
+		s.releaseHeldNFQ(flushPass, firewall.MarkSharePass)
+	}
 	for {
 		select {
 		case item := <-s.rxCh:

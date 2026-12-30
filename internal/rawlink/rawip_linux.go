@@ -176,7 +176,11 @@ func (r *rawIPLink) writePacketData(data []byte, strict bool) error {
 		return fmt.Errorf("rawip: unsupported IP version %d", ver)
 	}
 	r.writeMu.Lock()
-	err := unix.Sendto(r.fd, ipPkt, 0, sa)
+	if r.closed.Load() {
+		r.writeMu.Unlock()
+		return io.EOF
+	}
+	err := unix.Sendto(r.fd, ipPkt, unix.MSG_DONTWAIT, sa)
 	r.writeMu.Unlock()
 	if err != nil {
 		if errors.Is(err, syscall.ENOBUFS) || errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) {
@@ -197,5 +201,10 @@ func (r *rawIPLink) Close() error {
 	if r.closed.Swap(true) {
 		return nil
 	}
-	return unix.Close(r.fd)
+	r.readMu.Lock()
+	r.writeMu.Lock()
+	err := unix.Close(r.fd)
+	r.writeMu.Unlock()
+	r.readMu.Unlock()
+	return err
 }
