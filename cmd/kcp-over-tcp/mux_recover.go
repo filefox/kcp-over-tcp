@@ -16,6 +16,7 @@ var (
 	muxRebuildTimeoutThreshold int32 = 2
 	muxRebuildCooldown               = 15 * time.Second
 	muxDeadRebuildMinInterval        = 2 * time.Second
+	muxAliveRXGrace                  = 5 * time.Second
 )
 
 func (r *clientRuntime) attachMuxRecovery(mm *managedClientMux) {
@@ -30,14 +31,28 @@ func (r *clientRuntime) attachMuxRecovery(mm *managedClientMux) {
 			mm.consecTimeouts.Store(0)
 			return
 		}
+		// Caller-canceled dials do not indicate a dead local rawlink handle.
+		if errors.Is(err, context.Canceled) {
+			return
+		}
 		if errors.Is(err, faketcp.ErrSYNACKTimeout) {
+			// If the shared mux is still receiving valid packets for registered
+			// endpoints, the local rawlink is alive; a timeout reflects a slow or
+			// unreachable remote VPS, not a dead capture handle.
+			if lastRx := mm.mux.LastRxTime(); !lastRx.IsZero() && time.Since(lastRx) < muxAliveRXGrace {
+				mm.consecTimeouts.Store(0)
+				return
+			}
 			n := mm.consecTimeouts.Add(1)
 			if n >= muxRebuildTimeoutThreshold {
 				r.scheduleMuxRebuild(mm, fmt.Sprintf("consecutive SYN-ACK timeouts (%d): %v", n, err), false)
 			}
 			return
 		}
-		if mm.mux.IsClosed() || (errors.Is(err, faketcp.ErrConnClosed) && !r.shuttingDown.Load()) {
+		// Only treat a dial failure as a dead shared mux when the mux itself is
+		// actually closed; single-connection ErrConnClosed/ErrPeerReset must not
+		// tear down healthy sibling endpoints sharing the same rawlink.
+		if mm.mux.IsClosed() && !r.shuttingDown.Load() {
 			r.scheduleMuxRebuild(mm, fmt.Sprintf("mux closed: %v", err), true)
 		}
 	}

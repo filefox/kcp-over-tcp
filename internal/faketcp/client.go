@@ -370,7 +370,7 @@ func (c *ClientConn) waitHandshakeSYNACK(ctx context.Context) (uint32, error) {
 			return isnS, nil
 		case <-c.doneCh:
 			timer.Stop()
-			return 0, ErrConnClosed
+			return 0, c.getClosedErr()
 		case <-ctx.Done():
 			timer.Stop()
 			if txDrops > 0 {
@@ -395,7 +395,7 @@ func (c *ClientConn) completeServerAuthFlight() error {
 	case <-waitTimer.C:
 	case <-c.doneCh:
 		waitTimer.Stop()
-		return ErrConnClosed
+		return c.getClosedErr()
 	}
 	c.stateMu.Lock()
 	suite := c.wireCipherSuite
@@ -469,7 +469,7 @@ func (c *ClientConn) performHandshake(ctx context.Context) error {
 			return c.completeServerAuthFlight()
 		case <-c.doneCh:
 			timer.Stop()
-			return ErrConnClosed
+			return c.getClosedErr()
 		case <-ctx.Done():
 			timer.Stop()
 			return fmt.Errorf("%w: ServerAuth timeout: %v", ErrHandshakeFail, ctx.Err())

@@ -40,6 +40,7 @@ type ClientMux struct {
 	rxWorkers      []chan muxRXJob
 	rxInFlight     []atomic.Int32
 	coarseNowNs    atomic.Int64
+	lastRxNs       atomic.Int64
 	workerWG       sync.WaitGroup
 
 	mu           sync.Mutex
@@ -202,6 +203,9 @@ func (m *ClientMux) readLoop() {
 		if !ok || h.onFrame == nil {
 			return
 		}
+		if nowNs := m.coarseNowNs.Load(); nowNs > 0 {
+			m.lastRxNs.Store(nowNs)
+		}
 		if len(parsed.Payload) > 0 && (parsed.Flags&(packet.FlagSYN|packet.FlagRST)) == 0 {
 			shard := 0
 			if nWorkers > 0 {
@@ -292,6 +296,16 @@ func (m *ClientMux) IsClosed() bool {
 	c := m.closed
 	m.mu.Unlock()
 	return c
+}
+
+// LastRxTime returns the approximate timestamp of the last valid packet
+// dispatched to a registered handler (zero if no packet has been received yet).
+func (m *ClientMux) LastRxTime() time.Time {
+	ns := m.lastRxNs.Load()
+	if ns <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
 }
 
 // Done is closed once readLoop and its RX workers have exited.
