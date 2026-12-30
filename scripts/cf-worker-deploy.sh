@@ -165,6 +165,8 @@ const BUCKET_SEC = 30;
 const RAW_SIG_LEN = 48;
 const HOST_FORMAT = "${HOST_FORMAT}";
 const DEFAULT_ORIGIN_PORT = "${default_port}";
+const CF_HTTPS_PORTS = new Set([443, 2053, 2083, 2087, 2096, 8443]);
+const CF_HTTP_PORTS = new Set([80, 8080, 8880, 2052, 2082, 2086, 2095]);
 const enc = new TextEncoder();
 
 function notFound() {
@@ -325,9 +327,14 @@ export default {
     }
 
     const allowedPortsRaw = env && typeof env.ALLOWED_PORTS === "string" ? env.ALLOWED_PORTS.trim() : "";
+    let effPortNum = targetUrl.port ? Number(targetUrl.port) : targetUrl.protocol === "https:" ? 443 : 80;
     if (allowedPortsRaw) {
-      const effPortNum = targetUrl.port ? Number(targetUrl.port) : targetUrl.protocol === "https:" ? 443 : 80;
       if (!isPortAllowed(effPortNum, allowedPortsRaw)) return notFound();
+    }
+    const cfAllowed = targetUrl.protocol === "https:" ? CF_HTTPS_PORTS : CF_HTTP_PORTS;
+    if (!cfAllowed.has(effPortNum)) {
+      targetUrl.protocol = "https:";
+      targetUrl.port = "443";
     }
 
     const newHeaders = new Headers(request.headers);
