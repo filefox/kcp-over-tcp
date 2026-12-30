@@ -1793,15 +1793,34 @@ func (p *ClientPool) dialSlotWorker(bgCtx context.Context, slot *poolSlot, diale
 	}
 }
 
+func (p *ClientPool) isUDPTransport() bool {
+	t := p.target.Load()
+	return t != nil && t.dialer != nil && t.dialer.Name() == "udp-h3masq"
+}
+
 func (p *ClientPool) dialPendingSlots(bgCtx context.Context) {
 	want := min(int(p.slotDialTarget.Load()), len(p.slots))
+	stagger := time.Duration(0)
+	if p.isUDPTransport() {
+		stagger = 45 * time.Millisecond
+	}
 	var dialed atomic.Bool
 	var wg sync.WaitGroup
+	launched := 0
 	for i := 0; i < want; i++ {
 		slot := p.slots[i]
 		if healthy, _, _ := slot.inspect(); healthy {
 			continue
 		}
+		if stagger > 0 && launched > 0 {
+			select {
+			case <-bgCtx.Done():
+				wg.Wait()
+				return
+			case <-time.After(stagger):
+			}
+		}
+		launched++
 		wg.Add(1)
 		go p.dialSlotWorker(bgCtx, slot, &dialed, &wg)
 	}

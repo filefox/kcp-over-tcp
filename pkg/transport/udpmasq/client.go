@@ -204,18 +204,18 @@ func DialClient(ctx context.Context, cfg ClientConfig) (*ClientConn, error) {
 
 	var es *epochState
 	var sessDCID [dcidLen]byte
-	// Start backoff above typical intercontinental RTT so we do not trigger a
-	// duplicate Initial flight while ServerHello is already in transit.
-	backoff := 350 * time.Millisecond
+	// RFC 9002-inspired initial handshake PTO: start at 450ms so 340-410ms
+	// transoceanic paths complete in 1 RTT without firing duplicate ML-KEM flights.
+	backoff := 450 * time.Millisecond
 	var buf [2048]byte
 	var unwrapBuf [2048]byte
 	for round := 0; ; round++ {
 		sendAtt := attempts[len(attempts)-1]
-		// Round 0 sends flight #0. Starting at round >= 1, generate a fresh
-		// cliNonce/dcid while retaining prior attempts in the slice so:
-		//  - a slow ServerHello for round 0 can still complete immediately, AND
-		//  - a lost ServerHello fragment never stalls on a server replay cache.
-		if round >= 1 {
+		// Round 0 sends flight #0. Round 1 retransmits flight #0 to recover a
+		// lost fragment via server pendingInits / initRespCache without extra
+		// ML-KEM keygen. Round >= 2 rotates cliNonce/dcid while retaining prior
+		// attempts so slow or cached ServerHellos still complete immediately.
+		if round >= 2 {
 			if fresh, ferr := newAttempt(); ferr == nil {
 				attempts = append(attempts, fresh)
 				if len(attempts) > 6 {
@@ -296,7 +296,7 @@ func DialClient(ctx context.Context, cfg ClientConfig) (*ClientConn, error) {
 			_ = udpConn.Close()
 			return nil, fmt.Errorf("udpmasq: handshake timeout: %w", hsCtx.Err())
 		}
-		backoff = min(backoff*2, 1*time.Second)
+		backoff = min((backoff*5)/3, 1200*time.Millisecond)
 	}
 	_ = udpConn.SetReadDeadline(time.Time{})
 

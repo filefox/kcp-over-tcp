@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"context"
+	"errors"
 	"math"
 	"net"
 	"sync"
@@ -247,12 +248,24 @@ func (p *ClientPool) desiredBWStripePipesLocked(serverAddr string, now time.Time
 		p.bwStripePrevRateMbps = 0
 	}
 
+	bwCap := autoStripeMax
+	switch {
+	case refCap <= 200:
+		bwCap = 3
+		if m.SRTTMs >= 150 {
+			bwCap = 4
+		}
+	case refCap <= 400:
+		bwCap = 4
+	case refCap <= 700:
+		bwCap = 6
+	}
 	bwWant = cur
 	if p.bwStripeCeiling > 0 && bwWant > p.bwStripeCeiling {
 		bwWant = p.bwStripeCeiling
 	}
 	util := m.LiveRateMbps / refCap
-	allowBWExpand := m.SRTTMs >= 80 || loss < 0.02
+	allowBWExpand := (m.SRTTMs >= 80 || loss < 0.02) && !(cur >= 4 && m.LiveRateMbps < 28.0)
 	if m.SharedBottleneck && loss < 0.02 && m.SRTTMs < 90 {
 		allowBWExpand = false
 	}
@@ -261,12 +274,16 @@ func (p *ClientPool) desiredBWStripePipesLocked(serverAddr string, now time.Time
 		stepCooldown = min(time.Duration(m.SRTTMs)*5*time.Millisecond, 8*time.Second)
 	}
 	if allowBWExpand && util < 0.55 &&
+		cur < bwCap &&
 		(p.bwStripeCeiling == 0 || cur < p.bwStripeCeiling) &&
 		(p.bwStripeSteppedAt.IsZero() || now.Sub(p.bwStripeSteppedAt) >= stepCooldown) {
 		perPipe := m.LiveRateMbps / float64(cur)
 		estNeed := int(math.Ceil((refCap * 0.75) / perPipe))
 		if m.SRTTMs < 80 && estNeed > 3 {
 			estNeed = 3
+		}
+		if estNeed > bwCap {
+			estNeed = bwCap
 		}
 		if p.bwStripeCeiling > 0 && estNeed > p.bwStripeCeiling {
 			estNeed = p.bwStripeCeiling
@@ -843,21 +860,25 @@ func (p *ClientPool) tryOpenAutoStripeFastPath(ctx context.Context, stripeN int)
 	return st, true, dialErr
 }
 
-func (p *ClientPool) openBondedStripePipeWorker(ctx context.Context, slot *poolSlot, flowID uint64, total uint8, pipeIdx int, pipes []net.Conn, loadFns []func() int, metricFns []func() PipeMetrics, errs []error, wg *sync.WaitGroup) {
+func (p *ClientPool) openSlotStreamWorker(ctx context.Context, slot *poolSlot, delay time.Duration, dst *slotOpenResult, errOut *error, wg *sync.WaitGroup) {
 	defer wg.Done()
+	if delay > 0 {
+		select {
+		case <-ctx.Done():
+			*errOut = ctx.Err()
+			return
+		case <-p.doneCh:
+			*errOut = ErrPoolClosed
+			return
+		case <-time.After(delay):
+		}
+	}
 	st, loadFn, metricFn, err := p.openSlotStream(ctx, slot)
 	if err != nil {
-		errs[pipeIdx] = err
+		*errOut = err
 		return
 	}
-	if err := writeStripePipeHeader(st, flowID, total, uint8(pipeIdx)); err != nil {
-		_ = st.Close()
-		errs[pipeIdx] = err
-		return
-	}
-	pipes[pipeIdx] = st
-	loadFns[pipeIdx] = loadFn
-	metricFns[pipeIdx] = metricFn
+	*dst = slotOpenResult{pipe: st, loadFn: loadFn, metricFn: metricFn, slot: slot, ok: true}
 }
 
 func (s *poolSlot) isDegradedForStripe() bool {
@@ -939,31 +960,61 @@ func (p *ClientPool) OpenStream(ctx context.Context) (net.Conn, error) {
 	}
 
 	useN := len(chosenSlots)
-	flowID := randomFlowID()
-	pipes := make([]net.Conn, useN)
-	loadFns := make([]func() int, useN)
-	metricFns := make([]func() PipeMetrics, useN)
+	results := make([]slotOpenResult, useN)
 	errs := make([]error, useN)
+	staggerUDP := p.isUDPTransport()
+	coldIdx := 0
 
 	var wg sync.WaitGroup
 	for i := 0; i < useN; i++ {
+		var delay time.Duration
+		if staggerUDP && !chosenSlots[i].hasSession.Load() {
+			delay = time.Duration(coldIdx) * 35 * time.Millisecond
+			coldIdx++
+		}
 		wg.Add(1)
-		go p.openBondedStripePipeWorker(ctx, chosenSlots[i], flowID, uint8(useN), i, pipes, loadFns, metricFns, errs, &wg)
+		go p.openSlotStreamWorker(ctx, chosenSlots[i], delay, &results[i], &errs[i], &wg)
 	}
 	wg.Wait()
 
-	for _, err := range errs {
-		if err != nil {
-			for _, st := range pipes {
-				if st != nil {
-					_ = st.Close()
-				}
-			}
-			return nil, err
+	pipes := make([]net.Conn, 0, useN)
+	loadFns := make([]func() int, 0, useN)
+	metricFns := make([]func() PipeMetrics, 0, useN)
+	succSlots := make([]*poolSlot, 0, useN)
+	var firstErr error
+	for i, r := range results {
+		if r.ok {
+			pipes = append(pipes, r.pipe)
+			loadFns = append(loadFns, r.loadFn)
+			metricFns = append(metricFns, r.metricFn)
+			succSlots = append(succSlots, r.slot)
+		} else if firstErr == nil && errs[i] != nil {
+			firstErr = errs[i]
 		}
 	}
+	if len(pipes) == 0 {
+		if firstErr == nil {
+			firstErr = errors.New("no stripe slots available")
+		}
+		return nil, firstErr
+	}
+	if len(pipes) < useN {
+		// Partial success (e.g. ISP UDP policer dropped 1 of 4 cold handshakes):
+		// degrade gracefully to the succeeded pipes and redial the rest asynchronously.
+		p.kickDialSlots(stripeN)
+	}
+	if len(pipes) == 1 {
+		p.kickWarm()
+		return pipes[0], nil
+	}
+	if !writeStripeHeadersParallel(pipes, randomFlowID()) {
+		for _, st := range pipes {
+			_ = st.Close()
+		}
+		return nil, errors.New("stripe pipe header write failed")
+	}
 	sc := NewStripedConnWithMetrics(pipes, loadFns, metricFns)
-	p.attachStripePolicies(sc, chosenSlots[0])
+	p.attachStripePolicies(sc, succSlots[0])
 	p.kickWarm()
 	return sc, nil
 }

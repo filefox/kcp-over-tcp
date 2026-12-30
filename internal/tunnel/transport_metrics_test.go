@@ -454,3 +454,107 @@ func TestStreamMetricsWriteStallDetectionForServerStripedConn(t *testing.T) {
 		t.Fatalf("expected write latency EWMA (RTTVarMs) > 0 after slow write, got %+v", mAfter)
 	}
 }
+
+func TestDesiredBWStripeBandwidthScaledCapAndTroughGuard(t *testing.T) {
+	cfg := &config.Config{
+		ServerAddr:  "203.0.113.61:2083",
+		ConnNum:     1,
+		StripeConns: 0, // auto
+		KCP:         config.KCPConfig{MTU: 1350},
+	}
+	dialer := &fakeStreamDialer{peerKey: cfg.ServerAddr}
+	pool, err := NewClientPoolWithTransport(dialer, cfg, nil)
+	if err != nil {
+		t.Fatalf("NewClientPoolWithTransport: %v", err)
+	}
+	defer pool.Close()
+
+	now := time.Now()
+	pool.autoStripeMu.Lock()
+	// On a 150 Mbps link, a momentary 22 Mbps ramp-up trough at
+	// cur=4 must NOT over-stripe to 6 pipes.
+	want, rev := pool.desiredBWStripePipesLocked(cfg.ServerAddr, now, 4, HostAutoStripeMetrics{
+		HasSample:    true,
+		LiveRateMbps: 22,
+		SRTTMs:       180,
+	}, 0, 150)
+	pool.autoStripeMu.Unlock()
+	if rev || want > 4 {
+		t.Fatalf("150 Mbps link over-striped on trough: want=%d reverted=%v", want, rev)
+	}
+
+	// Low-RTT 180 Mbps link caps BW expansion at 3 pipes.
+	pool.autoStripeMu.Lock()
+	pool.bwStripeSteppedAt = time.Time{}
+	want2, _ := pool.desiredBWStripePipesLocked(cfg.ServerAddr, now, 3, HostAutoStripeMetrics{
+		HasSample:    true,
+		LiveRateMbps: 40,
+		SRTTMs:       50,
+	}, 0, 180)
+	pool.autoStripeMu.Unlock()
+	if want2 > 3 {
+		t.Fatalf("180 Mbps low-RTT link exceeded 3-pipe BW cap: want=%d", want2)
+	}
+}
+
+func TestOpenStreamPartialStripeDegradesGracefully(t *testing.T) {
+	cfg := &config.Config{
+		ServerAddr:  "203.0.113.62:2083",
+		ConnNum:     4,
+		StripeConns: 4, // static stripe=4
+		KCP:         config.KCPConfig{MTU: 1350},
+	}
+	base := &fakeStreamDialer{
+		peerKey: cfg.ServerAddr,
+		srvFn: func(c net.Conn) {
+			ss, err := smux.Server(c, NewStreamSmuxConfig())
+			if err != nil {
+				return
+			}
+			defer ss.Close()
+			for {
+				st, err := ss.AcceptStream()
+				if err != nil {
+					return
+				}
+				go func(s net.Conn) {
+					defer s.Close()
+					_, _ = io.Copy(io.Discard, s)
+				}(st)
+			}
+		},
+	}
+	pool, err := NewClientPoolWithTransport(base, cfg, nil)
+	if err != nil {
+		t.Fatalf("NewClientPoolWithTransport: %v", err)
+	}
+	defer pool.Close()
+
+	// Pre-dial 3 of 4 slots, then swap dialer to nilDialer (simulating 1 slot
+	// blocked by an ISP UDP flood policer) and verify OpenStream degrades cleanly
+	// to a 3-pipe StripedConn instead of failing the request.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	for i := 0; i < 3; i++ {
+		if err := pool.ensureSlotDialed(ctx, pool.slots[i]); err != nil {
+			t.Fatalf("pre-dial slot %d: %v", i, err)
+		}
+	}
+	if err := pool.UpdateTransportDialerKeepActive(cfg.ServerAddr, nil, 2083, nilDialer{}); err != nil {
+		t.Fatalf("UpdateTransportDialerKeepActive: %v", err)
+	}
+	openCtx, openCancel := context.WithTimeout(context.Background(), 900*time.Millisecond)
+	defer openCancel()
+	st, err := pool.OpenStream(openCtx)
+	if err != nil {
+		t.Fatalf("expected OpenStream(stripe=4) to degrade gracefully when 3/4 slots succeed, got err=%v", err)
+	}
+	defer st.Close()
+	sc, ok := st.(*StripedConn)
+	if !ok {
+		t.Fatalf("expected *StripedConn from 3/4 partial stripe, got %T", st)
+	}
+	if got := sc.PipeCount(); got != 3 {
+		t.Fatalf("expected degraded StripedConn with 3 pipes, got %d", got)
+	}
+}

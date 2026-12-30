@@ -132,14 +132,24 @@ func newUDPBatchSocketSized(conn *net.UDPConn, isIPv4Only bool, groBatch int) *u
 func (b *udpBatchSocket) groActive() bool { return b.groEnabled }
 
 func parseUDPGROSegmentSize(oob []byte) int {
-	cmsgs, err := unix.ParseSocketControlMessage(oob)
-	if err != nil {
+	hdrSize := unix.CmsgLen(0)
+	if hdrSize <= 0 || len(oob) < hdrSize+2 {
 		return 0
 	}
-	for _, cm := range cmsgs {
-		if cm.Header.Level == unix.SOL_UDP && cm.Header.Type == unix.UDP_GRO && len(cm.Data) >= 2 {
-			return int(binary.NativeEndian.Uint16(cm.Data[:2]))
+	for off := 0; off+hdrSize <= len(oob); {
+		hdr := (*unix.Cmsghdr)(unsafe.Pointer(&oob[off]))
+		cmsgLen := int(hdr.Len)
+		if cmsgLen < hdrSize || off+cmsgLen > len(oob) {
+			break
 		}
+		if hdr.Level == unix.SOL_UDP && hdr.Type == unix.UDP_GRO && cmsgLen >= hdrSize+2 {
+			return int(binary.NativeEndian.Uint16(oob[off+hdrSize : off+hdrSize+2]))
+		}
+		step := unix.CmsgSpace(cmsgLen - hdrSize)
+		if step <= 0 {
+			break
+		}
+		off += step
 	}
 	return 0
 }
