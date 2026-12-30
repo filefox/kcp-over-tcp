@@ -109,7 +109,14 @@ xhttp:
 
 ## 注意事项
 
-- **Cloudflare 支持的代理端口**：HTTPS（`443`、`2053`、`2083`、`2087`、`2096`、`8443`）、HTTP（`80`、`8080`、`8880`、`2052`、`2082`、`2086`、`2095`）。
+- **Cloudflare 支持的代理与回源端口**：
+  - HTTPS：`443`、`2053`、`2083`、`2087`、`2096`、`8443`
+  - HTTP：`80`、`8080`、`8880`、`2052`、`2082`、`2086`、`2095`
+  - **重要提醒**：Cloudflare Worker **不允许**回源到非上述列表的任意高位端口（如 `:40443`）。因此 `kot init` 默认生成监听 **`443, 2087, 2083, 2096, 8443`**（全部兼容 Cloudflare HTTPS 回源）。
+- **与已有 Web 服务（Caddy / Nginx / Go HTTPS）共存及端口复用**：
+  - **`:443`（Fake-TCP + UDP）**：开启 `share_port: true` 时，`Fake-TCP`（`nfqueue 4430`）与 `udp-h3masq`（`nfqueue 4431`）均支持与现有 `:443` Web 服务共存——HMAC 鉴权通过走 `kot`，未认证/普通浏览流量原样放行回流至原 `:443` 服务。
+  - **`xhttp` 端口复用**：`xhttp.listen` 留空时，若 `:443` 空闲则**直接使用 `:443`**；若 `:443` 已被占用，则自动复用 `listen_ports` 中的首个空闲启动端口（如 `:2087`）。
+  - **回流 SSL**：`tls.fallback_addr`（裸 `host:port`）在 `xhttp` 反向回流时**默认走 HTTPS/SSL 并忽略证书错误**（`InsecureSkipVerify: true`），以兼容自签名/本地回环证书。
 - **Error 1003 与 IPv4**：Cloudflare Workers `fetch()` 直连裸 IP 会返回 `403 error code: 1003`，脚本默认使用 `--origin-dns-suffix nip.io`（也可改用 `sslip.io`）规避。当前仅支持 IPv4 源站地址。
 - **优选 IP 建议**：建议仅填入已验证吞吐稳定的优选 IP/域名（如搭配 `CloudflareST` 筛选），避免混入握手快但大流量限速/丢包的公共域名。
 - **DNS 与时钟**：特定 A 记录优先级高于 `*`，不会影响根域名和灰云二级域名；客户端系统时钟偏差需控制在 `±30s` 内。

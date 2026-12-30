@@ -112,13 +112,22 @@ func buildFallbackProxy(addr string) *httputil.ReverseProxy {
 	}
 	raw := addr
 	if !strings.Contains(raw, "://") {
-		raw = "http://" + raw
+		raw = "https://" + raw
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
 		return nil
 	}
-	return httputil.NewSingleHostReverseProxy(u)
+	rp := httputil.NewSingleHostReverseProxy(u)
+	if strings.EqualFold(u.Scheme, "https") {
+		rp.Transport = &http.Transport{
+			ForceAttemptHTTP2: true,
+			TLSClientConfig: &tls.Config{
+				InsecureSkipVerify: true,
+			},
+		}
+	}
+	return rp
 }
 
 // ListenServer binds a standard unprivileged TCP listener serving split GET/POST

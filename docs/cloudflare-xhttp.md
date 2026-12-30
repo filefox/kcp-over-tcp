@@ -109,7 +109,14 @@ xhttp:
 
 ## Notes
 
-- **Supported CF ports**: HTTPS (`443`, `2053`, `2083`, `2087`, `2096`, `8443`), HTTP (`80`, `8080`, `8880`, `2052`, `2082`, `2086`, `2095`).
+- **Supported CF proxy & origin ports**:
+  - HTTPS: `443`, `2053`, `2083`, `2087`, `2096`, `8443`
+  - HTTP: `80`, `8080`, `8880`, `2052`, `2082`, `2086`, `2095`
+  - **Important**: Cloudflare Workers **cannot** connect back to arbitrary non-CF origin ports (such as `:40443`). `kot init` therefore defaults to **`443, 2087, 2083, 2096, 8443`** (all CF HTTPS-compatible).
+- **Coexistence with existing web services (Caddy / Nginx / Go HTTPS) & port reuse**:
+  - **`:443` (Fake-TCP + UDP)**: with `share_port: true`, both `Fake-TCP` (`nfqueue 4430`) and `udp-h3masq` (`nfqueue 4431`) coexist with an existing `:443` web server — authenticated `kot` flows enter `kot`, while normal traffic passes back to the original `:443` listener.
+  - **`xhttp` port reuse**: when `xhttp.listen` is omitted, `xhttp` binds `:443` directly if free, or automatically reuses the first non-shared startup port in `listen_ports` (e.g. `:2087`) when `:443` is occupied.
+  - **SSL fallback**: bare `host:port` values in `tls.fallback_addr` default to **HTTPS/SSL with certificate verification skipped** (`InsecureSkipVerify: true`) so self-signed or loopback certificates work seamlessly.
 - **Error 1003 & IPv4**: Cloudflare Workers `fetch()` rejects bare IP literals with `403 error code: 1003`; the deploy script defaults to `--origin-dns-suffix nip.io` (or `sslip.io`) to avoid it. Only IPv4 origin addresses are supported.
 - **Preferred IPs**: Prefer verified low-loss edges (e.g. from `CloudflareST`) rather than mixing unverified public domains, because a fast TLS handshake alone does not guarantee sustained bulk throughput.
 - **DNS & Clock**: Specific DNS records take precedence over `*`; keep client clocks within `±30s`.

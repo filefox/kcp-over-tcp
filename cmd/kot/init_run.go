@@ -185,7 +185,7 @@ func runInit(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	host := fs.String("host", "", "public IP or domain advertised in kot:// share URI")
 	name := fs.String("name", "node-1", "node name fragment for kot:// share URI")
 	listen := fs.String("listen", "[::]:443", "server listen address and primary port")
-	listenPortsRaw := fs.String("listen-ports", "", "optional extra listen ports/ranges (comma-separated, e.g. 40443-40445)")
+	listenPortsRaw := fs.String("listen-ports", "", "optional extra listen ports/ranges (comma-separated; default: 2087,2083,2096,8443 alongside :443)")
 	psk := fs.String("psk", "", "pre-shared key (auto-generated random secret if omitted)")
 	sni := fs.String("sni", config.DefaultTLSSNI, "TLS 1.3 SNI server name")
 	sharePort := fs.Bool("share-port", true, "enable kernel-native :443 port sharing via NFQUEUE")
@@ -242,6 +242,10 @@ func runInit(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				listenPorts = append(listenPorts, tok)
 			}
 		}
+	} else if _, pStr, err := net.SplitHostPort(listenAddr); err == nil && pStr == "443" {
+		// Default to Cloudflare HTTPS-compatible ports so XHTTP / CF Worker origin
+		// reuse works out of the box even when :443 is shared with an existing web service.
+		listenPorts = []string{"2087", "2083", "2096", "8443"}
 	}
 
 	txVal := strings.ToLower(strings.TrimSpace(*txMode))

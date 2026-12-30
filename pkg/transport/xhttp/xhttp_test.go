@@ -754,3 +754,19 @@ func TestSelectCFEdgeProbesSingleTargetWhenAutoSelect(t *testing.T) {
 		t.Fatalf("expected autoSelect=false to return pinned target verbatim, got %q (err=%v)", got, err)
 	}
 }
+
+func TestBuildFallbackProxyDefaultsToHTTPSInsecure(t *testing.T) {
+	rp := buildFallbackProxy("127.0.0.1:8443")
+	if rp == nil || rp.Transport == nil {
+		t.Fatal("expected HTTPS reverse proxy with custom Transport for bare host:port")
+	}
+	tr, ok := rp.Transport.(*http.Transport)
+	if !ok || tr.TLSClientConfig == nil || !tr.TLSClientConfig.InsecureSkipVerify {
+		t.Fatalf("expected InsecureSkipVerify=true on fallback HTTPS transport, got %+v", rp.Transport)
+	}
+	// Explicit http:// still stays plain HTTP.
+	rpHTTP := buildFallbackProxy("http://127.0.0.1:8080")
+	if rpHTTP == nil || rpHTTP.Transport != nil {
+		t.Fatalf("expected explicit http:// fallback to keep default transport, got %+v", rpHTTP)
+	}
+}
