@@ -20,4 +20,8 @@ func (r *rawUDPResponder) sendFromPort(_ netip.Addr, _ uint16, _ *net.UDPAddr, _
 	return errSharedSenderUnavailable
 }
 
+func (r *rawUDPResponder) sendBatchFromPort(_ netip.Addr, _ uint16, _ *net.UDPAddr, _ [][]byte) (int, error) {
+	return 0, errSharedSenderUnavailable
+}
+
 func (r *rawUDPResponder) close() error { return nil }

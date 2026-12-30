@@ -149,8 +149,8 @@ func DialClient(ctx context.Context, cfg ClientConfig) (*ClientConn, error) {
 			return nil, fmt.Errorf("udpmasq: bind udp socket: %w", err)
 		}
 	}
-	_ = udpConn.SetReadBuffer(4 * 1024 * 1024)
-	_ = udpConn.SetWriteBuffer(4 * 1024 * 1024)
+	_ = udpConn.SetReadBuffer(udpSockBufBytes)
+	_ = udpConn.SetWriteBuffer(udpSockBufBytes)
 
 	fp := normalizeFP(cfg.Fingerprint)
 	var scid []byte
@@ -300,7 +300,7 @@ func DialClient(ctx context.Context, cfg ClientConfig) (*ClientConn, error) {
 	stableAddr := &net.UDPAddr{IP: ipCopy, Port: int(cfg.ServerPort)}
 	c := &ClientConn{
 		udpConn:    udpConn,
-		batchSock:  newUDPBatchSocket(udpConn, serverIP.Is4()),
+		batchSock:  newUDPBatchSocketSized(udpConn, serverIP.Is4(), udpClientGROBatchSize),
 		serverIP:   ipCopy,
 		obfsKey:    cfg.Obfs,
 		dual:       newDualEpochCipher(es),
@@ -308,7 +308,7 @@ func DialClient(ctx context.Context, cfg ClientConfig) (*ClientConn, error) {
 		keepalive:  keepalive,
 		stableAddr: stableAddr,
 		peerKeyStr: stableAddr.String(),
-		rxCh:       make(chan rxItem, 2048),
+		rxCh:       make(chan rxItem, 8192),
 		hopAckCh:   make(chan uint16, 1),
 		doneCh:     make(chan struct{}),
 	}
@@ -618,30 +618,25 @@ func (c *ClientConn) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 	if len(ms) == 0 {
 		return 0, nil
 	}
-	pkts := make([][]byte, 0, len(ms))
-	pooled := make([]*[2048]byte, 0, len(ms)*2)
-	defer func() {
-		for _, b := range pooled {
-			putUDPFrame(b)
-		}
-	}()
+	bs := getUDPBatchSlices()
+	defer putUDPBatchSlices(bs)
 	var scratch [2048]byte
 	for i := range ms {
 		plain := flattenMsgBuffers(ms[i].Buffers, scratch[:])
 		sealBuf := getUDPFrame()
-		pooled = append(pooled, sealBuf)
+		bs.pooled = append(bs.pooled, sealBuf)
 		wire, err := c.dual.seal(sealBuf[:0], transport.FrameKindStream, plain)
 		if err != nil {
 			return 0, err
 		}
 		if c.obfsKey != "" {
 			wrapBuf := getUDPFrame()
-			pooled = append(pooled, wrapBuf)
+			bs.pooled = append(bs.pooled, wrapBuf)
 			wire = obfsWrapInto(wrapBuf[:0], wire, c.obfsKey)
 		}
-		pkts = append(pkts, wire)
+		bs.pkts = append(bs.pkts, wire)
 	}
-	return c.batchSock.writeBatchTo(c.currentUDPTarget(), pkts)
+	return c.batchSock.writeBatchTo(c.currentUDPTarget(), bs.pkts)
 }
 
 func (c *ClientConn) WriteTo(p []byte, _ net.Addr) (int, error) {

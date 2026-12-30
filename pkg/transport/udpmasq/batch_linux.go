@@ -17,14 +17,48 @@ import (
 )
 
 const (
-	udpGROBatchSize    = 8
-	udpStdBatchSize    = 32
-	udpGROBufSize      = 65536
-	udpStdBufSize      = 2048
-	udpGSOMaxPkts      = 16
-	udpGSOMaxBytes     = 60000
-	udpGROOOBBufSize   = 64
+	udpGROBatchSize       = 8
+	udpClientGROBatchSize = 16
+	udpStdBatchSize       = 64
+	udpGROBufSize         = 65536
+	udpStdBufSize         = 2048
+	udpGSOMaxPkts         = 44
+	udpGSOMaxBytes        = 60000
+	udpGROOOBBufSize      = 64
+	udpSockBufBytes       = 8 * 1024 * 1024
 )
+
+type udpBatchSlices struct {
+	pkts   [][]byte
+	pooled []*[2048]byte
+}
+
+var udpBatchSlicePool = sync.Pool{
+	New: func() any {
+		return &udpBatchSlices{
+			pkts:   make([][]byte, 0, udpStdBatchSize),
+			pooled: make([]*[2048]byte, 0, udpStdBatchSize*2),
+		}
+	},
+}
+
+func getUDPBatchSlices() *udpBatchSlices {
+	s := udpBatchSlicePool.Get().(*udpBatchSlices)
+	s.pkts = s.pkts[:0]
+	s.pooled = s.pooled[:0]
+	return s
+}
+
+func putUDPBatchSlices(s *udpBatchSlices) {
+	for i, b := range s.pooled {
+		putUDPFrame(b)
+		s.pooled[i] = nil
+	}
+	clear(s.pkts)
+	s.pkts = s.pkts[:0]
+	s.pooled = s.pooled[:0]
+	udpBatchSlicePool.Put(s)
+}
 
 type batchPacketConn interface {
 	ReadBatch(ms []ipv4.Message, flags int) (int, error)
@@ -48,6 +82,10 @@ type udpBatchSocket struct {
 }
 
 func newUDPBatchSocket(conn *net.UDPConn, isIPv4Only bool) *udpBatchSocket {
+	return newUDPBatchSocketSized(conn, isIPv4Only, udpGROBatchSize)
+}
+
+func newUDPBatchSocketSized(conn *net.UDPConn, isIPv4Only bool, groBatch int) *udpBatchSocket {
 	b := &udpBatchSocket{conn: conn}
 	if isIPv4Only {
 		b.pc = ipv4.NewPacketConn(conn)
@@ -66,7 +104,10 @@ func newUDPBatchSocket(conn *net.UDPConn, isIPv4Only bool) *udpBatchSocket {
 	n := udpStdBatchSize
 	bufSz := udpStdBufSize
 	if b.groEnabled {
-		n = udpGROBatchSize
+		if groBatch <= 0 {
+			groBatch = udpGROBatchSize
+		}
+		n = groBatch
 		bufSz = udpGROBufSize
 	}
 	b.rxMsgs = make([]ipv4.Message, n)

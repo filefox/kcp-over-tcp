@@ -66,6 +66,24 @@ func (s *ServerConn) sendReplyForPeer(peer *serverPeer, sock *net.UDPConn, addr 
 	return sender.sendFromPort(*localIPPtr, localPort, addr, wire)
 }
 
+func (s *ServerConn) sendReplyBatchForPeer(peer *serverPeer, addr *net.UDPAddr, pkts [][]byte) (int, error) {
+	if len(pkts) == 0 {
+		return 0, nil
+	}
+	s.mu.RLock()
+	sender := s.shareSender
+	s.mu.RUnlock()
+	if sender == nil {
+		return 0, errSharedSenderUnavailable
+	}
+	localPort := uint16(peer.sharedDstPort.Load())
+	localIPPtr := peer.sharedLocalIP.Load()
+	if localPort == 0 || localIPPtr == nil || !localIPPtr.IsValid() {
+		return 0, errSharedSenderUnavailable
+	}
+	return sender.sendBatchFromPort(*localIPPtr, localPort, addr, pkts)
+}
+
 func (s *ServerConn) sendSharedInitialReply(localIP netip.Addr, localPort uint16, dst *net.UDPAddr, wire []byte) error {
 	s.mu.RLock()
 	sender := s.shareSender

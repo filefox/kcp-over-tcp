@@ -162,8 +162,8 @@ func ListenServer(cfg ServerConfig) (*ServerConn, error) {
 			}
 			return nil, fmt.Errorf("udpmasq: listen udp %s: %w", ua.String(), err)
 		}
-		_ = c.SetReadBuffer(4 * 1024 * 1024)
-		_ = c.SetWriteBuffer(4 * 1024 * 1024)
+		_ = c.SetReadBuffer(udpSockBufBytes)
+		_ = c.SetWriteBuffer(udpSockBufBytes)
 		sockets = append(sockets, c)
 		if la, ok := c.LocalAddr().(*net.UDPAddr); ok {
 			boundPorts = append(boundPorts, uint16(la.Port))
@@ -197,7 +197,7 @@ func ListenServer(cfg ServerConfig) (*ServerConn, error) {
 		byDCID:       make(map[[dcidLen]byte]*serverPeer),
 		byStable:     make(map[string]*serverPeer),
 		pendingInits: make(map[string]*pendingQUICInit),
-		rxCh:         make(chan rxItem, 4096),
+		rxCh:         make(chan rxItem, 8192),
 		doneCh:       make(chan struct{}),
 	}
 	s.rtCfg.Store(&runtimeCfg{
@@ -718,41 +718,48 @@ func (s *ServerConn) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 		return 0, nil
 	}
 	obfs := s.rtCfg.Load().obfs
-	pooled := make([]*[2048]byte, 0, len(ms)*2)
-	defer func() {
-		for _, b := range pooled {
-			putUDPFrame(b)
-		}
-	}()
+	bSlices := getUDPBatchSlices()
+	defer putUDPBatchSlices(bSlices)
 	var (
-		runSock *net.UDPConn
-		runAddr *net.UDPAddr
-		runKey  string
-		runPkts = make([][]byte, 0, len(ms))
-		scratch [2048]byte
-		sent    int
+		runSock  *net.UDPConn
+		runPeer  *serverPeer
+		runAddr  *net.UDPAddr
+		runKey   string
+		lastKey  string
+		lastPeer *serverPeer
+		scratch  [2048]byte
+		sent     int
 	)
 	flush := func() error {
-		if len(runPkts) == 0 {
+		if len(bSlices.pkts) == 0 {
+			return nil
+		}
+		if runSock == nil {
+			n, err := s.sendReplyBatchForPeer(runPeer, runAddr, bSlices.pkts)
+			sent += n
+			if err != nil {
+				return err
+			}
+			bSlices.pkts = bSlices.pkts[:0]
 			return nil
 		}
 		bs := s.sockBatches[runSock]
 		if bs == nil {
-			for i, p := range runPkts {
+			for i, p := range bSlices.pkts {
 				if _, err := runSock.WriteToUDP(p, runAddr); err != nil {
 					sent += i
 					return err
 				}
 			}
-			sent += len(runPkts)
+			sent += len(bSlices.pkts)
 		} else {
-			n, err := bs.writeBatchTo(runAddr, runPkts)
+			n, err := bs.writeBatchTo(runAddr, bSlices.pkts)
 			sent += n
 			if err != nil {
 				return err
 			}
 		}
-		runPkts = runPkts[:0]
+		bSlices.pkts = bSlices.pkts[:0]
 		return nil
 	}
 	for i := range ms {
@@ -760,10 +767,23 @@ func (s *ServerConn) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 		if addr == nil {
 			continue
 		}
-		key := addr.String()
-		s.mu.RLock()
-		peer := s.byStable[key]
-		s.mu.RUnlock()
+		var peer *serverPeer
+		var key string
+		if lastPeer != nil && addr == lastPeer.stableAddr {
+			peer = lastPeer
+			key = lastKey
+		} else {
+			key = addr.String()
+			if key == lastKey && lastPeer != nil {
+				peer = lastPeer
+			} else {
+				s.mu.RLock()
+				peer = s.byStable[key]
+				s.mu.RUnlock()
+				lastKey = key
+				lastPeer = peer
+			}
+		}
 		if peer == nil {
 			continue
 		}
@@ -772,49 +792,28 @@ func (s *ServerConn) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 		if txAddr == nil || (sock == nil && peer.sharedDstPort.Load() == 0) {
 			continue
 		}
-		if sock == nil {
-			if err := flush(); err != nil {
-				return sent, err
-			}
-			plain := flattenMsgBuffers(ms[i].Buffers, scratch[:])
-			sealBuf := getUDPFrame()
-			pooled = append(pooled, sealBuf)
-			wire, err := peer.dual.seal(sealBuf[:0], transport.FrameKindStream, plain)
-			if err != nil {
-				return sent, err
-			}
-			if obfs != "" {
-				wrapBuf := getUDPFrame()
-				pooled = append(pooled, wrapBuf)
-				wire = obfsWrapInto(wrapBuf[:0], wire, obfs)
-			}
-			if err := s.sendReplyForPeer(peer, nil, txAddr, wire); err != nil {
-				return sent, err
-			}
-			sent++
-			continue
-		}
-		if len(runPkts) > 0 && (sock != runSock || key != runKey) {
+		if len(bSlices.pkts) > 0 && (sock != runSock || key != runKey) {
 			if err := flush(); err != nil {
 				return sent, err
 			}
 		}
 		plain := flattenMsgBuffers(ms[i].Buffers, scratch[:])
 		sealBuf := getUDPFrame()
-		pooled = append(pooled, sealBuf)
+		bSlices.pooled = append(bSlices.pooled, sealBuf)
 		wire, err := peer.dual.seal(sealBuf[:0], transport.FrameKindStream, plain)
 		if err != nil {
 			return sent, err
 		}
 		if obfs != "" {
 			wrapBuf := getUDPFrame()
-			pooled = append(pooled, wrapBuf)
+			bSlices.pooled = append(bSlices.pooled, wrapBuf)
 			wire = obfsWrapInto(wrapBuf[:0], wire, obfs)
 		}
 		runSock = sock
+		runPeer = peer
 		runAddr = txAddr
 		runKey = key
-		runPkts = append(runPkts, wire)
+		bSlices.pkts = append(bSlices.pkts, wire)
 	}
 	if err := flush(); err != nil {
 		return sent, err
