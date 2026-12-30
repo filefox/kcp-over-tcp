@@ -51,6 +51,20 @@ func (c *trafficConn) Write(p []byte) (int, error) {
 	return n, err
 }
 
+func (c *trafficConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return c.Conn.Close()
+}
+
+func (c *trafficConn) CloseWithReset() error {
+	if rc, ok := c.Conn.(interface{ CloseWithReset() error }); ok {
+		return rc.CloseWithReset()
+	}
+	return c.Conn.Close()
+}
+
 // HandleTCP processes an accepted TCP connection targeted at target (host:port or ip:port).
 func (d *Dispatcher) HandleTCP(ctx context.Context, conn net.Conn, target string) error {
 	host, portStr, err := net.SplitHostPort(target)
