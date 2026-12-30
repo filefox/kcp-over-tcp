@@ -676,7 +676,7 @@ func runServer(ctx context.Context, cfg *config.Config, cfgPath string, autoFW b
 							sr.tunSrv = tunSrv
 							fakeTCPActive = true
 							logger.Printf("Fake-TCP KCP server ready on %s ranges=%v (share_port=%v cipher=%s tls=%v kcp=%s)",
-								env.LocalIP, listenRanges, useSharePort, cfg.Cipher, cfg.TLS.Enabled, cfg.KCP.Mode)
+								env.LocalIP, fakeTCPRanges, useSharePort, cfg.Cipher, cfg.TLS.Enabled, cfg.KCP.Mode)
 						}
 					}
 				}
@@ -800,8 +800,9 @@ func runServer(ctx context.Context, cfg *config.Config, cfgPath string, autoFW b
 		}
 	}
 
-	// 3. Tier-3 Zero-Privilege XHTTP (starts when xhttp.listen is set OR Fake-TCP is inactive).
-	if wantXHTTP && (cfg.XHTTP.Listen != "" || !fakeTCPActive) {
+	// 3. Tier-3 Zero-Privilege XHTTP (starts when xhttp.listen is set, an exclusive
+	// XHTTP port like :8443 was reserved, or Fake-TCP is inactive).
+	if wantXHTTP && (cfg.XHTTP.Listen != "" || reservedXHTTPPort > 0 || !fakeTCPActive) {
 		xAddr := strings.TrimSpace(cfg.XHTTP.Listen)
 		if xAddr == "" {
 			xPort := reservedXHTTPPort
