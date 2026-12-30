@@ -27,9 +27,12 @@ func (r *clientRuntime) attachMuxRecovery(mm *managedClientMux) {
 	mm.mux.SetOnDead(func(err error) {
 		r.scheduleMuxRebuild(mm, fmt.Sprintf("readLoop exited: %v", err), true)
 	})
-	mm.onDialResult = func(err error) {
+	handleResult := func(epName string, err error) {
 		if err == nil {
 			mm.consecTimeouts.Store(0)
+			mm.timeoutMu.Lock()
+			clear(mm.failedEndpoints)
+			mm.timeoutMu.Unlock()
 			return
 		}
 		// Caller-canceled dials (e.g. Happy Eyeballs canceling a slower Fake-TCP
@@ -43,9 +46,31 @@ func (r *clientRuntime) attachMuxRecovery(mm *managedClientMux) {
 			// unreachable remote VPS, not a dead capture handle.
 			if lastRx := mm.mux.LastRxTime(); !lastRx.IsZero() && time.Since(lastRx) < muxAliveRXGrace {
 				mm.consecTimeouts.Store(0)
+				mm.timeoutMu.Lock()
+				clear(mm.failedEndpoints)
+				mm.timeoutMu.Unlock()
 				return
 			}
 			n := mm.consecTimeouts.Add(1)
+			// Multi-node isolation: when multiple endpoints share one rawlink mux,
+			// repeated timeouts from a SINGLE unreachable VPS must NOT trigger a
+			// mux rebuild that tears down healthy/idle sibling endpoints. Require
+			// at least 2 distinct endpoints to time out before blaming the shared NIC.
+			r.muxMu.Lock()
+			sharedRefs := mm.refs
+			r.muxMu.Unlock()
+			if sharedRefs >= 2 && epName != "" {
+				mm.timeoutMu.Lock()
+				if mm.failedEndpoints == nil {
+					mm.failedEndpoints = make(map[string]int32)
+				}
+				mm.failedEndpoints[epName]++
+				distinct := len(mm.failedEndpoints)
+				mm.timeoutMu.Unlock()
+				if distinct < 2 {
+					return
+				}
+			}
 			if n >= muxRebuildTimeoutThreshold {
 				r.scheduleMuxRebuild(mm, fmt.Sprintf("consecutive SYN-ACK timeouts (%d): %v", n, err), false)
 			}
@@ -58,6 +83,8 @@ func (r *clientRuntime) attachMuxRecovery(mm *managedClientMux) {
 			r.scheduleMuxRebuild(mm, fmt.Sprintf("mux closed: %v", err), true)
 		}
 	}
+	mm.onEndpointDialResult = handleResult
+	mm.onDialResult = func(err error) { handleResult("", err) }
 }
 
 func (r *clientRuntime) scheduleMuxRebuild(oldMM *managedClientMux, reason string, isDead bool) {
@@ -77,7 +104,7 @@ func (r *clientRuntime) scheduleMuxRebuild(oldMM *managedClientMux, reason strin
 			return
 		}
 	} else {
-		if last := r.lastMuxRebuildNs.Load(); last > 0 && nowNs-last < int64(muxRebuildCooldown) {
+		if last := oldMM.lastRebuildNs.Load(); last > 0 && nowNs-last < int64(muxRebuildCooldown) {
 			return
 		}
 	}
@@ -113,7 +140,7 @@ func (r *clientRuntime) rebuildManagedMux(ctx context.Context, oldMM *managedCli
 		if last := oldMM.lastRebuildNs.Load(); last > 0 && nowNs-last < int64(muxDeadRebuildMinInterval) {
 			return
 		}
-	} else if last := r.lastMuxRebuildNs.Load(); last > 0 && nowNs-last < int64(muxRebuildCooldown) {
+	} else if last := oldMM.lastRebuildNs.Load(); last > 0 && nowNs-last < int64(muxRebuildCooldown) {
 		return
 	}
 
@@ -175,6 +202,9 @@ func (r *clientRuntime) rebuildManagedMux(ctx context.Context, oldMM *managedCli
 		r.lastMuxRebuildNs.Store(stamp)
 	}
 	oldMM.consecTimeouts.Store(0)
+	oldMM.timeoutMu.Lock()
+	clear(oldMM.failedEndpoints)
+	oldMM.timeoutMu.Unlock()
 
 	for _, item := range affected {
 		r.stateMu.Lock()

@@ -9,9 +9,10 @@ import (
 
 const (
 	udpGROBatchSize       = 8
-	udpClientGROBatchSize = 16
+	udpClientGROBatchSize = 4
 	udpStdBatchSize       = 64
 	udpSockBufBytes       = 8 * 1024 * 1024
+	udpClientSockBufBytes = 2 * 1024 * 1024
 )
 
 type udpBatchSlices struct {
@@ -59,6 +60,8 @@ func newUDPBatchSocketSized(conn *net.UDPConn, _ bool, _ int) *udpBatchSocket {
 }
 
 func (b *udpBatchSocket) groActive() bool { return false }
+
+func (b *udpBatchSocket) releaseRxBuffers() {}
 
 func (b *udpBatchSocket) readBatch(onPacket func(src *net.UDPAddr, pkt []byte)) error {
 	var buf [2048]byte

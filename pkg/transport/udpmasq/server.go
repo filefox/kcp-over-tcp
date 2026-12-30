@@ -1070,5 +1070,17 @@ func (s *ServerConn) Close() error {
 		_ = sender.close()
 	}
 	s.wg.Wait()
-	return firstErr
+	for _, bs := range s.sockBatches {
+		if bs != nil {
+			bs.releaseRxBuffers()
+		}
+	}
+	for {
+		select {
+		case item := <-s.rxCh:
+			putUDPFrame(item.buf)
+		default:
+			return firstErr
+		}
+	}
 }

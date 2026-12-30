@@ -118,6 +118,9 @@ func (p *ClientPool) maybeHopPorts(ctx context.Context, now time.Time) {
 	if p.isClosed() || target == nil || target.ports == nil {
 		return
 	}
+	if !p.isRecentlyUsed(now.UnixNano(), time.Duration(p.idleShrinkAfter.Load())) {
+		return
+	}
 	totalPorts := target.ports.TotalPorts()
 	if totalPorts < 2 || !cfg.PortHop.EffectiveEnabled(totalPorts) {
 		return

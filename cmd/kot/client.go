@@ -35,18 +35,22 @@ import (
 )
 
 type managedClientMux struct {
-	mux            *faketcp.ClientMux
-	refs           int
-	consecTimeouts atomic.Int32
-	rebuilding     atomic.Bool
-	lastRebuildNs  atomic.Int64
-	onDialResult   func(err error)
+	mux                  *faketcp.ClientMux
+	refs                 int
+	timeoutMu            sync.Mutex
+	failedEndpoints      map[string]int32
+	consecTimeouts       atomic.Int32
+	rebuilding           atomic.Bool
+	lastRebuildNs        atomic.Int64
+	onDialResult         func(err error)
+	onEndpointDialResult func(epName string, err error)
 }
 
 type resolvedClientEndpoint struct {
 	ep               *config.Config
 	rawServerAddr    string
 	isDomain         bool
+	deferredDNS      atomic.Bool
 	privChecked      bool
 	useFakeTCP       bool
 	unprivLocalIP    netip.Addr
@@ -70,6 +74,9 @@ func (e *resolvedClientEndpoint) currentPool() *tunnel.ClientPool {
 func (e *resolvedClientEndpoint) openStream(ctx context.Context) (net.Conn, error) {
 	pool := e.poolPtr.Load()
 	if pool == nil {
+		if e.deferredDNS.Load() {
+			return nil, fmt.Errorf("endpoint %s: waiting for DNS resolution of %s", e.ep.Name, e.rawServerAddr)
+		}
 		return nil, tunnel.ErrPoolClosed
 	}
 	return pool.OpenStream(ctx)
@@ -78,6 +85,9 @@ func (e *resolvedClientEndpoint) openStream(ctx context.Context) (net.Conn, erro
 func (e *resolvedClientEndpoint) openDatagram(ctx context.Context) (tunnelproto.DatagramSession, error) {
 	pool := e.poolPtr.Load()
 	if pool == nil {
+		if e.deferredDNS.Load() {
+			return nil, fmt.Errorf("endpoint %s: waiting for DNS resolution of %s", e.ep.Name, e.rawServerAddr)
+		}
 		return nil, tunnel.ErrPoolClosed
 	}
 	return pool.OpenDatagram(ctx)
@@ -130,11 +140,12 @@ type clientRuntime struct {
 	rawPrivOnce      sync.Once
 	rawPrivErr       error
 	rawPrivLogged    atomic.Bool
-	discoverNetEnvFn func(targetIP netip.Addr, ifaceOverride, localIPOverride, gatewayMACOverride string) (*rawlink.NetEnv, error)
-	openLiveFn       func(ifaceName string, spec rawlink.FilterSpec) (rawlink.RawLink, error)
-	watchNetFn       func(ctx context.Context, opts rawlink.NetWatcherOptions) (<-chan rawlink.NetChangeEvent, error)
-	probeLocalIPFn   func(serverIP netip.Addr, iface string) (netip.Addr, bool)
-	netWatchOpts     rawlink.NetWatcherOptions
+	discoverNetEnvFn    func(targetIP netip.Addr, ifaceOverride, localIPOverride, gatewayMACOverride string) (*rawlink.NetEnv, error)
+	openLiveFn          func(ifaceName string, spec rawlink.FilterSpec) (rawlink.RawLink, error)
+	watchNetFn          func(ctx context.Context, opts rawlink.NetWatcherOptions) (<-chan rawlink.NetChangeEvent, error)
+	probeLocalIPFn      func(serverIP netip.Addr, iface string) (netip.Addr, bool)
+	resolveServerAddrFn func(ctx context.Context, rawAddr, localIP string, prefer netip.Addr) (netip.Addr, uint16, error)
+	netWatchOpts        rawlink.NetWatcherOptions
 }
 
 func newClientRuntime(cfg *config.Config, cfgPath string, autoFW bool, fwBackend string, counters *stats.Counters, logger *log.Logger) *clientRuntime {
@@ -431,30 +442,81 @@ func (r *clientRuntime) buildStatusSnapshot() any {
 	}
 }
 
+func (r *clientRuntime) resolveServerAddr(ctx context.Context, rawAddr, localIP string, prefer netip.Addr) (netip.Addr, uint16, error) {
+	if r.resolveServerAddrFn != nil {
+		return r.resolveServerAddrFn(ctx, rawAddr, localIP, prefer)
+	}
+	if prefer.IsValid() {
+		return config.ResolveServerAddrPrefer(ctx, rawAddr, localIP, prefer)
+	}
+	return config.ResolveServerAddr(ctx, rawAddr, localIP)
+}
+
 func (r *clientRuntime) resolveEndpoints(ctx context.Context) ([]firewall.Target, error) {
 	endpoints := r.cfg.ResolvedEndpoints()
 	resolved := make([]*resolvedClientEndpoint, len(endpoints))
 	resolvedAddrs := make([]string, len(endpoints))
-	hasDomain := false
+	errs := make([]error, len(endpoints))
+	isDomains := make([]bool, len(endpoints))
 
-	var fwTargets []firewall.Target
-	resolveCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-
+	// Resolve all endpoints in parallel with independent per-endpoint timeouts so
+	// one slow or hanging DNS record never stalls or times out sibling endpoints.
+	var wg sync.WaitGroup
 	for i, ep := range endpoints {
-		item, resolvedAddr, isDomain, err := resolveOneEndpoint(resolveCtx, ep, r.logger)
-		if err != nil {
-			return nil, err
-		}
-		if isDomain {
+		wg.Add(1)
+		go func(idx int, epCfg *config.Config) {
+			defer wg.Done()
+			perCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			item, resolvedAddr, isDomain, err := r.resolveOneEndpointWithFn(perCtx, epCfg)
+			resolved[idx] = item
+			resolvedAddrs[idx] = resolvedAddr
+			isDomains[idx] = isDomain
+			errs[idx] = err
+		}(i, ep)
+	}
+	wg.Wait()
+
+	hasDomain := false
+	resolvedOK := 0
+	var firstErr error
+	var fwTargets []firewall.Target
+	for i, ep := range endpoints {
+		if isDomains[i] {
 			hasDomain = true
 		}
-		resolved[i] = item
-		resolvedAddrs[i] = resolvedAddr
-		if r.endpointUsesFakeTCP(item) {
-			fwTargets = append(fwTargets, targetsFromRanges(item.serverIP.String(), item.serverPortRanges)...)
+		if errs[i] == nil {
+			resolvedOK++
+			if r.endpointUsesFakeTCP(resolved[i]) {
+				fwTargets = append(fwTargets, targetsFromRanges(resolved[i].serverIP.String(), resolved[i].serverPortRanges)...)
+			}
+			continue
 		}
+		if firstErr == nil {
+			firstErr = errs[i]
+		}
+		// Multi-node isolation: if a domain endpoint fails DNS resolution at startup
+		// while at least one sibling endpoint exists, keep it in deferred-DNS mode
+		// (retried by DNS watcher) instead of crashing the entire client.
+		if len(endpoints) > 1 && isDomains[i] {
+			item := &resolvedClientEndpoint{
+				ep:            ep,
+				rawServerAddr: ep.ServerAddr,
+				isDomain:      true,
+			}
+			item.deferredDNS.Store(true)
+			resolved[i] = item
+			resolvedAddrs[i] = ep.ServerAddr
+			hasDomain = true
+			r.logger.Printf("WARNING: [%s] startup DNS resolution failed for %s (%v); starting in deferred-DNS mode without blocking other endpoints", ep.Name, ep.ServerAddr, errs[i])
+			continue
+		}
+		return nil, errs[i]
 	}
+	if len(endpoints) > 0 && resolvedOK == 0 {
+		return nil, firstErr
+	}
+
 	r.stateMu.Lock()
 	r.resolved = resolved
 	r.resolvedAddrs = resolvedAddrs
@@ -503,16 +565,31 @@ func toRawPortRanges(ranges []config.PortRange) []rawlink.PortRange {
 	return out
 }
 
+func (r *clientRuntime) resolveOneEndpointWithFn(resolveCtx context.Context, ep *config.Config) (*resolvedClientEndpoint, string, bool, error) {
+	return resolveOneEndpointImpl(resolveCtx, ep, r.logger, func(c context.Context, rawAddr, localIP string) (netip.Addr, uint16, error) {
+		return r.resolveServerAddr(c, rawAddr, localIP, netip.Addr{})
+	})
+}
+
 func resolveOneEndpoint(resolveCtx context.Context, ep *config.Config, logger *log.Logger) (*resolvedClientEndpoint, string, bool, error) {
+	return resolveOneEndpointImpl(resolveCtx, ep, logger, config.ResolveServerAddr)
+}
+
+func resolveOneEndpointImpl(
+	resolveCtx context.Context,
+	ep *config.Config,
+	logger *log.Logger,
+	resolveFn func(context.Context, string, string) (netip.Addr, uint16, error),
+) (*resolvedClientEndpoint, string, bool, error) {
 	rawAddr := ep.ServerAddr
 	_, _, litIP, parseErr := config.ParseServerAddr(rawAddr)
 	if parseErr != nil {
 		return nil, "", false, fmt.Errorf("endpoint %q invalid server_addr: %w", ep.Name, parseErr)
 	}
 	isDomain := !litIP.IsValid()
-	ip, port, err := config.ResolveServerAddr(resolveCtx, rawAddr, ep.LocalIP)
+	ip, port, err := resolveFn(resolveCtx, rawAddr, ep.LocalIP)
 	if err != nil {
-		return nil, "", false, fmt.Errorf("endpoint %q invalid server_addr: %w", ep.Name, err)
+		return nil, "", isDomain, fmt.Errorf("endpoint %q invalid server_addr: %w", ep.Name, err)
 	}
 	if err := ep.ValidateResolvedMTU(ip); err != nil {
 		return nil, "", false, fmt.Errorf("[%s] %w", ep.Name, err)
@@ -570,6 +647,9 @@ func (r *clientRuntime) openSharedMuxGroups(items []*resolvedClientEndpoint) ([]
 	muxGroups := make(map[muxGroupKey]*sharedMuxGroup)
 
 	for _, item := range items {
+		if item == nil || item.deferredDNS.Load() || !item.serverIP.IsValid() {
+			continue
+		}
 		ep := item.ep
 		if !r.endpointUsesFakeTCP(item) {
 			continue
@@ -697,8 +777,12 @@ func makeDialPortFn(item *resolvedClientEndpoint, mm *managedClientMux, env rawl
 			HandshakeTimeout:  ep.PendingTimeout,
 			Hooks:             hooks,
 		})
-		if mm != nil && mm.onDialResult != nil {
-			mm.onDialResult(err)
+		if mm != nil {
+			if mm.onEndpointDialResult != nil {
+				mm.onEndpointDialResult(ep.Name, err)
+			} else if mm.onDialResult != nil {
+				mm.onDialResult(err)
+			}
 		}
 		return conn, err
 	}
@@ -712,6 +796,9 @@ func makeDialFn(item *resolvedClientEndpoint, mm *managedClientMux, env rawlink.
 }
 
 func (r *clientRuntime) initPool(item *resolvedClientEndpoint) error {
+	if item == nil || item.deferredDNS.Load() || !item.serverIP.IsValid() {
+		return nil
+	}
 	ep := item.ep
 	serverIP := item.serverIP
 	serverPort := item.serverPort

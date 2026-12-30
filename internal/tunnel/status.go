@@ -24,12 +24,20 @@ type EndpointStatus struct {
 	ElasticStripe  bool    `json:"elastic_stripe"`
 }
 
-// Status returns a live telemetry snapshot of this pool suitable for JSON export.
+// Status returns a live, non-blocking read-only telemetry snapshot of this pool
+// suitable for JSON export and load-balancer scoring. Slots that are currently
+// disconnected or mid-dial are skipped via atomic/TryLock checks so one dead
+// endpoint can never stall status queries or sibling balancer failover.
 func (p *ClientPool) Status() EndpointStatus {
+	cfg := p.currentCfg()
+	activePipes := max(int(p.curAutoStripe.Load()), 1)
+	if !cfg.AutoStripeEnabled() && int(cfg.StripeConns) > 0 {
+		activePipes = min(min(int(cfg.StripeConns), len(p.slots)), stripeMaxPipes)
+	}
 	st := EndpointStatus{
-		Name:           p.currentCfg().Name,
+		Name:           cfg.Name,
 		ServerAddr:     p.currentServerAddr(),
-		ActivePipes:    p.activeStripeConns(),
+		ActivePipes:    activePipes,
 		NativeDatagram: p.nativeDgramCap.Load(),
 		Reinject:       p.stripeReinject.Load(),
 		ElasticStripe:  p.elasticStripeCap.Load(),
@@ -38,7 +46,12 @@ func (p *ClientPool) Status() EndpointStatus {
 	var sumLoss float64
 	var nSample int
 	for _, slot := range p.slots {
-		slot.mu.Lock()
+		if slot == nil || !slot.hasSession.Load() {
+			continue
+		}
+		if !slot.mu.TryLock() {
+			continue
+		}
 		healthy := slot.isHealthyLocked()
 		port := slot.port
 		paced := slot.paced

@@ -4,6 +4,8 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"kot/internal/config"
@@ -33,19 +35,28 @@ func (r *clientRuntime) runDNSWatcher(ctx context.Context) {
 		snapshot := append([]*resolvedClientEndpoint(nil), r.resolved...)
 		r.stateMu.RUnlock()
 
-		changed := false
+		var changed atomic.Bool
+		sem := make(chan struct{}, 8)
+		var wg sync.WaitGroup
 		for i, item := range snapshot {
 			if item == nil || !item.isDomain {
 				continue
 			}
-			if r.refreshEndpointDNS(ctx, i, item) {
-				changed = true
-			}
 			if ctx.Err() != nil {
-				return
+				break
 			}
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(idx int, epItem *resolvedClientEndpoint) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				if r.refreshEndpointDNS(ctx, idx, epItem) {
+					changed.Store(true)
+				}
+			}(i, item)
 		}
-		if changed && r.clashSrv != nil {
+		wg.Wait()
+		if changed.Load() && r.clashSrv != nil {
 			r.stateMu.RLock()
 			cfg := r.cfg
 			addrs := append([]string(nil), r.resolvedAddrs...)
@@ -105,7 +116,7 @@ func (r *clientRuntime) openSwitchedEndpointMux(item *resolvedClientEndpoint, ne
 func (r *clientRuntime) buildAllFirewallTargetsLocked() []firewall.Target {
 	var targets []firewall.Target
 	for _, ep := range r.resolved {
-		if ep == nil || !ep.useFakeTCP {
+		if ep == nil || !ep.useFakeTCP || ep.deferredDNS.Load() || !ep.serverIP.IsValid() {
 			continue
 		}
 		targets = append(targets, targetsFromRanges(ep.serverIP.String(), ep.serverPortRanges)...)
@@ -124,7 +135,12 @@ func (r *clientRuntime) buildMergedFirewallTargets(switchedIdx int, newIP netip.
 		if j == switchedIdx {
 			nextTargets = append(nextTargets, targetsFromRanges(newIP.String(), newRanges)...)
 			// Retain previous targets briefly so draining slots on the old IP finish cleanly without kernel RSTs.
-			nextTargets = append(nextTargets, targetsFromRanges(ep.serverIP.String(), ep.serverPortRanges)...)
+			if ep.serverIP.IsValid() {
+				nextTargets = append(nextTargets, targetsFromRanges(ep.serverIP.String(), ep.serverPortRanges)...)
+			}
+			continue
+		}
+		if !ep.serverIP.IsValid() {
 			continue
 		}
 		nextTargets = append(nextTargets, targetsFromRanges(ep.serverIP.String(), ep.serverPortRanges)...)
@@ -133,42 +149,113 @@ func (r *clientRuntime) buildMergedFirewallTargets(switchedIdx int, newIP netip.
 }
 
 func (r *clientRuntime) refreshEndpointDNS(ctx context.Context, idx int, item *resolvedClientEndpoint) bool {
-	r.rebindMu.Lock()
-	defer r.rebindMu.Unlock()
-
 	r.stateMu.RLock()
 	curEP := item.ep
 	curRaw := item.rawServerAddr
 	curIP := item.serverIP
 	curPort := item.serverPort
+	isDeferred := item.deferredDNS.Load()
 	r.stateMu.RUnlock()
 
+	// Perform DNS resolution WITHOUT holding r.rebindMu so a slow or hanging
+	// domain on one endpoint never blocks roaming, reload, or sibling DNS refresh.
 	probeCtx, cancelProbe := context.WithTimeout(ctx, 10*time.Second)
-	newIP, newPort, err := config.ResolveServerAddrPrefer(probeCtx, curRaw, curEP.LocalIP, curIP)
+	newIP, newPort, err := r.resolveServerAddr(probeCtx, curRaw, curEP.LocalIP, curIP)
 	cancelProbe()
 	if err != nil {
 		if ctx.Err() == nil {
-			r.logger.Printf("[%s] DNS refresh failed for %s (keeping %s): %v",
-				curEP.Name, curRaw, netip.AddrPortFrom(curIP, curPort), err)
+			if isDeferred {
+				r.logger.Printf("[%s] deferred DNS resolution still failing for %s: %v", curEP.Name, curRaw, err)
+			} else {
+				r.logger.Printf("[%s] DNS refresh failed for %s (keeping %s): %v",
+					curEP.Name, curRaw, netip.AddrPortFrom(curIP, curPort), err)
+			}
 		}
 		return false
 	}
-	if newIP == curIP && newPort == curPort {
+	if !isDeferred && newIP == curIP && newPort == curPort {
 		return false
 	}
 	if err := curEP.ValidateResolvedMTU(newIP); err != nil {
-		r.logger.Printf("[%s] DNS changed %s -> %s, but skipped: %v", curEP.Name, curIP, newIP, err)
+		r.logger.Printf("[%s] DNS resolved %s -> %s, but skipped: %v", curEP.Name, curIP, newIP, err)
 		return false
 	}
 
-	oldAddr := netip.AddrPortFrom(curIP, curPort).String()
-	newAddr := netip.AddrPortFrom(newIP, newPort).String()
-	r.logger.Printf("[%s] DNS changed for %s: %s -> %s; probing before switch...", curEP.Name, curRaw, oldAddr, newAddr)
+	r.rebindMu.Lock()
+	defer r.rebindMu.Unlock()
+
+	// Re-check under rebindMu in case another goroutine already applied this update.
+	r.stateMu.RLock()
+	curEP = item.ep
+	curIP = item.serverIP
+	curPort = item.serverPort
+	isDeferred = item.deferredDNS.Load()
+	r.stateMu.RUnlock()
+	if !isDeferred && newIP == curIP && newPort == curPort {
+		return false
+	}
 
 	newRanges, rErr := curEP.ResolvedServerPortRanges(newPort)
 	if rErr != nil {
 		newRanges = []config.PortRange{{Start: newPort, End: newPort}}
 	}
+	newAddr := netip.AddrPortFrom(newIP, newPort).String()
+
+	// Late activation for an endpoint whose DNS was unreachable at startup.
+	if isDeferred {
+		var serverPorts []uint16
+		if config.TotalPortsInRanges(newRanges) <= config.MaxListenPorts {
+			if expanded, e := curEP.ResolvedServerPorts(newPort); e == nil {
+				serverPorts = expanded
+			}
+		}
+		if len(serverPorts) == 0 {
+			serverPorts = config.SamplePortsFromRanges(newRanges, newPort, 64)
+		}
+		r.stateMu.Lock()
+		item.serverIP = newIP
+		item.serverPort = newPort
+		item.serverPorts = serverPorts
+		item.serverPortRanges = newRanges
+		item.ep.ServerAddr = newAddr
+		item.deferredDNS.Store(false)
+		if idx < len(r.resolvedAddrs) {
+			r.resolvedAddrs[idx] = newAddr
+		}
+		r.stateMu.Unlock()
+
+		if r.endpointUsesFakeTCP(item) {
+			if _, merr := r.openSharedMuxGroups([]*resolvedClientEndpoint{item}); merr != nil {
+				r.logger.Printf("[%s] deferred activation rawlink setup failed for %s: %v", curEP.Name, newAddr, merr)
+				r.stateMu.Lock()
+				item.serverIP = netip.Addr{}
+				item.deferredDNS.Store(true)
+				r.stateMu.Unlock()
+				return false
+			}
+			if r.fwState != nil {
+				r.stateMu.RLock()
+				targets := r.buildAllFirewallTargetsLocked()
+				r.stateMu.RUnlock()
+				if err := r.fwState.update(targets); err != nil {
+					r.logger.Printf("[%s] WARNING: deferred activation firewall update failed: %v", curEP.Name, err)
+				}
+			}
+		}
+		if err := r.initPool(item); err != nil {
+			r.logger.Printf("[%s] deferred activation pool init failed for %s: %v", curEP.Name, newAddr, err)
+			r.stateMu.Lock()
+			item.serverIP = netip.Addr{}
+			item.deferredDNS.Store(true)
+			r.stateMu.Unlock()
+			return false
+		}
+		r.logger.Printf("[%s] deferred DNS resolved %s -> %s; endpoint now online", curEP.Name, curRaw, newAddr)
+		return true
+	}
+
+	oldAddr := netip.AddrPortFrom(curIP, curPort).String()
+	r.logger.Printf("[%s] DNS changed for %s: %s -> %s; probing before switch...", curEP.Name, curRaw, oldAddr, newAddr)
 
 	if !item.useFakeTCP {
 		dialer := r.buildUnprivilegedDialer(item, newIP)

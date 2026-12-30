@@ -56,6 +56,7 @@ type poolSlot struct {
 	attainedBytes atomic.Uint64
 	lastServiceNs atomic.Int64
 	ctrlStreams   atomic.Int32
+	warmStreams   atomic.Int32
 }
 
 func (s *poolSlot) decayedAttained(nowNs int64) uint64 {
@@ -119,6 +120,8 @@ var (
 	slotOutlierCooldown = 30 * time.Second
 	slotDrainAbortAfter = 60 * time.Second
 	slotDrainBackoff    = 5 * time.Minute
+	slotIdleShrinkAfter = 45 * time.Second
+	poolIdleSleepAfter  = 3 * time.Minute
 )
 
 func effectiveSilentSuspectNoRx() time.Duration {
@@ -289,10 +292,11 @@ func (s *poolSlot) closeLocked() {
 	s.caps = transport.Capabilities{}
 	s.hopAt = time.Time{}
 	s.hopBytes.Store(0)
+	s.warmStreams.Store(0)
 }
 
 func (s *poolSlot) userStreamCountLocked() int {
-	return max(s.smuxSess.NumStreams()-int(s.ctrlStreams.Load()), 0)
+	return max(s.smuxSess.NumStreams()-int(s.ctrlStreams.Load())-int(s.warmStreams.Load()), 0)
 }
 
 func (s *poolSlot) pipeCallbacksLocked() (func() int, func() PipeMetrics) {
@@ -489,6 +493,9 @@ type ClientPool struct {
 	expressDialWant      atomic.Bool
 	slotRotateMinAge     atomic.Int64
 	slotIdleRotate       atomic.Int64
+	lastUserActivityNs   atomic.Int64
+	idleShrinkAfter      atomic.Int64
+	idleSleepAfter       atomic.Int64
 	lastOutlierRotate    time.Time
 	warmerWG             sync.WaitGroup
 	slots                []*poolSlot
@@ -581,6 +588,8 @@ func newClientPoolCore(cfg *config.Config, onReconnect func()) (*ClientPool, err
 	}
 	p.slotRotateMinAge.Store(int64(15 * time.Minute))
 	p.slotIdleRotate.Store(int64(30 * time.Second))
+	p.idleShrinkAfter.Store(int64(slotIdleShrinkAfter))
+	p.idleSleepAfter.Store(int64(poolIdleSleepAfter))
 	p.curAutoStripe.Store(1)
 	p.warmerWG.Add(2)
 	go p.warmerLoop()
@@ -653,12 +662,219 @@ func (p *ClientPool) UpdateTransportDialerKeepActive(serverAddr string, ranges [
 	return nil
 }
 
+// SetIdleTimeouts configures excess-stripe contraction (shrinkAfter) and full
+// endpoint hibernation (sleepAfter) durations when zero user streams or datagrams
+// are active. Values <= 0 disable the corresponding idle reclamation stage.
+func (p *ClientPool) SetIdleTimeouts(shrinkAfter, sleepAfter time.Duration) {
+	p.idleShrinkAfter.Store(int64(shrinkAfter))
+	p.idleSleepAfter.Store(int64(sleepAfter))
+}
+
+func (p *ClientPool) touchUserActivity() {
+	p.lastUserActivityNs.Store(time.Now().UnixNano())
+}
+
+func (p *ClientPool) hasAnyOpenSlot() bool {
+	for _, sl := range p.slots {
+		if sl != nil && sl.hasSession.Load() {
+			return true
+		}
+	}
+	return p.expressSlot != nil && p.expressSlot.hasSession.Load()
+}
+
+func (p *ClientPool) hasActiveUserWork() bool {
+	if p.dgramMux != nil && p.dgramMux.activeCount() > 0 {
+		return true
+	}
+	for _, sl := range p.slots {
+		if sl == nil || !sl.hasSession.Load() {
+			continue
+		}
+		sl.mu.Lock()
+		active := sl.isHealthyLocked() && sl.userStreamCountLocked() > 0
+		sl.mu.Unlock()
+		if active {
+			return true
+		}
+	}
+	if p.expressSlot != nil && p.expressSlot.hasSession.Load() {
+		p.expressSlot.mu.Lock()
+		active := p.expressSlot.isHealthyLocked() && p.expressSlot.userStreamCountLocked() > 0
+		p.expressSlot.mu.Unlock()
+		if active {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *ClientPool) isRecentlyUsed(nowNs int64, window time.Duration) bool {
+	if p.hasActiveUserWork() {
+		p.lastUserActivityNs.Store(nowNs)
+		return true
+	}
+	if window <= 0 {
+		return true
+	}
+	lastAct := p.lastUserActivityNs.Load()
+	return lastAct > 0 && nowNs-lastAct < int64(window)
+}
+
+func (p *ClientPool) closeIdleSlotIfUnused(slot *poolSlot) bool {
+	if slot == nil || !slot.hasSession.Load() {
+		return false
+	}
+	p.drainWarmEntriesForSlot(slot)
+	slot.mu.Lock()
+	if !slot.hasSession.Load() {
+		slot.mu.Unlock()
+		return false
+	}
+	if slot.isHealthyLocked() && slot.userStreamCountLocked() > 0 {
+		slot.mu.Unlock()
+		return false
+	}
+	slot.closeLocked()
+	slot.mu.Unlock()
+	return true
+}
+
+func (p *ClientPool) reapIdleSlotsAndHibernate(now time.Time) {
+	if p.isClosed() {
+		return
+	}
+	p.pruneExpiredWarmEntries()
+	nowNs := now.UnixNano()
+	shrinkAfter := time.Duration(p.idleShrinkAfter.Load())
+	if p.hasActiveUserWork() {
+		p.lastUserActivityNs.Store(nowNs)
+		// Even while slot 0 carries a long-lived stream (e.g. SSH/WebSocket),
+		// independently close idle excess stripe slots (1..N and expressSlot)
+		// that have had zero user streams for >= shrinkAfter.
+		if shrinkAfter > 0 {
+			closedCount := 0
+			for i := 1; i < len(p.slots); i++ {
+				sl := p.slots[i]
+				if sl == nil || !sl.hasSession.Load() {
+					continue
+				}
+				if ls := sl.lastStreamAt.Load(); ls > 0 && nowNs-ls >= int64(shrinkAfter) {
+					if p.closeIdleSlotIfUnused(sl) {
+						closedCount++
+					}
+				}
+			}
+			if p.expressSlot != nil && p.expressSlot.hasSession.Load() {
+				if ls := p.expressSlot.lastStreamAt.Load(); ls > 0 && nowNs-ls >= int64(shrinkAfter) {
+					if p.closeIdleSlotIfUnused(p.expressSlot) {
+						closedCount++
+					}
+				}
+			}
+			if closedCount > 0 {
+				p.expressDialWant.Store(false)
+			}
+		}
+		return
+	}
+	if !p.hasAnyOpenSlot() {
+		return
+	}
+	lastAct := p.lastUserActivityNs.Load()
+	if lastAct <= 0 {
+		// Seed activity from the most recent slot dial/stream timestamp so slots
+		// opened outside OpenStream (e.g. ensureSlotDialed) still respect idle timers.
+		var latest int64
+		for _, sl := range p.slots {
+			if sl == nil || !sl.hasSession.Load() {
+				continue
+			}
+			if ls := sl.lastStreamAt.Load(); ls > latest {
+				latest = ls
+			}
+		}
+		if latest <= 0 {
+			latest = nowNs
+		}
+		p.lastUserActivityNs.CompareAndSwap(0, latest)
+		lastAct = latest
+	}
+	idleFor := time.Duration(nowNs - lastAct)
+
+	// Stage 2: Full endpoint hibernation — release all connections, sockets, and
+	// KCP/smux/UDP buffers for unused endpoints; wake transparently on next request.
+	sleepAfter := time.Duration(p.idleSleepAfter.Load())
+	if sleepAfter > 0 && idleFor >= sleepAfter {
+		p.drainAllWarmEntries()
+		closedCount := 0
+		for _, sl := range p.slots {
+			if p.closeIdleSlotIfUnused(sl) {
+				closedCount++
+			}
+		}
+		if p.closeIdleSlotIfUnused(p.expressSlot) {
+			closedCount++
+		}
+		if closedCount > 0 && !p.hasAnyOpenSlot() {
+			p.slotDialTarget.Store(0)
+			p.expressDialWant.Store(false)
+			p.autoStripeMu.Lock()
+			p.curAutoStripe.Store(1)
+			p.bwStripePrevPipes = 0
+			p.bwStripePrevRateMbps = 0
+			p.autoStripeMu.Unlock()
+			p.reapDrainingSessions(now)
+			if p.fecMemory != nil {
+				go func() { _ = p.FlushFECMemory() }()
+			}
+			p.logf("[pool] node=%s hibernating after %s idle (closed %d slots, 0 active connections)",
+				p.currentServerAddr(), idleFor.Truncate(time.Second), closedCount)
+		}
+		return
+	}
+
+	// Stage 1: Excess stripe contraction — keep slot 0 warm for 0ms interactive
+	// latency, but release unused overflow/stripe slots (1..N and expressSlot).
+	if shrinkAfter > 0 && idleFor >= shrinkAfter {
+		closedCount := 0
+		for i := 1; i < len(p.slots); i++ {
+			if p.closeIdleSlotIfUnused(p.slots[i]) {
+				closedCount++
+			}
+		}
+		if p.closeIdleSlotIfUnused(p.expressSlot) {
+			closedCount++
+		}
+		if closedCount > 0 {
+			if int(p.slotDialTarget.Load()) > 1 {
+				p.slotDialTarget.Store(1)
+			}
+			p.expressDialWant.Store(false)
+			if p.currentCfg().AutoStripeEnabled() {
+				p.autoStripeMu.Lock()
+				if p.curAutoStripe.Load() > 1 {
+					p.curAutoStripe.Store(1)
+				}
+				p.bwStripePrevPipes = 0
+				p.bwStripePrevRateMbps = 0
+				p.autoStripeMu.Unlock()
+			}
+		}
+	}
+}
+
 // RebindTransportLocalNetwork switches a transport.Dialer-backed pool after a local
-// network roaming event or sleep/wake transition and immediately kicks a fresh slot dial.
+// network roaming event or sleep/wake transition. Active pools immediately kick a
+// fresh slot dial; unused/hibernated pools update lazily without opening sockets.
 func (p *ClientPool) RebindTransportLocalNetwork(serverAddr string, ranges []config.PortRange, primary uint16, dialer transport.Dialer, hardReset bool) error {
+	hadLive := p.hasAnyOpenSlot()
 	graceful := !hardReset && len(p.slots) > 1
 	if err := p.UpdateTransportTarget(serverAddr, ranges, primary, dialer, graceful); err != nil {
 		return err
+	}
+	if !hadLive {
+		return nil
 	}
 	want := max(p.activeStripeConns(), 1)
 	if !graceful {
@@ -695,9 +911,34 @@ func (p *ClientPool) drainAllWarmEntries() {
 	for {
 		select {
 		case entry := <-p.warmCh:
+			entry.decWarmCounts()
 			entry.closeAll()
 		default:
 			return
+		}
+	}
+}
+
+func (p *ClientPool) pruneExpiredWarmEntries() {
+	n := len(p.warmCh)
+	for i := 0; i < n; i++ {
+		var entry warmStreamEntry
+		select {
+		case entry = <-p.warmCh:
+		default:
+			return
+		}
+		entry.decWarmCounts()
+		if !entry.isValid(warmStreamMaxAge) {
+			entry.closeAll()
+			continue
+		}
+		entry.incWarmCounts()
+		select {
+		case p.warmCh <- entry:
+		default:
+			entry.decWarmCounts()
+			entry.closeAll()
 		}
 	}
 }
@@ -745,12 +986,16 @@ func (p *ClientPool) UpdateDialerKeepActive(serverAddr string, ports []uint16, n
 }
 
 // RebindLocalNetwork switches the pool to a new local interface/IP mux after a
-// local network roaming event or sleep/wake transition, immediately kicking a
-// fresh slot dial so forwarding recovers without waiting for dead-slot reaping.
+// local network roaming event or sleep/wake transition. Active pools immediately
+// kick a fresh slot dial; unused/hibernated pools update lazily with 0 sockets.
 func (p *ClientPool) RebindLocalNetwork(serverAddr string, ports []uint16, newDialFn DialFakeTCPFunc, dialPortFn DialFakeTCPPortFunc, hardReset bool) error {
+	hadLive := p.hasAnyOpenSlot()
 	graceful := !hardReset && len(p.slots) > 1
 	if err := p.updateTargetPortsMode(serverAddr, ports, newDialFn, dialPortFn, graceful); err != nil {
 		return err
+	}
+	if !hadLive {
+		return nil
 	}
 	want := max(p.activeStripeConns(), 1)
 	if !graceful {
@@ -1258,6 +1503,9 @@ func (p *ClientPool) dialSlotWithExcludeLocked(ctx context.Context, slot *poolSl
 		excludePort = nextExclude
 		if err != nil {
 			lastErr = err
+			if dl, ok := ctx.Deadline(); ok && time.Until(dl) <= backoff+200*time.Millisecond {
+				return lastErr
+			}
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -1324,11 +1572,17 @@ func (p *ClientPool) dialSlotWithExcludeLocked(ctx context.Context, slot *poolSl
 }
 
 func (p *ClientPool) openSlotStream(ctx context.Context, slot *poolSlot) (net.Conn, func() int, func() PipeMetrics, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, nil, err
+	}
 	slot.mu.Lock()
 	defer slot.mu.Unlock()
 
 	if p.isClosed() {
 		return nil, nil, nil, ErrPoolClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, nil, err
 	}
 
 	if slot.isHealthyLocked() && !slot.draining.Load() && !slot.isStalledLocked(time.Now().UnixNano()) {
@@ -1424,6 +1678,7 @@ func (p *ClientPool) drainWarmEntriesForSlot(slot *poolSlot) {
 		default:
 			return
 		}
+		entry.decWarmCounts()
 		refs := false
 		for _, sl := range entry.slots {
 			if sl == slot {
@@ -1435,9 +1690,11 @@ func (p *ClientPool) drainWarmEntriesForSlot(slot *poolSlot) {
 			entry.closeAll()
 			continue
 		}
+		entry.incWarmCounts()
 		select {
 		case p.warmCh <- entry:
 		default:
+			entry.decWarmCounts()
 			entry.closeAll()
 		}
 	}
@@ -1481,8 +1738,11 @@ func (p *ClientPool) maybeRotateIdleSlots(ctx context.Context, now time.Time) {
 	if p.isClosed() {
 		return
 	}
-	idleMinNs := p.slotIdleRotate.Load()
 	nowNs := now.UnixNano()
+	if !p.isRecentlyUsed(nowNs, time.Duration(p.idleShrinkAfter.Load())) {
+		return
+	}
+	idleMinNs := p.slotIdleRotate.Load()
 	for _, slot := range p.slots {
 		if p.isClosed() {
 			return
@@ -1724,7 +1984,7 @@ func (p *ClientPool) reapDeadSlots(now time.Time) {
 	}
 	nowNs := now.UnixNano()
 	needRedial := false
-	redialExpress := false
+	keepWarm := p.isRecentlyUsed(nowNs, time.Duration(p.idleSleepAfter.Load()))
 	var pt *portTracker
 	if target := p.target.Load(); target != nil {
 		pt = target.ports
@@ -1742,7 +2002,7 @@ func (p *ClientPool) reapDeadSlots(now time.Time) {
 		if closed, noRx, tm := p.reapIfSlotDead(slot, nowNs); closed {
 			p.logf("[pool] node=%s closing dead slot (no_rx=%.1fs, inflight=%d, max_xmit=%d)",
 				p.currentServerAddr(), noRx.Seconds(), tm.InFlight, tm.MaxXmit)
-			if i == 0 || i < wantStripe {
+			if keepWarm && (i == 0 || i < wantStripe) {
 				needRedial = true
 			}
 			continue
@@ -1762,14 +2022,10 @@ func (p *ClientPool) reapDeadSlots(now time.Time) {
 		if closed, noRx, tm := p.reapIfSlotDead(p.expressSlot, nowNs); closed {
 			p.logf("[pool] node=%s closing dead slot (no_rx=%.1fs, inflight=%d, max_xmit=%d)",
 				p.currentServerAddr(), noRx.Seconds(), tm.InFlight, tm.MaxXmit)
-			redialExpress = true
 		}
 	}
 	if needRedial && !p.isClosed() {
 		p.kickDialSlots(max(p.activeStripeConns(), 1))
-	}
-	if redialExpress && !p.isClosed() {
-		p.kickDialExpress()
 	}
 }
 
@@ -1853,6 +2109,7 @@ func (p *ClientPool) slotDialerLoop() {
 			return
 		case now := <-healthTicker.C:
 			p.reapDeadSlots(now)
+			p.reapIdleSlotsAndHibernate(now)
 			p.reapDrainingSessions(now)
 			p.maybeHopPorts(bgCtx, now)
 			if p.dropWindowCap.Load() {

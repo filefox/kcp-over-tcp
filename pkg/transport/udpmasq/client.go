@@ -150,8 +150,8 @@ func DialClient(ctx context.Context, cfg ClientConfig) (*ClientConn, error) {
 			return nil, fmt.Errorf("udpmasq: bind udp socket: %w", err)
 		}
 	}
-	_ = udpConn.SetReadBuffer(udpSockBufBytes)
-	_ = udpConn.SetWriteBuffer(udpSockBufBytes)
+	_ = udpConn.SetReadBuffer(udpClientSockBufBytes)
+	_ = udpConn.SetWriteBuffer(udpClientSockBufBytes)
 
 	fp := normalizeFP(cfg.Fingerprint)
 	var scid []byte
@@ -313,7 +313,7 @@ func DialClient(ctx context.Context, cfg ClientConfig) (*ClientConn, error) {
 		keepalive:  keepalive,
 		stableAddr: stableAddr,
 		peerKeyStr: stableAddr.String(),
-		rxCh:       make(chan rxItem, 8192),
+		rxCh:       make(chan rxItem, 2048),
 		hopAckCh:   make(chan uint16, 1),
 		doneCh:     make(chan struct{}),
 	}
@@ -337,7 +337,22 @@ func (c *ClientConn) currentUDPTarget() *net.UDPAddr {
 	return &net.UDPAddr{IP: c.serverIP, Port: int(c.remotePort.Load())}
 }
 
+func (c *ClientConn) drainRxCh() {
+	for {
+		select {
+		case item := <-c.rxCh:
+			putUDPFrame(item.buf)
+		default:
+			return
+		}
+	}
+}
+
 func (c *ClientConn) rxLoop(ctCh chan<- []byte) {
+	defer func() {
+		c.batchSock.releaseRxBuffers()
+		c.drainRxCh()
+	}()
 	var unwrapBuf [2048]byte
 	var plainBuf [2048]byte
 	closeConn := false

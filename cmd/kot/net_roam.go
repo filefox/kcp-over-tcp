@@ -167,7 +167,7 @@ func (r *clientRuntime) handleLocalNetChange(ctx context.Context, ev rawlink.Net
 	sleepWake := ev.Reason == rawlink.NetChangeSleepWake
 
 	for _, item := range items {
-		if item == nil {
+		if item == nil || item.deferredDNS.Load() || !item.serverIP.IsValid() {
 			continue
 		}
 		if !item.useFakeTCP {
@@ -377,7 +377,7 @@ func (r *clientRuntime) handleLocalNetChange(ctx context.Context, ev rawlink.Net
 			r.stateMu.RUnlock()
 			for i, item := range snapshot {
 				if item != nil && item.isDomain {
-					r.refreshEndpointDNS(ctx, i, item)
+					go r.refreshEndpointDNS(ctx, i, item)
 				}
 			}
 		}()

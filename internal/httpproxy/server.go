@@ -58,9 +58,9 @@ func NewServer(listenAddr, username, password string, openStream func(ctx contex
 		DialContext:           s.dialTunnel,
 		DisableCompression:    true,
 		ForceAttemptHTTP2:     false,
-		MaxIdleConns:          128,
-		MaxIdleConnsPerHost:   16,
-		IdleConnTimeout:       60 * time.Second,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       15 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 	return s

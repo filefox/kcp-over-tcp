@@ -70,6 +70,13 @@ func (m *clientDatagramMux) remove(id uint16) {
 	m.fecDec.DeleteSession("cli", id)
 }
 
+func (m *clientDatagramMux) activeCount() int {
+	m.mu.Lock()
+	n := len(m.sessions)
+	m.mu.Unlock()
+	return n
+}
+
 func (m *clientDatagramMux) closeAll() {
 	m.mu.Lock()
 	var all []*clientDatagramSession
@@ -155,6 +162,7 @@ func (s *clientDatagramSession) Send(ap netip.AddrPort, domain string, payload [
 	if s.closed.Load() {
 		return io.ErrClosedPipe
 	}
+	s.pool.touchUserActivity()
 	body, err := encodeDatagramBody(nil, ap, domain, payload)
 	if err != nil {
 		return err
@@ -210,6 +218,13 @@ func (s *clientDatagramSession) closeLocalOnly() {
 		}
 		close(s.doneCh)
 		s.mux.remove(s.id)
+		for {
+			select {
+			case <-s.rxCh:
+			default:
+				return
+			}
+		}
 	})
 }
 
@@ -308,6 +323,7 @@ func (p *ClientPool) writeRawDatagram(frameKind byte, frame []byte) (int, error)
 // active transport is stream-only or the remote server has not negotiated
 // cap2NativeDatagram.
 func (p *ClientPool) OpenDatagram(ctx context.Context) (tunnelproto.DatagramSession, error) {
+	p.touchUserActivity()
 	cfg := p.currentCfg()
 	if !cfg.Datagram.EnabledOrDefault() {
 		return nil, tunnelproto.ErrDatagramUnsupported

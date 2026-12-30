@@ -83,6 +83,24 @@ func (e warmStreamEntry) isValid(maxAge time.Duration) bool {
 	return true
 }
 
+func (e warmStreamEntry) incWarmCounts() {
+	for _, sl := range e.slots {
+		if sl != nil {
+			sl.warmStreams.Add(1)
+		}
+	}
+}
+
+func (e warmStreamEntry) decWarmCounts() {
+	for _, sl := range e.slots {
+		if sl != nil {
+			if sl.warmStreams.Add(-1) < 0 {
+				sl.warmStreams.Store(0)
+			}
+		}
+	}
+}
+
 func (e warmStreamEntry) closeAll() {
 	for _, st := range e.pipes {
 		if st != nil {
@@ -169,12 +187,15 @@ func (p *ClientPool) warmerLoop() {
 			if !ok {
 				break
 			}
+			entry.incWarmCounts()
 			select {
 			case p.warmCh <- entry:
 			case <-p.doneCh:
+				entry.decWarmCounts()
 				entry.closeAll()
 				return
 			default:
+				entry.decWarmCounts()
 				entry.closeAll()
 			}
 		}
@@ -563,6 +584,7 @@ func (p *ClientPool) popWarmStream(wantCount int) (net.Conn, bool) {
 		default:
 			return nil, false
 		}
+		entry.decWarmCounts()
 		if len(entry.pipes) != wantCount || !entry.isValid(warmStreamMaxAge) || (p.currentCfg().AutoStripeEnabled() && entry.hasBusySlot()) {
 			entry.closeAll()
 			continue
@@ -949,6 +971,7 @@ func (p *ClientPool) OpenStream(ctx context.Context) (net.Conn, error) {
 	if p.isClosed() {
 		return nil, ErrPoolClosed
 	}
+	p.touchUserActivity()
 	stripeN := p.activeStripeConns()
 	if stripeN < 2 || len(p.slots) < 2 {
 		return p.openSinglePipeStream(ctx)

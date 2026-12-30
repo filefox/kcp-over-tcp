@@ -18,7 +18,7 @@ import (
 
 const (
 	udpGROBatchSize       = 8
-	udpClientGROBatchSize = 16
+	udpClientGROBatchSize = 4
 	udpStdBatchSize       = 64
 	udpGROBufSize         = 65536
 	udpStdBufSize         = 2048
@@ -26,6 +26,7 @@ const (
 	udpGSOMaxBytes        = 60000
 	udpGROOOBBufSize      = 64
 	udpSockBufBytes       = 8 * 1024 * 1024
+	udpClientSockBufBytes = 2 * 1024 * 1024
 )
 
 type udpBatchSlices struct {
@@ -130,6 +131,14 @@ func newUDPBatchSocketSized(conn *net.UDPConn, isIPv4Only bool, groBatch int) *u
 }
 
 func (b *udpBatchSocket) groActive() bool { return b.groEnabled }
+
+// releaseRxBuffers drops references to per-socket GRO/batch receive buffers
+// after the reader goroutine has exited so GC can immediately reclaim them.
+func (b *udpBatchSocket) releaseRxBuffers() {
+	b.rxMsgs = nil
+	b.rxBufs = nil
+	b.rxOOBs = nil
+}
 
 func parseUDPGROSegmentSize(oob []byte) int {
 	hdrSize := unix.CmsgLen(0)

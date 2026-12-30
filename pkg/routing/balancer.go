@@ -14,7 +14,12 @@ import (
 	"kot/internal/tunnelproto"
 )
 
-const failCooldownDuration = 1500 * time.Millisecond
+const (
+	baseFailCooldownDuration = 3 * time.Second
+	maxFailCooldownDuration  = 30 * time.Second
+	maxCandidateFailoverWait = 4 * time.Second
+	defaultCandidateNoDLWait = 5 * time.Second
+)
 
 // ErrNoEndpoints is returned when no proxy endpoints are configured.
 var ErrNoEndpoints = errors.New("routing: no proxy endpoints available")
@@ -47,17 +52,19 @@ type BalancerStatus struct {
 // Balancer selects the optimal endpoint using lock-free real-time channel
 // telemetry (SRTT, residual loss, effective throughput) with zero probe overhead.
 type Balancer struct {
-	mu       sync.RWMutex
-	strategy string
-	handles  []EndpointHandle
-	failAt   map[string]time.Time
-	rrIdx    atomic.Uint64
+	mu         sync.RWMutex
+	strategy   string
+	handles    []EndpointHandle
+	failUntil  map[string]time.Time
+	failStreak map[string]int
+	rrIdx      atomic.Uint64
 }
 
 // NewBalancer creates a channel-aware Balancer.
 func NewBalancer(strategy string, handles []EndpointHandle) *Balancer {
 	b := &Balancer{
-		failAt: make(map[string]time.Time, len(handles)),
+		failUntil:  make(map[string]time.Time, len(handles)),
+		failStreak: make(map[string]int, len(handles)),
 	}
 	b.Update(strategy, handles)
 	return b
@@ -121,8 +128,8 @@ func (b *Balancer) orderedHandles(preferredName string) (strategy string, ordere
 	strategy = b.strategy
 	handles := make([]EndpointHandle, len(b.handles))
 	copy(handles, b.handles)
-	failCopy := make(map[string]time.Time, len(b.failAt))
-	for k, v := range b.failAt {
+	failCopy := make(map[string]time.Time, len(b.failUntil))
+	for k, v := range b.failUntil {
 		failCopy[k] = v
 	}
 	b.mu.RUnlock()
@@ -164,8 +171,8 @@ func (b *Balancer) orderedHandles(preferredName string) (strategy string, ordere
 			if h.Status != nil {
 				st = h.Status()
 			}
-			ft := failCopy[h.Name]
-			recentFail := !ft.IsZero() && now.Sub(ft) < failCooldownDuration
+			until := failCopy[h.Name]
+			recentFail := !until.IsZero() && now.Before(until)
 			items[i] = scored{h: h, score: ScoreEndpoint(st, recentFail)}
 		}
 		// Insertion sort (small slice) preserves declaration order on exact ties.
@@ -188,14 +195,48 @@ func (b *Balancer) orderedHandles(preferredName string) (strategy string, ordere
 
 func (b *Balancer) markFailed(name string) {
 	b.mu.Lock()
-	b.failAt[name] = time.Now()
+	streak := b.failStreak[name] + 1
+	if streak > 4 {
+		streak = 4
+	}
+	b.failStreak[name] = streak
+	cooldown := baseFailCooldownDuration << uint(streak-1)
+	if cooldown > maxFailCooldownDuration {
+		cooldown = maxFailCooldownDuration
+	}
+	b.failUntil[name] = time.Now().Add(cooldown)
 	b.mu.Unlock()
 }
 
 func (b *Balancer) markOK(name string) {
 	b.mu.Lock()
-	delete(b.failAt, name)
+	delete(b.failUntil, name)
+	delete(b.failStreak, name)
 	b.mu.Unlock()
+}
+
+// candidateContext bounds a non-final failover candidate's dial time so a
+// single blackholed/dead endpoint cannot consume the caller's entire timeout
+// and starve healthy sibling endpoints.
+func candidateContext(parent context.Context, isLast bool) (context.Context, context.CancelFunc) {
+	if isLast {
+		return parent, func() {}
+	}
+	if dl, ok := parent.Deadline(); ok {
+		rem := time.Until(dl)
+		if rem <= 400*time.Millisecond {
+			return parent, func() {}
+		}
+		budget := rem / 2
+		if budget > maxCandidateFailoverWait {
+			budget = maxCandidateFailoverWait
+		}
+		if budget < 400*time.Millisecond {
+			budget = 400 * time.Millisecond
+		}
+		return context.WithTimeout(parent, budget)
+	}
+	return context.WithTimeout(parent, defaultCandidateNoDLWait)
 }
 
 // OpenStream opens a proxy TCP stream on the best available endpoint with automatic failover.
@@ -205,11 +246,13 @@ func (b *Balancer) OpenStream(ctx context.Context, preferred string) (net.Conn, 
 		return nil, "", ErrNoEndpoints
 	}
 	var lastErr error
-	for _, h := range ordered {
+	for i, h := range ordered {
 		if h.OpenStream == nil {
 			continue
 		}
-		conn, err := h.OpenStream(ctx)
+		attemptCtx, cancel := candidateContext(ctx, i == len(ordered)-1)
+		conn, err := h.OpenStream(attemptCtx)
+		cancel()
 		if err == nil {
 			b.markOK(h.Name)
 			return conn, h.Name, nil
@@ -233,11 +276,13 @@ func (b *Balancer) OpenDatagram(ctx context.Context, preferred string) (tunnelpr
 		return nil, "", ErrNoEndpoints
 	}
 	var lastErr error
-	for _, h := range ordered {
+	for i, h := range ordered {
 		if h.OpenDatagram == nil {
 			continue
 		}
-		dg, err := h.OpenDatagram(ctx)
+		attemptCtx, cancel := candidateContext(ctx, i == len(ordered)-1)
+		dg, err := h.OpenDatagram(attemptCtx)
+		cancel()
 		if err == nil {
 			b.markOK(h.Name)
 			return dg, h.Name, nil
@@ -264,8 +309,8 @@ func (b *Balancer) Snapshot() BalancerStatus {
 	strat := b.strategy
 	handles := make([]EndpointHandle, len(b.handles))
 	copy(handles, b.handles)
-	failCopy := make(map[string]time.Time, len(b.failAt))
-	for k, v := range b.failAt {
+	failCopy := make(map[string]time.Time, len(b.failUntil))
+	for k, v := range b.failUntil {
 		failCopy[k] = v
 	}
 	b.mu.RUnlock()
@@ -277,8 +322,8 @@ func (b *Balancer) Snapshot() BalancerStatus {
 		if h.Status != nil {
 			es = h.Status()
 		}
-		ft := failCopy[h.Name]
-		recentFail := !ft.IsZero() && now.Sub(ft) < failCooldownDuration
+		until := failCopy[h.Name]
+		recentFail := !until.IsZero() && now.Before(until)
 		sc := ScoreEndpoint(es, recentFail)
 		st.Scores = append(st.Scores, EndpointScore{
 			Name:         h.Name,

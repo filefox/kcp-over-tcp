@@ -63,7 +63,7 @@ func NewClientMux(link rawlink.RawLink, verifyChecksum bool) *ClientMux {
 		workers = make([]chan muxRXJob, nWorkers)
 		inFlight = make([]atomic.Int32, nWorkers)
 		for i := range workers {
-			workers[i] = make(chan muxRXJob, 4096)
+			workers[i] = make(chan muxRXJob, 1024)
 		}
 	}
 
