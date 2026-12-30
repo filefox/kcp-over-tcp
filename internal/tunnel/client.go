@@ -184,14 +184,24 @@ func (s *poolSlot) isStalledLocked(nowNs int64) bool {
 		return false
 	}
 	lastRx := s.pktSess.LastAuthRxUnixNano()
-	if lastRx <= 0 || nowNs-lastRx < int64(slotStallNoRx) {
+	if lastRx <= 0 {
 		return false
 	}
-	if s.pktSess.IsTLSMode() && slotSilentStallNoRx > 0 && nowNs-lastRx >= int64(slotSilentStallNoRx) {
-		return true
+	noRx := nowNs - lastRx
+	if noRx < int64(slotStallNoRx/2) {
+		return false
 	}
 	tm := s.kcpSess.GetTelemetry()
-	return tm.DeadLink || (tm.InFlight > 0 && tm.MaxXmit >= 5)
+	if tm.DeadLink || (tm.InFlight > 0 && tm.MaxXmit >= 4) {
+		return true
+	}
+	if noRx < int64(slotStallNoRx) {
+		return false
+	}
+	if s.pktSess.IsTLSMode() && slotSilentStallNoRx > 0 && noRx >= int64(slotSilentStallNoRx) {
+		return true
+	}
+	return false
 }
 
 func (s *poolSlot) isDeadLocked(nowNs int64) (dead bool, noRx time.Duration, tm kcp.SessionTelemetry) {

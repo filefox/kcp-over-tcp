@@ -89,9 +89,10 @@ type ClientConn struct {
 	stableAddr *net.UDPAddr
 	peerKeyStr string
 
-	hopProbeMu  sync.Mutex
-	hopWaitPort atomic.Uint32
-	hopAckCh    chan uint16
+	hopProbeMu    sync.Mutex
+	hopWaitPort   atomic.Uint32
+	hopProbeNonce atomic.Uint32
+	hopAckCh      chan uint16
 
 	lastRxNs   atomic.Int64
 	usedPQ     atomic.Bool
@@ -336,9 +337,13 @@ func (c *ClientConn) rxLoop(ctCh chan<- []byte) {
 	var unwrapBuf [2048]byte
 	var plainBuf [2048]byte
 	closeConn := false
+	var batchNowNs int64
 	onPacket := func(from *net.UDPAddr, pkt []byte) {
 		if closeConn || len(pkt) <= 0 {
 			return
+		}
+		if batchNowNs == 0 {
+			batchNowNs = time.Now().UnixNano()
 		}
 		raw, ok := obfsUnwrap(unwrapBuf[:0], pkt, c.obfsKey)
 		if !ok {
@@ -348,14 +353,14 @@ func (c *ClientConn) rxLoop(ctCh chan<- []byte) {
 		if !ok || dcid != c.dcid {
 			return
 		}
-		nowNs := time.Now().UnixNano()
-		fk, pl, _, err := c.dual.open(plainBuf[:0], raw, nowNs)
+		fk, pl, _, err := c.dual.open(plainBuf[:0], raw, batchNowNs)
 		if err != nil {
 			return
 		}
-		c.lastRxNs.Store(nowNs)
+		c.lastRxNs.Store(batchNowNs)
 		if wp := uint16(c.hopWaitPort.Load()); wp != 0 {
-			isHopAck := fk == frameKindTransportCtrl && len(pl) >= pqHdrLen && pl[0] == ctrlOpHopAck
+			isHopAck := fk == frameKindTransportCtrl && len(pl) >= pqHdrLen && pl[0] == ctrlOpHopAck &&
+				binary.BigEndian.Uint32(pl[2:6]) == c.hopProbeNonce.Load()
 			if isHopAck || (from != nil && from.Port == int(wp)) {
 				select {
 				case c.hopAckCh <- wp:
@@ -395,6 +400,7 @@ func (c *ClientConn) rxLoop(ctCh chan<- []byte) {
 		}
 	}
 	for {
+		batchNowNs = 0
 		err := c.batchSock.readBatch(onPacket)
 		if closeConn {
 			_ = c.Close()
@@ -530,6 +536,14 @@ func (c *ClientConn) sendFrameTo(target *net.UDPAddr, frameKind byte, payload []
 
 func (c *ClientConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	for {
+		// Fast-path: pop immediately when rxCh already has data without allocating a timer.
+		select {
+		case item := <-c.rxCh:
+			n := copy(p, item.buf[:item.n])
+			putUDPFrame(item.buf)
+			return n, item.addr, nil
+		default:
+		}
 		dlNs := c.readDL.Load()
 		var timer *time.Timer
 		var timerCh <-chan time.Time
@@ -565,30 +579,34 @@ func (c *ClientConn) ReadBatch(ms []ipv4.Message, _ int) (int, error) {
 	if len(ms) == 0 {
 		return 0, nil
 	}
-	dlNs := c.readDL.Load()
-	var timer *time.Timer
-	var timerCh <-chan time.Time
-	if dlNs > 0 {
-		rem := time.Until(time.Unix(0, dlNs))
-		if rem <= 0 {
-			return 0, osTimeoutErr{}
-		}
-		timer = time.NewTimer(rem)
-		timerCh = timer.C
-	}
 	var first rxItem
 	select {
-	case <-c.doneCh:
-		if timer != nil {
-			timer.Stop()
-		}
-		return 0, io.EOF
 	case first = <-c.rxCh:
-		if timer != nil {
-			timer.Stop()
+	default:
+		dlNs := c.readDL.Load()
+		var timer *time.Timer
+		var timerCh <-chan time.Time
+		if dlNs > 0 {
+			rem := time.Until(time.Unix(0, dlNs))
+			if rem <= 0 {
+				return 0, osTimeoutErr{}
+			}
+			timer = time.NewTimer(rem)
+			timerCh = timer.C
 		}
-	case <-timerCh:
-		return 0, osTimeoutErr{}
+		select {
+		case <-c.doneCh:
+			if timer != nil {
+				timer.Stop()
+			}
+			return 0, io.EOF
+		case first = <-c.rxCh:
+			if timer != nil {
+				timer.Stop()
+			}
+		case <-timerCh:
+			return 0, osTimeoutErr{}
+		}
 	}
 	n := copy(ms[0].Buffers[0], first.buf[:first.n])
 	ms[0].N = n
@@ -681,23 +699,30 @@ func (c *ClientConn) HopPort(ctx context.Context, nextPort uint16) error {
 		}
 	}
 drained:
-	c.hopWaitPort.Store(uint32(nextPort))
-	defer c.hopWaitPort.Store(0)
-
-	target := &net.UDPAddr{IP: c.serverIP, Port: int(nextPort)}
 	var probe [pqHdrLen]byte
 	probe[0] = ctrlOpHopProbe
 	_, _ = rand.Read(probe[2:6])
+	c.hopProbeNonce.Store(binary.BigEndian.Uint32(probe[2:6]))
+	c.hopWaitPort.Store(uint32(nextPort))
+	defer func() {
+		c.hopWaitPort.Store(0)
+		c.hopProbeNonce.Store(0)
+	}()
+
+	target := &net.UDPAddr{IP: c.serverIP, Port: int(nextPort)}
 
 	if _, err := c.sendFrameTo(target, frameKindTransportCtrl, probe[:]); err != nil {
 		return err
 	}
-	maxWait := 1200 * time.Millisecond
+	maxWait := 1800 * time.Millisecond
 	totalTimer := time.NewTimer(maxWait)
 	defer totalTimer.Stop()
-	retryTimer := time.NewTimer(300 * time.Millisecond)
-	defer retryTimer.Stop()
-	retryCh := retryTimer.C
+	retry1 := time.NewTimer(300 * time.Millisecond)
+	defer retry1.Stop()
+	retry2 := time.NewTimer(750 * time.Millisecond)
+	defer retry2.Stop()
+	retry1Ch := retry1.C
+	retry2Ch := retry2.C
 
 	for {
 		select {
@@ -707,12 +732,19 @@ drained:
 				c.targetAddr.Store(target)
 				return nil
 			}
-		case <-retryCh:
-			retryCh = nil
+		case <-retry1Ch:
+			retry1Ch = nil
+			_, _ = c.sendFrameTo(target, frameKindTransportCtrl, probe[:])
+		case <-retry2Ch:
+			retry2Ch = nil
 			_, _ = c.sendFrameTo(target, frameKindTransportCtrl, probe[:])
 		case <-totalTimer.C:
+			// Snap the server's return socket back to the current port in case
+			// the probe reached the server but the reply was asymmetrically blocked.
+			c.ProbeKeepalive()
 			return errors.New("udpmasq: hop target port unreachable")
 		case <-ctx.Done():
+			c.ProbeKeepalive()
 			return errors.New("udpmasq: hop target port unreachable")
 		case <-c.doneCh:
 			return io.EOF

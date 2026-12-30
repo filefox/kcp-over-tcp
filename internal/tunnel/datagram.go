@@ -301,9 +301,9 @@ func (e *datagramFECEncoder) desiredStrideLocked() int {
 		}
 		loss := e.lossFn()
 		switch {
-		case loss > 0.10:
+		case loss > 0.08:
 			return 2
-		case loss >= 0.02:
+		case loss >= 0.005:
 			return 4
 		default:
 			return 0

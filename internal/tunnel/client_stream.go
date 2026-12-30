@@ -335,6 +335,12 @@ func (p *ClientPool) activeStripeConns() int {
 		p.bwStripePrevRateMbps = 0
 	} else {
 		lossWant := desiredLossStripePipes(cur, loss, capMbps, srttMs)
+		// Step loss-driven expansion gradually (e.g. 1->3->4->6->8 instead of
+		// leaping 2->8 in one tick) to avoid bursting 6 simultaneous handshakes
+		// into an ISP UDP flood policer.
+		if lossWant > cur && cur >= 2 {
+			lossWant = nextAutoStripeStep(cur, lossWant, srttMs >= 100 && refCap >= 300)
+		}
 		var bwWant int
 		bwWant, bwReverted = p.desiredBWStripePipesLocked(serverAddr, now, cur, m, loss, refCap)
 		want = max(lossWant, bwWant)
@@ -738,7 +744,7 @@ func (p *ClientPool) tryOpenAutoStripeFastPath(ctx context.Context, stripeN int)
 	unhealthyCount := 0
 	for i := 0; i < stripeN; i++ {
 		healthy, busy, suspect, score, nStreams := p.slots[i].inspectWithState(true)
-		if !healthy {
+		if !healthy || p.slots[i].isDegradedForStripe() {
 			unhealthyCount++
 			continue
 		}

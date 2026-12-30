@@ -149,13 +149,21 @@ func TestUDPMasqHandshakeDatagramReplayAndMasquerade(t *testing.T) {
 		t.Fatalf("post-pq echo failed: %q err=%v", string(rbuf[:rn]), err)
 	}
 
-	// Direct unit test for 256-bit replay window.
-	var rw replayWin256
+	// Direct unit test for 4096-packet O(1) sliding replay window (RFC 6479).
+	var rw replayWin
 	if !rw.checkAndAccept(10) || rw.checkAndAccept(10) {
 		t.Fatal("replay window failed duplicate check")
 	}
-	if !rw.checkAndAccept(300) || rw.checkAndAccept(10) {
-		t.Fatal("replay window failed stale check")
+	// Moderate 300-packet reorder (common on high-rate UDP) must be accepted.
+	if !rw.checkAndAccept(300) || !rw.checkAndAccept(15) {
+		t.Fatal("replay window rejected valid 285-packet reorder")
+	}
+	// Stale packet older than 4096 window must be rejected.
+	if !rw.checkAndAccept(4200) || rw.checkAndAccept(10) || rw.checkAndAccept(100) {
+		t.Fatal("replay window failed 4096-packet stale rejection")
+	}
+	if !rw.checkAndAccept(4200-4095) || rw.checkAndAccept(4200-4096) {
+		t.Fatal("replay window boundary check failed")
 	}
 }
 
@@ -887,5 +895,65 @@ func TestUDPMasqHopPortProbesBeforeSwitch(t *testing.T) {
 	rn, _, err := cli.ReadFrom(buf)
 	if err != nil || string(buf[:rn]) != "reply-from-p2" {
 		t.Fatalf("client failed to receive reply after hop: n=%d err=%v got=%q", rn, err, buf[:rn])
+	}
+}
+
+func TestUDPMasqInitRespCacheReemitsOnRetransmit(t *testing.T) {
+	psk := []byte("init-cache-retransmit-psk")
+	srv, err := ListenServer(ServerConfig{
+		ListenIP:   netip.MustParseAddr("127.0.0.1"),
+		ListenPort: 0,
+		PSK:        psk,
+		Cipher:     "auto",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	port := srv.BoundPorts()[0]
+
+	var dcid [dcidLen]byte
+	_, _ = rand.Read(dcid[:])
+	flight, _, _, _, err := buildQUICClientInitialFlight(psk, dcid[:], nil, cipherIDAuto, "www.microsoft.com", "chrome", false, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	uc, err := net.ListenUDP("udp4", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer uc.Close()
+	srvAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(port)}
+
+	// Send Initial flight #1 and drain ServerHello response.
+	for _, dg := range flight {
+		if _, err := uc.WriteToUDP(dg, srvAddr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	buf := make([]byte, 2048)
+	_ = uc.SetReadDeadline(time.Now().Add(time.Second))
+	if _, _, err := uc.ReadFromUDP(buf); err != nil {
+		t.Fatalf("expected initial ServerHello: %v", err)
+	}
+	// Drain any remaining fragments of flight #1 response.
+	_ = uc.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
+	for {
+		if _, _, err := uc.ReadFromUDP(buf); err != nil {
+			break
+		}
+	}
+
+	// Retransmit the EXACT same Initial flight (simulating lost ServerHello fragment):
+	// server must re-emit cached ServerHello instead of dropping in replay cache!
+	for _, dg := range flight {
+		if _, err := uc.WriteToUDP(dg, srvAddr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = uc.SetReadDeadline(time.Now().Add(time.Second))
+	n, _, err := uc.ReadFromUDP(buf)
+	if err != nil || n == 0 {
+		t.Fatalf("expected cached ServerHello re-emission on Initial retransmit, got n=%d err=%v", n, err)
 	}
 }

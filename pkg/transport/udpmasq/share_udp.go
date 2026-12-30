@@ -230,6 +230,16 @@ func (s *ServerConn) handleSharedInitial(src *net.UDPAddr, localIP netip.Addr, l
 	var nonce16 [16]byte
 	copy(nonce16[:12], req.cliNonce[:])
 	if s.nonces.seenOrAdd(nonce16, now) {
+		if cached, ok := s.lookupInitResp(nonce16, now); ok {
+			ipCopy := localIP.Unmap()
+			for _, wp := range cached {
+				_ = s.sendSharedInitialReply(ipCopy, localPort, src, obfsWrap(wp, rt.obfs))
+			}
+			if pktMark == shareHijackMark {
+				return ShareUDPConsume
+			}
+			return ShareUDPConsumeMark
+		}
 		return ShareUDPPassMark
 	}
 	cliPub, err := ecdh.X25519().NewPublicKey(req.x25519Pub[:])
@@ -290,6 +300,7 @@ func (s *ServerConn) handleSharedInitial(src *net.UDPAddr, localIP netip.Addr, l
 	s.byDCID[peer.dcid] = peer
 	s.byStable[peer.stableKey] = peer
 	s.mu.Unlock()
+	s.storeInitResp(nonce16, respPkts, now)
 
 	for _, wp := range respPkts {
 		_ = s.sendSharedInitialReply(ipCopy, localPort, src, obfsWrap(wp, rt.obfs))

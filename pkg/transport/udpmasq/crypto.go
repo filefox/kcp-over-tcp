@@ -12,10 +12,12 @@ import (
 	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	mathrandv2 "math/rand/v2"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -56,9 +58,11 @@ const (
 	// Short header layout (RFC 9001 §5.4): [1B HP-flags][8B dcid][4B HP-PN]
 	shortHdrPNLen = 4
 	shortHdrLen   = 1 + dcidLen + shortHdrPNLen // 13
-	aeadTagLen    = 16
-	obfsSaltLen   = 8
-	maxReplayWin  = 256
+	aeadTagLen     = 16
+	obfsSaltLen    = 8
+	replayWinWords = 64
+	replayWinMask  = replayWinWords - 1
+	maxReplayWin   = replayWinWords * 64 // 4096-packet O(1) sliding window (RFC 6479 / WireGuard)
 
 	// Internal transport-control frame kind for background ML-KEM-768 rekey and hop probes.
 	frameKindTransportCtrl byte = 0x06
@@ -162,26 +166,43 @@ func newAEADByID(id byte, key [32]byte) (cipher.AEAD, error) {
 	}
 }
 
+var obfsSaltRNGPool = sync.Pool{
+	New: func() any {
+		var seed [32]byte
+		_, _ = rand.Read(seed[:])
+		return mathrandv2.NewChaCha8(seed)
+	},
+}
+
+func fillObfsSalt(dst []byte) {
+	rng := obfsSaltRNGPool.Get().(*mathrandv2.ChaCha8)
+	binary.LittleEndian.PutUint64(dst[:8], rng.Uint64())
+	obfsSaltRNGPool.Put(rng)
+}
+
 func applyXORMask(dst, src []byte, obfsKey string, salt [obfsSaltLen]byte) {
 	// Derive 32-byte blocks via SHA-256 CTR with domain separator "kot-udp-v2-obfs".
-	h := sha256.New()
-	var ctrBuf [4]byte
-	var block [32]byte
+	// Build the fixed input prefix once onto a stack buffer (0 heap allocations)
+	// and use SIMD-accelerated subtle.XORBytes.
+	prefixLen := len(domainObfs) + len(obfsKey) + obfsSaltLen
+	var stackIn [256]byte
+	var in []byte
+	if prefixLen+4 <= len(stackIn) {
+		in = stackIn[:prefixLen+4]
+	} else {
+		in = make([]byte, prefixLen+4)
+	}
+	n := copy(in, domainObfs)
+	n += copy(in[n:], obfsKey)
+	n += copy(in[n:], salt[:])
 	for off := 0; off < len(src); off += 32 {
-		h.Reset()
-		h.Write([]byte(domainObfs))
-		h.Write([]byte(obfsKey))
-		h.Write(salt[:])
-		binary.BigEndian.PutUint32(ctrBuf[:], uint32(off/32))
-		h.Write(ctrBuf[:])
-		h.Sum(block[:0])
+		binary.BigEndian.PutUint32(in[n:n+4], uint32(off/32))
+		block := sha256.Sum256(in)
 		end := off + 32
 		if end > len(src) {
 			end = len(src)
 		}
-		for i := off; i < end; i++ {
-			dst[i] = src[i] ^ block[i-off]
-		}
+		subtle.XORBytes(dst[off:end], src[off:end], block[:end-off])
 	}
 }
 
@@ -200,7 +221,7 @@ func obfsWrapInto(dst, pkt []byte, obfsKey string) []byte {
 	} else {
 		out = make([]byte, need)
 	}
-	_, _ = rand.Read(out[:obfsSaltLen])
+	fillObfsSalt(out[:obfsSaltLen])
 	var salt [obfsSaltLen]byte
 	copy(salt[:], out[:obfsSaltLen])
 	applyXORMask(out[obfsSaltLen:], pkt, obfsKey, salt)
@@ -297,54 +318,55 @@ func deriveSessionKeys(domain string, ikm, salt []byte, isClient bool) (epochKey
 	return ek, nil
 }
 
-// replayWin256 is a 256-packet sliding anti-replay window guarded by the epoch mutex.
-type replayWin256 struct {
+// replayWin is a 4096-packet O(1) ring-buffer anti-replay window (RFC 6479 / WireGuard)
+// guarded by the epoch RX mutex. Handles ~140ms of packet reordering at 300 Mbps.
+type replayWin struct {
 	init   bool
 	maxSeq uint64
-	bits   [4]uint64
+	bits   [replayWinWords]uint64
 }
 
-func (w *replayWin256) checkAndAccept(seq uint64) bool {
+func (w *replayWin) isTooOldOrDup(seq uint64) bool {
+	if !w.init || seq > w.maxSeq {
+		return false
+	}
+	if w.maxSeq-seq >= maxReplayWin {
+		return true
+	}
+	return (w.bits[(seq>>6)&replayWinMask] & (uint64(1) << (seq & 63))) != 0
+}
+
+func (w *replayWin) checkAndAccept(seq uint64) bool {
 	if !w.init {
 		w.init = true
 		w.maxSeq = seq
-		w.bits[0] = 1
+		w.bits[(seq>>6)&replayWinMask] = uint64(1) << (seq & 63)
 		return true
 	}
 	if seq > w.maxSeq {
-		shift := seq - w.maxSeq
-		if shift >= maxReplayWin {
-			w.bits = [4]uint64{1, 0, 0, 0}
+		oldWord := w.maxSeq >> 6
+		newWord := seq >> 6
+		diffWords := newWord - oldWord
+		if diffWords >= replayWinWords {
+			clear(w.bits[:])
 		} else {
-			wordShift := shift / 64
-			bitShift := shift % 64
-			var nb [4]uint64
-			for i := 0; i < 4; i++ {
-				src := i - int(wordShift)
-				if src >= 0 {
-					nb[i] |= w.bits[src] << bitShift
-				}
-				if bitShift > 0 && src-1 >= 0 {
-					nb[i] |= w.bits[src-1] >> (64 - bitShift)
-				}
+			for i := uint64(1); i <= diffWords; i++ {
+				w.bits[(oldWord+i)&replayWinMask] = 0
 			}
-			nb[0] |= 1
-			w.bits = nb
 		}
+		w.bits[newWord&replayWinMask] |= uint64(1) << (seq & 63)
 		w.maxSeq = seq
 		return true
 	}
-	diff := w.maxSeq - seq
-	if diff >= maxReplayWin {
+	if w.maxSeq-seq >= maxReplayWin {
 		return false
 	}
-	word := diff / 64
-	bit := diff % 64
-	mask := uint64(1) << bit
-	if w.bits[word]&mask != 0 {
+	idx := (seq >> 6) & replayWinMask
+	mask := uint64(1) << (seq & 63)
+	if w.bits[idx]&mask != 0 {
 		return false
 	}
-	w.bits[word] |= mask
+	w.bits[idx] |= mask
 	return true
 }
 
@@ -361,11 +383,10 @@ type epochState struct {
 	rxHP       cipher.Block
 	baseSecret [32]byte
 
-	txMu      sync.Mutex
-	txCounter uint64
+	txCounter atomic.Uint64
 
 	rxMu     sync.Mutex
-	rxReplay replayWin256
+	rxReplay replayWin
 }
 
 func newEpochState(epoch byte, dcid [dcidLen]byte, cipherID byte, ek epochKeys) (*epochState, error) {
@@ -416,14 +437,11 @@ func makeNonce(iv [12]byte, seq uint64) [12]byte {
 }
 
 func (e *epochState) seal(dst []byte, frameKind byte, payload []byte) ([]byte, error) {
-	e.txMu.Lock()
-	seq := e.txCounter
-	if seq == ^uint64(0) {
-		e.txMu.Unlock()
+	next := e.txCounter.Add(1)
+	if next == 0 {
 		return nil, errCounterLimit
 	}
-	e.txCounter++
-	e.txMu.Unlock()
+	seq := next - 1
 
 	// Add subtle length jitter on small frames (0..24B) while keeping bulk frames exact.
 	padLen := 0
@@ -505,17 +523,25 @@ func (e *epochState) open(dst, pkt []byte) (frameKind byte, payload []byte, err 
 			seq -= 0x100000000
 		}
 	}
-	nonce := makeNonce(e.rxIV, seq)
-	plain, err := e.rxAEAD.Open(dst[:0], nonce[:], pkt[shortHdrLen:], hdr[:])
-	if err != nil {
-		e.rxMu.Unlock()
-		return 0, nil, errAuthFailed
-	}
-	if !e.rxReplay.checkAndAccept(seq) {
+	// Fast pre-decrypt reject for stale/duplicate packets (RFC 6479).
+	if e.rxReplay.isTooOldOrDup(seq) {
 		e.rxMu.Unlock()
 		return 0, nil, errReplay
 	}
 	e.rxMu.Unlock()
+
+	nonce := makeNonce(e.rxIV, seq)
+	plain, err := e.rxAEAD.Open(dst[:0], nonce[:], pkt[shortHdrLen:], hdr[:])
+	if err != nil {
+		return 0, nil, errAuthFailed
+	}
+
+	e.rxMu.Lock()
+	accepted := e.rxReplay.checkAndAccept(seq)
+	e.rxMu.Unlock()
+	if !accepted {
+		return 0, nil, errReplay
+	}
 	if len(plain) < 2 {
 		return 0, nil, errShortPacket
 	}

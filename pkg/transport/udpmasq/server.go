@@ -55,6 +55,11 @@ type pendingQUICInit struct {
 	createdAt time.Time
 }
 
+type cachedInitResp struct {
+	pkts      [][]byte
+	expiresAt time.Time
+}
+
 type serverPeer struct {
 	dcid       [dcidLen]byte
 	stableAddr *net.UDPAddr // handed to KCP / PacedPacketConn; immutable for session lifetime
@@ -92,11 +97,13 @@ type ServerConn struct {
 
 	rtCfg atomic.Pointer[runtimeCfg]
 
-	mu           sync.RWMutex
-	byDCID       map[[dcidLen]byte]*serverPeer
-	byStable     map[string]*serverPeer
-	pendingMu    sync.Mutex
-	pendingInits map[string]*pendingQUICInit
+	mu            sync.RWMutex
+	byDCID        map[[dcidLen]byte]*serverPeer
+	byStable      map[string]*serverPeer
+	pendingMu     sync.Mutex
+	pendingInits  map[string]*pendingQUICInit
+	initRespMu    sync.Mutex
+	initRespCache map[[16]byte]cachedInitResp
 
 	dgHandler    atomic.Pointer[transport.DatagramHandler]
 	closeHandler atomic.Pointer[func(net.Addr)]
@@ -194,10 +201,11 @@ func ListenServer(cfg ServerConfig) (*ServerConn, error) {
 		sessTimeout: st,
 		masq:        newMasqueradeRelay(cfg.MasqueradeAddr),
 		nonces:      newNonceReplayCache(),
-		byDCID:       make(map[[dcidLen]byte]*serverPeer),
-		byStable:     make(map[string]*serverPeer),
-		pendingInits: make(map[string]*pendingQUICInit),
-		rxCh:         make(chan rxItem, 8192),
+		byDCID:        make(map[[dcidLen]byte]*serverPeer),
+		byStable:      make(map[string]*serverPeer),
+		pendingInits:  make(map[string]*pendingQUICInit),
+		initRespCache: make(map[[16]byte]cachedInitResp),
+		rxCh:          make(chan rxItem, 8192),
 		doneCh:       make(chan struct{}),
 	}
 	s.rtCfg.Store(&runtimeCfg{
@@ -245,14 +253,55 @@ func (s *ServerConn) UpdateRuntimeConfig(psk []byte, cipherName, obfs, masquerad
 	}
 }
 
+func (s *ServerConn) lookupInitResp(nonce [16]byte, now time.Time) ([][]byte, bool) {
+	s.initRespMu.Lock()
+	defer s.initRespMu.Unlock()
+	ent, ok := s.initRespCache[nonce]
+	if !ok || !now.Before(ent.expiresAt) {
+		if ok {
+			delete(s.initRespCache, nonce)
+		}
+		return nil, false
+	}
+	return ent.pkts, true
+}
+
+func (s *ServerConn) storeInitResp(nonce [16]byte, pkts [][]byte, now time.Time) {
+	s.initRespMu.Lock()
+	defer s.initRespMu.Unlock()
+	if len(s.initRespCache) >= 512 {
+		for k, v := range s.initRespCache {
+			if !now.Before(v.expiresAt) {
+				delete(s.initRespCache, k)
+			}
+		}
+		if len(s.initRespCache) >= 512 {
+			for k := range s.initRespCache {
+				delete(s.initRespCache, k)
+				if len(s.initRespCache) < 256 {
+					break
+				}
+			}
+		}
+	}
+	s.initRespCache[nonce] = cachedInitResp{
+		pkts:      pkts,
+		expiresAt: now.Add(3 * time.Second),
+	}
+}
+
 func (s *ServerConn) readLoop(sock *net.UDPConn) {
 	defer s.wg.Done()
 	bs := s.sockBatches[sock]
 	var unwrapBuf [2048]byte
 	var plainBuf [2048]byte
+	var batchNowNs int64
 	onPacket := func(src *net.UDPAddr, rawPkt []byte) {
 		if len(rawPkt) <= 0 {
 			return
+		}
+		if batchNowNs == 0 {
+			batchNowNs = time.Now().UnixNano()
 		}
 		rt := s.rtCfg.Load()
 		pkt, ok := obfsUnwrap(unwrapBuf[:0], rawPkt, rt.obfs)
@@ -282,8 +331,7 @@ func (s *ServerConn) readLoop(sock *net.UDPConn) {
 			s.masq.forward(sock, src, rawPkt)
 			return
 		}
-		nowNs := time.Now().UnixNano()
-		fk, pl, usedEpoch, err := peer.dual.open(plainBuf[:0], pkt, nowNs)
+		fk, pl, usedEpoch, err := peer.dual.open(plainBuf[:0], pkt, batchNowNs)
 		if err != nil {
 			if err != errReplay {
 				s.masq.forward(sock, src, rawPkt)
@@ -292,13 +340,16 @@ func (s *ServerConn) readLoop(sock *net.UDPConn) {
 		}
 		// Seamless client port hopping & NAT migration: update return socket and remote
 		// UDP address atomically while keeping peer.stableAddr fixed for KCP/PacedPacketConn.
-		peer.lastRxNs.Store(nowNs)
+		peer.lastRxNs.Store(batchNowNs)
 		curTX := peer.txAddr.Load()
 		if curTX == nil || curTX.Port != src.Port || !curTX.IP.Equal(src.IP) {
 			peer.txAddr.Store(cloneUDPAddr(src))
 		}
 		if peer.txSock.Load() != sock {
 			peer.txSock.Store(sock)
+		}
+		if peer.sharedDstPort.Load() != 0 {
+			peer.sharedDstPort.Store(0)
 		}
 		if usedEpoch == 1 && !peer.pqAcked.Swap(true) {
 			peer.pqMu.Lock()
@@ -311,6 +362,7 @@ func (s *ServerConn) readLoop(sock *net.UDPConn) {
 		s.processPeerFrame(peer, fk, pl, rt)
 	}
 	for {
+		batchNowNs = 0
 		err := bs.readBatch(onPacket)
 		if err != nil {
 			if s.closed.Load() {
@@ -390,6 +442,14 @@ func (s *ServerConn) handleInitial(sock *net.UDPConn, src *net.UDPAddr, pkt, raw
 	var nonce16 [16]byte
 	copy(nonce16[:12], req.cliNonce[:])
 	if s.nonces.seenOrAdd(nonce16, now) {
+		// Client retransmitted Initial because a ServerHello fragment was lost;
+		// re-emit the cached ServerHello within the 3s grace window instead of dropping.
+		if cached, ok := s.lookupInitResp(nonce16, now); ok {
+			for _, wp := range cached {
+				_, _ = sock.WriteToUDP(obfsWrap(wp, rt.obfs), src)
+			}
+			return true
+		}
 		for _, rp := range flushRaw {
 			s.masq.forward(sock, src, rp)
 		}
@@ -450,6 +510,7 @@ func (s *ServerConn) handleInitial(sock *net.UDPConn, src *net.UDPAddr, pkt, raw
 	s.byDCID[peer.dcid] = peer
 	s.byStable[peer.stableKey] = peer
 	s.mu.Unlock()
+	s.storeInitResp(nonce16, respPkts, now)
 
 	for _, wp := range respPkts {
 		_, _ = sock.WriteToUDP(obfsWrap(wp, rt.obfs), src)
@@ -615,12 +676,19 @@ func (s *ServerConn) gcLoop() {
 			var expired []*pendingQUICInit
 			s.pendingMu.Lock()
 			for k, pe := range s.pendingInits {
-				if now.Sub(pe.createdAt) >= 200*time.Millisecond {
+				if now.Sub(pe.createdAt) >= 3*time.Second {
 					expired = append(expired, pe)
 					delete(s.pendingInits, k)
 				}
 			}
 			s.pendingMu.Unlock()
+			s.initRespMu.Lock()
+			for k, v := range s.initRespCache {
+				if !now.Before(v.expiresAt) {
+					delete(s.initRespCache, k)
+				}
+			}
+			s.initRespMu.Unlock()
 			for _, pe := range expired {
 				for _, rp := range pe.rawPkts {
 					s.masq.forward(pe.sock, pe.src, rp)
@@ -632,6 +700,13 @@ func (s *ServerConn) gcLoop() {
 
 func (s *ServerConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	for {
+		select {
+		case item := <-s.rxCh:
+			n := copy(p, item.buf[:item.n])
+			putUDPFrame(item.buf)
+			return n, item.addr, nil
+		default:
+		}
 		dlNs := s.readDL.Load()
 		var timer *time.Timer
 		var timerCh <-chan time.Time
@@ -667,30 +742,34 @@ func (s *ServerConn) ReadBatch(ms []ipv4.Message, _ int) (int, error) {
 	if len(ms) == 0 {
 		return 0, nil
 	}
-	dlNs := s.readDL.Load()
-	var timer *time.Timer
-	var timerCh <-chan time.Time
-	if dlNs > 0 {
-		rem := time.Until(time.Unix(0, dlNs))
-		if rem <= 0 {
-			return 0, osTimeoutErr{}
-		}
-		timer = time.NewTimer(rem)
-		timerCh = timer.C
-	}
 	var first rxItem
 	select {
-	case <-s.doneCh:
-		if timer != nil {
-			timer.Stop()
-		}
-		return 0, io.EOF
 	case first = <-s.rxCh:
-		if timer != nil {
-			timer.Stop()
+	default:
+		dlNs := s.readDL.Load()
+		var timer *time.Timer
+		var timerCh <-chan time.Time
+		if dlNs > 0 {
+			rem := time.Until(time.Unix(0, dlNs))
+			if rem <= 0 {
+				return 0, osTimeoutErr{}
+			}
+			timer = time.NewTimer(rem)
+			timerCh = timer.C
 		}
-	case <-timerCh:
-		return 0, osTimeoutErr{}
+		select {
+		case <-s.doneCh:
+			if timer != nil {
+				timer.Stop()
+			}
+			return 0, io.EOF
+		case first = <-s.rxCh:
+			if timer != nil {
+				timer.Stop()
+			}
+		case <-timerCh:
+			return 0, osTimeoutErr{}
+		}
 	}
 	n := copy(ms[0].Buffers[0], first.buf[:first.n])
 	ms[0].N = n
