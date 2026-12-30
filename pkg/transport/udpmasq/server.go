@@ -536,7 +536,11 @@ func (s *ServerConn) processPeerFrame(peer *serverPeer, fk byte, pl []byte, rt *
 			(*fnPtr)(peer.stableAddr, fk, pl)
 		}
 	case transport.FrameKindKeepalive:
-		// Refreshed lastRxNs and return addr/sock above.
+		// Echo a 1-byte pong (marker=1) when client sends a keepalive ping (marker=0)
+		// so idle client slots refresh lastRxNs without ping-pong loops.
+		if len(pl) == 0 || pl[0] == 0 {
+			_, _ = s.sendPeerFrame(peer, transport.FrameKindKeepalive, []byte{1}, rt.obfs)
+		}
 	case transport.FrameKindCloseNotify:
 		s.removePeer(peer, true)
 	case frameKindTransportCtrl:

@@ -75,10 +75,12 @@ type udpBatchSocket struct {
 	rxBufs [][]byte
 	rxOOBs [][]byte
 
-	writeMu sync.Mutex
-	txMsgs  []ipv4.Message
-	gsoBuf  [udpGSOMaxBytes]byte
-	gsoOOB  [32]byte
+	writeMu      sync.Mutex
+	txMsgs       []ipv4.Message
+	ctrlPkts     [][]byte
+	dataPkts     [][]byte
+	gsoBuf       [udpGSOMaxBytes]byte
+	gsoOOB       [32]byte
 }
 
 func newUDPBatchSocket(conn *net.UDPConn, isIPv4Only bool) *udpBatchSocket {
@@ -249,11 +251,47 @@ func (b *udpBatchSocket) writeBatchTo(addr *net.UDPAddr, pkts [][]byte) (int, er
 	b.writeMu.Lock()
 	defer b.writeMu.Unlock()
 
-	if b.gsoDisabled.Load() {
-		return b.writeSendmmsgLocked(addr, pkts)
+	// RFC 3449 ACK prioritization + unbroken UDP_SEGMENT GSO trains:
+	// when a batch mixes tiny control/ACK frames (<=128B) with larger data
+	// segments, emit tiny frames first in one sendmmsg call so KCP ACKs skip
+	// behind-data queueing AND do not fragment contiguous GSO trains.
+	sent := 0
+	if len(pkts) >= 3 {
+		hasCtrl, hasData := false, false
+		for _, p := range pkts {
+			if len(p) <= 128 {
+				hasCtrl = true
+			} else {
+				hasData = true
+			}
+			if hasCtrl && hasData {
+				break
+			}
+		}
+		if hasCtrl && hasData {
+			b.ctrlPkts = b.ctrlPkts[:0]
+			b.dataPkts = b.dataPkts[:0]
+			for _, p := range pkts {
+				if len(p) <= 128 {
+					b.ctrlPkts = append(b.ctrlPkts, p)
+				} else {
+					b.dataPkts = append(b.dataPkts, p)
+				}
+			}
+			cn, cerr := b.writeSendmmsgLocked(addr, b.ctrlPkts)
+			sent += cn
+			if cerr != nil {
+				return sent, cerr
+			}
+			pkts = b.dataPkts
+		}
 	}
 
-	sent := 0
+	if b.gsoDisabled.Load() {
+		n, err := b.writeSendmmsgLocked(addr, pkts)
+		return sent + n, err
+	}
+
 	i := 0
 	for i < len(pkts) {
 		segLen := len(pkts[i])

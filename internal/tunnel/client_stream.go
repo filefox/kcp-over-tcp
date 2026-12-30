@@ -335,9 +335,9 @@ func (p *ClientPool) activeStripeConns() int {
 		p.bwStripePrevRateMbps = 0
 	} else {
 		lossWant := desiredLossStripePipes(cur, loss, capMbps, srttMs)
-		// Step loss-driven expansion gradually (e.g. 1->3->4->6->8 instead of
-		// leaping 2->8 in one tick) to avoid bursting 6 simultaneous handshakes
-		// into an ISP UDP flood policer.
+		// Step loss-driven expansion gradually once already multi-piped (cur >= 2,
+		// e.g. 2->3->4->6->8 instead of leaping 2->8 in one tick) while keeping
+		// single-pipe cold-start jumps responsive for high-loss links.
 		if lossWant > cur && cur >= 2 {
 			lossWant = nextAutoStripeStep(cur, lossWant, srttMs >= 100 && refCap >= 300)
 		}

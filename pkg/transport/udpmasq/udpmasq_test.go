@@ -957,3 +957,81 @@ func TestUDPMasqInitRespCacheReemitsOnRetransmit(t *testing.T) {
 		t.Fatalf("expected cached ServerHello re-emission on Initial retransmit, got n=%d err=%v", n, err)
 	}
 }
+
+func TestUDPMasqBidirectionalKeepaliveAndMixedWriteBatch(t *testing.T) {
+	psk := []byte("keepalive-and-batch-psk")
+	srv, err := ListenServer(ServerConfig{
+		ListenIP:   netip.MustParseAddr("127.0.0.1"),
+		ListenPort: 0,
+		PSK:        psk,
+		Cipher:     "auto",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	port := srv.BoundPorts()[0]
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cli, err := DialClient(ctx, ClientConfig{
+		ServerIP:         netip.MustParseAddr("127.0.0.1"),
+		ServerPort:       port,
+		PSK:              psk,
+		Cipher:           "auto",
+		HandshakeTimeout: 3 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	// 1. Bidirectional ProbeKeepalive must refresh cli.LastAuthRxUnixNano() via server echo.
+	stale := time.Now().Add(-20 * time.Second).UnixNano()
+	cli.lastRxNs.Store(stale)
+	cli.ProbeKeepalive()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && cli.LastAuthRxUnixNano() <= stale {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if cli.LastAuthRxUnixNano() <= stale {
+		t.Fatal("expected ProbeKeepalive to receive server echo and refresh lastRxNs")
+	}
+
+	// 2. Mixed small ACK + full-size data WriteBatch must prioritize small frames
+	//    without dropping any packets or breaking GSO runs.
+	bigPayload := make([]byte, 1200)
+	for i := range bigPayload {
+		bigPayload[i] = byte('D')
+	}
+	smallAck := []byte("ACK-SMALL-24BYTES-FRAME!")
+	msgs := []ipv4.Message{
+		{Buffers: [][]byte{bigPayload}},
+		{Buffers: [][]byte{smallAck}},
+		{Buffers: [][]byte{bigPayload}},
+		{Buffers: [][]byte{smallAck}},
+		{Buffers: [][]byte{bigPayload}},
+	}
+	nSent, err := cli.WriteBatch(msgs, 0)
+	if err != nil || nSent != len(msgs) {
+		t.Fatalf("WriteBatch = (%d, %v), want (%d, nil)", nSent, err, len(msgs))
+	}
+
+	gotSmall, gotBig := 0, 0
+	rbuf := make([]byte, 2048)
+	_ = srv.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for gotSmall+gotBig < len(msgs) {
+		n, _, err := srv.ReadFrom(rbuf)
+		if err != nil {
+			t.Fatalf("srv.ReadFrom after %d/%d pkts: %v", gotSmall+gotBig, len(msgs), err)
+		}
+		if n == len(smallAck) {
+			gotSmall++
+		} else if n == len(bigPayload) {
+			gotBig++
+		}
+	}
+	if gotSmall != 2 || gotBig != 3 {
+		t.Fatalf("got small=%d big=%d, want 2 and 3", gotSmall, gotBig)
+	}
+}

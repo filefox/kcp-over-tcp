@@ -211,12 +211,16 @@ func DialClient(ctx context.Context, cfg ClientConfig) (*ClientConn, error) {
 	var unwrapBuf [2048]byte
 	for round := 0; ; round++ {
 		sendAtt := attempts[len(attempts)-1]
-		// Round 0 sends flight #0, round 1 retransmits flight #0 (recovers a lost
-		// client fragment). Round >=2 generates a fresh cliNonce/dcid so a lost
-		// ServerHello on an earlier round is never dropped by the server replay cache.
-		if round >= 2 {
+		// Round 0 sends flight #0. Starting at round >= 1, generate a fresh
+		// cliNonce/dcid while retaining prior attempts in the slice so:
+		//  - a slow ServerHello for round 0 can still complete immediately, AND
+		//  - a lost ServerHello fragment never stalls on a server replay cache.
+		if round >= 1 {
 			if fresh, ferr := newAttempt(); ferr == nil {
 				attempts = append(attempts, fresh)
+				if len(attempts) > 6 {
+					attempts = attempts[len(attempts)-6:]
+				}
 				sendAtt = fresh
 			}
 		}
@@ -489,8 +493,8 @@ func (c *ClientConn) runPQRekey(base *epochState, ctCh <-chan []byte) {
 
 func (c *ClientConn) keepaliveLoop() {
 	interval := c.keepalive
-	if interval > 15*time.Second {
-		interval = 15 * time.Second
+	if interval > 8*time.Second {
+		interval = 8 * time.Second
 	}
 	t := time.NewTicker(interval)
 	defer t.Stop()
@@ -499,7 +503,12 @@ func (c *ClientConn) keepaliveLoop() {
 		case <-c.doneCh:
 			return
 		case <-t.C:
-			c.ProbeKeepalive()
+			// Only emit an active ping when idle (no recent RX for >= interval/2)
+			// so active bulk streams pay zero overhead while idle slots stay fresh
+			// below ClientPool's 10s suspect / 28s dead-slot reaper thresholds.
+			if time.Now().UnixNano()-c.lastRxNs.Load() >= int64(interval/2) {
+				c.ProbeKeepalive()
+			}
 		}
 	}
 }
@@ -702,7 +711,12 @@ drained:
 	var probe [pqHdrLen]byte
 	probe[0] = ctrlOpHopProbe
 	_, _ = rand.Read(probe[2:6])
-	c.hopProbeNonce.Store(binary.BigEndian.Uint32(probe[2:6]))
+	nonce := binary.BigEndian.Uint32(probe[2:6])
+	if nonce == 0 {
+		nonce = 1
+		binary.BigEndian.PutUint32(probe[2:6], nonce)
+	}
+	c.hopProbeNonce.Store(nonce)
 	c.hopWaitPort.Store(uint32(nextPort))
 	defer func() {
 		c.hopWaitPort.Store(0)
@@ -825,7 +839,14 @@ func (c *ClientConn) SafePayloadMTU(fecEnabled bool) int {
 }
 func (c *ClientConn) LastAuthRxUnixNano() int64 { return c.lastRxNs.Load() }
 func (c *ClientConn) ProbeKeepalive() {
-	_, _ = c.sendFrame(transport.FrameKindKeepalive, []byte{0})
+	// Send a lightweight hop-probe ping on the current target port (echoed as
+	// ctrlOpHopAck + Keepalive by both current and older v3.0 servers) so
+	// idle slots receive a genuine bidirectional Pong refreshing lastRxNs and
+	// preventing false 28s silent-dead slot reaping.
+	var ping [pqHdrLen]byte
+	ping[0] = ctrlOpHopProbe
+	ping[1] = 0xFF // keepalive-echo marker
+	_, _ = c.sendFrame(frameKindTransportCtrl, ping[:])
 }
 
 type osTimeoutErr struct{}
