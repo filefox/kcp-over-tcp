@@ -55,4 +55,27 @@ func TestHandleSharedUDPPacketAuthAndPass(t *testing.T) {
 	if peer == nil || peer.sharedDstPort.Load() != 443 || peer.txSock.Load() != nil {
 		t.Fatalf("expected shared peer registered on port 443 with nil txSock, got peer=%v", peer)
 	}
+
+	// On an already-hijacked kot flow (pktMark == shareHijackMark), a corrupted
+	// short-header packet or expired Initial retransmit must return ShareUDPConsume
+	// rather than ShareUDPPassMark (which would flip conntrack ct mark to PASS and
+	// permanently blackhole the live session to the co-hosted web service).
+	corruptShort := make([]byte, shortHdrLen+aeadTagLen+8)
+	corruptShort[0] = 0x40
+	copy(corruptShort[1:1+dcidLen], peer.dcid[:])
+	if got := srv.HandleSharedUDPPacket(src, localIP, 443, corruptShort, shareHijackMark); got != ShareUDPConsume {
+		t.Fatalf("corrupt short packet on hijacked flow = %v, want ShareUDPConsume", got)
+	}
+	if got := srv.HandleSharedUDPPacket(src, localIP, 443, garbage, shareHijackMark); got != ShareUDPConsume {
+		t.Fatalf("unmatched packet on hijacked flow = %v, want ShareUDPConsume", got)
+	}
+	// Expire initRespCache and replay Initial on already-hijacked flow.
+	srv.initRespMu.Lock()
+	clear(srv.initRespCache)
+	srv.initRespMu.Unlock()
+	for _, dg := range flight {
+		if got := srv.HandleSharedUDPPacket(src, localIP, 443, dg, shareHijackMark); got != ShareUDPConsume {
+			t.Fatalf("stale Initial retransmit on hijacked flow = %v, want ShareUDPConsume", got)
+		}
+	}
 }

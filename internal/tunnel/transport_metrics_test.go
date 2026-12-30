@@ -558,3 +558,54 @@ func TestOpenStreamPartialStripeDegradesGracefully(t *testing.T) {
 		t.Fatalf("expected degraded StripedConn with 3 pipes, got %d", got)
 	}
 }
+
+type udpNamedDialer struct{ nilDialer }
+
+func (udpNamedDialer) Name() string { return "udp-h3masq" }
+
+func TestAutoStripeUDPGradualColdStart(t *testing.T) {
+	const mbps = 1_000_000.0 / 8.0
+	cfg := &config.Config{
+		ServerAddr:  "203.0.113.63:2083",
+		ConnNum:     1,
+		StripeConns: 0, // auto
+		KCP: config.KCPConfig{
+			Mode:             "brutal",
+			MTU:              1350,
+			BandwidthMbps:    700,
+			MaxBandwidthMbps: 1000,
+			DataShards:       10,
+			ParityShards:     3,
+		},
+	}
+	pool, err := NewClientPoolWithTransport(udpNamedDialer{}, cfg, nil)
+	if err != nil {
+		t.Fatalf("NewClientPoolWithTransport: %v", err)
+	}
+	defer pool.Close()
+
+	pacer := WrapBrutalPacketConnShared(&stubPacketConn{}, cfg.KCP, pool.hostPacers).(*PacedPacketConn)
+	defer pacer.Close()
+	addr := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 63), Port: 2083}
+	hp := pacer.getPeer(addr).host
+	now := time.Now()
+	hp.mu.Lock()
+	hp.rxRawLossEWMA = 0.85 // transient ISP UDP policer burst
+	hp.rxLossHasSample.Store(true)
+	hp.knownWireCapBps = 700 * mbps
+	hp.effectiveTargetBps = 700 * mbps
+	hp.probeMaxBps = 1000 * mbps
+	hp.lastRxBps = 120 * mbps
+	hp.lastRxAt = now
+	hp.bulkRateStreak = 2
+	hp.lastSRTTMs = 35
+	hp.congested = false
+	hp.mu.Unlock()
+
+	// On UDP, even an 85% loss burst from cur=1 steps gradually (1->2 on low RTT,
+	// or 1->3 on high BDP) rather than blasting 7 simultaneous handshakes (1->8).
+	got := pool.activeStripeConns()
+	if got > 3 {
+		t.Fatalf("UDP cold-start loss spike leaped to %d pipes (want <= 3 gradual step)", got)
+	}
+}

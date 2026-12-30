@@ -29,6 +29,17 @@ const (
 
 const shareHijackMark uint32 = 0x4b430200
 
+// rejectSharedPacket returns ShareUDPConsume if this 5-tuple is already marked
+// as an active kot session (preventing a corrupted/replayed/stale packet from
+// flipping conntrack ct mark to ShareUDPPassMark and permanently blackholing
+// the live session to the co-hosted web service).
+func rejectSharedPacket(pktMark uint32) ShareUDPOutcome {
+	if pktMark == shareHijackMark {
+		return ShareUDPConsume
+	}
+	return ShareUDPPassMark
+}
+
 // EnableSharedResponder attaches a raw IPPROTO_UDP reply socket (Linux) so
 // ServerConn can answer authenticated packets received via NFQUEUE on a port
 // already bound by another process (e.g. Caddy/Nginx HTTP/3 on UDP :443).
@@ -101,18 +112,18 @@ func (s *ServerConn) sendSharedInitialReply(localIP netip.Addr, localPort uint16
 // the co-hosted web service.
 func (s *ServerConn) HandleSharedUDPPacket(src *net.UDPAddr, localIP netip.Addr, localPort uint16, rawPkt []byte, pktMark uint32) ShareUDPOutcome {
 	if len(rawPkt) == 0 || src == nil || localPort == 0 {
-		return ShareUDPPassMark
+		return rejectSharedPacket(pktMark)
 	}
 	rt := s.rtCfg.Load()
 	var unwrapBuf [2048]byte
 	pkt, ok := obfsUnwrap(unwrapBuf[:0], rawPkt, rt.obfs)
 	if !ok {
-		return ShareUDPPassMark
+		return rejectSharedPacket(pktMark)
 	}
 	if isLongHeader(pkt) {
 		pktType, _, _, _, hdrOK := parseQUICLongHeaderIDs(pkt)
 		if !hdrOK {
-			return ShareUDPPassMark
+			return rejectSharedPacket(pktMark)
 		}
 		if pktType == 2 {
 			// Synthetic QUIC Handshake Finished sent by kot client after Initial.
@@ -130,20 +141,20 @@ func (s *ServerConn) HandleSharedUDPPacket(src *net.UDPAddr, localIP netip.Addr,
 					return ShareUDPConsumeMark
 				}
 			}
-			return ShareUDPPassMark
+			return rejectSharedPacket(pktMark)
 		}
 		return s.handleSharedInitial(src, localIP, localPort, pkt, rt, pktMark)
 	}
 
 	dcid, ok := parseShortDCID(pkt)
 	if !ok {
-		return ShareUDPPassMark
+		return rejectSharedPacket(pktMark)
 	}
 	s.mu.RLock()
 	peer := s.byDCID[dcid]
 	s.mu.RUnlock()
 	if peer == nil {
-		return ShareUDPPassMark
+		return rejectSharedPacket(pktMark)
 	}
 	var plainBuf [2048]byte
 	nowNs := time.Now().UnixNano()
@@ -155,7 +166,7 @@ func (s *ServerConn) HandleSharedUDPPacket(src *net.UDPAddr, localIP netip.Addr,
 			}
 			return ShareUDPConsumeMark
 		}
-		return ShareUDPPassMark
+		return rejectSharedPacket(pktMark)
 	}
 	peer.lastRxNs.Store(nowNs)
 	ipCopy := localIP.Unmap()
@@ -186,11 +197,11 @@ func (s *ServerConn) handleSharedInitial(src *net.UDPAddr, localIP netip.Addr, l
 	now := time.Now()
 	_, dcid, _, _, ok := parseQUICLongHeaderIDs(pkt)
 	if !ok || len(dcid) == 0 {
-		return ShareUDPPassMark
+		return rejectSharedPacket(pktMark)
 	}
 	dec, err := openQUICInitialPacket(pkt, dcid, true)
 	if err != nil {
-		return ShareUDPPassMark
+		return rejectSharedPacket(pktMark)
 	}
 	pendingKey := string(dcid)
 	s.pendingMu.Lock()
@@ -204,7 +215,7 @@ func (s *ServerConn) handleSharedInitial(src *net.UDPAddr, localIP netip.Addr, l
 			}
 			if len(s.pendingInits) >= 4096 {
 				s.pendingMu.Unlock()
-				return ShareUDPPassMark
+				return rejectSharedPacket(pktMark)
 			}
 		}
 		pe = &pendingQUICInit{
@@ -219,13 +230,16 @@ func (s *ServerConn) handleSharedInitial(src *net.UDPAddr, localIP netip.Addr, l
 	}
 	s.pendingMu.Unlock()
 	if !complete {
+		if pktMark == shareHijackMark {
+			return ShareUDPConsume
+		}
 		// Wait for remaining ClientHello fragments without poisoning conntrack mark.
 		return ShareUDPPass
 	}
 
 	req, err := parseAndVerifyQUICClientHello(chMsg, dcid, rt.psk, rt.serverNames, now)
 	if err != nil {
-		return ShareUDPPassMark
+		return rejectSharedPacket(pktMark)
 	}
 	var nonce16 [16]byte
 	copy(nonce16[:12], req.cliNonce[:])
@@ -240,23 +254,23 @@ func (s *ServerConn) handleSharedInitial(src *net.UDPAddr, localIP netip.Addr, l
 			}
 			return ShareUDPConsumeMark
 		}
-		return ShareUDPPassMark
+		return rejectSharedPacket(pktMark)
 	}
 	cliPub, err := ecdh.X25519().NewPublicKey(req.x25519Pub[:])
 	if err != nil {
-		return ShareUDPPassMark
+		return rejectSharedPacket(pktMark)
 	}
 	srvPriv, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
-		return ShareUDPPassMark
+		return rejectSharedPacket(pktMark)
 	}
 	xShared, err := srvPriv.ECDH(cliPub)
 	if err != nil {
-		return ShareUDPPassMark
+		return rejectSharedPacket(pktMark)
 	}
 	ekObj, err := mlkem.NewEncapsulationKey768(req.mlkemEK)
 	if err != nil {
-		return ShareUDPPassMark
+		return rejectSharedPacket(pktMark)
 	}
 	mlkemShared, mlkemCT := ekObj.Encapsulate()
 	negCipher := negotiateCipherID(req.cipherPref, rt.cipherPref)
@@ -268,15 +282,15 @@ func (s *ServerConn) handleSharedInitial(src *net.UDPAddr, localIP netip.Addr, l
 		srvPriv.PublicKey().Bytes(), mlkemCT, negCipher,
 	)
 	if err != nil {
-		return ShareUDPPassMark
+		return rejectSharedPacket(pktMark)
 	}
 	ek, err := deriveV3PQSessionKeys(xShared, mlkemShared, rt.psk, req.cliNonce[:], srvNonce[:], false)
 	if err != nil {
-		return ShareUDPPassMark
+		return rejectSharedPacket(pktMark)
 	}
 	es, err := newEpochState(0, sessDCID, negCipher, ek)
 	if err != nil {
-		return ShareUDPPassMark
+		return rejectSharedPacket(pktMark)
 	}
 	stable := cloneUDPAddr(src)
 	peer := &serverPeer{

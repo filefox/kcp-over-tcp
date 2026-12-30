@@ -352,15 +352,21 @@ func (p *ClientPool) activeStripeConns() int {
 		p.bwStripePrevRateMbps = 0
 	} else {
 		lossWant := desiredLossStripePipes(cur, loss, capMbps, srttMs)
-		// Step loss-driven expansion gradually once already multi-piped (cur >= 2,
-		// e.g. 2->3->4->6->8 instead of leaping 2->8 in one tick) while keeping
-		// single-pipe cold-start jumps responsive for high-loss links.
-		if lossWant > cur && cur >= 2 {
+		// Step loss-driven expansion gradually once already multi-piped (cur >= 2),
+		// and also from cur == 1 on UDP transport (1->3->4->6->8) so a single UDP
+		// loss spike never blasts 7 simultaneous handshakes into an ISP flood policer.
+		isUDP := p.isUDPTransport()
+		if lossWant > cur && (cur >= 2 || isUDP) {
 			lossWant = nextAutoStripeStep(cur, lossWant, srttMs >= 100 && refCap >= 300)
 		}
 		var bwWant int
 		bwWant, bwReverted = p.desiredBWStripePipesLocked(serverAddr, now, cur, m, loss, refCap)
 		want = max(lossWant, bwWant)
+		if isUDP && want > cur && p.bwStripeSteppedAt != now {
+			// Avoid immediate double-stepping (e.g. 1->3 then 3->4 in the same second)
+			// when lossWant just expanded on UDP.
+			p.bwStripeSteppedAt = now
+		}
 	}
 
 	maxPipes := autoStripeMax
@@ -752,28 +758,62 @@ func (p *ClientPool) openSinglePipeStream(ctx context.Context) (net.Conn, error)
 }
 
 func (p *ClientPool) tryOpenAutoStripeFastPath(ctx context.Context, stripeN int) (conn net.Conn, handled bool, err error) {
+	type slotSnap struct {
+		healthy  bool
+		busy     bool
+		suspect  bool
+		stalled  bool
+		score    int
+		nStreams int
+		loss     float64
+	}
+	snaps := make([]slotSnap, stripeN)
 	scores := make([]int, stripeN)
 	streamCounts := make([]int, stripeN)
+	minLoss := 1.0
+	for i := 0; i < stripeN; i++ {
+		healthy, busy, suspect, score, nStreams := p.slots[i].inspectWithState(true)
+		if !healthy {
+			continue
+		}
+		stalled, sloss := p.slots[i].stripeHealthMetrics()
+		snaps[i] = slotSnap{
+			healthy:  true,
+			busy:     busy,
+			suspect:  suspect,
+			stalled:  stalled,
+			score:    score,
+			nStreams: nStreams,
+			loss:     sloss,
+		}
+		if !stalled && sloss < minLoss {
+			minLoss = sloss
+		}
+	}
 	freshCleanIdxs := make([]int, 0, stripeN)
 	suspectCleanIdxs := make([]int, 0, stripeN)
 	freshBusyIdxs := make([]int, 0, stripeN)
 	suspectBusyIdxs := make([]int, 0, stripeN)
 	unhealthyCount := 0
 	for i := 0; i < stripeN; i++ {
-		healthy, busy, suspect, score, nStreams := p.slots[i].inspectWithState(true)
-		if !healthy || p.slots[i].isDegradedForStripe() {
+		sn := snaps[i]
+		// ECF/BLEST relative outlier rejection: always exclude stalled slots,
+		// and exclude high-loss slots only when significantly worse than the
+		// healthiest sibling (never collapse all pipes under uniform link loss).
+		lossOutlier := sn.loss >= 0.35 && sn.loss >= minLoss+0.15
+		if !sn.healthy || sn.stalled || lossOutlier {
 			unhealthyCount++
 			continue
 		}
-		scores[i] = score
-		streamCounts[i] = nStreams
-		if busy {
-			if suspect {
+		scores[i] = sn.score
+		streamCounts[i] = sn.nStreams
+		if sn.busy {
+			if sn.suspect {
 				suspectBusyIdxs = append(suspectBusyIdxs, i)
 			} else {
 				freshBusyIdxs = append(freshBusyIdxs, i)
 			}
-		} else if suspect {
+		} else if sn.suspect {
 			suspectCleanIdxs = append(suspectCleanIdxs, i)
 		} else {
 			freshCleanIdxs = append(freshCleanIdxs, i)
@@ -881,9 +921,9 @@ func (p *ClientPool) openSlotStreamWorker(ctx context.Context, slot *poolSlot, d
 	*dst = slotOpenResult{pipe: st, loadFn: loadFn, metricFn: metricFn, slot: slot, ok: true}
 }
 
-func (s *poolSlot) isDegradedForStripe() bool {
+func (s *poolSlot) stripeHealthMetrics() (stalled bool, loss float64) {
 	if !s.hasSession.Load() {
-		return false
+		return false, 0
 	}
 	s.mu.Lock()
 	paced := s.paced
@@ -893,10 +933,15 @@ func (s *poolSlot) isDegradedForStripe() bool {
 	}
 	s.mu.Unlock()
 	if paced == nil || addr == "" {
-		return false
+		return false, 0
 	}
 	m := paced.PeerPipeMetrics(addr)
-	return m.Stalled || m.LossRate >= 0.35
+	return m.Stalled, m.LossRate
+}
+
+func (s *poolSlot) isDegradedForStripe() bool {
+	stalled, loss := s.stripeHealthMetrics()
+	return stalled || loss >= 0.35
 }
 
 // OpenStream opens a multiplexed smux stream, dialing or reconnecting Fake-TCP+KCP slot(s) as needed.
