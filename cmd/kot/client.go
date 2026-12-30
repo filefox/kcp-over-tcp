@@ -259,8 +259,10 @@ func (r *clientRuntime) buildXHTTPCandidate(item *resolvedClientEndpoint, server
 
 func (r *clientRuntime) buildUnprivilegedDialer(item *resolvedClientEndpoint, serverIP netip.Addr) transport.Dialer {
 	ep := item.ep
+	epName := ep.Name
 	mode := ep.ResolvedTransport()
 	obfs := r.effectiveUDPObfs(ep)
+	var lastUDPErrLog atomic.Int64
 	udpCand := transport.Candidate{
 		Name: "udp-h3masq",
 		Dial: func(dctx context.Context, port uint16) (*transport.DialResult, error) {
@@ -280,6 +282,11 @@ func (r *clientRuntime) buildUnprivilegedDialer(item *resolvedClientEndpoint, se
 				Control:          netbind.BypassDialControl(ep.Interface),
 			})
 			if err != nil {
+				nowNs := time.Now().UnixNano()
+				prev := lastUDPErrLog.Load()
+				if nowNs-prev >= int64(5*time.Second) && lastUDPErrLog.CompareAndSwap(prev, nowNs) {
+					r.logger.Printf("[%s][udp] dial failed (%s:%d): %v", epName, serverIP, port, err)
+				}
 				return nil, err
 			}
 			return &transport.DialResult{Packet: conn, Caps: conn.Capabilities(), Port: port}, nil
@@ -295,7 +302,6 @@ func (r *clientRuntime) buildUnprivilegedDialer(item *resolvedClientEndpoint, se
 	default:
 		he = transport.NewHappyEyeballsDialer("auto", []transport.Candidate{udpCand, xhttpCand}, 650*time.Millisecond)
 	}
-	epName := ep.Name
 	he.SetOnSelect(func(winner string) {
 		r.logger.Printf("[%s][transport] active=%s (Tier-%d)", epName, winner, transport.TierForName(winner))
 	})
