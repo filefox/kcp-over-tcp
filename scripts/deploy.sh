@@ -23,6 +23,7 @@ ACTION=""
 PORT="443"
 PORT_SET="false"
 LISTEN_PORTS=""
+LISTEN_PORTS_SET="false"
 SHARE_PORT="true"
 SHARE_QUEUE_NUM="4430"
 LISTEN_IP=""
@@ -140,7 +141,7 @@ Common Options:
 Server Options:
   --listen-ip <ip>           Bind IP (default: "::" dual-stack)
   --port <port>              Listen port (default: 443 as root, 8443 without root)
-  --listen-ports <ports>     Extra listen ports/ranges (e.g. 40443 or 40000-45000)
+  --listen-ports <ports>     Extra listen ports/ranges (default: 2087,2083,2096,8443 alongside :443)
   --outbound-interface <if>  Bind server outbound dials to NIC (alias: --outbound-iface; "none" disables)
   --share-port               Enable NFQUEUE port sharing (default: on when privileged)
   --no-share-port            Disable share_port
@@ -896,6 +897,10 @@ deploy_server() {
             need_fw="false"
             SHARE_PORT="false"
         fi
+    fi
+
+    if [ "$LISTEN_PORTS_SET" != "true" ] && [ "$PORT" = "443" ]; then
+        LISTEN_PORTS="2087,2083,2096,8443"
     fi
 
     local listen_addr advertise_ip advertise_ip6
@@ -1847,7 +1852,7 @@ fi
 while [ $# -gt 0 ]; do
     case "$1" in
         --port)           PORT="$2"; PORT_SET="true"; shift 2 ;;
-        --listen-ports)   LISTEN_PORTS="$2"; shift 2 ;;
+        --listen-ports)   LISTEN_PORTS="$2"; LISTEN_PORTS_SET="true"; shift 2 ;;
         --share-port)     SHARE_PORT="true"; shift ;;
         --no-share-port)  SHARE_PORT="false"; shift ;;
         --queue-num)      SHARE_QUEUE_NUM="$2"; shift 2 ;;
