@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -474,6 +475,22 @@ func selectAutoXHTTPPort(primaryPort uint16, useSharePort bool, dedicatedRanges,
 	return primaryPort
 }
 
+// resolveReservedXHTTPPort determines the TCP port that XHTTP should own
+// exclusively so Fake-TCP RST-drop rules never block kernel TCP/TLS XHTTP traffic.
+func resolveReservedXHTTPPort(cfg *config.Config, primaryPort uint16, useSharePort bool, dedicatedRanges, listenRanges []config.PortRange, logger *log.Logger) uint16 {
+	if raw := strings.TrimSpace(cfg.XHTTP.Listen); raw != "" {
+		if _, pStr, err := net.SplitHostPort(raw); err == nil {
+			var p uint16
+			if n, perr := strconv.Atoi(pStr); perr == nil && n > 0 && n <= 65535 {
+				p = uint16(n)
+			}
+			return p
+		}
+		return 0
+	}
+	return selectAutoXHTTPPort(primaryPort, useSharePort, dedicatedRanges, listenRanges, cfg, logger)
+}
+
 func runServer(ctx context.Context, cfg *config.Config, cfgPath string, autoFW bool, fwBackend string, counters *stats.Counters, logger *log.Logger) int {
 	wantAuto, wantFakeTCP, wantUDP, wantXHTTP := resolveServerTransportPlan(cfg)
 	fakeTCPSole := wantFakeTCP && !wantAuto && !wantUDP && !wantXHTTP
@@ -519,6 +536,7 @@ func runServer(ctx context.Context, cfg *config.Config, cfgPath string, autoFW b
 
 	// 1. Optional Tier-1 Fake-TCP (requires raw socket privilege on Linux/Windows).
 	fakeTCPActive := false
+	var reservedXHTTPPort uint16
 	if wantFakeTCP && runtime.GOOS != "darwin" {
 		if err := rawlink.ProbeRawPrivilege(); err != nil {
 			if !wantAuto && fakeTCPSole {
@@ -528,6 +546,20 @@ func runServer(ctx context.Context, cfg *config.Config, cfgPath string, autoFW b
 			logger.Printf("Fake-TCP server unavailable (%v); continuing with zero-privilege transports", err)
 		} else {
 			useSharePort, sharedRanges, dedicatedRanges := splitServerPortRanges(cfg, listenRanges, logger)
+			fakeTCPRanges := listenRanges
+			if wantXHTTP {
+				xp := resolveReservedXHTTPPort(cfg, primaryPort, useSharePort, dedicatedRanges, listenRanges, logger)
+				if xp > 0 && rangesContainPort(dedicatedRanges, xp) {
+					dedWithoutX, _ := config.SubtractPortRanges(dedicatedRanges, map[uint16]bool{xp: true})
+					allWithoutX, _ := config.SubtractPortRanges(listenRanges, map[uint16]bool{xp: true})
+					if len(allWithoutX) > 0 {
+						reservedXHTTPPort = xp
+						dedicatedRanges = dedWithoutX
+						fakeTCPRanges = allWithoutX
+						logger.Printf("reserved TCP port %d exclusively for XHTTP (excluded from Fake-TCP RST-drop)", xp)
+					}
+				}
+			}
 			var nfq *nfqueue.Queue
 			if useSharePort {
 				q, qerr := nfqueue.Open(sr.queueNum)
@@ -574,7 +606,7 @@ func runServer(ctx context.Context, cfg *config.Config, cfgPath string, autoFW b
 						SharePort:  useSharePort,
 						LocalIP:    env.LocalIP,
 						Port:       primaryPort,
-						PortRanges: toRawPortRanges(listenRanges),
+						PortRanges: toRawPortRanges(fakeTCPRanges),
 					}
 					link, linkErr := rawlink.OpenLive(env.InterfaceName, spec)
 					if linkErr != nil {
@@ -595,7 +627,7 @@ func runServer(ctx context.Context, cfg *config.Config, cfgPath string, autoFW b
 						fallbackAddr := resolveFallbackAddr(cfg, useSharePort, dedPorts)
 						scfg := buildFakeTCPServerConfig(cfg, env, []uint16{primaryPort}, nil, dualStack, useSharePort, fwState.hasDynHijack, fallbackAddr, nfq, counters)
 						scfg.ListenPorts = nil
-						scfg.ListenPortRanges = toRawPortRanges(listenRanges)
+						scfg.ListenPortRanges = toRawPortRanges(fakeTCPRanges)
 						scfg.SharePortRanges = toRawPortRanges(sharedRanges)
 						srvConn, srvErr := faketcp.ListenServer(link, scfg)
 						if srvErr != nil {
@@ -772,7 +804,10 @@ func runServer(ctx context.Context, cfg *config.Config, cfgPath string, autoFW b
 	if wantXHTTP && (cfg.XHTTP.Listen != "" || !fakeTCPActive) {
 		xAddr := strings.TrimSpace(cfg.XHTTP.Listen)
 		if xAddr == "" {
-			xPort := selectAutoXHTTPPort(primaryPort, sr.useSharePort, sr.dedicatedRanges, listenRanges, cfg, logger)
+			xPort := reservedXHTTPPort
+			if xPort == 0 {
+				xPort = selectAutoXHTTPPort(primaryPort, sr.useSharePort, sr.dedicatedRanges, listenRanges, cfg, logger)
+			}
 			xAddr = net.JoinHostPort(listenIP.String(), fmt.Sprintf("%d", xPort))
 		}
 		xSrv, xerr := xhttp.ListenServer(xhttp.ServerConfig{
