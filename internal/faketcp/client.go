@@ -83,6 +83,7 @@ type ClientConn struct {
 	peerFinCh       chan struct{}
 	peerFinOnce     sync.Once
 	closed          bool
+	closedAtomic    atomic.Bool
 	closeErr        error
 	doneCh          chan struct{}
 }
@@ -807,7 +808,7 @@ func (c *ClientConn) handleEstablishedData(pkt *packet.ParsedFrame, ownedBuf *[p
 }
 
 func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[packet.MaxFrameSize]byte) {
-	if pkt.SrcIP != c.cfg.ServerIP || pkt.SrcPort != c.cfg.ServerPort || pkt.DstPort != c.localPort {
+	if c.closedAtomic.Load() || pkt.SrcIP != c.cfg.ServerIP || pkt.SrcPort != c.cfg.ServerPort || pkt.DstPort != c.localPort {
 		if ownedBuf != nil {
 			c.pool.Put(ownedBuf)
 		}
@@ -995,17 +996,24 @@ func (c *ClientConn) keepaliveLoop() {
 }
 
 func (c *ClientConn) fail(err error) {
+	var linkToClose rawlink.RawLink
 	c.closeMu.Lock()
 	first := !c.closed
 	if first {
 		c.closed = true
+		c.closedAtomic.Store(true)
 		c.closeErr = err
 		close(c.doneCh)
 		if c.mux != nil {
 			c.mux.ReleasePort(c.localPort)
+		} else if c.link != nil {
+			linkToClose = c.link
 		}
 	}
 	c.closeMu.Unlock()
+	if linkToClose != nil {
+		_ = linkToClose.Close()
+	}
 	if first && c.cfg.Hooks.OnClose != nil {
 		c.cfg.Hooks.OnClose(err)
 	}

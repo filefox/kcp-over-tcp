@@ -273,6 +273,7 @@ func (s *ServerConn) forwardFallbackToUpstream(fp *fallbackPeer, up net.Conn) {
 	for {
 		select {
 		case <-fp.doneCh:
+			_ = up.Close()
 			return
 		case <-s.doneCh:
 			_ = up.Close()

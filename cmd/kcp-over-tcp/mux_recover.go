@@ -53,6 +53,10 @@ func (r *clientRuntime) scheduleMuxRebuild(oldMM *managedClientMux, reason strin
 	nowNs := time.Now().UnixNano()
 	if isDead {
 		if last := oldMM.lastRebuildNs.Load(); last > 0 && nowNs-last < int64(muxDeadRebuildMinInterval) {
+			wait := time.Duration(int64(muxDeadRebuildMinInterval) - (nowNs - last))
+			time.AfterFunc(wait+10*time.Millisecond, func() {
+				r.scheduleMuxRebuild(oldMM, reason+" (deferred)", true)
+			})
 			return
 		}
 	} else {
@@ -61,6 +65,11 @@ func (r *clientRuntime) scheduleMuxRebuild(oldMM *managedClientMux, reason strin
 		}
 	}
 	if !oldMM.rebuilding.CompareAndSwap(false, true) {
+		if isDead {
+			time.AfterFunc(muxDeadRebuildMinInterval, func() {
+				r.scheduleMuxRebuild(oldMM, reason+" (retry)", true)
+			})
+		}
 		return
 	}
 	ctx := r.rootCtx
@@ -102,14 +111,17 @@ func (r *clientRuntime) rebuildManagedMux(ctx context.Context, oldMM *managedCli
 	}
 
 	savedEnvs := make([]*rawlink.NetEnv, len(affected))
+	savedMuxes := make([]*managedClientMux, len(affected))
 	epNames := make([]string, len(affected))
 	for i, item := range affected {
 		r.stateMu.RLock()
 		oldEnv := item.env
+		oldMux := item.mux
 		ep := item.ep
 		serverIP := item.serverIP
 		r.stateMu.RUnlock()
 		savedEnvs[i] = oldEnv
+		savedMuxes[i] = oldMux
 		epNames[i] = ep.Name
 		if env, err := r.discoverNetEnv(serverIP, ep.Interface, ep.LocalIP, ep.GatewayMAC); err == nil && env != nil {
 			r.stateMu.Lock()
@@ -123,6 +135,7 @@ func (r *clientRuntime) rebuildManagedMux(ctx context.Context, oldMM *managedCli
 		for i, item := range affected {
 			r.stateMu.Lock()
 			item.env = savedEnvs[i]
+			item.mux = savedMuxes[i]
 			r.stateMu.Unlock()
 		}
 		stamp := time.Now().UnixNano()

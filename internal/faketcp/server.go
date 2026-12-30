@@ -125,9 +125,12 @@ type ServerConn struct {
 	rxCh        chan rxItem
 	readDL      *deadlineSignal
 	peerCloseFn atomic.Pointer[func(net.Addr)]
-	closeMu     sync.Mutex
-	closed      bool
-	doneCh      chan struct{}
+	closeMu      sync.Mutex
+	closed       bool
+	closedAtomic atomic.Bool
+	readErr      error
+	onDead       atomic.Pointer[func(error)]
+	doneCh       chan struct{}
 }
 
 func ListenServer(link rawlink.RawLink, cfg ServerConfig) (*ServerConn, error) {
@@ -336,7 +339,7 @@ func (s *ServerConn) readLoop() {
 	var pktCount uint32
 	nowNs := time.Now().UnixNano()
 	s.coarseNowNs.Store(nowNs)
-	readPacketLoop(s.link, func(raw []byte) {
+	exitErr := readPacketLoopErr(s.link, func(raw []byte) {
 		err := packet.ParseFrameDataFast(raw, s.cfg.VerifyChecksum, &parsed)
 		if err != nil && !(s.cfg.SharePort && errors.Is(err, packet.ErrBadTCPChecksum)) {
 			return
@@ -367,7 +370,22 @@ func (s *ServerConn) readLoop() {
 		}
 		s.handleFrame(&parsed, nowNs)
 	})
+	unexpected := false
+	s.closeMu.Lock()
+	if !s.closed {
+		unexpected = true
+		if exitErr == nil {
+			exitErr = ErrConnClosed
+		}
+		s.readErr = exitErr
+	}
+	s.closeMu.Unlock()
 	_ = s.Close()
+	if unexpected {
+		if fnPtr := s.onDead.Load(); fnPtr != nil && *fnPtr != nil {
+			go (*fnPtr)(exitErr)
+		}
+	}
 }
 
 func (s *ServerConn) handleFrame(pkt *packet.ParsedFrame, nowNs int64) {
@@ -586,18 +604,64 @@ func (s *ServerConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	return n, err
 }
 
+// Done is closed when ServerConn shuts down.
+func (s *ServerConn) Done() <-chan struct{} {
+	return s.doneCh
+}
+
+// IsClosed reports whether ServerConn has been closed.
+func (s *ServerConn) IsClosed() bool {
+	return s.closedAtomic.Load()
+}
+
+// Err returns the unexpected readLoop exit error, if any.
+func (s *ServerConn) Err() error {
+	s.closeMu.Lock()
+	err := s.readErr
+	s.closeMu.Unlock()
+	return err
+}
+
+// SetOnDead registers a callback invoked asynchronously once if readLoop exits unexpectedly.
+func (s *ServerConn) SetOnDead(fn func(error)) {
+	if fn == nil {
+		s.onDead.Store(nil)
+		return
+	}
+	s.onDead.Store(&fn)
+}
+
 func (s *ServerConn) Close() error {
+	var flushPass []nfqHeldPkt
+	var closeLink bool
 	s.closeMu.Lock()
 	if !s.closed {
 		s.closed = true
+		s.closedAtomic.Store(true)
+		closeLink = s.link != nil
 		close(s.doneCh)
 		s.mu.Lock()
 		for _, fp := range s.fallbacks {
 			fp.close()
 		}
+		for k, pe := range s.pending {
+			pe.mu.Lock()
+			if len(pe.nfqHeld) > 0 {
+				flushPass = append(flushPass, pe.nfqHeld...)
+				pe.nfqHeld = nil
+			}
+			pe.mu.Unlock()
+			delete(s.pending, k)
+		}
 		s.mu.Unlock()
 	}
 	s.closeMu.Unlock()
+	if closeLink {
+		_ = s.link.Close()
+	}
+	if len(flushPass) > 0 {
+		s.releaseHeldNFQ(flushPass, firewall.MarkSharePass)
+	}
 	for {
 		select {
 		case item := <-s.rxCh:

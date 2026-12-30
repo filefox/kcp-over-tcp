@@ -108,9 +108,11 @@ func warmPipeWorker(pipe net.Conn, failed *atomic.Bool, wg *sync.WaitGroup) {
 
 func writeStripeHeaderWorker(pipe net.Conn, flowID uint64, total, idx uint8, failed *atomic.Bool, wg *sync.WaitGroup) {
 	defer wg.Done()
+	_ = pipe.SetWriteDeadline(time.Now().Add(3 * time.Second))
 	if err := writeStripePipeHeader(pipe, flowID, total, idx); err != nil {
 		failed.Store(true)
 	}
+	_ = pipe.SetWriteDeadline(time.Time{})
 }
 
 func writeStripeHeadersParallel(pipes []net.Conn, flowID uint64) bool {

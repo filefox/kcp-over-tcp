@@ -1435,11 +1435,17 @@ func (p *PacedPacketConn) hostBurstForLocked(hp *hostPacer, wireBps float64) flo
 	return base
 }
 
-// Close shuts down background peer/host garbage collection and closes the underlying PacketConn.
-func (p *PacedPacketConn) Close() error {
-	if !p.closed.Swap(true) {
+// stopGC stops the background peer/host garbage-collection goroutine without
+// closing the underlying PacketConn (used when the caller owns PacketConn).
+func (p *PacedPacketConn) stopGC() {
+	if p != nil && !p.closed.Swap(true) {
 		close(p.doneCh)
 	}
+}
+
+// Close shuts down background peer/host garbage collection and closes the underlying PacketConn.
+func (p *PacedPacketConn) Close() error {
+	p.stopGC()
 	return p.PacketConn.Close()
 }
 

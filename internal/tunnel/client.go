@@ -183,6 +183,10 @@ func (s *poolSlot) closeLocked() {
 		_ = s.kcpSess.Close()
 		s.kcpSess = nil
 	}
+	if s.paced != nil {
+		s.paced.stopGC()
+		s.paced = nil
+	}
 	if s.fakeConn != nil {
 		_ = s.fakeConn.Close()
 		s.fakeConn = nil
@@ -590,6 +594,9 @@ func (p *ClientPool) buildSlotKCPSmux(fakeConn *faketcp.ClientConn) (*PacedPacke
 	paced, _ := pktConn.(*PacedPacketConn)
 	kcpSess, err := kcp.NewConn2(fakeConn.RemoteAddr(), nil, p.cfg.KCP.DataShards, p.cfg.KCP.ParityShards, pktConn)
 	if err != nil {
+		if paced != nil {
+			paced.stopGC()
+		}
 		return nil, nil, nil, err
 	}
 	ApplyKCPConfig(kcpSess, p.cfg.KCP)
@@ -608,6 +615,7 @@ func (p *ClientPool) buildSlotKCPSmux(fakeConn *faketcp.ClientConn) (*PacedPacke
 	if err != nil {
 		if paced != nil {
 			paced.UnregisterKCPSession(fakeConn.RemoteAddr(), kcpSess)
+			paced.stopGC()
 		}
 		_ = kcpSess.Close()
 		return nil, nil, nil, err
@@ -823,7 +831,7 @@ func (p *ClientPool) dialSlotWithExcludeLocked(ctx context.Context, slot *poolSl
 		go p.watchSlotSessionClose(fakeConn, paced, kcpSess, smuxSess)
 
 		if isReconnect && p.onReconnect != nil {
-			p.onReconnect()
+			go p.onReconnect()
 		}
 		return nil
 	}
@@ -838,7 +846,7 @@ func (p *ClientPool) openSlotStream(ctx context.Context, slot *poolSlot) (net.Co
 		return nil, nil, nil, ErrPoolClosed
 	}
 
-	if slot.isHealthyLocked() && !slot.isStalledLocked(time.Now().UnixNano()) {
+	if slot.isHealthyLocked() && !slot.draining.Load() && !slot.isStalledLocked(time.Now().UnixNano()) {
 		if st, err := slot.smuxSess.OpenStream(); err == nil {
 			slot.noteStreamOpen(time.Now().UnixNano())
 			lf, mf := slot.pipeCallbacksLocked()
@@ -873,7 +881,7 @@ func (p *ClientPool) ensureSlotDialed(ctx context.Context, slot *poolSlot) error
 	if p.isClosed() {
 		return ErrPoolClosed
 	}
-	if slot.isHealthyLocked() {
+	if slot.isHealthyLocked() && !slot.draining.Load() {
 		return nil
 	}
 	wasPreviouslyDialed := slot.fakeConn != nil || slot.smuxSess != nil

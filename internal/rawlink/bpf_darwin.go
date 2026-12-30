@@ -156,7 +156,7 @@ func (b *bpfLink) ZeroCopyReadPacketData() ([]byte, error) {
 		// read(2) on bpf(4) requires the buffer length to equal BIOCGBLEN exactly.
 		n, err := unix.Read(b.fd, b.buf)
 		if err != nil {
-			if errors.Is(err, unix.EINTR) || errors.Is(err, unix.EAGAIN) {
+			if errors.Is(err, unix.EINTR) || errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.ENOBUFS) {
 				continue
 			}
 			if b.closed.Load() {

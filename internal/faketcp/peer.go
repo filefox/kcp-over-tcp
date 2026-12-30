@@ -236,7 +236,11 @@ func (d *deadlineSignal) Set(t time.Time) {
 	}
 	dur := time.Until(t)
 	if dur <= 0 {
-		close(d.expired)
+		select {
+		case <-d.expired:
+		default:
+			close(d.expired)
+		}
 		return
 	}
 	ch := d.expired

@@ -146,6 +146,10 @@ func (s *Server) Serve(ctx context.Context) error {
 			if closed || ctx.Err() != nil {
 				return nil
 			}
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				time.Sleep(10 * time.Millisecond)
+				continue
+			}
 			return err
 		}
 		ApplyKCPConfig(kcpSess, s.cfg.KCP)
@@ -181,6 +185,7 @@ func (s *Server) unregisterSession(sessKey string, kcpSess *kcp.UDPSession) {
 func (s *Server) monitorSessionLiveness(ctx context.Context, peerAddr net.Addr, kcpSess *kcp.UDPSession, smuxSess *smux.Session) {
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
+	createdAt := time.Now()
 	for {
 		select {
 		case <-ctx.Done():
@@ -194,6 +199,10 @@ func (s *Server) monitorSessionLiveness(ctx context.Context, peerAddr net.Addr, 
 			}
 			lastRx := s.conn.PeerLastAuthRxNano(peerAddr)
 			if lastRx <= 0 {
+				if now.Sub(createdAt) >= serverSilentDeadNoRx {
+					_ = smuxSess.Close()
+					return
+				}
 				continue
 			}
 			noRx := time.Duration(now.UnixNano() - lastRx)
@@ -311,6 +320,9 @@ func (s *Server) Close() error {
 	}
 	err1 := s.listener.Close()
 	err2 := s.conn.Close()
+	if s.paced != nil {
+		s.paced.stopGC()
+	}
 	if err1 != nil {
 		return err1
 	}

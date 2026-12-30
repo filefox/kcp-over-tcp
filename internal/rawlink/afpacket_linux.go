@@ -44,17 +44,19 @@ type afPacketLink struct {
 	fd      int
 	ifindex int
 	rxBuf   [65664]byte // full 64 KiB L2+L3+L4 GRO frame
-	gso     *linuxGSOTX
+	gso     atomic.Pointer[linuxGSOTX]
 
 	// Optional TPACKET_V3 zero-copy mmap RX ring (nil if kernel fell back to recvfrom).
-	ring        []byte
-	blockNr     int
-	curBlock    int
-	blockActive bool
-	curPktIdx   uint32
-	curPktCount uint32
-	curPktOff   uint32
+	ring          []byte
+	blockNr       int
+	curBlock      int
+	blockActive   bool
+	curPktIdx     uint32
+	curPktCount   uint32
+	curPktOff     uint32
+	pollErrStreak atomic.Int32
 
+	fdMu    sync.RWMutex
 	readMu  sync.Mutex
 	closeMu sync.Mutex
 	closed  atomic.Bool
@@ -138,17 +140,19 @@ func OpenLive(ifaceName string, spec FilterSpec) (RawLink, error) {
 	}
 
 	ok = true
-	return &afPacketLink{
+	al := &afPacketLink{
 		fd:      fd,
 		ifindex: iface.Index,
 		ring:    ring,
 		blockNr: ringBlockNr,
-		gso:     openLinuxGSOTX(iface.Index),
-	}, nil
+	}
+	al.gso.Store(openLinuxGSOTX(iface.Index))
+	return al, nil
 }
 
 func (a *afPacketLink) checkPollError(revents int16) error {
 	if (revents & (unix.POLLERR | unix.POLLHUP | unix.POLLNVAL)) == 0 {
+		a.pollErrStreak.Store(0)
 		return nil
 	}
 	if a.closed.Load() {
@@ -158,6 +162,7 @@ func (a *afPacketLink) checkPollError(revents int16) error {
 	if err == nil && soErr != 0 {
 		errno := unix.Errno(soErr)
 		if errno == unix.ENOBUFS {
+			a.pollErrStreak.Store(0)
 			return nil
 		}
 		return errno
@@ -168,6 +173,11 @@ func (a *afPacketLink) checkPollError(revents int16) error {
 	if (revents & unix.POLLHUP) != 0 {
 		return io.EOF
 	}
+	// Guard against 100% CPU busy-spin if POLLERR persists with SO_ERROR==0.
+	if a.pollErrStreak.Add(1) >= 8 {
+		return unix.EIO
+	}
+	time.Sleep(2 * time.Millisecond)
 	return nil
 }
 
@@ -186,6 +196,7 @@ func (a *afPacketLink) pollReadable(pollFds []unix.PollFd) error {
 	if n > 0 {
 		return a.checkPollError(pollFds[0].Revents)
 	}
+	a.pollErrStreak.Store(0)
 	return nil
 }
 
@@ -383,10 +394,13 @@ func (a *afPacketLink) ZeroCopyReadPacketData() ([]byte, error) {
 	bufPtr := uintptr(unsafe.Pointer(&a.rxBuf[0]))
 	bufLen := uintptr(len(a.rxBuf))
 	for {
+		a.fdMu.RLock()
 		if a.closed.Load() {
+			a.fdMu.RUnlock()
 			return nil, io.EOF
 		}
 		n, _, errno := syscall.Syscall6(unix.SYS_RECVFROM, uintptr(a.fd), bufPtr, bufLen, 0, 0, 0)
+		a.fdMu.RUnlock()
 		if errno == 0 {
 			return a.rxBuf[:n], nil
 		}
@@ -414,11 +428,13 @@ func (a *afPacketLink) WritePacketDataStrict(data []byte) error {
 }
 
 func (a *afPacketLink) writePacketData(data []byte, strict bool) error {
+	a.fdMu.RLock()
+	defer a.fdMu.RUnlock()
 	if a.closed.Load() {
 		return ErrLinkClosed
 	}
-	// AF_PACKET sendto is thread-safe in the kernel, but keep writeMu minimal or
-	// directly use raw syscall without allocating a Sockaddr interface!
+	// AF_PACKET sendto is thread-safe in the kernel, so RLock prevents fd reuse
+	// during Close without serializing concurrent writers.
 	var rsa unix.RawSockaddrLinklayer
 	rsa.Family = unix.AF_PACKET
 	rsa.Ifindex = int32(a.ifindex)
@@ -469,6 +485,8 @@ func (a *afPacketLink) writePacketData(data []byte, strict bool) error {
 }
 
 func (a *afPacketLink) WritePacketBatch(frames [][]byte) (int, error) {
+	a.fdMu.RLock()
+	defer a.fdMu.RUnlock()
 	if a.closed.Load() {
 		return 0, ErrLinkClosed
 	}
@@ -480,17 +498,21 @@ func (a *afPacketLink) WritePacketBatch(frames [][]byte) (int, error) {
 }
 
 func (a *afPacketLink) GSOEnabled() bool {
-	return !a.closed.Load() && a.gso.GSOEnabled()
+	if a.closed.Load() {
+		return false
+	}
+	return a.gso.Load().GSOEnabled()
 }
 
 func (a *afPacketLink) WriteGSOBatch(items []GSOBatchItem) (int, error) {
 	if a.closed.Load() {
 		return 0, ErrLinkClosed
 	}
-	if a.gso == nil {
+	g := a.gso.Load()
+	if g == nil {
 		return 0, ErrGSOUnsupported
 	}
-	return a.gso.WriteGSOBatch(items)
+	return g.WriteGSOBatch(items)
 }
 
 func (a *afPacketLink) Close() error {
@@ -499,9 +521,8 @@ func (a *afPacketLink) Close() error {
 	if a.closed.Swap(true) {
 		return nil
 	}
-	if a.gso != nil {
-		_ = a.gso.Close()
-		a.gso = nil
+	if g := a.gso.Swap(nil); g != nil {
+		_ = g.Close()
 	}
 	a.readMu.Lock()
 	if a.ring != nil {
@@ -509,5 +530,8 @@ func (a *afPacketLink) Close() error {
 		a.ring = nil
 	}
 	a.readMu.Unlock()
-	return unix.Close(a.fd)
+	a.fdMu.Lock()
+	err := unix.Close(a.fd)
+	a.fdMu.Unlock()
+	return err
 }

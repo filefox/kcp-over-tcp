@@ -97,9 +97,16 @@ func (s *ServerConn) releaseHeldNFQ(held []nfqHeldPkt, mark uint32) {
 }
 
 func (s *ServerConn) deferShareNFQUntilSYNACK(key PeerKey, pe *pendingEntry, nfqID, seq uint32, rawIP []byte, now time.Time) bool {
+	s.mu.RLock()
+	if s.pending[key] != pe {
+		s.mu.RUnlock()
+		s.emitShareVerdict(nfqID, nfqueue.NFRepeat, firewall.MarkSharePass)
+		return true
+	}
 	pe.mu.Lock()
 	if pe.synAckSeen {
 		pe.mu.Unlock()
+		s.mu.RUnlock()
 		return false
 	}
 	cp := make([]byte, len(rawIP))
@@ -115,6 +122,7 @@ func (s *ServerConn) deferShareNFQUntilSYNACK(key PeerKey, pe *pendingEntry, nfq
 		pe.nfqHeld = nil
 	}
 	pe.mu.Unlock()
+	s.mu.RUnlock()
 	if overflow {
 		s.evictPending(key, pe)
 		s.releaseHeldNFQ(flush, firewall.MarkSharePass)
@@ -135,6 +143,12 @@ func pendingShareState(pe *pendingEntry) (isnC, isnS uint32, chStarted, hasOOO b
 }
 
 func (s *ServerConn) holdShareNFQPacket(key PeerKey, pe *pendingEntry, nfqID uint32, seq uint32, now time.Time) {
+	s.mu.RLock()
+	if s.pending[key] != pe {
+		s.mu.RUnlock()
+		s.emitShareVerdict(nfqID, nfqueue.NFRepeat, firewall.MarkSharePass)
+		return
+	}
 	pe.mu.Lock()
 	pe.nfqHeld = append(pe.nfqHeld, nfqHeldPkt{id: nfqID, seq: seq})
 	if pe.nfqFirstAt.IsZero() {
@@ -147,6 +161,7 @@ func (s *ServerConn) holdShareNFQPacket(key PeerKey, pe *pendingEntry, nfqID uin
 		pe.nfqHeld = nil
 	}
 	pe.mu.Unlock()
+	s.mu.RUnlock()
 	if overflow {
 		s.evictPending(key, pe)
 		s.releaseHeldNFQ(flush, firewall.MarkSharePass)
@@ -160,10 +175,7 @@ func (s *ServerConn) scheduleDestroyOrphanSocket(pkt *packet.ParsedFrame) {
 	srcIP, srcPort := pkt.SrcIP, pkt.SrcPort
 	dstIP, dstPort := pkt.DstIP, pkt.DstPort
 	time.AfterFunc(50*time.Millisecond, func() {
-		s.mu.RLock()
-		closed := s.closed
-		s.mu.RUnlock()
-		if !closed {
+		if !s.closedAtomic.Load() {
 			_ = destroyKernelTCPSocket(dstIP, dstPort, srcIP, srcPort)
 		}
 	})
