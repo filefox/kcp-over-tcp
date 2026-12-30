@@ -16,17 +16,22 @@ import (
 // readPacketLoop consumes frames from link until an error/EOF occurs, preferring
 // ZeroCopyPacketReader when supported to avoid per-packet mmap ring copies.
 func readPacketLoop(link rawlink.RawLink, onFrame func(raw []byte)) {
+	_ = readPacketLoopErr(link, onFrame)
+}
+
+// readPacketLoopErr is like readPacketLoop but returns the terminating link error.
+func readPacketLoopErr(link rawlink.RawLink, onFrame func(raw []byte)) error {
 	if zcr, ok := link.(rawlink.ZeroCopyPacketReader); ok {
 		for {
 			if err := zcr.ReadPacketZeroCopy(onFrame); err != nil {
-				return
+				return err
 			}
 		}
 	}
 	for {
 		raw, err := link.ZeroCopyReadPacketData()
 		if err != nil {
-			return
+			return err
 		}
 		onFrame(raw)
 	}

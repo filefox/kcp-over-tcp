@@ -33,6 +33,7 @@ type muxRXJob struct {
 // without reopening libpcap/Npcap handles).
 type ClientMux struct {
 	link           rawlink.RawLink
+	linkStrict     rawlink.StrictPacketWriter
 	linkBatch      rawlink.BatchWriter
 	linkGSO        rawlink.GSOBatchWriter
 	verifyChecksum bool
@@ -46,6 +47,9 @@ type ClientMux struct {
 	handlers     map[uint16]muxPortHandler
 	handlersSnap atomic.Pointer[map[uint16]muxPortHandler]
 	closed       bool
+	dead         atomic.Bool
+	readErr      error
+	onDead       atomic.Pointer[func(error)]
 	clockStop    chan struct{}
 	done         chan struct{}
 }
@@ -62,11 +66,13 @@ func NewClientMux(link rawlink.RawLink, verifyChecksum bool) *ClientMux {
 		}
 	}
 
+	sw, _ := link.(rawlink.StrictPacketWriter)
 	bw, _ := link.(rawlink.BatchWriter)
 	gso, _ := link.(rawlink.GSOBatchWriter)
 	initMap := make(map[uint16]muxPortHandler)
 	m := &ClientMux{
 		link:           link,
+		linkStrict:     sw,
 		linkBatch:      bw,
 		linkGSO:        gso,
 		verifyChecksum: verifyChecksum,
@@ -150,19 +156,41 @@ func (m *ClientMux) enqueueWorker(shard int, h muxPortHandler, parsed packet.Par
 }
 
 func (m *ClientMux) readLoop() {
+	var exitErr error
+	unexpected := false
 	defer func() {
 		close(m.clockStop)
 		for _, ch := range m.rxWorkers {
 			close(ch)
 		}
 		m.workerWG.Wait()
+		m.mu.Lock()
+		wasClosed := m.closed
+		m.closed = true
+		m.dead.Store(true)
+		if !wasClosed {
+			unexpected = true
+			if exitErr == nil {
+				exitErr = ErrConnClosed
+			}
+			m.readErr = exitErr
+		}
+		m.mu.Unlock()
+		if unexpected {
+			_ = m.link.Close()
+		}
 		close(m.done)
+		if unexpected {
+			if fnPtr := m.onDead.Load(); fnPtr != nil && *fnPtr != nil {
+				go (*fnPtr)(exitErr)
+			}
+		}
 	}()
 	var parsed packet.ParsedFrame
 	var pktCount uint32
 	nWorkers := len(m.rxWorkers)
 	inFlightFn := func(sh int) int32 { return m.rxInFlight[sh].Load() }
-	readPacketLoop(m.link, func(raw []byte) {
+	exitErr = readPacketLoopErr(m.link, func(raw []byte) {
 		if (pktCount & 31) == 0 {
 			m.coarseNowNs.Store(time.Now().UnixNano())
 		}
@@ -265,6 +293,47 @@ func (m *ClientMux) ReleasePort(port uint16) {
 
 func (m *ClientMux) WritePacketData(data []byte) error {
 	return m.link.WritePacketData(data)
+}
+
+func (m *ClientMux) WritePacketDataStrict(data []byte) error {
+	if m.linkStrict != nil {
+		return m.linkStrict.WritePacketDataStrict(data)
+	}
+	return m.link.WritePacketData(data)
+}
+
+// IsClosed reports whether the mux has been closed or its readLoop exited unexpectedly.
+func (m *ClientMux) IsClosed() bool {
+	if m.dead.Load() {
+		return true
+	}
+	m.mu.Lock()
+	c := m.closed
+	m.mu.Unlock()
+	return c
+}
+
+// Done is closed once readLoop and its RX workers have exited.
+func (m *ClientMux) Done() <-chan struct{} {
+	return m.done
+}
+
+// Err returns the unexpected readLoop exit error, if any.
+func (m *ClientMux) Err() error {
+	m.mu.Lock()
+	err := m.readErr
+	m.mu.Unlock()
+	return err
+}
+
+// SetOnDead registers a callback invoked asynchronously once if readLoop exits
+// unexpectedly (i.e. before Close was called).
+func (m *ClientMux) SetOnDead(fn func(error)) {
+	if fn == nil {
+		m.onDead.Store(nil)
+		return
+	}
+	m.onDead.Store(&fn)
 }
 
 func (m *ClientMux) WritePacketBatch(frames [][]byte) (int, error) {

@@ -151,6 +151,48 @@ func OpenLive(ifaceName string, spec FilterSpec) (RawLink, error) {
 	}, nil
 }
 
+func (a *afPacketLink) checkPollError(revents int16) error {
+	if (revents & (unix.POLLERR | unix.POLLHUP | unix.POLLNVAL)) == 0 {
+		return nil
+	}
+	if a.closed.Load() {
+		return io.EOF
+	}
+	soErr, err := unix.GetsockoptInt(a.fd, unix.SOL_SOCKET, unix.SO_ERROR)
+	if err == nil && soErr != 0 {
+		errno := unix.Errno(soErr)
+		if errno == unix.ENOBUFS {
+			return nil
+		}
+		return errno
+	}
+	if (revents & unix.POLLNVAL) != 0 {
+		return unix.EBADF
+	}
+	if (revents & unix.POLLHUP) != 0 {
+		return io.EOF
+	}
+	return nil
+}
+
+func (a *afPacketLink) pollReadable(pollFds []unix.PollFd) error {
+	pollFds[0].Revents = 0
+	n, err := unix.Poll(pollFds, 100)
+	if err != nil {
+		if err == unix.EINTR {
+			return nil
+		}
+		if a.closed.Load() {
+			return io.EOF
+		}
+		return err
+	}
+	if n > 0 {
+		return a.checkPollError(pollFds[0].Revents)
+	}
+	return nil
+}
+
 func (a *afPacketLink) readTpacketV3() ([]byte, error) {
 	pollFds := [1]unix.PollFd{{Fd: int32(a.fd), Events: unix.POLLIN}}
 	for {
@@ -179,11 +221,7 @@ func (a *afPacketLink) readTpacketV3() ([]byte, error) {
 			status := atomic.LoadUint32(statusPtr)
 			if (status & unix.TP_STATUS_USER) == 0 {
 				a.readMu.Unlock()
-				_, err := unix.Poll(pollFds[:], 100)
-				if err != nil && err != unix.EINTR {
-					if a.closed.Load() {
-						return nil, io.EOF
-					}
+				if err := a.pollReadable(pollFds[:]); err != nil {
 					return nil, err
 				}
 				continue
@@ -276,11 +314,7 @@ func (a *afPacketLink) ReadPacketZeroCopy(fn func(raw []byte)) error {
 			status := atomic.LoadUint32(statusPtr)
 			if (status & unix.TP_STATUS_USER) == 0 {
 				a.readMu.Unlock()
-				_, err := unix.Poll(pollFds[:], 100)
-				if err != nil && err != unix.EINTR {
-					if a.closed.Load() {
-						return io.EOF
-					}
+				if err := a.pollReadable(pollFds[:]); err != nil {
 					return err
 				}
 				continue
@@ -363,6 +397,11 @@ func (a *afPacketLink) ZeroCopyReadPacketData() ([]byte, error) {
 		if errno == syscall.EAGAIN || errno == syscall.EWOULDBLOCK || errno == syscall.EINTR {
 			continue
 		}
+		if errno == syscall.ENOBUFS {
+			// Transient RX overrun on recvfrom fallback during burst loss; keep reading.
+			runtime.Gosched()
+			continue
+		}
 		if a.closed.Load() {
 			return nil, io.EOF
 		}
@@ -371,6 +410,14 @@ func (a *afPacketLink) ZeroCopyReadPacketData() ([]byte, error) {
 }
 
 func (a *afPacketLink) WritePacketData(data []byte) error {
+	return a.writePacketData(data, false)
+}
+
+func (a *afPacketLink) WritePacketDataStrict(data []byte) error {
+	return a.writePacketData(data, true)
+}
+
+func (a *afPacketLink) writePacketData(data []byte, strict bool) error {
 	if a.closed.Load() {
 		return ErrLinkClosed
 	}
@@ -387,6 +434,7 @@ func (a *afPacketLink) WritePacketData(data []byte) error {
 		dataPtr = uintptr(unsafe.Pointer(&data[0]))
 	}
 
+	var lastErr syscall.Errno
 	for attempt := 0; attempt < 4; attempt++ {
 		_, _, errno := syscall.Syscall6(
 			unix.SYS_SENDTO,
@@ -401,6 +449,7 @@ func (a *afPacketLink) WritePacketData(data []byte) error {
 			return nil
 		}
 		if errno == syscall.EAGAIN || errno == syscall.EWOULDBLOCK || errno == syscall.ENOBUFS {
+			lastErr = errno
 			if attempt == 0 {
 				runtime.Gosched()
 			} else {
@@ -415,6 +464,9 @@ func (a *afPacketLink) WritePacketData(data []byte) error {
 			return ErrLinkClosed
 		}
 		return errno
+	}
+	if strict && lastErr != 0 {
+		return fmt.Errorf("%w: %w", ErrTXCongested, lastErr)
 	}
 	// Best-effort L2 tail drop under extreme TX saturation; KCP ARQ recovers cleanly.
 	return nil

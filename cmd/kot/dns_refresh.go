@@ -98,6 +98,7 @@ func (r *clientRuntime) openSwitchedEndpointMux(item *resolvedClientEndpoint, ne
 		mux:  faketcp.NewClientMux(newLink, item.ep.VerifyChecksumEnabled()),
 		refs: 1,
 	}
+	r.attachMuxRecovery(newMM)
 	return newEnv, newPorts, newMM, nil
 }
 

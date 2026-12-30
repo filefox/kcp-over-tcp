@@ -18,6 +18,7 @@ var (
 	ErrPeerReset      = errors.New("faketcp peer reset")
 	ErrConnClosed     = errors.New("faketcp connection closed")
 	ErrHandshakeFail  = errors.New("faketcp handshake failed")
+	ErrSYNACKTimeout  = errors.New("SYN-ACK timeout")
 	ErrUnknownPeer    = errors.New("faketcp unknown peer")
 	ErrDeadlineExceed = &timeoutError{}
 )

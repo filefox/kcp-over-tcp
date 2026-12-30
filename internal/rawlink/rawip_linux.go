@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -112,6 +113,10 @@ func (r *rawIPLink) ZeroCopyReadPacketData() ([]byte, error) {
 			if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EINTR) {
 				continue
 			}
+			if errors.Is(err, syscall.ENOBUFS) {
+				runtime.Gosched()
+				continue
+			}
 			if r.closed.Load() {
 				return nil, io.EOF
 			}
@@ -135,6 +140,14 @@ func (r *rawIPLink) ZeroCopyReadPacketData() ([]byte, error) {
 }
 
 func (r *rawIPLink) WritePacketData(data []byte) error {
+	return r.writePacketData(data, false)
+}
+
+func (r *rawIPLink) WritePacketDataStrict(data []byte) error {
+	return r.writePacketData(data, true)
+}
+
+func (r *rawIPLink) writePacketData(data []byte, strict bool) error {
 	if r.closed.Load() {
 		return io.EOF
 	}
@@ -167,6 +180,9 @@ func (r *rawIPLink) WritePacketData(data []byte) error {
 	r.writeMu.Unlock()
 	if err != nil {
 		if errors.Is(err, syscall.ENOBUFS) || errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) {
+			if strict {
+				return fmt.Errorf("%w: %w", ErrTXCongested, err)
+			}
 			time.Sleep(100 * time.Microsecond)
 			return nil
 		}

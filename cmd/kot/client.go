@@ -33,8 +33,12 @@ import (
 )
 
 type managedClientMux struct {
-	mux  *faketcp.ClientMux
-	refs int
+	mux            *faketcp.ClientMux
+	refs           int
+	consecTimeouts atomic.Int32
+	rebuilding     atomic.Bool
+	lastRebuildNs  atomic.Int64
+	onDialResult   func(err error)
 }
 
 type resolvedClientEndpoint struct {
@@ -98,6 +102,8 @@ type clientRuntime struct {
 	dnsWG             sync.WaitGroup
 	muxMu             sync.Mutex
 	activeMuxes       map[*managedClientMux]struct{}
+	shuttingDown      atomic.Bool
+	lastMuxRebuildNs  atomic.Int64
 
 	// Autonomous v3.0.0 runtime components.
 	balancer       *routing.Balancer
@@ -587,12 +593,15 @@ func (r *clientRuntime) openSharedMuxGroups(items []*resolvedClientEndpoint) ([]
 			mux:  faketcp.NewClientMux(link, grp.verifyChecksum),
 			refs: len(grp.items),
 		}
+		r.attachMuxRecovery(mm)
 		created = append(created, mm)
 		epNames := make([]string, len(grp.items))
+		r.stateMu.Lock()
 		for i, item := range grp.items {
 			item.mux = mm
 			epNames[i] = item.ep.Name
 		}
+		r.stateMu.Unlock()
 		r.logger.Printf("shared rawlink iface=%s local=%s endpoints=%d (%v) bpf=%q",
 			key.iface, grp.env.LocalIP, len(grp.items), epNames, spec.BPFString())
 	}
@@ -615,7 +624,7 @@ func makeDialPortFn(item *resolvedClientEndpoint, mm *managedClientMux, env rawl
 	hooks := item.hooks
 	tlsOpts := item.tlsOpts
 	return func(dctx context.Context, serverPort uint16) (*faketcp.ClientConn, error) {
-		return faketcp.DialClientOnMux(dctx, mm.mux, faketcp.ClientConfig{
+		conn, err := faketcp.DialClientOnMux(dctx, mm.mux, faketcp.ClientConfig{
 			Env:               env,
 			ServerIP:          serverIP,
 			ServerPort:        serverPort,
@@ -627,6 +636,10 @@ func makeDialPortFn(item *resolvedClientEndpoint, mm *managedClientMux, env rawl
 			HandshakeTimeout:  ep.PendingTimeout,
 			Hooks:             hooks,
 		})
+		if mm != nil && mm.onDialResult != nil {
+			mm.onDialResult(err)
+		}
+		return conn, err
 	}
 }
 
@@ -765,6 +778,7 @@ func (r *clientRuntime) stopDNSWatcher() {
 }
 
 func (r *clientRuntime) closeResources() {
+	r.shuttingDown.Store(true)
 	r.stateMu.RLock()
 	items := append([]*resolvedClientEndpoint(nil), r.resolved...)
 	r.stateMu.RUnlock()
