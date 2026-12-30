@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"kot/internal/config"
@@ -33,6 +36,18 @@ type routingStatusSnapshot struct {
 	TUNActive      bool                    `json:"tun_active"`
 	TProxyActive   bool                    `json:"tproxy_active"`
 	SysProxyActive bool                    `json:"sysproxy_active"`
+}
+
+func isExpectedRelayErr(err error) bool {
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe) || errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "stream reset by peer") || strings.Contains(msg, "io: read/write on closed pipe")
 }
 
 func (r *clientRuntime) collectAntiLoopAddrsLocked() (serverIPs []netip.Addr, serverAddrs []string) {
@@ -261,6 +276,9 @@ func (r *clientRuntime) startAutonomousServices(ctx context.Context) error {
 		DNS:      dnsEng,
 		Sniff:    cfg.Routing.SniffEnabled(),
 		OnError: func(dir string, err error) {
+			if isExpectedRelayErr(err) {
+				return
+			}
 			r.logger.Printf("[routing] relay error (%s): %v", dir, err)
 		},
 		OnTraffic: func(tx, rx uint64) {
@@ -296,6 +314,9 @@ func (r *clientRuntime) startAutonomousServices(ctx context.Context) error {
 			UUID:       cfg.Mixed.UUID,
 			Dispatcher: disp,
 			OnError: func(dir string, err error) {
+				if isExpectedRelayErr(err) {
+					return
+				}
 				r.logger.Printf("[mixed] relay error (%s): %v", dir, err)
 			},
 		})

@@ -507,3 +507,125 @@ func TestHandleServerTCPDialFailCleanEOFOnStripedConn(t *testing.T) {
 		t.Fatal("HandleServerStream did not exit")
 	}
 }
+
+func TestDrainRTTRebaseSkippedDuringQueueBloat(t *testing.T) {
+	p := &PacedPacketConn{}
+	now := time.Now()
+	hp := &hostPacer{
+		bbrState:              bbrDrain,
+		drainFromStartup:      true,
+		drainStartAt:          now.Add(-4 * time.Second),
+		drainStartSRTTMs:      897,
+		drainMinSRTTMs:        450,
+		drainLateMinSRTTMs:    450,
+		drainPreStartupCapBps: 51 * 1e6 / 8,
+		effectiveTargetBps:    42 * 1e6 / 8,
+		minSRTTMs:             158,
+	}
+	hp.minSRTTMsAtomic.Store(158)
+	w := &windowState{
+		now:          now,
+		srttInflated: true,
+		srttSevere:   true,
+		inDrain:      false,
+		netSRTT:      2143,
+		deliveredBps: 0,
+		floorBps:     4 * 1e6 / 8,
+		probeMax:     100 * 1e6 / 8,
+	}
+	var chg autoTuneChange
+	p.stepBBRDrainLocked(hp, w, &chg)
+	if chg.reason == "drain-rtt-rebase" {
+		t.Fatalf("expected no drain-rtt-rebase during severe bloat/zero delivery, got %+v", chg)
+	}
+	if hp.bbrState != bbrProbeBW {
+		t.Fatalf("expected bbrProbeBW exit without startup double, got state=%d", hp.bbrState)
+	}
+	if hp.minSRTTMs != 158 {
+		t.Fatalf("expected minSRTTMs preserved at 158, got %d", hp.minSRTTMs)
+	}
+}
+
+func TestCellularLossOutlierGuard(t *testing.T) {
+	origHold, origMinAge, origCooldown := slotOutlierHold, slotOutlierMinAge, slotOutlierCooldown
+	slotOutlierHold = 0
+	slotOutlierMinAge = 0
+	slotOutlierCooldown = 0
+	t.Cleanup(func() {
+		slotOutlierHold, slotOutlierMinAge, slotOutlierCooldown = origHold, origMinAge, origCooldown
+	})
+
+	cfg, err := config.Parse([]byte("psk: cell-test\nserver_addr: 203.0.113.10:443\nstripe_conns: 2\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := NewClientPool(func(context.Context) (*faketcp.ClientConn, error) {
+		return nil, errors.New("unused")
+	}, cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+
+	cliLink, srvLink := rawlink.NewMockPair()
+	defer srvLink.Close()
+	cliEnv := rawlink.NetEnv{InterfaceName: "eth0", LocalIP: netip.MustParseAddr("192.168.100.10"), LocalMAC: [6]byte{2, 1, 2, 3, 4, 5}, GatewayMAC: [6]byte{2, 9, 8, 7, 6, 5}}
+	srvEnv := rawlink.NetEnv{InterfaceName: "eth0", LocalIP: netip.MustParseAddr("203.0.113.10"), LocalMAC: [6]byte{2, 9, 8, 7, 6, 5}}
+	srv, err := faketcp.ListenServer(srvLink, faketcp.ServerConfig{Env: srvEnv, ListenPort: 443, PSK: []byte("cell-test")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	dctx, dcancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer dcancel()
+	fc, err := faketcp.DialClient(dctx, cliLink, faketcp.ClientConfig{Env: cliEnv, ServerIP: srvEnv.LocalIP, ServerPort: 443, PSK: []byte("cell-test")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fc.Close()
+	ks, err := kcp.NewConn2(fc.RemoteAddr(), nil, 0, 0, fc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ks.Close()
+	ss, err := smux.Client(ks, NewSmuxConfig(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.Close()
+
+	st, err := ss.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sl0, sl1 := pool.slots[0], pool.slots[1]
+	sl1.mu.Lock()
+	sl1.pktSess = fc
+	sl1.fakeConn = fc
+	sl1.kcpSess = ks
+	sl1.smuxSess = ss
+	sl1.port = 40443
+	sl1.dialedAt = time.Now().Add(-time.Minute)
+	sl1.mu.Unlock()
+
+	now := time.Now()
+	nowNs := now.UnixNano()
+	// Cellular baseline: bestLoss=13.5%, matching SRTT, slot loss=29.1% must NOT rotate.
+	pool.rotateWorstOutlierSlot([]slotQualitySample{
+		{idx: 0, slot: sl0, port: 443, srttMs: 158, loss: 0.135, age: time.Minute, numStream: 2, lastActiveNs: nowNs},
+		{idx: 1, slot: sl1, port: 40443, srttMs: 159, loss: 0.291, age: time.Minute, numStream: 30, lastActiveNs: nowNs},
+	}, now)
+	if sl1.draining.Load() {
+		t.Fatal("cellular 29.1% vs 13.5% loss with matching SRTT must not rotate active slot")
+	}
+
+	// Severe loss (45%) must still rotate.
+	pool.rotateWorstOutlierSlot([]slotQualitySample{
+		{idx: 0, slot: sl0, port: 443, srttMs: 158, loss: 0.135, age: time.Minute, numStream: 2, lastActiveNs: nowNs},
+		{idx: 1, slot: sl1, port: 40443, srttMs: 159, loss: 0.45, age: time.Minute, numStream: 30, lastActiveNs: nowNs},
+	}, now)
+	if !sl1.draining.Load() {
+		t.Fatal("severe 45% loss slot should still rotate")
+	}
+}
