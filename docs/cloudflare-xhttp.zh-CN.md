@@ -28,17 +28,16 @@
 
 ## 第二步：一键部署 Worker
 
-使用零第三方依赖的 Python 3 脚本 [scripts/cf-worker-deploy.py](../scripts/cf-worker-deploy.py)（幂等执行，可重复运行升级）：
+推荐直接使用免 Python 的 Bash 脚本 [scripts/cf-worker-deploy.sh](../scripts/cf-worker-deploy.sh)（仅依赖 `bash`、`curl`、`openssl`，有 `jq` 自动优先使用），也保留了 Python 3 版本 [scripts/cf-worker-deploy.py](../scripts/cf-worker-deploy.py)。两者均幂等执行，只需 `--token` 和 `--domain`（自动获取 Zone ID 与 Account ID）：
 
 ```bash
-python3 scripts/cf-worker-deploy.py \
+bash scripts/cf-worker-deploy.sh \
   --token "<CLOUDFLARE_API_TOKEN>" \
-  --account-id "<CLOUDFLARE_ACCOUNT_ID>" \
   --domain "xx.com" \
-  --auth-header "X-App-Signature" \
-  --allowed-path "/assets/sync" \
+  --random-path --random-header \
   --origin-protocol "http:" \
-  --origin-port "8080"
+  --origin-port "8080" \
+  --verify
 ```
 
 常用参数（均支持对应 `CF_*` 环境变量）：
@@ -62,7 +61,7 @@ python3 scripts/cf-worker-deploy.py \
 
 ### 客户端 YAML（完整示例）
 
-单域名可直接使用 `domain` + `auth_token`；多账户容灾使用 `domains`（未指定的字段自动继承父级默认值，也支持字符串简写如 `"acct2.com"`）：
+单域名直接使用 `domain` + `auth_token`；多账户容灾使用 `domains`，每个域名可单独配置各自的 Worker 认证秘钥（**注意：`auth_token` 是部署脚本输出的 Worker 认证秘钥，不是 Cloudflare 账户的 API Token**）：
 
 ```yaml
 mode: client
@@ -83,11 +82,13 @@ xhttp:
     auto_select_ip: true            # TCP+TLS 竞速并精确锁定 IP，缓存 5 分钟
     domains:
       - domain: "acct1.com"
-        auth_token: "<账户1的 AUTH_TOKEN>"
+        auth_token: "<部署 acct1.com Worker 生成的认证秘钥>"
       - domain: "acct2.com"
-        auth_token: "<账户2的 AUTH_TOKEN>"
+        auth_token: "<部署 acct2.com Worker 生成的认证秘钥>"
         auth_header: "X-Other-Sig"  # 可选：按域名覆盖
 ```
+
+若多个 Worker 部署时传入了同一个 `--auth-token`，也可以把 `auth_token` 写在顶层，并在 `domains` 中简写域名字符串列表（如 `["acct1.com", "acct2.com"]`）。
 
 修改后执行 `kill -HUP $(pidof kot)` 即可热重载生效。
 

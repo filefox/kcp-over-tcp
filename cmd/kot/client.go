@@ -745,7 +745,7 @@ func (r *clientRuntime) initPool(item *resolvedClientEndpoint) error {
 	var pool *tunnel.ClientPool
 	var err error
 	if ep.XHTTP.CFDynamic.IsEnabled() {
-		r.logger.Printf("[%s] xhttp Cloudflare dynamic wildcard enabled: *.%s (auth=hmac-sha256)", ep.Name, ep.XHTTP.CFDynamic.Domain)
+		r.logger.Printf("[%s] xhttp Cloudflare dynamic wildcard enabled: domains=%d (auth=hmac-sha256, auto-failover=429)", ep.Name, len(ep.XHTTP.CFDynamic.ResolvedDomains()))
 	}
 	if ep.ResolvedTransport() == "auto" {
 		dialer := r.buildClientDialer(item, item.mux, env, serverIP)

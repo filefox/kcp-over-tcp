@@ -28,17 +28,16 @@
 
 ## Step 2: Deploy the Worker
 
-Use the zero-dependency Python 3 script [scripts/cf-worker-deploy.py](../scripts/cf-worker-deploy.py) (idempotent; safe to re-run to upgrade):
+Use the zero-Python Bash script [scripts/cf-worker-deploy.sh](../scripts/cf-worker-deploy.sh) (only `bash`, `curl`, `openssl`; optional `jq`), or the Python 3 alternative [scripts/cf-worker-deploy.py](../scripts/cf-worker-deploy.py). Both are idempotent and auto-discover Zone ID and Account ID from `--domain`:
 
 ```bash
-python3 scripts/cf-worker-deploy.py \
+bash scripts/cf-worker-deploy.sh \
   --token "<CLOUDFLARE_API_TOKEN>" \
-  --account-id "<CLOUDFLARE_ACCOUNT_ID>" \
   --domain "xx.com" \
-  --auth-header "X-App-Signature" \
-  --allowed-path "/assets/sync" \
+  --random-path --random-header \
   --origin-protocol "http:" \
-  --origin-port "8080"
+  --origin-port "8080" \
+  --verify
 ```
 
 Common flags (also via `CF_*` env vars):
@@ -62,7 +61,7 @@ Common flags (also via `CF_*` env vars):
 
 ### Client YAML (Full Example)
 
-Single-domain deployments use `domain` + `auth_token`; multi-account failover uses `domains` (inherits parent defaults; bare strings like `"acct2.com"` are also accepted):
+Use `domain` + `auth_token` for a single domain, or `domains` for multi-account quota failover (**note: `auth_token` is the Worker auth secret printed by the deploy script, NOT your Cloudflare API Token**):
 
 ```yaml
 mode: client
@@ -83,11 +82,13 @@ xhttp:
     auto_select_ip: true            # TCP+TLS race with exact-IP pinning & 5m cache
     domains:
       - domain: "acct1.com"
-        auth_token: "<ACCOUNT_1_AUTH_TOKEN>"
+        auth_token: "<WORKER_SECRET_FOR_ACCT1>"
       - domain: "acct2.com"
-        auth_token: "<ACCOUNT_2_AUTH_TOKEN>"
+        auth_token: "<WORKER_SECRET_FOR_ACCT2>"
         auth_header: "X-Other-Sig"  # optional per-domain override
 ```
+
+If multiple Workers were deployed with the same `--auth-token`, you can place `auth_token` at the `cf_dynamic` level and list bare domain strings in `domains` (e.g. `["acct1.com", "acct2.com"]`).
 
 Run `kill -HUP $(pidof kot)` to hot-reload config changes.
 

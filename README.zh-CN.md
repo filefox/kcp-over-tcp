@@ -115,6 +115,26 @@ listen_addr: "[::]:8443"
 
 完整示例见：[服务端](configs/server.example.yaml) · [独立自治客户端（Mixed/TUN/TProxy/DNS/分流）](configs/client.standalone.example.yaml) · [单节点客户端](configs/client.example.yaml) · [多节点 Clash](configs/client.clash-multi.example.yaml) · [Windows Clash](configs/client.windows-clash.example.yaml) · [macOS Clash](configs/client.macos-clash.example.yaml)。
 
+### 推荐 Cloudflare 泛域名优选配置（绕过丢包 / 被墙 IP）
+
+使用免 Python 一键脚本部署 Worker（`bash scripts/cf-worker-deploy.sh --token <TOKEN> --domain example.com --random-path --random-header --verify`），并搭配优选域名 **`saas.sin.fan`**（第三方社区维护，业务载荷仍由内层 X25519+PSK AEAD 端到端加密；也可替换为 `CloudflareST` 筛选出的自有优选 IP）：
+
+```yaml
+transport: auto                   # Tier-1 Fake-TCP -> Tier-2 UDP -> Tier-3 CF XHTTP
+xhttp:
+  path: "/assets/sync"            # 与 Worker --allowed-path 保持一致
+  cf_dynamic:
+    enabled: true
+    domain: "example.com"
+    auth_token: "<WORKER_SECRET>"
+    auth_header: "X-Client-Signature"
+    host_format: "masked"
+    preferred_ips: ["saas.sin.fan"]   # 实测低延迟高吞吐优选入口
+    auto_select_ip: true
+```
+
+多账户 `domains`（`429` 额度故障转移）与 Error 1003 说明详见 [Cloudflare 泛域名动态解析](docs/cloudflare-xhttp.zh-CN.md)。
+
 ---
 
 ## 文档导航

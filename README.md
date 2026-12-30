@@ -115,6 +115,26 @@ listen_addr: "[::]:8443"
 
 Full examples: [Server](configs/server.example.yaml) · [Standalone client (Mixed/TUN/TProxy/DNS/Routing)](configs/client.standalone.example.yaml) · [Single-node client](configs/client.example.yaml) · [Multi-node Clash](configs/client.clash-multi.example.yaml) · [Windows Clash](configs/client.windows-clash.example.yaml) · [macOS Clash](configs/client.macos-clash.example.yaml).
 
+### Recommended Cloudflare Dynamic XHTTP Config (Bypass Lossy/Blocked IPs)
+
+Pair Tier-3 XHTTP with a Cloudflare wildcard Worker (`bash scripts/cf-worker-deploy.sh --token <TOKEN> --domain example.com --random-path --random-header --verify`) and a preferred CF edge domain such as `saas.sin.fan` (community-maintained; inner X25519+PSK AEAD protects all tunnel payloads):
+
+```yaml
+transport: auto                   # Tier-1 Fake-TCP -> Tier-2 UDP -> Tier-3 CF XHTTP
+xhttp:
+  path: "/assets/sync"            # match Worker --allowed-path
+  cf_dynamic:
+    enabled: true
+    domain: "example.com"
+    auth_token: "<WORKER_SECRET>"
+    auth_header: "X-Client-Signature"
+    host_format: "masked"
+    preferred_ips: ["saas.sin.fan"]   # or IPs filtered via CloudflareST
+    auto_select_ip: true
+```
+
+See [Cloudflare Dynamic XHTTP](docs/cloudflare-xhttp.md) for multi-account `domains` (`429` quota failover) and Error 1003 details.
+
 ---
 
 ## Documentation
