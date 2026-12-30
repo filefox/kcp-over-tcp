@@ -177,7 +177,7 @@
 > Patched `kcp-go` is vendored under `third_party/kcp-go` (wired via `replace` in `go.mod`). Linux, Windows, and macOS builds are all **pure-Go zero-CGO static binaries** (`Makefile` default), plus `-tags lite` for routers (excluding the embedded gVisor TUN stack in favor of zero-copy Linux TProxy). Legacy CGO `fastcgo`/`libpcap` (`-tags pcap`) has been completely removed.
 
 ```bash
-git clone https://github.com/filefox/kcp-over-tcp.git && cd kot
+git clone https://github.com/filefox/kot.git && cd kot
 
 # 1. Default build / zero-CGO static cross-compilation (recommended)
 make build          # current platform full static build (linux/amd64 ~15.6 MiB)

@@ -32,7 +32,7 @@
 
 ## 快速开始
 
-从 **[GitHub Releases](https://github.com/filefox/kcp-over-tcp/releases/latest)** 下载预编译包（源码编译见 [docs/architecture.zh-CN.md](docs/architecture.zh-CN.md#从源码编译)）。
+从 **[GitHub Releases](https://github.com/filefox/kot/releases/latest)** 下载预编译包（源码编译见 [docs/architecture.zh-CN.md](docs/architecture.zh-CN.md#从源码编译)）。
 
 > **无需区分是否 root / 管理员**：服务端与客户端均使用同一命令部署，程序自动检测环境并跳过不支持的 Fake-TCP、驱动或防火墙依赖（按 `Tier-1 → Tier-2 → Tier-3` 自动连接）。仅当明确需要 Fake-TCP 时，传入 `--require-faketcp`（Windows 为 `-RequireFakeTCP`）即可自动申请提权。
 

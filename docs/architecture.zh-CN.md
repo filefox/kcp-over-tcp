@@ -177,7 +177,7 @@
 > 仓库内置 `third_party/kcp-go`（已在 `go.mod` 中通过 `replace` 指向），无需额外拉取补丁依赖。Linux、Windows 与 macOS 构建均为**纯 Go 零 CGO 静态二进制**（`Makefile` 默认目标），并提供面向软路由的 `-tags lite` 精简版（裁剪内置 gVisor TUN，保留零拷贝 Linux TProxy）；旧版 CGO `fastcgo`/`libpcap`（`-tags pcap`）已彻底移除。
 
 ```bash
-git clone https://github.com/filefox/kcp-over-tcp.git && cd kot
+git clone https://github.com/filefox/kot.git && cd kot
 
 # 1. 默认构建 / 全平台零 CGO 静态交叉编译（推荐）
 make build          # 当前平台完整静态版（linux/amd64 约 15.6 MiB）

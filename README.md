@@ -32,7 +32,7 @@
 
 ## Quick Start
 
-Download prebuilt binaries from **[GitHub Releases](https://github.com/filefox/kcp-over-tcp/releases/latest)** (source build guide: [docs/architecture.md](docs/architecture.md#build-from-source)).
+Download prebuilt binaries from **[GitHub Releases](https://github.com/filefox/kot/releases/latest)** (source build guide: [docs/architecture.md](docs/architecture.md#build-from-source)).
 
 > **No need to distinguish root/Admin vs non-root**: Both server and client use the same command, automatically skipping unsupported Fake-TCP, driver, or firewall dependencies (`Tier-1 → Tier-2 → Tier-3`). Pass `--require-faketcp` (or `-RequireFakeTCP` on Windows) only when you explicitly require Fake-TCP and want automatic privilege elevation.
 
