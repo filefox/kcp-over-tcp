@@ -964,3 +964,92 @@ func TestZeroPrivilegeNetRoamRebind(t *testing.T) {
 		t.Fatalf("post-roam echo failed: %v", err)
 	}
 }
+
+func TestZeroPrivRoamIgnoresNeighborAndUnchangedLocalIP(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	uConn, err := udpmasq.ListenServer(udpmasq.ServerConfig{
+		ListenIP:   netip.MustParseAddr("127.0.0.1"),
+		ListenPort: 0,
+		PSK:        []byte("roam-zero-priv-neighbor-psk"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer uConn.Close()
+	srvPort := uConn.BoundPorts()[0]
+
+	echoAddr, stopEcho := startEchoTCP(t)
+	defer stopEcho()
+
+	srvCfg, _ := config.Parse([]byte("mode: server\npsk: roam-zero-priv-neighbor-psk\nlisten_addr: 127.0.0.1:" + strconv.Itoa(int(srvPort)) + "\ntransports: [\"udp\"]\nkcp:\n  mode: brutal\n  fec_memory_path: none\n"))
+	tunSrv, err := tunnel.NewServer(uConn, srvCfg, func(st net.Conn) {
+		socks5.HandleServerStreamWithOptions(ctx, st, socks5.ServerOptions{DialTimeout: 3 * time.Second})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = tunSrv.Serve(ctx) }()
+	defer tunSrv.Close()
+
+	proxyAddr := reserveFreeTCPAddr(t)
+	cliCfg, _ := config.Parse([]byte("mode: client\npsk: roam-zero-priv-neighbor-psk\nserver_addr: 127.0.0.1:" + strconv.Itoa(int(srvPort)) + "\ntransport: udp\nstripe_conns: 1\nsocks5:\n  listen: " + proxyAddr + "\nkcp:\n  mode: brutal\n  fec_memory_path: none\n"))
+	rt := newClientRuntime(cliCfg, "", false, "auto", &stats.Counters{}, log.New(io.Discard, "", 0))
+	rt.rootCtx = ctx
+	rt.errCh = make(chan error, 8)
+	var curLocalIP atomic.Pointer[netip.Addr]
+	ip1 := netip.MustParseAddr("192.0.2.10")
+	curLocalIP.Store(&ip1)
+	rt.probeLocalIPFn = func(_ netip.Addr, _ string) (netip.Addr, bool) {
+		return *curLocalIP.Load(), true
+	}
+	if _, err := rt.resolveEndpoints(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.initPool(rt.resolved[0]); err != nil {
+		t.Fatal(err)
+	}
+	defer rt.closeResources()
+	inb, err := startEndpointInboundsManaged(ctx, rt.resolved[0].ep, rt.resolved[0].openStream, rt.counters, rt.logger, rt.errCh, rt.resolved[0].openDatagram)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.resolved[0].inbounds = inb
+	waitTCPListening(t, proxyAddr)
+
+	// Open a long-lived stream and verify routine LAN neighbor events AND
+	// OS route/link notifications with unchanged local IP do NOT drop it.
+	c1 := dialSOCKS5Target(t, proxyAddr, echoAddr)
+	defer c1.Close()
+	if err := echoRoundTrip(c1, []byte("before-neighbor"), 3*time.Second); err != nil {
+		t.Fatalf("before-neighbor echo failed: %v", err)
+	}
+	if ok := rt.handleLocalNetChange(ctx, rawlink.NetChangeEvent{Reason: rawlink.NetChangeNeighbor}); !ok {
+		t.Fatal("handleLocalNetChange(Neighbor) returned false")
+	}
+	if err := echoRoundTrip(c1, []byte("after-neighbor"), 3*time.Second); err != nil {
+		t.Fatalf("active zero-priv stream broke on NetChangeNeighbor: %v", err)
+	}
+	if ok := rt.handleLocalNetChange(ctx, rawlink.NetChangeEvent{Reason: rawlink.NetChangeOSNotify}); !ok {
+		t.Fatal("handleLocalNetChange(OSNotify same IP) returned false")
+	}
+	if err := echoRoundTrip(c1, []byte("after-same-ip"), 3*time.Second); err != nil {
+		t.Fatalf("active zero-priv stream broke on unchanged-IP OSNotify: %v", err)
+	}
+
+	// Changing outbound local IP must trigger a rebind and update unprivLocalIP.
+	ip2 := netip.MustParseAddr("192.0.2.20")
+	curLocalIP.Store(&ip2)
+	if ok := rt.handleLocalNetChange(ctx, rawlink.NetChangeEvent{Reason: rawlink.NetChangeOSNotify}); !ok {
+		t.Fatal("handleLocalNetChange(OSNotify new IP) returned false")
+	}
+	if got := rt.resolved[0].unprivLocalIP; got != ip2 {
+		t.Fatalf("unprivLocalIP = %s, want %s", got, ip2)
+	}
+	c2 := dialSOCKS5Target(t, proxyAddr, echoAddr)
+	defer c2.Close()
+	if err := echoRoundTrip(c2, []byte("after-ip-change"), 3*time.Second); err != nil {
+		t.Fatalf("post-IP-change echo failed: %v", err)
+	}
+}

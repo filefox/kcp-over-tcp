@@ -350,6 +350,7 @@ func dialClientClean(ctx context.Context, cfg ClientConfig, addr, reqHost, path,
 			}
 			_, _ = io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
+			_ = pr.CloseWithError(io.ErrClosedPipe)
 		}()
 	}
 

@@ -251,3 +251,135 @@ func TestClientPoolStreamAutoStripeAndWarmValidity(t *testing.T) {
 		t.Fatal("expected warmStreamEntry with closed StreamSession to be invalid")
 	}
 }
+
+func TestClientPoolGracefulDrainPreservesActiveStreamOnRedial(t *testing.T) {
+	cfg := &config.Config{
+		ServerAddr:  "203.0.113.52:8443",
+		ConnNum:     2,
+		StripeConns: 2,
+		KCP:         config.KCPConfig{MTU: 1350},
+	}
+	dialer := &fakeStreamDialer{
+		peerKey: cfg.ServerAddr,
+		srvFn: func(c net.Conn) {
+			defer c.Close()
+			ss, err := smux.Server(c, NewSmuxConfig(false))
+			if err != nil {
+				return
+			}
+			defer ss.Close()
+			for {
+				st, err := ss.AcceptStream()
+				if err != nil {
+					return
+				}
+				go func(s net.Conn) {
+					defer s.Close()
+					var first [1]byte
+					if _, err := io.ReadFull(s, first[:]); err != nil {
+						return
+					}
+					if first[0] == CtrlMagic {
+						return
+					}
+					_, _ = s.Write(first[:])
+					_, _ = io.Copy(s, s)
+				}(st)
+			}
+		},
+	}
+	pool, err := NewClientPoolWithTransport(dialer, cfg, nil)
+	if err != nil {
+		t.Fatalf("NewClientPoolWithTransport: %v", err)
+	}
+	defer pool.Close()
+
+	slot0 := pool.slots[0]
+	if err := pool.ensureSlotDialed(context.Background(), slot0); err != nil {
+		t.Fatalf("ensureSlotDialed: %v", err)
+	}
+	// Wait for the initial InitV2 ctrl stream to close on the fake server.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && slot0.ctrlStreams.Load() > 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	slot0.mu.Lock()
+	oldSmux := slot0.smuxSess
+	oldStream, err := oldSmux.OpenStream()
+	slot0.mu.Unlock()
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+
+	// Graceful rebind marks slot0 draining while oldStream is active; redialing
+	// slot0 must detach oldSmux to drainingList instead of closing it mid-flight.
+	slot0.draining.Store(true)
+	slot0.drainSince = time.Now()
+	if err := pool.ensureSlotDialed(context.Background(), slot0); err != nil {
+		t.Fatalf("ensureSlotDialed on draining slot: %v", err)
+	}
+	if oldSmux.IsClosed() {
+		t.Fatal("expected active draining smux session to stay open while user stream is active")
+	}
+	// Active user stream on the detached draining session must still pass data!
+	msg := []byte("survive-graceful-rebind")
+	if _, err := oldStream.Write(msg); err != nil {
+		t.Fatalf("oldStream write after redial: %v", err)
+	}
+	got := make([]byte, len(msg))
+	if _, err := io.ReadFull(oldStream, got); err != nil {
+		t.Fatalf("oldStream read after redial: %v", err)
+	}
+	if string(got) != string(msg) {
+		t.Fatalf("oldStream echo = %q, want %q", string(got), string(msg))
+	}
+	slot0.mu.Lock()
+	newSmux := slot0.smuxSess
+	slot0.mu.Unlock()
+	if newSmux == nil || newSmux == oldSmux || newSmux.IsClosed() {
+		t.Fatal("expected slot0 to hold a fresh replacement smux session")
+	}
+
+	// Closing the user stream and reaping draining sessions cleans up oldSmux.
+	_ = oldStream.Close()
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && oldSmux.NumStreams() > 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	pool.reapDrainingSessions(time.Now())
+	if !oldSmux.IsClosed() {
+		t.Fatal("expected draining smux session to close once all streams closed and reaped")
+	}
+}
+
+func TestDesiredBWStripeHighRTTEvalWindow(t *testing.T) {
+	cfg := &config.Config{
+		ServerAddr:  "203.0.113.53:8443",
+		ConnNum:     1,
+		StripeConns: 0, // auto
+		KCP:         config.KCPConfig{MTU: 1350},
+	}
+	dialer := &fakeStreamDialer{peerKey: cfg.ServerAddr}
+	pool, err := NewClientPoolWithTransport(dialer, cfg, nil)
+	if err != nil {
+		t.Fatalf("NewClientPoolWithTransport: %v", err)
+	}
+	defer pool.Close()
+
+	now := time.Now()
+	pool.autoStripeMu.Lock()
+	pool.bwStripePrevPipes = 2
+	pool.bwStripePrevRateMbps = 50
+	pool.bwStripeSteppedAt = now.Add(-3500 * time.Millisecond)
+	// On a 1200ms CF XHTTP link, 3.5s is still inside the RTT-aware eval window
+	// (1200ms * 6 = 7.2s), so auto-stripe must NOT prematurely revert 3 -> 2.
+	want, reverted := pool.desiredBWStripePipesLocked(cfg.ServerAddr, now, 3, HostAutoStripeMetrics{
+		HasSample:    true,
+		LiveRateMbps: 52, // < 50 * 1.15, would falsely revert at 3s
+		SRTTMs:       1200,
+	}, 0, 150)
+	pool.autoStripeMu.Unlock()
+	if reverted || want != 3 {
+		t.Fatalf("high-RTT XHTTP step prematurely reverted at 3.5s: want=%d reverted=%v", want, reverted)
+	}
+}

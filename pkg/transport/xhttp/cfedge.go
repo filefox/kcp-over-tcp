@@ -104,7 +104,7 @@ func cfEdgeCacheKey(targets []string, useTLS bool) string {
 }
 
 func invalidateCFEdge(targets []string, useTLS bool, badAddr string) {
-	if len(targets) <= 1 || badAddr == "" {
+	if len(targets) == 0 || badAddr == "" {
 		return
 	}
 	key := cfEdgeCacheKey(targets, useTLS)

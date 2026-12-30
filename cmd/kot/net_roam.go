@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"kot/internal/config"
+	"kot/internal/netbind"
 	"kot/internal/rawlink"
 	"kot/internal/tunnel"
 )
@@ -77,6 +78,71 @@ func isInterfaceUp(name string) bool {
 	return err == nil && (ifc.Flags&net.FlagUp) != 0
 }
 
+func isLocalIPUp(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if !ip.IsValid() {
+		return false
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return false
+	}
+	for _, ifc := range ifaces {
+		if (ifc.Flags & net.FlagUp) == 0 {
+			continue
+		}
+		addrs, err := ifc.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			var cand net.IP
+			switch v := a.(type) {
+			case *net.IPNet:
+				cand = v.IP
+			case *net.IPAddr:
+				cand = v.IP
+			}
+			if parsed, ok := netip.AddrFromSlice(cand); ok && parsed.Unmap() == ip {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func probeOutboundLocalIP(serverIP netip.Addr, iface string) (netip.Addr, bool) {
+	ip := serverIP.Unmap()
+	if !ip.IsValid() {
+		return netip.Addr{}, false
+	}
+	d := net.Dialer{
+		Timeout: 500 * time.Millisecond,
+		Control: netbind.BypassDialControl(iface),
+	}
+	conn, err := d.Dial("udp", net.JoinHostPort(ip.String(), "443"))
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	defer conn.Close()
+	ua, ok := conn.LocalAddr().(*net.UDPAddr)
+	if !ok || ua == nil {
+		return netip.Addr{}, false
+	}
+	addr, ok := netip.AddrFromSlice(ua.IP)
+	if !ok {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
+}
+
+func (r *clientRuntime) probeLocalIP(serverIP netip.Addr, iface string) (netip.Addr, bool) {
+	if r.probeLocalIPFn != nil {
+		return r.probeLocalIPFn(serverIP, iface)
+	}
+	return probeOutboundLocalIP(serverIP, iface)
+}
+
 func (r *clientRuntime) handleLocalNetChange(ctx context.Context, ev rawlink.NetChangeEvent) bool {
 	r.rebindMu.Lock()
 	defer r.rebindMu.Unlock()
@@ -105,21 +171,46 @@ func (r *clientRuntime) handleLocalNetChange(ctx context.Context, ev rawlink.Net
 			continue
 		}
 		if !item.useFakeTCP {
+			// Zero-privilege OS TCP/UDP sockets use the kernel ARP/NDP stack and never
+			// depend on L2 gateway MAC / neighbor cache events.
+			if !sleepWake && ev.Reason == rawlink.NetChangeNeighbor {
+				continue
+			}
 			r.stateMu.RLock()
 			ep := item.ep
 			serverIP := item.serverIP
 			serverPort := item.serverPort
+			oldLocalIP := item.unprivLocalIP
 			ranges := append([]config.PortRange(nil), item.serverPortRanges...)
 			pool := item.currentPool()
 			r.stateMu.RUnlock()
-			if pool != nil && ep != nil {
-				newAddr := netip.AddrPortFrom(serverIP, serverPort).String()
-				dialer := r.buildUnprivilegedDialer(item, serverIP)
-				if err := pool.RebindTransportLocalNetwork(newAddr, ranges, serverPort, dialer, sleepWake); err != nil {
-					r.logger.Printf("[%s][roam] zero-priv pool rebind warning: %v", ep.Name, err)
-				} else {
-					r.logger.Printf("[%s][roam] rebound zero-privilege transport (%s, hard=%v)", ep.Name, ev.Reason, sleepWake)
+			if pool == nil || ep == nil {
+				continue
+			}
+			newLocalIP, hasNewIP := r.probeLocalIP(serverIP, ep.Interface)
+			if !sleepWake {
+				if !hasNewIP {
+					allOK = false
+					r.logger.Printf("[%s][roam] zero-priv route probe failed (%s)", ep.Name, ev.Reason)
+					continue
 				}
+				if oldLocalIP.IsValid() && oldLocalIP == newLocalIP {
+					continue
+				}
+			}
+			r.stateMu.Lock()
+			if hasNewIP {
+				item.unprivLocalIP = newLocalIP
+			}
+			r.stateMu.Unlock()
+			hardReset := sleepWake || (oldLocalIP.IsValid() && !isLocalIPUp(oldLocalIP))
+			newAddr := netip.AddrPortFrom(serverIP, serverPort).String()
+			dialer := r.buildUnprivilegedDialer(item, serverIP)
+			if err := pool.RebindTransportLocalNetwork(newAddr, ranges, serverPort, dialer, hardReset); err != nil {
+				r.logger.Printf("[%s][roam] zero-priv pool rebind warning: %v", ep.Name, err)
+			} else {
+				r.logger.Printf("[%s][roam] rebound zero-privilege transport (%s, hard=%v, local=%s->%s)",
+					ep.Name, ev.Reason, hardReset, oldLocalIP, newLocalIP)
 			}
 			continue
 		}

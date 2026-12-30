@@ -770,3 +770,24 @@ func TestBuildFallbackProxyDefaultsToHTTPSInsecure(t *testing.T) {
 		t.Fatalf("expected explicit http:// fallback to keep default transport, got %+v", rpHTTP)
 	}
 }
+
+func TestInvalidateCFEdgeSingleTarget(t *testing.T) {
+	clearCFEdgeCache()
+	targets := []string{"saas.example.invalid:8443"}
+	key := cfEdgeCacheKey(targets, true)
+	cfEdgeCacheMu.Lock()
+	cfEdgeCache[key] = cfEdgeCacheEntry{
+		addr:    "203.0.113.9:8443",
+		expires: time.Now().Add(time.Minute),
+	}
+	cfEdgeCacheMu.Unlock()
+
+	invalidateCFEdge(targets, true, "203.0.113.9:8443")
+
+	cfEdgeCacheMu.Lock()
+	_, stillCached := cfEdgeCache[key]
+	cfEdgeCacheMu.Unlock()
+	if stillCached {
+		t.Fatal("expected invalidateCFEdge to evict cached IP even for a single preferred domain target")
+	}
+}

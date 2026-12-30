@@ -213,6 +213,40 @@ func (s *poolSlot) isDeadLocked(nowNs int64) (dead bool, noRx time.Duration, tm 
 	return false, noRx, tm
 }
 
+func (s *poolSlot) detachDrainingLocked(now time.Time) (drainingSlotSession, bool) {
+	if !s.draining.Load() || !s.isHealthyLocked() || s.userStreamCountLocked() <= 0 {
+		return drainingSlotSession{}, false
+	}
+	ds := drainingSlotSession{
+		pktSess:    s.pktSess,
+		streamSess: s.streamSess,
+		paced:      s.paced,
+		kcpSess:    s.kcpSess,
+		smuxSess:   s.smuxSess,
+		since:      s.drainSince,
+	}
+	if ds.since.IsZero() {
+		ds.since = now
+	}
+	s.hasSession.Store(false)
+	s.draining.Store(false)
+	s.drainSince = time.Time{}
+	s.drainBackoffUntil = time.Time{}
+	s.outlierSince = time.Time{}
+	s.port = 0
+	s.smuxSess = nil
+	s.kcpSess = nil
+	s.paced = nil
+	s.pktSess = nil
+	s.streamSess = nil
+	s.streamMetrics = nil
+	s.fakeConn = nil
+	s.caps = transport.Capabilities{}
+	s.hopAt = time.Time{}
+	s.hopBytes.Store(0)
+	return ds, true
+}
+
 func (s *poolSlot) closeLocked() {
 	s.hasSession.Store(false)
 	s.draining.Store(false)
@@ -1195,7 +1229,11 @@ func (p *ClientPool) launchSlotInitAndWatch(slot *poolSlot, res *transport.DialR
 }
 
 func (p *ClientPool) dialSlotWithExcludeLocked(ctx context.Context, slot *poolSlot, isReconnect bool, excludePort uint16) error {
-	slot.closeLocked()
+	if ds, ok := slot.detachDrainingLocked(time.Now()); ok {
+		p.enqueueDrainingSession(ds)
+	} else {
+		slot.closeLocked()
+	}
 
 	backoff := 200 * time.Millisecond
 	var lastErr error
@@ -1532,9 +1570,9 @@ func sampleSlotQuality(slot *poolSlot, idx int, pt *portTracker, now time.Time) 
 		if m.SRTTMs <= 0 && slot.kcpSess != nil {
 			m.SRTTMs = slot.kcpSess.GetTelemetry().SRTTMs
 		}
-	case slot.streamMetrics != nil && slot.streamSess != nil:
-		m = slot.streamMetrics.PeerPipeMetrics(slot.streamSess)
 	default:
+		// Reliable stream transports (XHTTP) only record one-time dial RTT and have
+		// no live per-packet loss/SRTT probe, so skip ECMP outlier rotation for them.
 		return slotQualitySample{}, false
 	}
 	if m.SRTTMs <= 0 {

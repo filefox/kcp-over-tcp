@@ -49,6 +49,7 @@ type resolvedClientEndpoint struct {
 	isDomain         bool
 	privChecked      bool
 	useFakeTCP       bool
+	unprivLocalIP    netip.Addr
 	env              *rawlink.NetEnv
 	serverIP         netip.Addr
 	serverPort       uint16
@@ -132,6 +133,7 @@ type clientRuntime struct {
 	discoverNetEnvFn func(targetIP netip.Addr, ifaceOverride, localIPOverride, gatewayMACOverride string) (*rawlink.NetEnv, error)
 	openLiveFn       func(ifaceName string, spec rawlink.FilterSpec) (rawlink.RawLink, error)
 	watchNetFn       func(ctx context.Context, opts rawlink.NetWatcherOptions) (<-chan rawlink.NetChangeEvent, error)
+	probeLocalIPFn   func(serverIP netip.Addr, iface string) (netip.Addr, bool)
 	netWatchOpts     rawlink.NetWatcherOptions
 }
 
@@ -716,6 +718,9 @@ func (r *clientRuntime) initPool(item *resolvedClientEndpoint) error {
 	epName := ep.Name
 
 	if !item.useFakeTCP || item.mux == nil || item.env == nil {
+		if localIP, ok := r.probeLocalIP(serverIP, ep.Interface); ok {
+			item.unprivLocalIP = localIP
+		}
 		dialer := r.buildUnprivilegedDialer(item, serverIP)
 		pool, err := tunnel.NewClientPoolWithTransport(dialer, ep, r.counters.IncReconnect)
 		if err != nil {

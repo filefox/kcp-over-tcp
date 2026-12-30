@@ -224,8 +224,12 @@ func (p *ClientPool) desiredBWStripePipesLocked(serverAddr string, now time.Time
 	if m.LiveRateMbps < 16.0 || refCap < 150 {
 		return 1, false
 	}
+	evalWait := 3 * time.Second
+	if m.SRTTMs > 500 {
+		evalWait = min(time.Duration(m.SRTTMs)*6*time.Millisecond, 10*time.Second)
+	}
 	if p.bwStripePrevPipes > 0 && cur > p.bwStripePrevPipes {
-		if now.Sub(p.bwStripeSteppedAt) < 3*time.Second {
+		if now.Sub(p.bwStripeSteppedAt) < evalWait {
 			return cur, false
 		}
 		if m.LiveRateMbps < p.bwStripePrevRateMbps*1.15 {
@@ -249,9 +253,13 @@ func (p *ClientPool) desiredBWStripePipesLocked(serverAddr string, now time.Time
 	if m.SharedBottleneck && loss < 0.02 && m.SRTTMs < 90 {
 		allowBWExpand = false
 	}
+	stepCooldown := 4 * time.Second
+	if m.SRTTMs > 500 {
+		stepCooldown = min(time.Duration(m.SRTTMs)*5*time.Millisecond, 8*time.Second)
+	}
 	if allowBWExpand && util < 0.55 &&
 		(p.bwStripeCeiling == 0 || cur < p.bwStripeCeiling) &&
-		(p.bwStripeSteppedAt.IsZero() || now.Sub(p.bwStripeSteppedAt) >= 4*time.Second) {
+		(p.bwStripeSteppedAt.IsZero() || now.Sub(p.bwStripeSteppedAt) >= stepCooldown) {
 		perPipe := m.LiveRateMbps / float64(cur)
 		estNeed := int(math.Ceil((refCap * 0.75) / perPipe))
 		if m.SRTTMs < 80 && estNeed > 3 {
