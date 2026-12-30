@@ -123,7 +123,7 @@ Full examples: [Server](configs/server.example.yaml) · [Standalone client (Mixe
 - **[Architecture & Build Guide](docs/architecture.md)** — Multi-transport design, protocol specs & zero-CGO builds
 - **[Bandwidth Sizing & Auto-Tuning](docs/bandwidth-tuning.md)** — `bandwidth_mbps` / `max_bandwidth_mbps` & sizing script
 - **[Clash Integration & Firewall](docs/clash-and-firewall.md)** — `/status.json`, OpenClash setup & WinDivert/RST rules
-- **[Cloudflare Dynamic XHTTP](docs/cloudflare-xhttp.md)** — Wildcard Worker auto-deploy script & `xhttp.cf_dynamic` setup
+- **[Cloudflare Dynamic XHTTP](docs/cloudflare-xhttp.md)** — Wildcard Worker auto-deploy script, HMAC auth, `packet-up`, preferred IPs & multi-domain failover
 
 ## Protocol References & License
 

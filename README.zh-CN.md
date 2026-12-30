@@ -123,7 +123,7 @@ listen_addr: "[::]:8443"
 - **[系统架构与源码编译](docs/architecture.zh-CN.md)** — 多传输层架构、协议细节与零 CGO 编译
 - **[带宽调优与自适应指南](docs/bandwidth-tuning.zh-CN.md)** — `bandwidth_mbps` / `max_bandwidth_mbps` 与测速脚本
 - **[Clash 集成与防火墙](docs/clash-and-firewall.zh-CN.md)** — `/status.json`、OpenClash 接入与 WinDivert/RST 规则
-- **[Cloudflare 泛域名动态解析（XHTTP）](docs/cloudflare-xhttp.zh-CN.md)** — Worker 一键部署脚本与 `xhttp.cf_dynamic` 配置
+- **[Cloudflare 泛域名动态解析（XHTTP）](docs/cloudflare-xhttp.zh-CN.md)** — Worker 一键部署、HMAC 认证、`packet-up`、优选 IP 与多域名容灾
 
 ## 协议参考与许可
 
