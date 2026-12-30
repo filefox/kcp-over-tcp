@@ -25,6 +25,8 @@ const (
 	bpfIND  = 0x40
 	bpfMSH  = 0xa0
 	bpfJEQ  = 0x10
+	bpfJGT  = 0x20
+	bpfJGE  = 0x30
 	bpfJSET = 0x40
 	bpfAND  = 0x50
 	bpfK    = 0x00
@@ -32,20 +34,166 @@ const (
 	bpfSnapLen = 65535
 )
 
+// appendPortRangesMatch appends O(1)-per-range classic BPF instructions testing
+// whether the accumulator A lies within any interval in ranges.
+// Single ports compile to 1 JEQ instruction; ranges [lo, hi] compile to 2 (JGE + JGT).
+func appendPortRangesMatch(f []bpfInsn, ranges []PortRange, jmpMatch, jmpFail uint8) []bpfInsn {
+	for idx, r := range ranges {
+		isLast := idx == len(ranges)-1
+		if r.Start == r.End {
+			jf := uint8(0)
+			if isLast {
+				jf = jmpFail
+			}
+			f = append(f, bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: jmpMatch, Jf: jf, K: uint32(r.Start)})
+			continue
+		}
+		if isLast && jmpFail != 0 {
+			f = append(f,
+				bpfInsn{Code: bpfJMP | bpfJGE | bpfK, Jt: 0, Jf: jmpFail, K: uint32(r.Start)},
+				bpfInsn{Code: bpfJMP | bpfJGT | bpfK, Jt: jmpFail, Jf: jmpMatch, K: uint32(r.End)},
+			)
+		} else {
+			f = append(f,
+				bpfInsn{Code: bpfJMP | bpfJGE | bpfK, Jt: 0, Jf: 1, K: uint32(r.Start)},
+				bpfInsn{Code: bpfJMP | bpfJGT | bpfK, Jt: 0, Jf: jmpMatch, K: uint32(r.End)},
+			)
+		}
+	}
+	return f
+}
+
 // buildFlowBPF compiles a minimal cBPF program (operating on full Ethernet
 // frames, DLT_EN10MB) that accepts only the Fake-TCP flow described by spec:
-// IPv4, IPv6, or dual-stack IPv4+IPv6 + TCP, non-fragmented, matching IPs and the server port.
+// IPv4, IPv6, or dual-stack IPv4+IPv6 + TCP, non-fragmented, matching IPs and the server port(s)/range(s).
 func buildFlowBPF(spec FilterSpec) []bpfInsn {
+	ranges := spec.serverPortRanges()
 	if spec.IsServer && spec.SharePort {
-		return buildFlowBPFShareServer(spec.serverPorts())
+		return buildFlowBPFShareServer(ranges)
 	}
 	if spec.IsServer && spec.DualStack {
-		return buildFlowBPFDualStackServer(spec.serverPorts())
+		return buildFlowBPFDualStackServer(ranges)
 	}
 	if spec.IsIPv6() {
 		return buildFlowBPFV6(spec)
 	}
 	return buildFlowBPFV4(spec)
+}
+
+// buildFlowBPFL3 compiles an L3-offset (IP packet starting at byte 0, no 14B Ethernet header)
+// classic BPF program for Linux AF_INET/AF_INET6 IPPROTO_TCP raw sockets (ppp0/tun0/wg0).
+func buildFlowBPFL3(spec FilterSpec) []bpfInsn {
+	const (
+		jmpDrop   = 0xFE
+		jmpAccept = 0xFF
+	)
+	var f []bpfInsn
+	if spec.IsIPv6() {
+		if spec.IsServer {
+			if spec.LocalIP.IsValid() && !spec.LocalIP.IsUnspecified() {
+				ip16 := spec.LocalIP.Unmap().As16()
+				for w := 0; w < 4; w++ {
+					val := binary.BigEndian.Uint32(ip16[w*4 : w*4+4])
+					f = append(f,
+						bpfInsn{Code: bpfLD | bpfW | bpfABS, K: uint32(24 + w*4)},
+						bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: jmpDrop, K: val},
+					)
+				}
+			}
+			f = append(f, bpfInsn{Code: bpfLD | bpfH | bpfABS, K: 42}) // IPv6(40)+dstPort(2)
+			f = appendPortRangesMatch(f, spec.serverPortRanges(), jmpAccept, jmpDrop)
+			return finalizeFlowBPF(f, jmpAccept, jmpDrop)
+		}
+		if spec.LocalIP.IsValid() && !spec.LocalIP.IsUnspecified() {
+			ip16 := spec.LocalIP.Unmap().As16()
+			for w := 0; w < 4; w++ {
+				val := binary.BigEndian.Uint32(ip16[w*4 : w*4+4])
+				f = append(f,
+					bpfInsn{Code: bpfLD | bpfW | bpfABS, K: uint32(24 + w*4)},
+					bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: jmpDrop, K: val},
+				)
+			}
+		}
+		peers := spec.clientPeers()
+		if len(peers) == 0 || len(peers) > 18 {
+			return finalizeFlowBPF(append(f, bpfInsn{Code: bpfRET | bpfK, K: bpfSnapLen}), jmpAccept, jmpDrop)
+		}
+		for idx, p := range peers {
+			isLast := idx == len(peers)-1
+			pr := p.portRange()
+			skip := uint8(1)
+			if pr.Start < pr.End {
+				skip = 2
+			}
+			jfWords := [4]uint8{7 + skip, 5 + skip, 3 + skip, 1 + skip}
+			if isLast {
+				jfWords = [4]uint8{jmpDrop, jmpDrop, jmpDrop, jmpDrop}
+			}
+			ip16 := p.RemoteIP.Unmap().As16()
+			for w := 0; w < 4; w++ {
+				val := binary.BigEndian.Uint32(ip16[w*4 : w*4+4])
+				f = append(f,
+					bpfInsn{Code: bpfLD | bpfW | bpfABS, K: uint32(8 + w*4)},
+					bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: jfWords[w], K: val},
+				)
+			}
+			f = append(f, bpfInsn{Code: bpfLD | bpfH | bpfABS, K: 40}) // IPv6(40)+srcPort(0)
+			if isLast {
+				f = appendPortRangesMatch(f, []PortRange{pr}, jmpAccept, jmpDrop)
+			} else {
+				f = appendPortRangesMatch(f, []PortRange{pr}, jmpAccept, 0)
+			}
+		}
+		return finalizeFlowBPF(f, jmpAccept, jmpDrop)
+	}
+
+	// IPv4 L3 offset: IP header starts at byte 0.
+	f = append(f,
+		bpfInsn{Code: bpfLD | bpfB | bpfABS, K: 9},
+		bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: jmpDrop, K: 6},
+		bpfInsn{Code: bpfLD | bpfH | bpfABS, K: 6},
+		bpfInsn{Code: bpfJMP | bpfJSET | bpfK, Jt: jmpDrop, Jf: 0, K: 0x1fff},
+	)
+	if spec.LocalIP.IsValid() && !spec.LocalIP.IsUnspecified() {
+		ip4 := spec.LocalIP.Unmap().As4()
+		f = append(f,
+			bpfInsn{Code: bpfLD | bpfW | bpfABS, K: 16},
+			bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: jmpDrop, K: binary.BigEndian.Uint32(ip4[:])},
+		)
+	}
+	f = append(f, bpfInsn{Code: bpfLDX | bpfB | bpfMSH, K: 0})
+	if spec.IsServer {
+		f = append(f, bpfInsn{Code: bpfLD | bpfH | bpfIND, K: 2})
+		f = appendPortRangesMatch(f, spec.serverPortRanges(), jmpAccept, jmpDrop)
+		return finalizeFlowBPF(f, jmpAccept, jmpDrop)
+	}
+	peers := spec.clientPeers()
+	if len(peers) == 0 || len(peers) > 40 {
+		return finalizeFlowBPF(append(f, bpfInsn{Code: bpfRET | bpfK, K: bpfSnapLen}), jmpAccept, jmpDrop)
+	}
+	for idx, p := range peers {
+		r4 := p.RemoteIP.Unmap().As4()
+		pr := p.portRange()
+		isLast := idx == len(peers)-1
+		jfSrc := uint8(2)
+		if pr.Start < pr.End {
+			jfSrc = 3
+		}
+		if isLast {
+			jfSrc = jmpDrop
+		}
+		f = append(f,
+			bpfInsn{Code: bpfLD | bpfW | bpfABS, K: 12},
+			bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: jfSrc, K: binary.BigEndian.Uint32(r4[:])},
+			bpfInsn{Code: bpfLD | bpfH | bpfIND, K: 0},
+		)
+		if isLast {
+			f = appendPortRangesMatch(f, []PortRange{pr}, jmpAccept, jmpDrop)
+		} else {
+			f = appendPortRangesMatch(f, []PortRange{pr}, jmpAccept, 0)
+		}
+	}
+	return finalizeFlowBPF(f, jmpAccept, jmpDrop)
 }
 
 func resolveJumpPlaceholder(f []bpfInsn, start, end int, placeholder uint8, targetIdx int) {
@@ -62,9 +210,9 @@ func resolveJumpPlaceholder(f []bpfInsn, start, end int, placeholder uint8, targ
 // buildFlowBPFShareServer captures incoming TCP packets to any listed port (IPv4 and IPv6)
 // AND outgoing kernel SYN-ACKs from any listed port (flags & 0x12 == 0x12) so ServerConn learns
 // the kernel-generated isnS without capturing bulk outgoing proxy frames.
-func buildFlowBPFShareServer(ports []uint16) []bpfInsn {
-	if len(ports) == 1 {
-		p := uint32(ports[0])
+func buildFlowBPFShareServer(ranges []PortRange) []bpfInsn {
+	if len(ranges) == 1 && ranges[0].Start == ranges[0].End {
+		p := uint32(ranges[0].Start)
 		return []bpfInsn{
 			{Code: bpfLD | bpfH | bpfABS, K: 12},                      // (0) EtherType
 			{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 12, K: 0x0800},  // (1) IPv4? else -> (14)
@@ -113,18 +261,10 @@ func buildFlowBPFShareServer(ports []uint16) []bpfInsn {
 		bpfInsn{Code: bpfLDX | bpfB | bpfMSH, K: 14},
 		bpfInsn{Code: bpfLD | bpfH | bpfIND, K: 16},
 	)
-	for _, p := range ports {
-		f = append(f, bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: jmpAccept, Jf: 0, K: uint32(p)})
-	}
+	f = appendPortRangesMatch(f, ranges, jmpAccept, 0)
 	f = append(f, bpfInsn{Code: bpfLD | bpfH | bpfIND, K: 14})
 	v4SrcStart := len(f)
-	for idx, p := range ports {
-		jf := uint8(0)
-		if idx == len(ports)-1 {
-			jf = jmpDrop
-		}
-		f = append(f, bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: jmpSynAck, Jf: jf, K: uint32(p)})
-	}
+	f = appendPortRangesMatch(f, ranges, jmpSynAck, jmpDrop)
 	v4SynAckIdx := len(f)
 	resolveJumpPlaceholder(f, v4SrcStart, v4SynAckIdx, jmpSynAck, v4SynAckIdx)
 	f = append(f,
@@ -142,18 +282,10 @@ func buildFlowBPFShareServer(ports []uint16) []bpfInsn {
 		bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: jmpDrop, K: 6},
 		bpfInsn{Code: bpfLD | bpfH | bpfABS, K: 56},
 	)
-	for _, p := range ports {
-		f = append(f, bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: jmpAccept, Jf: 0, K: uint32(p)})
-	}
+	f = appendPortRangesMatch(f, ranges, jmpAccept, 0)
 	f = append(f, bpfInsn{Code: bpfLD | bpfH | bpfABS, K: 54})
 	v6SrcStart := len(f)
-	for idx, p := range ports {
-		jf := uint8(0)
-		if idx == len(ports)-1 {
-			jf = jmpDrop
-		}
-		f = append(f, bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: jmpSynAck, Jf: jf, K: uint32(p)})
-	}
+	f = appendPortRangesMatch(f, ranges, jmpSynAck, jmpDrop)
 	v6SynAckIdx := len(f)
 	resolveJumpPlaceholder(f, v6SrcStart, v6SynAckIdx, jmpSynAck, v6SynAckIdx)
 	f = append(f,
@@ -164,9 +296,9 @@ func buildFlowBPFShareServer(ports []uint16) []bpfInsn {
 	return finalizeFlowBPF(f, jmpAccept, jmpDrop)
 }
 
-func buildFlowBPFDualStackServer(ports []uint16) []bpfInsn {
-	if len(ports) == 1 {
-		p := uint32(ports[0])
+func buildFlowBPFDualStackServer(ranges []PortRange) []bpfInsn {
+	if len(ranges) == 1 && ranges[0].Start == ranges[0].End {
+		p := uint32(ranges[0].Start)
 		return []bpfInsn{
 			{Code: bpfLD | bpfH | bpfABS, K: 12},                     // (0) EtherType
 			{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 7, K: 0x0800},  // (1) IPv4? else -> (9)
@@ -203,13 +335,7 @@ func buildFlowBPFDualStackServer(ports []uint16) []bpfInsn {
 		bpfInsn{Code: bpfLDX | bpfB | bpfMSH, K: 14},
 		bpfInsn{Code: bpfLD | bpfH | bpfIND, K: 16},
 	)
-	for idx, p := range ports {
-		jf := uint8(0)
-		if idx == len(ports)-1 {
-			jf = jmpDrop
-		}
-		f = append(f, bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: jmpAccept, Jf: jf, K: uint32(p)})
-	}
+	f = appendPortRangesMatch(f, ranges, jmpAccept, jmpDrop)
 	v6Idx := len(f)
 	resolveJumpPlaceholder(f, 0, v6Idx, jmpV6, v6Idx)
 	f = append(f,
@@ -218,13 +344,7 @@ func buildFlowBPFDualStackServer(ports []uint16) []bpfInsn {
 		bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: jmpDrop, K: 6},
 		bpfInsn{Code: bpfLD | bpfH | bpfABS, K: 56},
 	)
-	for idx, p := range ports {
-		jf := uint8(0)
-		if idx == len(ports)-1 {
-			jf = jmpDrop
-		}
-		f = append(f, bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: jmpAccept, Jf: jf, K: uint32(p)})
-	}
+	f = appendPortRangesMatch(f, ranges, jmpAccept, jmpDrop)
 	return finalizeFlowBPF(f, jmpAccept, jmpDrop)
 }
 
@@ -264,14 +384,7 @@ func buildFlowBPFV4(spec FilterSpec) []bpfInsn {
 		f = append(f, bpfInsn{Code: bpfLDX | bpfB | bpfMSH, K: 14})
 		// TCP dst port [X+16]
 		f = append(f, bpfInsn{Code: bpfLD | bpfH | bpfIND, K: 16})
-		ports := spec.serverPorts()
-		for idx, p := range ports {
-			jf := uint8(0)
-			if idx == len(ports)-1 {
-				jf = jmpDrop
-			}
-			f = append(f, bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: jmpAccept, Jf: jf, K: uint32(p)})
-		}
+		f = appendPortRangesMatch(f, spec.serverPortRanges(), jmpAccept, jmpDrop)
 	} else {
 		ip4 := spec.LocalIP.Unmap().As4()
 		dstIP := binary.BigEndian.Uint32(ip4[:])
@@ -305,19 +418,25 @@ func buildFlowBPFV4(spec FilterSpec) []bpfInsn {
 		for idx, p := range peers {
 			r4 := p.RemoteIP.Unmap().As4()
 			srcIP := binary.BigEndian.Uint32(r4[:])
+			pr := p.portRange()
 			isLast := idx == len(peers)-1
 			jfSrc := uint8(2)
-			jfPort := uint8(0)
+			if pr.Start < pr.End {
+				jfSrc = 3
+			}
 			if isLast {
 				jfSrc = jmpDrop
-				jfPort = jmpDrop
 			}
 			f = append(f,
 				bpfInsn{Code: bpfLD | bpfW | bpfABS, K: 26},
 				bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: jfSrc, K: srcIP},
 				bpfInsn{Code: bpfLD | bpfH | bpfIND, K: 14},
-				bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: jmpAccept, Jf: jfPort, K: uint32(p.Port)},
 			)
+			if isLast {
+				f = appendPortRangesMatch(f, []PortRange{pr}, jmpAccept, jmpDrop)
+			} else {
+				f = appendPortRangesMatch(f, []PortRange{pr}, jmpAccept, 0)
+			}
 		}
 	}
 
@@ -359,14 +478,7 @@ func buildFlowBPFV6(spec FilterSpec) []bpfInsn {
 		}
 		// TCP DstPort at offset 14+40+2=56
 		f = append(f, bpfInsn{Code: bpfLD | bpfH | bpfABS, K: 56})
-		ports := spec.serverPorts()
-		for idx, p := range ports {
-			jf := uint8(0)
-			if idx == len(ports)-1 {
-				jf = jmpDrop
-			}
-			f = append(f, bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: jmpAccept, Jf: jf, K: uint32(p)})
-		}
+		f = appendPortRangesMatch(f, spec.serverPortRanges(), jmpAccept, jmpDrop)
 		return finalizeFlowBPF(f, jmpAccept, jmpDrop)
 	}
 
@@ -384,19 +496,24 @@ func buildFlowBPFV6(spec FilterSpec) []bpfInsn {
 
 	for idx, p := range peers {
 		isLast := idx == len(peers)-1
-		jfWords := [4]uint8{8, 6, 4, 2}
-		jfPort := uint8(0)
+		pr := p.portRange()
+		skip := uint8(1)
+		if pr.Start < pr.End {
+			skip = 2
+		}
+		jfWords := [4]uint8{7 + skip, 5 + skip, 3 + skip, 1 + skip}
 		if isLast {
 			jfWords = [4]uint8{jmpDrop, jmpDrop, jmpDrop, jmpDrop}
-			jfPort = jmpDrop
 		}
 		// IPv6 SrcAddr at offset 14+8=22
 		appendIPv6Match(22, p.RemoteIP.Unmap().As16(), jfWords)
 		// TCP SrcPort at offset 14+40+0=54
-		f = append(f,
-			bpfInsn{Code: bpfLD | bpfH | bpfABS, K: 54},
-			bpfInsn{Code: bpfJMP | bpfJEQ | bpfK, Jt: jmpAccept, Jf: jfPort, K: uint32(p.Port)},
-		)
+		f = append(f, bpfInsn{Code: bpfLD | bpfH | bpfABS, K: 54})
+		if isLast {
+			f = appendPortRangesMatch(f, []PortRange{pr}, jmpAccept, jmpDrop)
+		} else {
+			f = appendPortRangesMatch(f, []PortRange{pr}, jmpAccept, 0)
+		}
 	}
 
 	return finalizeFlowBPF(f, jmpAccept, jmpDrop)

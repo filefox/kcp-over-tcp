@@ -1,0 +1,286 @@
+package main
+
+import (
+	"context"
+	"net"
+	"net/netip"
+	"time"
+
+	"kot/internal/config"
+	"kot/internal/rawlink"
+	"kot/internal/tunnel"
+)
+
+var roamRetryDelays = []time.Duration{
+	200 * time.Millisecond,
+	500 * time.Millisecond,
+	1 * time.Second,
+	1 * time.Second,
+}
+
+func (r *clientRuntime) runNetRoamWatcher(ctx context.Context) {
+	ch, err := r.watchNet(ctx, r.netWatchOpts)
+	if err != nil {
+		r.logger.Printf("WARNING: local network roaming watcher disabled: %v", err)
+		return
+	}
+	r.logger.Printf("local network roaming watcher started")
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
+			r.handleLocalNetChangeWithRetry(ctx, ev)
+		}
+	}
+}
+
+func (r *clientRuntime) handleLocalNetChangeWithRetry(ctx context.Context, ev rawlink.NetChangeEvent) {
+	if r.handleLocalNetChange(ctx, ev) {
+		return
+	}
+	for attempt, delay := range roamRetryDelays {
+		t := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return
+		case <-t.C:
+		}
+		if r.handleLocalNetChange(ctx, ev) {
+			return
+		}
+		r.logger.Printf("[roam] retry %d/%d still awaiting valid local network environment", attempt+1, len(roamRetryDelays))
+	}
+}
+
+func sameL2Identity(a, b *rawlink.NetEnv) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return a.InterfaceName == b.InterfaceName &&
+		a.LocalIP == b.LocalIP &&
+		a.LocalMAC == b.LocalMAC
+}
+
+func isInterfaceUp(name string) bool {
+	if name == "" {
+		return false
+	}
+	ifc, err := net.InterfaceByName(name)
+	return err == nil && (ifc.Flags&net.FlagUp) != 0
+}
+
+func (r *clientRuntime) handleLocalNetChange(ctx context.Context, ev rawlink.NetChangeEvent) bool {
+	r.rebindMu.Lock()
+	defer r.rebindMu.Unlock()
+
+	r.stateMu.RLock()
+	items := append([]*resolvedClientEndpoint(nil), r.resolved...)
+	r.stateMu.RUnlock()
+	if len(items) == 0 {
+		return true
+	}
+
+	type pendingChange struct {
+		item   *resolvedClientEndpoint
+		oldEnv *rawlink.NetEnv
+		newEnv *rawlink.NetEnv
+		oldMM  *managedClientMux
+	}
+
+	var gwOnly []pendingChange
+	var fullRebind []pendingChange
+	allOK := true
+	sleepWake := ev.Reason == rawlink.NetChangeSleepWake
+
+	for _, item := range items {
+		if item == nil {
+			continue
+		}
+		if !item.useFakeTCP {
+			r.stateMu.RLock()
+			ep := item.ep
+			serverIP := item.serverIP
+			serverPort := item.serverPort
+			ranges := append([]config.PortRange(nil), item.serverPortRanges...)
+			pool := item.currentPool()
+			r.stateMu.RUnlock()
+			if pool != nil && ep != nil {
+				newAddr := netip.AddrPortFrom(serverIP, serverPort).String()
+				dialer := r.buildUnprivilegedDialer(item, serverIP)
+				if err := pool.RebindTransportLocalNetwork(newAddr, ranges, serverPort, dialer, sleepWake); err != nil {
+					r.logger.Printf("[%s][roam] zero-priv pool rebind warning: %v", ep.Name, err)
+				} else {
+					r.logger.Printf("[%s][roam] rebound zero-privilege transport (%s, hard=%v)", ep.Name, ev.Reason, sleepWake)
+				}
+			}
+			continue
+		}
+		r.stateMu.RLock()
+		ep := item.ep
+		serverIP := item.serverIP
+		oldEnv := item.env
+		oldMM := item.mux
+		r.stateMu.RUnlock()
+
+		newEnv, err := r.discoverNetEnv(serverIP, ep.Interface, ep.LocalIP, ep.GatewayMAC)
+		if err != nil {
+			allOK = false
+			r.logger.Printf("[%s][roam] discover net env failed (%s): %v", ep.Name, ev.Reason, err)
+			continue
+		}
+		if !sleepWake && oldEnv != nil && sameL2Identity(oldEnv, newEnv) && oldEnv.GatewayMAC == newEnv.GatewayMAC {
+			continue
+		}
+		chg := pendingChange{item: item, oldEnv: oldEnv, newEnv: newEnv, oldMM: oldMM}
+		if !sleepWake && oldEnv != nil && sameL2Identity(oldEnv, newEnv) && oldEnv.GatewayMAC != newEnv.GatewayMAC {
+			gwOnly = append(gwOnly, chg)
+		} else {
+			fullRebind = append(fullRebind, chg)
+		}
+	}
+
+	// Fast path: only gateway MAC changed (AP roaming / DHCP gateway swap).
+	// Patch outgoing Ethernet dst MAC in-place on live ClientConns so active TCP
+	// streams survive without reconnect!
+	for _, chg := range gwOnly {
+		oldMAC := chg.oldEnv.GatewayMAC
+		newMAC := chg.newEnv.GatewayMAC
+		if chg.oldMM != nil {
+			chg.oldMM.mux.UpdateGatewayMAC(oldMAC, newMAC)
+		}
+		r.stateMu.Lock()
+		chg.item.env = chg.newEnv
+		serverIP := chg.item.serverIP
+		serverPort := chg.item.serverPort
+		serverPorts := append([]uint16(nil), chg.item.serverPorts...)
+		pool := chg.item.currentPool()
+		r.stateMu.Unlock()
+
+		newAddr := netip.AddrPortFrom(serverIP, serverPort).String()
+		if chg.item.ep.ResolvedTransport() == "auto" {
+			ranges := append([]config.PortRange(nil), chg.item.serverPortRanges...)
+			if pool != nil {
+				_ = pool.UpdateTransportDialerKeepActive(newAddr, ranges, serverPort, r.buildClientDialer(chg.item, chg.oldMM, chg.newEnv, serverIP))
+			}
+		} else {
+			newDialFn := makeDialFn(chg.item, chg.oldMM, *chg.newEnv, serverIP, serverPort)
+			var dpFn tunnel.DialFakeTCPPortFunc
+			if len(serverPorts) > 1 {
+				dpFn = makeDialPortFn(chg.item, chg.oldMM, *chg.newEnv, serverIP)
+			}
+			if pool != nil {
+				_ = pool.UpdateDialerKeepActive(newAddr, serverPorts, newDialFn, dpFn)
+			}
+		}
+		r.logger.Printf("[%s][roam] updated gateway MAC in-place: %s -> %s (iface=%s local=%s)",
+			chg.item.ep.Name, net.HardwareAddr(oldMAC[:]), net.HardwareAddr(newMAC[:]),
+			chg.newEnv.InterfaceName, chg.newEnv.LocalIP)
+	}
+
+	if len(fullRebind) == 0 {
+		return allOK
+	}
+
+	// Full rebind path: NIC/LocalIP/LocalMAC changed or sleep/wake transition.
+	rebindItems := make([]*resolvedClientEndpoint, len(fullRebind))
+	savedEnvs := make([]*rawlink.NetEnv, len(fullRebind))
+	for i, chg := range fullRebind {
+		rebindItems[i] = chg.item
+		r.stateMu.Lock()
+		savedEnvs[i] = chg.item.env
+		chg.item.env = chg.newEnv
+		r.stateMu.Unlock()
+	}
+
+	if _, err := r.openSharedMuxGroups(rebindItems); err != nil {
+		for i, chg := range fullRebind {
+			r.stateMu.Lock()
+			chg.item.env = savedEnvs[i]
+			r.stateMu.Unlock()
+		}
+		r.logger.Printf("[roam] open new rawlink mux failed (%s): %v", ev.Reason, err)
+		return false
+	}
+
+	if r.fwState != nil {
+		if err := r.fwState.reapply(); err != nil {
+			r.logger.Printf("[roam] WARNING: firewall reapply failed: %v", err)
+		}
+	}
+
+	hasDomain := false
+	for _, chg := range fullRebind {
+		r.stateMu.RLock()
+		newMM := chg.item.mux
+		serverIP := chg.item.serverIP
+		serverPort := chg.item.serverPort
+		serverPorts := append([]uint16(nil), chg.item.serverPorts...)
+		pool := chg.item.currentPool()
+		isDomain := chg.item.isDomain
+		r.stateMu.RUnlock()
+
+		if isDomain {
+			hasDomain = true
+		}
+
+		hardReset := sleepWake ||
+			chg.oldEnv == nil ||
+			chg.oldEnv.LocalIP != chg.newEnv.LocalIP ||
+			(chg.oldEnv.InterfaceName != chg.newEnv.InterfaceName && !isInterfaceUp(chg.oldEnv.InterfaceName))
+
+		newAddr := netip.AddrPortFrom(serverIP, serverPort).String()
+		if chg.item.ep.ResolvedTransport() == "auto" {
+			r.stateMu.RLock()
+			ranges := append([]config.PortRange(nil), chg.item.serverPortRanges...)
+			r.stateMu.RUnlock()
+			if pool != nil {
+				if err := pool.RebindTransportLocalNetwork(newAddr, ranges, serverPort, r.buildClientDialer(chg.item, newMM, chg.newEnv, serverIP), hardReset); err != nil {
+					r.logger.Printf("[%s][roam] pool rebind warning: %v", chg.item.ep.Name, err)
+				}
+			}
+		} else {
+			newDialFn := makeDialFn(chg.item, newMM, *chg.newEnv, serverIP, serverPort)
+			var dpFn tunnel.DialFakeTCPPortFunc
+			if len(serverPorts) > 1 {
+				dpFn = makeDialPortFn(chg.item, newMM, *chg.newEnv, serverIP)
+			}
+			if pool != nil {
+				if err := pool.RebindLocalNetwork(newAddr, serverPorts, newDialFn, dpFn, hardReset); err != nil {
+					r.logger.Printf("[%s][roam] pool rebind warning: %v", chg.item.ep.Name, err)
+				}
+			}
+		}
+		if chg.oldMM != nil && chg.oldMM != newMM {
+			oldMM := chg.oldMM
+			if hardReset {
+				r.releaseManagedMux(oldMM)
+			} else {
+				time.AfterFunc(10*time.Second, func() {
+					r.releaseManagedMux(oldMM)
+				})
+			}
+		}
+		r.logger.Printf("[%s][roam] rebound local network (%s, hard=%v): iface=%s local=%s gw_mac=%s",
+			chg.item.ep.Name, ev.Reason, hardReset, chg.newEnv.InterfaceName,
+			chg.newEnv.LocalIP, net.HardwareAddr(chg.newEnv.GatewayMAC[:]))
+	}
+
+	if hasDomain && ctx.Err() == nil {
+		go func() {
+			r.stateMu.RLock()
+			snapshot := append([]*resolvedClientEndpoint(nil), r.resolved...)
+			r.stateMu.RUnlock()
+			for i, item := range snapshot {
+				if item != nil && item.isDomain {
+					r.refreshEndpointDNS(ctx, i, item)
+				}
+			}
+		}()
+	}
+	return allOK
+}

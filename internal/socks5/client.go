@@ -9,8 +9,8 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"kcp-over-tcp/internal/proxyutil"
-	"kcp-over-tcp/internal/tunnelproto"
+	"kot/internal/proxyutil"
+	"kot/internal/tunnelproto"
 )
 
 const (
@@ -42,13 +42,21 @@ type StreamCallbacks struct {
 }
 
 type ClientServer struct {
-	listenAddr string
-	username   string
-	password   string
-	openStream func(ctx context.Context) (net.Conn, error)
-	callbacks  StreamCallbacks
+	listenAddr   string
+	username     string
+	password     string
+	openStream   func(ctx context.Context) (net.Conn, error)
+	openDatagram func(ctx context.Context) (tunnelproto.DatagramSession, error)
+	callbacks    StreamCallbacks
 
 	tcp proxyutil.TCPListener
+}
+
+// SetOpenDatagram registers an optional native zero-HoL datagram opener.
+// When set and supported by the server, UDP ASSOCIATE uses it and falls back
+// transparently to CmdUDP smux streams on tunnelproto.ErrDatagramUnsupported.
+func (s *ClientServer) SetOpenDatagram(fn func(ctx context.Context) (tunnelproto.DatagramSession, error)) {
+	s.openDatagram = fn
 }
 
 func NewClientServer(listenAddr, username, password string, openStream func(ctx context.Context) (net.Conn, error), cb ...StreamCallbacks) *ClientServer {
@@ -223,6 +231,23 @@ func (s *ClientServer) handleUDPAssociate(ctx context.Context, tcpConn net.Conn)
 	}
 	defer udpConn.Close()
 
+	var expectedIP netip.Addr
+	if ta, ok := tcpConn.RemoteAddr().(*net.TCPAddr); ok && ta.IP != nil {
+		if ip, ok := netip.AddrFromSlice(ta.IP); ok {
+			expectedIP = ip.Unmap()
+		}
+	}
+
+	if s.openDatagram != nil {
+		if dgram, err := s.openDatagram(ctx); err == nil {
+			s.serveUDPAssociateDatagram(tcpConn, udpConn, dgram, expectedIP)
+			return
+		} else if !errors.Is(err, tunnelproto.ErrDatagramUnsupported) {
+			_ = writeSOCKS5Reply(tcpConn, repGeneralFailure, "0.0.0.0:0")
+			return
+		}
+	}
+
 	stream, err := s.openStream(ctx)
 	if err != nil {
 		_ = writeSOCKS5Reply(tcpConn, repGeneralFailure, "0.0.0.0:0")
@@ -247,12 +272,6 @@ func (s *ClientServer) handleUDPAssociate(ctx context.Context, tcpConn net.Conn)
 		return
 	}
 
-	var expectedIP netip.Addr
-	if ta, ok := tcpConn.RemoteAddr().(*net.TCPAddr); ok && ta.IP != nil {
-		if ip, ok := netip.AddrFromSlice(ta.IP); ok {
-			expectedIP = ip.Unmap()
-		}
-	}
 	assoc := &socks5UDPAssoc{
 		udpConn:    udpConn,
 		stream:     stream,
@@ -271,6 +290,88 @@ func (s *ClientServer) handleUDPAssociate(ctx context.Context, tcpConn net.Conn)
 	}
 	assoc.stop()
 	<-assoc.done
+}
+
+func (s *ClientServer) serveUDPAssociateDatagram(tcpConn net.Conn, udpConn *net.UDPConn, dgram tunnelproto.DatagramSession, expectedIP netip.Addr) {
+	if s.callbacks.OnStreamOpen != nil {
+		s.callbacks.OnStreamOpen()
+	}
+	defer func() {
+		_ = dgram.Close()
+		if s.callbacks.OnStreamClose != nil {
+			s.callbacks.OnStreamClose()
+		}
+	}()
+	if err := writeSOCKS5Reply(tcpConn, repSucceeded, udpConn.LocalAddr().String()); err != nil {
+		return
+	}
+	var (
+		clientAddr atomic.Pointer[netip.AddrPort]
+		closeOnce  sync.Once
+		done       = make(chan struct{})
+	)
+	stop := func() {
+		closeOnce.Do(func() {
+			close(done)
+			_ = udpConn.Close()
+			_ = dgram.Close()
+		})
+	}
+	go func() {
+		defer stop()
+		buf := make([]byte, 65536)
+		for {
+			n, raddr, err := udpConn.ReadFromUDPAddrPort(buf)
+			if err != nil {
+				return
+			}
+			if expectedIP.IsValid() && raddr.Addr().Unmap() != expectedIP {
+				continue
+			}
+			norm := netip.AddrPortFrom(raddr.Addr().Unmap(), raddr.Port())
+			clientAddr.Store(&norm)
+			ap, dom, payload, err := ParseSOCKS5UDPDatagramAddrPort(buf[:n])
+			if err != nil {
+				continue
+			}
+			if err := dgram.Send(ap, dom, payload); err != nil {
+				return
+			}
+		}
+	}()
+	go func() {
+		defer stop()
+		payloadBuf := make([]byte, MaxUDPPayload)
+		outBuf := make([]byte, 0, MaxUDPPayload+300)
+		for {
+			ap, dom, payload, err := dgram.Receive(payloadBuf)
+			if err != nil {
+				return
+			}
+			cli := clientAddr.Load()
+			if cli == nil {
+				continue
+			}
+			var pkt []byte
+			if ap.IsValid() {
+				pkt, err = BuildSOCKS5UDPDatagramAddrPort(outBuf, ap, payload)
+			} else {
+				pkt, err = BuildSOCKS5UDPDatagram(outBuf, dom, payload)
+			}
+			if err != nil {
+				continue
+			}
+			_, _ = udpConn.WriteToUDPAddrPort(pkt, *cli)
+		}
+	}()
+	var discard [16]byte
+	for {
+		if _, err := tcpConn.Read(discard[:]); err != nil {
+			break
+		}
+	}
+	stop()
+	<-done
 }
 
 type socks5UDPAssoc struct {

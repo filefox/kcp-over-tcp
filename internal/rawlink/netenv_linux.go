@@ -105,6 +105,9 @@ func lookupRouteLinuxV4(targetIP [4]byte) (ifaceName string, nextHop netip.Addr,
 	bestIdx := -1
 	bestPrefix := -1
 	for i, r := range routes {
+		if isIgnoredTunInterface(r.iface) {
+			continue
+		}
 		if (target & r.mask) != (r.dest & r.mask) {
 			continue
 		}
@@ -155,7 +158,7 @@ func readLinuxRoutesV6() ([]routeEntryV6, error) {
 			continue
 		}
 		iface := fields[9]
-		if iface == "lo" {
+		if iface == "lo" || isIgnoredTunInterface(iface) {
 			continue
 		}
 		destIP, err := parseProcHexIPv6(fields[0])
@@ -507,12 +510,10 @@ func DiscoverNetEnv(targetIP netip.Addr, ifaceOverride, localIPOverride, gateway
 	env := &NetEnv{
 		InterfaceName: iface.Name,
 		LocalIP:       localIP,
+		IsLayer3:      isLayer3Interface(iface),
 	}
 	if q.needGateway {
 		env.GatewayIP = nextHop
-	}
-	if len(iface.HardwareAddr) == 6 {
-		copy(env.LocalMAC[:], iface.HardwareAddr)
 	}
 	if gatewayMACOverride != "" {
 		mac, err := parseOverrideMAC(gatewayMACOverride)
@@ -520,6 +521,14 @@ func DiscoverNetEnv(targetIP netip.Addr, ifaceOverride, localIPOverride, gateway
 			return nil, err
 		}
 		env.GatewayMAC = mac
+	}
+	if env.IsLayer3 {
+		return env, nil
+	}
+	if len(iface.HardwareAddr) == 6 {
+		copy(env.LocalMAC[:], iface.HardwareAddr)
+	}
+	if gatewayMACOverride != "" {
 		return env, nil
 	}
 	if q.needGateway {

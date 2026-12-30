@@ -58,8 +58,8 @@ func TestRenderRulesWindowsClient(t *testing.T) {
 	if len(rules) != 2 {
 		t.Fatalf("got %d rules, want 2", len(rules))
 	}
-	wantIn := `netsh advfirewall firewall add rule name="kcp-over-tcp-in" dir=in action=block protocol=TCP remoteip=203.0.113.10 remoteport=443`
-	wantOut := `netsh advfirewall firewall add rule name="kcp-over-tcp-out" dir=out action=block protocol=TCP remoteip=203.0.113.10 remoteport=443`
+	wantIn := `netsh advfirewall firewall add rule name="kot-in" dir=in action=block protocol=TCP remoteip=203.0.113.10 remoteport=443`
+	wantOut := `netsh advfirewall firewall add rule name="kot-out" dir=out action=block protocol=TCP remoteip=203.0.113.10 remoteport=443`
 	if rules[0] != wantIn {
 		t.Errorf("rules[0] = %q, want %q", rules[0], wantIn)
 	}
@@ -126,7 +126,7 @@ func TestRenderRulesAndMultiClientDarwinPF(t *testing.T) {
 		t.Fatalf("RenderRules darwin client: %v", err)
 	}
 	joined := strings.Join(rules, "\n")
-	if !strings.Contains(joined, "pfctl -a com.apple/kcp-over-tcp -f -") ||
+	if !strings.Contains(joined, "pfctl -a com.apple/kot -f -") ||
 		!strings.Contains(joined, "from 203.0.113.10 port 40443 to any") ||
 		!strings.Contains(joined, "from any to 203.0.113.10 port 40443") {
 		t.Fatalf("unexpected darwin pf rules:\n%s", joined)
@@ -167,7 +167,7 @@ func TestRenderRulesAndMultiClientDarwinPF(t *testing.T) {
 	if err := mgr.Cleanup(); err != nil {
 		t.Fatalf("Cleanup failed: %v", err)
 	}
-	if len(executed) != 1 || executed[0] != "pfctl -a com.apple/kcp-over-tcp -F all" {
+	if len(executed) != 1 || executed[0] != "pfctl -a com.apple/kot -F all" {
 		t.Fatalf("unexpected pf cleanup: %v", executed)
 	}
 }
@@ -347,7 +347,7 @@ func TestAutoManagerFallbackFromNFTablesToIPTables(t *testing.T) {
 	// Verify partial nft table cleanup happened before iptables rules were applied.
 	cleanupIdx, firstIPTablesIdx := -1, -1
 	for i, c := range cmds {
-		if c == "nft delete table inet kcp_over_tcp" {
+		if c == "nft delete table inet kot" {
 			cleanupIdx = i
 		}
 		if firstIPTablesIdx == -1 && strings.HasPrefix(c, "iptables ") {
@@ -446,7 +446,7 @@ func TestIPTablesIdempotentCmd(t *testing.T) {
 		t.Fatalf("delete command should be unchanged, got %q", got)
 	}
 
-	nftCmd := "nft add table inet kcp_over_tcp"
+	nftCmd := "nft add table inet kot"
 	if got := iptablesIdempotentCmd(nftCmd); got != nftCmd {
 		t.Fatalf("nft command should be unchanged, got %q", got)
 	}
@@ -459,7 +459,7 @@ func TestSharePortRulesNFTAndIPTables(t *testing.T) {
 	}
 	joined := strings.Join(nftRules, "\n")
 	for _, want := range []string{
-		"nft add table inet kcp_over_tcp_share",
+		"nft add table inet kot_share",
 		"hijack_v4",
 		"hijack_v6",
 		`iifname "lo" return`,
@@ -505,7 +505,7 @@ func TestSharePortRulesNFTAndIPTables(t *testing.T) {
 	}
 
 	cleanNFT, err := RenderSharePortCleanupRules("linux", "::", 443, 4430, "nftables")
-	if err != nil || len(cleanNFT) != 1 || !strings.Contains(cleanNFT[0], "kcp_over_tcp_share") {
+	if err != nil || len(cleanNFT) != 1 || !strings.Contains(cleanNFT[0], "kot_share") {
 		t.Fatalf("unexpected nft cleanup rules: %v err=%v", cleanNFT, err)
 	}
 
@@ -558,7 +558,7 @@ func TestMultiPortServerFirewallRules(t *testing.T) {
 		t.Fatalf("unexpected nftables multi-port share_port rules:\n%s", nftShareJoin)
 	}
 
-	// iptables dual-stack share_port with >15 ports chunks multiport rules cleanly
+	// iptables dual-stack share_port coalesces contiguous ports to O(1) range
 	var many []uint16
 	for p := uint16(40000); p < 40018; p++ {
 		many = append(many, p)
@@ -571,9 +571,22 @@ func TestMultiPortServerFirewallRules(t *testing.T) {
 	if strings.Count(iptJoin, "-N KCP_SHARE_IN") != 2 { // once iptables, once ip6tables
 		t.Fatalf("expected KCP_SHARE_IN created once per stack, got:\n%s", iptJoin)
 	}
-	if !strings.Contains(iptJoin, "-m multiport --dports 40000,40001") ||
-		!strings.Contains(iptJoin, "-m multiport --dports 40015,40016,40017") {
-		t.Fatalf("expected chunked multiport rules:\n%s", iptJoin)
+	if !strings.Contains(iptJoin, "--dport 40000:40017") || !strings.Contains(iptJoin, "--sport 40000:40017") {
+		t.Fatalf("expected O(1) coalesced range rule:\n%s", iptJoin)
+	}
+	// Non-contiguous >15 ports chunk multiport cleanly
+	var sparse []uint16
+	for i := uint16(0); i < 18; i++ {
+		sparse = append(sparse, 40000+i*2)
+	}
+	iptSparse, err := RenderSharePortMultiRules("linux", "::", sparse, 4430, "iptables")
+	if err != nil {
+		t.Fatalf("RenderSharePortMultiRules sparse: %v", err)
+	}
+	iptSparseJoin := strings.Join(iptSparse, "\n")
+	if !strings.Contains(iptSparseJoin, "-m multiport --dports 40000,40002") ||
+		!strings.Contains(iptSparseJoin, "-m multiport --dports 40030,40032,40034") {
+		t.Fatalf("expected chunked multiport rules:\n%s", iptSparseJoin)
 	}
 
 	// iptables multi-port standalone dual-stack Manager tolerates missing ip6tables
@@ -629,7 +642,7 @@ func TestSharePortOldKernelNFTFallbackChain(t *testing.T) {
 	}
 	lastDel := -1
 	for i, c := range cmds {
-		if c == "nft delete table inet kcp_over_tcp_share" {
+		if c == "nft delete table inet kot_share" {
 			lastDel = i
 		}
 	}

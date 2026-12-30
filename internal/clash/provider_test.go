@@ -9,7 +9,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"kcp-over-tcp/internal/config"
+	"kot/internal/config"
 )
 
 func TestRenderProviderYAMLAndHTTP(t *testing.T) {

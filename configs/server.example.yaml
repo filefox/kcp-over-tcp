@@ -1,32 +1,37 @@
-# KCP-over-FakeTCP Server Configuration Example (Linux)
+# kot v3.0.0 Server Configuration Example (Linux / Windows / macOS)
 mode: server
 psk: "change-this-to-a-strong-random-pre-shared-key"
 
 # AEAD cipher: "auto" (recommended, negotiates fastest shared suite), "aes-128-gcm", "aes-256-gcm", or "chacha20-poly1305"
 cipher: auto
 
-# Listen address and Fake-TCP port:
-#   "[::]:443" (default, dual-stack IPv4 + IPv6 on the interface)
+# Primary listen address and port:
+#   "[::]:443" (default, dual-stack IPv4 + IPv6)
 #   "0.0.0.0:443" (IPv4 only) or specific IP like "203.0.113.10:443" / "[2001:db8::1]:443"
 listen_addr: "[::]:443"
 
-# Optional additional Fake-TCP listen ports (single-process multi-port).
-# Ports with an existing listener auto-use share_port NFQUEUE; free ports auto-use dedicated RST-drop.
-# listen_ports:
-#   - 40443
+# Server transports (default ["auto"]):
+#   - Privileged Linux: runs Fake-TCP (TCP) + udp-h3masq (UDP) on the same port(s)
+#   - Non-root Linux / macOS / Windows: automatically skips Fake-TCP/NFQUEUE/firewall
+#     and runs zero-privilege udp-h3masq (UDP) + xhttp (TCP) on the same port!
+#   - Explicit zero-privilege example: transports: ["udp", "xhttp"]
+# transports: ["auto"]
 
-# Kernel-native port sharing (default true on Linux for stealth & coexistence with Caddy/Nginx/Xray on :443).
-# Uses pure-Go NFQUEUE (fail-open bypass) + conntrack mark, nftables dynamic hijack_v4/hijack_v6 sets
-# (automatic legacy nftables/iptables fallback on Linux < 5.3), and cookie-verified safe SOCK_DESTROY (v2.0.0+).
-# Unauthenticated traffic reaches the existing service natively in the kernel while authenticated kcp-over-tcp
-# flows are hijacked transparently. Set share_port: false for a dedicated port with raw-table RST suppression.
+# Optional additional listen ports or O(1) large port ranges (up to 64 coalesced intervals):
+#   Fake-TCP uses O(1) cBPF + nftables/iptables range rules; zero-privilege UDP deterministically binds up to udp.max_bind_ports (64).
+#   Existing TCP listeners auto-use share_port NFQUEUE; free ports auto-use dedicated RST-drop.
+# listen_ports:
+#   - "40443"
+#   - "40000-45000"
+
+# Kernel-native port sharing for Fake-TCP (default true on Linux for coexistence with Caddy/Nginx/Xray on :443).
+# Automatically skipped when running zero-privilege transports without raw socket permissions.
 share_port: true
 share_queue_num: 4430
 
-# Optional manual overrides (leave empty for automatic interface discovery)
+# Optional manual overrides (leave empty for automatic interface discovery; Fake-TCP only)
 interface: ""
-# Optional egress interface binding for server-side outbound TCP/UDP, fallback, and TLS probe traffic
-# (useful on multi-NIC hosts where only one interface has internet access; leave empty to use OS routing)
+# Optional egress interface binding for server-side outbound TCP/UDP, Full-Cone NAT, fallback, and TLS probe traffic
 outbound_interface: ""
 local_ip: ""
 
@@ -37,31 +42,51 @@ pending_limit: 4096
 pending_timeout: 5s
 session_timeout: 90s
 
-# Post-quantum hybrid TLS 1.3 (X25519MLKEM768) camouflage (v2.0.0+ servers auto-detect TLS 1.3 vs native frames per handshake; v1.x clients are not supported)
+# Post-quantum hybrid TLS 1.3 (X25519MLKEM768) camouflage (defaults to true in v3.0.0; v1.x clients are not supported)
 tls:
   enabled: true
-  # Allowed SNI allowlist (like Xray REALITY serverNames; empty allows any valid SNI)
+  # Allowed SNI allowlist (empty allows any valid SNI)
   server_names:
     - "www.microsoft.com"
     - "www.apple.com"
-  # Active-probe REALITY fallback target (defaults to server_names[0]:443; set "none" to disable)
+  # Active-probe fallback target (shared by Fake-TCP and XHTTP; defaults to server_names[0]:443; set "none" to disable)
   fallback_addr: ""
 
+# Optional Tier-2 zero-privilege UDP/HTTP3-Masquerade tuning
+# udp:
+#   obfuscate: ""              # optional XOR seed; "auto" derives from psk
+#   masquerade_addr: ""        # optional real UDP/HTTP3 target for unauthenticated packets (e.g. "127.0.0.1:443")
+#   max_bind_ports: 64         # max deterministic UDP sockets bound across listen_ports ranges (1..256)
+
+# Optional Tier-3 zero-privilege XHTTP split-stream fallback tuning
+# xhttp:
+#   listen: ""                 # optional dedicated TCP listen addr; reuses listen_addr when Fake-TCP is inactive
+#   path: "/api/v2/stream"
+#   plain_http: false          # set true only behind a TLS-terminating reverse proxy
+
+# Optional native zero-HoL UDP datagram & Full-Cone NAT settings (enabled by default)
+# datagram:
+#   enabled: true
+#   fec: auto                  # "auto" (default), "on", or "off"
+#   nat_timeout: 120s
+
+# Optional runtime packet-size drop-window & split-route shaping (enabled by default)
+# drop_window:
+#   enabled: true
+
 kcp:
+  # Default is "brutal" with auto_tune=true and auto_fec=true (10/3 base)
   mode: brutal
   mtu: 1350
-  sndwnd: 4096
-  rcvwnd: 4096
-  # Adaptive sliding-window StreamFEC (0% <-> 4% XOR guard <-> Extended Cauchy up to 95%, with Type-II HARQ):
-  # Negotiates initial FEC from client memory via ctrlOpInitV2 and adapts automatically; omit data_shards/parity_shards or set 0/0 to disable.
+  sndwnd: 8192
+  rcvwnd: 8192
+  data_shards: 10
+  parity_shards: 3
   auto_fec: true
-  # Optional Brutal Ethernet wire-rate budget in Mbps (framing + FEC + retransmits; 0 disables wire pacing)
+  # Optional Brutal Ethernet wire-rate budget in Mbps (0 = adaptive startup / unpinned)
   bandwidth_mbps: 250
-  # Hybrid BBR/Brutal auto-tuning (default true in brutal mode): probes upward from bandwidth_mbps up to max_bandwidth_mbps
-  # on clean high-BDP routes and backs off monotonically at policer knees; set false to pin bandwidth_mbps
   auto_tune: true
-  # max_bandwidth_mbps: 1000   # optional auto_tune probe ceiling (negotiated with the peer as min(server, client))
-  # Optional asymmetric RX/TX probe ceilings (each clamped by max_bandwidth_mbps and negotiated per direction)
+  # max_bandwidth_mbps: 1000   # optional auto_tune probe ceiling (negotiated as min(server, client))
   # max_down_bandwidth_mbps: 1000
   # max_up_bandwidth_mbps: 1000
   brutal_max_loss: 0.50

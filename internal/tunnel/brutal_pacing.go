@@ -165,6 +165,9 @@ func (p *PacedPacketConn) HostObservedPathResume(addr net.Addr) (downBWMbps, min
 	if rxPeak <= 0 || minRTT <= 0 {
 		return 0, 0, false
 	}
+	if hp.burstPolicer.detected && hp.burstPolicer.steadyCapBps > 0 && rxPeak > hp.burstPolicer.steadyCapBps {
+		rxPeak = hp.burstPolicer.steadyCapBps
+	}
 	bw := int(bpsToMbps(rxPeak) + 0.5)
 	if bw < 10 {
 		return 0, 0, false
@@ -235,6 +238,10 @@ func (p *PacedPacketConn) maybeResetIdleBBRLocked(hp *hostPacer, now time.Time, 
 	hp.bwFilter.Reset(time.Time{}, 0)
 	hp.rttTrend.Reset()
 	hp.cruiseOverloadStreak = 0
+	hp.burstPolicer.resetEpisode()
+	if hp.burstPolicer.detected && !hp.burstPolicer.detectedAt.IsZero() && now.Sub(hp.burstPolicer.detectedAt) > 10*time.Minute {
+		hp.burstPolicer.reset()
+	}
 
 	initFloor := mbpsToBps(startupInitMbps)
 	if hp.ceilingTargetBps > 0 && hp.ceilingTargetBps < initFloor {

@@ -7,7 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"kcp-over-tcp/internal/packet"
+	"kot/internal/packet"
 )
 
 var tsEpoch = time.Now()

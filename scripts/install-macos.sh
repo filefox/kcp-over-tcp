@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# KCP-over-FakeTCP One-Click macOS Client Installer (DEMO — Untested on Real Mac Hardware)
-# License: GNU AGPLv3
+# KCP-over-TCP One-Click macOS Client Installer (Auto-adapts to root/non-root; Fake-TCP /dev/bpf is DEMO)
+# License: MPL-2.0
 set -euo pipefail
 
-INSTALL_BIN="/usr/local/bin/kcp-over-tcp"
-CONFIG_DIR="/etc/kcp-over-tcp"
+ORIG_ARGS=("$@")
+
+INSTALL_BIN="/usr/local/bin/kot"
+CONFIG_DIR="/etc/kot"
 CONFIG_FILE="${CONFIG_DIR}/client.yaml"
-LOG_FILE="/var/log/kcp-over-tcp.log"
-PLIST_LABEL="com.kcp-over-tcp.client"
+LOG_FILE="/var/log/kot.log"
+PLIST_LABEL="com.kot.client"
 PLIST_PATH="/Library/LaunchDaemons/${PLIST_LABEL}.plist"
 
 ACTION="install"
@@ -15,6 +17,9 @@ SERVER_RAW=""
 SERVER_PORTS=""
 PSK=""
 CIPHER="auto"
+TRANSPORT="auto"
+REQUEST_FAKETCP="false"
+UNPRIVILEGED="false"
 UUID=""
 SNI="www.microsoft.com"
 NAME="faketcp-vless"
@@ -43,19 +48,23 @@ fatal() { echo -e "${RED}[ERROR]${NC} $*" >&2; exit 1; }
 
 usage() {
     cat <<'EOF'
-kcp-over-tcp macOS Client Installer (DEMO — Untested on Real Mac Hardware)
+kot macOS Client Installer
 
-WARNING: macOS support is a DEMO build (pure-Go /dev/bpf + pf anchor, CGO_ENABLED=0)
-and has NOT been validated on physical Mac hardware yet. Client mode only; requires sudo.
+Auto-adapts to current privileges: without root it installs a zero-privilege user LaunchAgent
+(udp-h3masq -> xhttp, no /dev/bpf or pf changes). With sudo or --require-faketcp it enables the
+Fake-TCP /dev/bpf Demo build (untested on physical Mac hardware).
 
 Usage:
-  sudo ./install-macos.sh [install|status|uninstall] [options]
+  ./install-macos.sh [install|status|uninstall] [options]
 
 Options:
   --server, --hosts <list>    Server endpoint(s): "203.0.113.10:443" or "jp=203.0.113.10:443,hk=203.0.113.20:443"
   --server-ports <ports>      Optional extra server ports/ranges for multi-port ECMP hunting (e.g. "40443" or "40443-40445")
   --psk <secret>              Pre-shared key from your Linux server (required)
   --cipher <name>             AEAD cipher: auto (default) | aes-128-gcm | aes-256-gcm | chacha20-poly1305
+  --transport <mode>          Transport: auto (default) | faketcp | udp | xhttp
+  --require-faketcp           Require Fake-TCP (auto-elevates via sudo if needed)
+  --unprivileged              Force zero-privilege user LaunchAgent (/dev/bpf & pf untouched)
   --uuid <uuid>               VLESS UUID (auto-generated if omitted)
   --sni <domain>              Spoofed TLS 1.3 SNI (default: www.microsoft.com)
   --name <name>               Default endpoint name when single host is passed (default: faketcp-vless)
@@ -66,16 +75,17 @@ Options:
   --stripe <N>                Multi-pipe stripe count per stream (default: auto, 1=off)
   --conn-num <N>              Override total Fake-TCP connections per endpoint (0=auto)
   --interface <ifname>        Optional physical NIC override (e.g. en0)
-  --binary <path>             Path to kcp-over-tcp macOS binary (auto-detected if omitted)
+  --binary <path>             Path to kot macOS binary (auto-detected if omitted)
   --open-clash                Open clash://install-config?url=http://127.0.0.1:18080/clash.yaml after install
   --no-prompt                 Fail instead of prompting for missing required fields
   -h, --help                  Show this help
 
 Examples:
-  sudo ./install-macos.sh
-  sudo ./install-macos.sh --hosts "jp=203.0.113.10:443,hk=203.0.113.20:443" --server-ports "40443" --psk "<PSK>" --open-clash
-  sudo ./install-macos.sh status
-  sudo ./install-macos.sh uninstall
+  ./install-macos.sh
+  ./install-macos.sh --hosts "jp=203.0.113.10:443,hk=203.0.113.20:443" --server-ports "40443" --psk "<PSK>" --open-clash
+  ./install-macos.sh --require-faketcp --hosts "203.0.113.10:443" --psk "<PSK>"
+  ./install-macos.sh status
+  ./install-macos.sh uninstall
 EOF
 }
 
@@ -102,6 +112,14 @@ while [ $# -gt 0 ]; do
             PSK="$2"; shift 2 ;;
         --cipher)
             CIPHER="$2"; shift 2 ;;
+        --transport)
+            TRANSPORT="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')"
+            [ "$TRANSPORT" = "faketcp" ] && REQUEST_FAKETCP="true"
+            shift 2 ;;
+        --require-faketcp)
+            REQUEST_FAKETCP="true"; TRANSPORT="faketcp"; shift ;;
+        --unprivileged)
+            UNPRIVILEGED="true"; shift ;;
         --uuid)
             UUID="$2"; shift 2 ;;
         --sni)
@@ -143,13 +161,17 @@ require_darwin() {
 
 require_root() {
     if [ "$(id -u)" -ne 0 ]; then
-        fatal "macOS raw /dev/bpf access and pfctl rules require root. Re-run with: sudo $0 ..."
+        if command -v sudo >/dev/null 2>&1 && { [ -t 0 ] || sudo -n true 2>/dev/null; }; then
+            info "Fake-TCP requested; elevating via sudo..."
+            exec sudo "$0" "${ORIG_ARGS[@]}"
+        fi
+        fatal "macOS raw /dev/bpf access and pfctl rules require root. Re-run with sudo, or omit --require-faketcp / --transport faketcp for zero-privilege user deployment."
     fi
 }
 
 print_demo_banner() {
     warn "========================================================================"
-    warn "macOS (darwin) support in kcp-over-tcp is a DEMO build."
+    warn "macOS (darwin) support in kot is a DEMO build."
     warn "It has NOT been tested on physical Mac hardware yet (pure-Go /dev/bpf + pf)."
     warn "========================================================================"
 }
@@ -164,6 +186,13 @@ gen_uuid() {
 }
 
 service_unload() {
+    if [ "$UNPRIVILEGED" = "true" ]; then
+        launchctl bootout "gui/$(id -u)/${PLIST_LABEL}" >/dev/null 2>&1 || true
+        if [ -f "$PLIST_PATH" ]; then
+            launchctl unload -w "$PLIST_PATH" >/dev/null 2>&1 || true
+        fi
+        return
+    fi
     if launchctl print "system/${PLIST_LABEL}" >/dev/null 2>&1; then
         launchctl bootout "system/${PLIST_LABEL}" >/dev/null 2>&1 || true
     fi
@@ -173,6 +202,14 @@ service_unload() {
 }
 
 service_load() {
+    if [ "$UNPRIVILEGED" = "true" ]; then
+        if launchctl bootstrap "gui/$(id -u)" "$PLIST_PATH" >/dev/null 2>&1; then
+            launchctl kickstart -k "gui/$(id -u)/${PLIST_LABEL}" >/dev/null 2>&1 || true
+        else
+            launchctl load -w "$PLIST_PATH"
+        fi
+        return
+    fi
     if launchctl bootstrap system "$PLIST_PATH" >/dev/null 2>&1; then
         launchctl kickstart -k "system/${PLIST_LABEL}" >/dev/null 2>&1 || true
     else
@@ -180,27 +217,76 @@ service_load() {
     fi
 }
 
+select_mode_paths() {
+    case "$TRANSPORT" in
+        auto|faketcp|udp|xhttp) ;;
+        *) fatal "Invalid --transport '$TRANSPORT' (must be auto, faketcp, udp, or xhttp)" ;;
+    esac
+    if [ "$REQUEST_FAKETCP" = "true" ]; then
+        UNPRIVILEGED="false"
+    elif [ "$UNPRIVILEGED" = "true" ] || [ "$TRANSPORT" = "udp" ] || [ "$TRANSPORT" = "xhttp" ]; then
+        UNPRIVILEGED="true"
+    elif [ "$TRANSPORT" = "auto" ] && [ "$(id -u)" -ne 0 ]; then
+        UNPRIVILEGED="true"
+    fi
+    if [ "$UNPRIVILEGED" = "true" ]; then
+        INSTALL_BIN="${HOME}/.local/bin/kot"
+        CONFIG_DIR="${HOME}/.config/kot"
+        CONFIG_FILE="${CONFIG_DIR}/client.yaml"
+        LOG_FILE="${HOME}/Library/Logs/kot.log"
+        PLIST_PATH="${HOME}/Library/LaunchAgents/${PLIST_LABEL}.plist"
+    fi
+}
+
 do_status() {
     require_darwin
-    print_demo_banner
-    echo "================ kcp-over-tcp macOS Status (DEMO) ================"
+    select_mode_paths
+    if [ "$UNPRIVILEGED" = "true" ] && [ ! -f "$PLIST_PATH" ] && [ -f "/Library/LaunchDaemons/${PLIST_LABEL}.plist" ]; then
+        UNPRIVILEGED="false"
+        INSTALL_BIN="/usr/local/bin/kot"
+        CONFIG_DIR="/etc/kot"
+        CONFIG_FILE="${CONFIG_DIR}/client.yaml"
+        LOG_FILE="/var/log/kot.log"
+        PLIST_PATH="/Library/LaunchDaemons/${PLIST_LABEL}.plist"
+    elif [ "$UNPRIVILEGED" != "true" ] && [ ! -f "$PLIST_PATH" ] && [ -f "${HOME}/Library/LaunchAgents/${PLIST_LABEL}.plist" ]; then
+        UNPRIVILEGED="true"
+        INSTALL_BIN="${HOME}/.local/bin/kot"
+        CONFIG_DIR="${HOME}/.config/kot"
+        CONFIG_FILE="${CONFIG_DIR}/client.yaml"
+        LOG_FILE="${HOME}/Library/Logs/kot.log"
+        PLIST_PATH="${HOME}/Library/LaunchAgents/${PLIST_LABEL}.plist"
+    fi
+    if [ "$UNPRIVILEGED" != "true" ]; then
+        print_demo_banner
+    fi
+    echo "================ kot macOS Status ================"
     if [ -x "$INSTALL_BIN" ]; then
         echo "Version      : $("$INSTALL_BIN" --version 2>/dev/null || echo unknown)"
     fi
-    if launchctl print "system/${PLIST_LABEL}" >/dev/null 2>&1; then
+    if [ "$UNPRIVILEGED" = "true" ]; then
+        if launchctl print "gui/$(id -u)/${PLIST_LABEL}" >/dev/null 2>&1; then
+            ok "LaunchAgent  : ${PLIST_LABEL} (loaded, unprivileged)"
+        elif [ -f "$PLIST_PATH" ]; then
+            warn "LaunchAgent  : ${PLIST_LABEL} (plist exists, not loaded)"
+        else
+            warn "LaunchAgent  : Not installed"
+        fi
+    elif launchctl print "system/${PLIST_LABEL}" >/dev/null 2>&1; then
         ok "LaunchDaemon : ${PLIST_LABEL} (loaded)"
     elif [ -f "$PLIST_PATH" ]; then
         warn "LaunchDaemon : ${PLIST_LABEL} (plist exists, not loaded)"
     else
         warn "LaunchDaemon : Not installed"
     fi
-    if pgrep -x kcp-over-tcp >/dev/null 2>&1; then
-        ok "Process      : Running (PID=$(pgrep -x kcp-over-tcp | tr '\n' ' '))"
+    if pgrep -x kot >/dev/null 2>&1; then
+        ok "Process      : Running (PID=$(pgrep -x kot | tr '\n' ' '))"
     else
         warn "Process      : Not running"
     fi
-    echo "--- pf anchor (${PLIST_LABEL}) ---"
-    pfctl -a com.apple/kcp-over-tcp -s rules 2>/dev/null || echo "(no pf rules loaded or requires sudo)"
+    if [ "$UNPRIVILEGED" != "true" ]; then
+        echo "--- pf anchor (${PLIST_LABEL}) ---"
+        pfctl -a com.apple/kot -s rules 2>/dev/null || echo "(no pf rules loaded or requires sudo)"
+    fi
     if command -v curl >/dev/null 2>&1; then
         if proxies="$(curl -fsS --max-time 2 "http://127.0.0.1:${CLASH_PORT}/proxies.yaml" 2>/dev/null)"; then
             ok "Clash HTTP   : http://127.0.0.1:${CLASH_PORT}/clash.yaml"
@@ -217,16 +303,31 @@ do_status() {
 
 do_uninstall() {
     require_darwin
-    require_root
-    print_demo_banner
-    info "Stopping LaunchDaemon and cleaning pf anchor..."
+    select_mode_paths
+    if [ "$UNPRIVILEGED" != "true" ] && [ ! -f "$PLIST_PATH" ] && [ -f "${HOME}/Library/LaunchAgents/${PLIST_LABEL}.plist" ]; then
+        UNPRIVILEGED="true"
+        INSTALL_BIN="${HOME}/.local/bin/kot"
+        CONFIG_DIR="${HOME}/.config/kot"
+        CONFIG_FILE="${CONFIG_DIR}/client.yaml"
+        LOG_FILE="${HOME}/Library/Logs/kot.log"
+        PLIST_PATH="${HOME}/Library/LaunchAgents/${PLIST_LABEL}.plist"
+    fi
+    if [ "$UNPRIVILEGED" != "true" ]; then
+        require_root
+        print_demo_banner
+        info "Stopping LaunchDaemon and cleaning pf anchor..."
+    else
+        info "Stopping user LaunchAgent..."
+    fi
     service_unload
     rm -f "$PLIST_PATH"
-    pfctl -a com.apple/kcp-over-tcp -F all >/dev/null 2>&1 || true
+    if [ "$UNPRIVILEGED" != "true" ]; then
+        pfctl -a com.apple/kot -F all >/dev/null 2>&1 || true
+    fi
     rm -f "$INSTALL_BIN"
     rm -rf "$CONFIG_DIR"
     rm -f "$LOG_FILE"
-    ok "Uninstalled kcp-over-tcp macOS client cleanly."
+    ok "Uninstalled kot macOS client cleanly."
 }
 
 find_binary() {
@@ -243,22 +344,27 @@ find_binary() {
         x86_64|amd64)  arch="amd64" ;;
     esac
     for cand in \
-        "${script_dir}/kcp-over-tcp" \
-        "${script_dir}/../kcp-over-tcp" \
-        "${script_dir}/kcp-over-tcp-darwin-${arch}" \
-        "${script_dir}/../kcp-over-tcp-darwin-${arch}"; do
+        "${script_dir}/kot" \
+        "${script_dir}/../kot" \
+        "${script_dir}/kot-darwin-${arch}" \
+        "${script_dir}/../kot-darwin-${arch}"; do
         if [ -f "$cand" ]; then
             echo "$cand"
             return
         fi
     done
-    fatal "Could not find macOS kcp-over-tcp binary next to install-macos.sh; pass --binary <path>."
+    fatal "Could not find macOS kot binary next to install-macos.sh; pass --binary <path>."
 }
 
 do_install() {
     require_darwin
-    require_root
-    print_demo_banner
+    select_mode_paths
+    if [ "$UNPRIVILEGED" = "true" ]; then
+        info "Installing in zero-privilege user mode (transport=${TRANSPORT}, no sudo / /dev/bpf / pf changes)."
+    else
+        require_root
+        print_demo_banner
+    fi
 
     if [ -z "$SERVER_RAW" ]; then
         if [ "$NO_PROMPT" = "true" ]; then
@@ -328,10 +434,11 @@ do_install() {
     info "Writing config to ${CONFIG_FILE}..."
     {
         cat <<EOF
-# Generated by install-macos.sh (macOS DEMO build)
+# Generated by install-macos.sh
 mode: client
 psk: "${PSK}"
 cipher: ${CIPHER}
+transport: ${TRANSPORT}
 EOF
         if [ -n "$sp_yaml" ]; then
             echo "server_ports: ${sp_yaml}"
@@ -411,7 +518,17 @@ EOF
     info "Validating config..."
     "$INSTALL_BIN" firewall-rules -c "$CONFIG_FILE" --mode client --os darwin --backend pf >/dev/null
 
-    info "Installing LaunchDaemon ${PLIST_PATH}..."
+    local fw_flag="--auto-firewall"
+    local fw_backend_flag="pf"
+    local kind_label="LaunchDaemon"
+    if [ "$UNPRIVILEGED" = "true" ]; then
+        fw_flag="--auto-firewall=false"
+        fw_backend_flag="auto"
+        kind_label="LaunchAgent"
+        mkdir -p "$(dirname "$PLIST_PATH")" "$(dirname "$LOG_FILE")"
+    fi
+
+    info "Installing ${kind_label} ${PLIST_PATH}..."
     service_unload
     cat > "$PLIST_PATH" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -426,9 +543,9 @@ EOF
     <string>client</string>
     <string>-c</string>
     <string>${CONFIG_FILE}</string>
-    <string>--auto-firewall</string>
+    <string>${fw_flag}</string>
     <string>--firewall-backend</string>
-    <string>pf</string>
+    <string>${fw_backend_flag}</string>
   </array>
   <key>RunAtLoad</key>
   <true/>
@@ -445,7 +562,11 @@ EOF
     service_load
     sleep 2
 
-    ok "macOS DEMO service installed."
+    if [ "$UNPRIVILEGED" = "true" ]; then
+        ok "macOS unprivileged service installed (transport=${TRANSPORT})."
+    else
+        ok "macOS DEMO service installed."
+    fi
     echo ""
     echo "Local Clash URLs:"
     echo "  - Full profile : http://127.0.0.1:${CLASH_PORT}/clash.yaml"
@@ -453,11 +574,20 @@ EOF
     echo "  - Providers    : http://127.0.0.1:${CLASH_PORT}/proxies.yaml"
     echo ""
     echo "Manage:"
-    echo "  - Status / logs: sudo ./install-macos.sh status"
-    echo "  - Uninstall    : sudo ./install-macos.sh uninstall"
+    if [ "$UNPRIVILEGED" = "true" ]; then
+        echo "  - Status / logs: ./install-macos.sh status"
+        echo "  - Uninstall    : ./install-macos.sh uninstall"
+    else
+        echo "  - Status / logs: sudo ./install-macos.sh status"
+        echo "  - Uninstall    : sudo ./install-macos.sh uninstall"
+    fi
 
-    if [ "$OPEN_CLASH" = "true" ] && [ -n "${SUDO_USER:-}" ]; then
-        su - "$SUDO_USER" -c "open 'clash://install-config?url=http://127.0.0.1:${CLASH_PORT}/clash.yaml'" >/dev/null 2>&1 || true
+    if [ "$OPEN_CLASH" = "true" ]; then
+        if [ -n "${SUDO_USER:-}" ]; then
+            su - "$SUDO_USER" -c "open 'clash://install-config?url=http://127.0.0.1:${CLASH_PORT}/clash.yaml'" >/dev/null 2>&1 || true
+        else
+            open "clash://install-config?url=http://127.0.0.1:${CLASH_PORT}/clash.yaml" >/dev/null 2>&1 || true
+        fi
     fi
 }
 

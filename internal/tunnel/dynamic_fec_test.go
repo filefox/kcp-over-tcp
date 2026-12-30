@@ -14,10 +14,10 @@ import (
 
 	kcp "github.com/xtaci/kcp-go/v5"
 
-	"kcp-over-tcp/internal/config"
-	"kcp-over-tcp/internal/crypto"
-	"kcp-over-tcp/internal/faketcp"
-	"kcp-over-tcp/internal/rawlink"
+	"kot/internal/config"
+	"kot/internal/crypto"
+	"kot/internal/faketcp"
+	"kot/internal/rawlink"
 )
 
 func TestFECMemoryStorePersistenceAndDecay(t *testing.T) {

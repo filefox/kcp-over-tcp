@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"kcp-over-tcp/internal/socks5"
+	"kot/internal/socks5"
 )
 
 func startMockTunnel(t *testing.T, ctx context.Context) func(context.Context) (net.Conn, error) {

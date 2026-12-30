@@ -8,7 +8,7 @@
 
 - **`kcp.auto_tune` (default `true`, `brutal` mode only)**: Dynamically adapts the wire rate from live delivery, RTT, and loss across daytime/peak-hour shifts and ISP policers; no manual twice-daily edits to `bandwidth_mbps` are needed.
 - **`kcp.max_bandwidth_mbps` (recommended on both sides)**: Sets the hard physical port or cross-border ceiling (e.g., `200`, `300`, `1000`, `2500`). Both ends negotiate the smaller value automatically; when unset, `auto_tune` may probe up to `min(2500, max(1000, 2 × bandwidth_mbps))`. In multi-endpoint client configs, the top-level value acts as a **local environment ceiling** clamping every endpoint via `min(global, endpoint)`.
-- **`kcp.max_down_bandwidth_mbps` / `kcp.max_up_bandwidth_mbps` (optional, strongly recommended for asymmetric home lines)**: Set separate inbound (RX) and outbound (TX) ceilings in Mbps (e.g., `1000` down / `60`–`100` up on asymmetric home fiber). Each direction is clamped by `max_bandwidth_mbps` (and by the client top-level value in multi-endpoint configs), then negotiated independently with the peer via `ctrlOpInitV2` (`min(server_tx, client_rx)` and `min(server_rx, client_tx)`) so high-capacity servers never overrun the client's local broadband ceiling, and the client's upload never overdrives a narrow ISP uplink policer. In `v2.0.0`, hard-policer overrun protection and bidirectional (TX+RX) Express lane isolation also prevent FEC death spirals and loaded-upload latency spikes even before a manual cap is configured.
+- **`kcp.max_down_bandwidth_mbps` / `kcp.max_up_bandwidth_mbps` (optional, strongly recommended for asymmetric home lines)**: Set separate inbound (RX) and outbound (TX) ceilings in Mbps (e.g., `1000` down / `60`–`100` up on asymmetric home fiber). Each direction is clamped by `max_bandwidth_mbps` (and by the client top-level value in multi-endpoint configs), then negotiated independently with the peer via `ctrlOpInitV2` (`min(server_tx, client_rx)` and `min(server_rx, client_tx)`) so high-capacity servers never overrun the client's local broadband ceiling, and the client's upload never overdrives a narrow ISP uplink policer. In `v3.0.0`, hard-policer overrun protection and bidirectional (TX+RX) Express lane isolation also prevent FEC death spirals and loaded-upload latency spikes even before a manual cap is configured.
 - **`kcp.bandwidth_mbps` (default `250`)**: Acts as a soft initial hint when `auto_tune` is enabled, or as the fixed pacing target when `auto_tune: false`. Never copy your datacenter Speedtest NIC speed—align to `min(VPS_Upload_Port, Local_Broadband_Down, Cross_Border_Exit)`.
 - **`kcp.auto_fec` (default `true`) & `stripe_conns` (default `auto`)**: Scales FEC parity down under low loss to save traffic and raises redundancy under loss; striped pipes adjust automatically from RTT, loss, and bandwidth utilization (pin `stripe_conns: 1` only on narrow `≤50M` links).
 
@@ -31,7 +31,7 @@ kcp:
   # max_up_bandwidth_mbps: 100
 ```
 
-> Clients persist FEC and time-of-day priors in `fec-memory.json` (Linux root systemd default: `/var/lib/kcp-over-tcp/fec-memory.json`); set `kcp.fec_memory_path: "none"` to disable persistence.
+> Clients persist FEC and time-of-day priors in `fec-memory.json` (Linux root systemd default: `/var/lib/kot/fec-memory.json`); set `kcp.fec_memory_path: "none"` to disable persistence.
 
 | Scenario | `bandwidth_mbps` | `max_bandwidth_mbps` | `stripe_conns` / Notes |
 | :--- | :---: | :---: | :--- |
@@ -57,7 +57,7 @@ kcp:
 
 # 3. Linux client inflection sweep (early-stops to save traffic, restores config on exit; presets: small | medium | large)
 sudo ./scripts/bench-bandwidth.sh sweep \
-  --config /etc/kcp-over-tcp/client.yaml \
+  --config /etc/kot/client.yaml \
   --proxy socks5h://127.0.0.1:1080 \
   --preset small
 ```

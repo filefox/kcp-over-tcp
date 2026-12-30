@@ -6,9 +6,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"kcp-over-tcp/internal/crypto"
-	"kcp-over-tcp/internal/packet"
-	"kcp-over-tcp/internal/rawlink"
+	"kot/internal/crypto"
+	"kot/internal/packet"
+	"kot/internal/rawlink"
 )
 
 const (
@@ -57,9 +57,43 @@ type tcpSession struct {
 	peerSACK      atomic.Bool
 	tsEnabled     atomic.Bool
 	tsOffset      uint32
-	peerTSVal     atomic.Uint32
-	gsoBlocked    atomic.Bool
-	winTrack      tcpWindowTracker
+	peerTSVal      atomic.Uint32
+	gsoBlocked     atomic.Bool
+	dstMACOverride atomic.Uint64 // 0 = template MAC unchanged; else (1<<48) | big-endian 6B MAC
+	wirePayloadCap atomic.Int32  // optional adaptive wire-length cap for drop-window/size-split shaping
+	winTrack       tcpWindowTracker
+}
+
+func (s *tcpSession) SetWirePayloadCap(maxWire int) {
+	if maxWire <= 0 {
+		s.wirePayloadCap.Store(0)
+		return
+	}
+	s.wirePayloadCap.Store(int32(maxWire))
+}
+
+func (s *tcpSession) SetDstMAC(mac [6]byte) {
+	v := (uint64(1) << 48) |
+		(uint64(mac[0]) << 40) |
+		(uint64(mac[1]) << 32) |
+		(uint64(mac[2]) << 24) |
+		(uint64(mac[3]) << 16) |
+		(uint64(mac[4]) << 8) |
+		uint64(mac[5])
+	s.dstMACOverride.Store(v)
+}
+
+func (s *tcpSession) applyDstMAC(frame []byte) {
+	v := s.dstMACOverride.Load()
+	if v == 0 || len(frame) < 6 {
+		return
+	}
+	frame[0] = byte(v >> 40)
+	frame[1] = byte(v >> 32)
+	frame[2] = byte(v >> 24)
+	frame[3] = byte(v >> 16)
+	frame[4] = byte(v >> 8)
+	frame[5] = byte(v)
 }
 
 func (s *tcpSession) loadSeq() uint32 {
@@ -249,11 +283,25 @@ func (s *tcpSession) sendSegmented(pool *packet.FramePool, writeFn func([]byte) 
 	return nil
 }
 
-// writeSinglePacket encrypts and transmits a single datagram over the Fake-TCP session.
+// writeSinglePacket encrypts and transmits a single stream packet over the Fake-TCP session.
 func (s *tcpSession) writeSinglePacket(
 	pool *packet.FramePool,
 	cipher *crypto.SessionCipher,
 	writeFn func([]byte) error,
+	p []byte,
+	rxLen, rxCap int,
+	onCounterExhausted func(error),
+) (int, error) {
+	return s.writeSingleTypedPacket(pool, cipher, writeFn, crypto.FrameKindStream, p, rxLen, rxCap, onCounterExhausted)
+}
+
+// writeSingleTypedPacket encrypts and transmits a single typed frame (stream,
+// native datagram, or datagram FEC) over the Fake-TCP session.
+func (s *tcpSession) writeSingleTypedPacket(
+	pool *packet.FramePool,
+	cipher *crypto.SessionCipher,
+	writeFn func([]byte) error,
+	frameKind byte,
 	p []byte,
 	rxLen, rxCap int,
 	onCounterExhausted func(error),
@@ -263,7 +311,7 @@ func (s *tcpSession) writeSinglePacket(
 	}
 	frame := pool.Get()
 	hdrLen := s.tpl.HeaderLen()
-	sealedLen, err := cipher.SealInto(frame[hdrLen:], p)
+	sealedLen, err := cipher.SealTypedInto(frame[hdrLen:], frameKind, p)
 	if err != nil {
 		pool.Put(frame)
 		if errors.Is(err, crypto.ErrCounterExhausted) && onCounterExhausted != nil {

@@ -22,13 +22,13 @@ func FuzzConfigParseAndValidate(f *testing.F) {
 		_ = cfg.ResolvedEndpoints()
 		_ = cfg.Validate("client")
 		_ = cfg.Validate("server")
-		if _, ports, err := cfg.ResolvedListenAddrPorts(); err == nil {
-			if len(ports) > MaxListenPorts {
-				t.Fatalf("ports count %d > MaxListenPorts %d", len(ports), MaxListenPorts)
+		if _, ranges, err := cfg.ResolvedListenAddrPortRanges(); err == nil {
+			if len(ranges) > MaxPortRanges {
+				t.Fatalf("ranges count %d > MaxPortRanges %d", len(ranges), MaxPortRanges)
 			}
-			for _, p := range ports {
-				if p == 0 {
-					t.Fatalf("ResolvedListenAddrPorts returned port 0")
+			for _, r := range ranges {
+				if r.Start == 0 || r.End == 0 || r.Start > r.End {
+					t.Fatalf("ResolvedListenAddrPortRanges returned invalid range %+v", r)
 				}
 			}
 		}
@@ -62,13 +62,13 @@ func FuzzConfigAddrPortUUIDParsers(f *testing.F) {
 		}
 		_, _ = ParseUUID(s)
 		cfg := Config{ListenPorts: []string{s}}
-		if _, ports, err := cfg.ResolvedListenAddrPorts(); err == nil {
-			if len(ports) > MaxListenPorts {
-				t.Fatalf("ListenPorts %q produced %d > %d ports", s, len(ports), MaxListenPorts)
+		if _, ranges, err := cfg.ResolvedListenAddrPortRanges(); err == nil {
+			if len(ranges) > MaxPortRanges {
+				t.Fatalf("ListenPorts %q produced %d > %d ranges", s, len(ranges), MaxPortRanges)
 			}
-			for _, p := range ports {
-				if p == 0 {
-					t.Fatalf("ListenPorts %q returned port 0", s)
+			for _, r := range ranges {
+				if r.Start == 0 || r.End == 0 || r.Start > r.End {
+					t.Fatalf("ListenPorts %q returned invalid range %+v", s, r)
 				}
 			}
 		}

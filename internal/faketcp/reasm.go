@@ -3,7 +3,7 @@ package faketcp
 import (
 	"encoding/binary"
 
-	"kcp-over-tcp/internal/crypto"
+	"kot/internal/crypto"
 )
 
 // tlsRecordReassembler performs sequence-anchored, bounded out-of-order

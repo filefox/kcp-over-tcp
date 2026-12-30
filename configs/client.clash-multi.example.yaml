@@ -1,11 +1,13 @@
-# Multi-Endpoint OpenClash Gateway Example (VLESS + Auto Proxy-Provider)
+# Multi-Endpoint OpenClash Gateway Example (kot v3.0.0: VLESS + Auto Proxy-Provider)
 mode: client
 psk: "change-this-to-a-strong-random-pre-shared-key"
 cipher: auto
+# "auto" (default) uses Fake-TCP when privileged and falls back to zero-privilege udp-h3masq -> xhttp
+transport: auto
 conn_num: 1
-# Adaptive single-stream multi-pipe striping (defaults to "auto": 1..8 pipes by live loss/RTT/utilization; override per-endpoint with 1..8)
+# Adaptive single-stream multi-pipe striping (defaults to "auto": 1..8 pipes; override per-endpoint with 1..8)
 stripe_conns: auto
-# Optional extra server ports/ranges inherited by endpoints for multi-port ECMP quality hunting (overridable per-endpoint)
+# Optional extra server ports/O(1) ranges inherited by endpoints (e.g. ["40443"] or ["40000-45000"])
 # server_ports: ["40443"]
 
 tls:
@@ -17,20 +19,21 @@ tls:
 kcp:
   mode: brutal
   mtu: 1350
-  sndwnd: 4096
-  rcvwnd: 4096
+  sndwnd: 8192
+  rcvwnd: 8192
   data_shards: 10
   parity_shards: 3
+  auto_fec: true
   bandwidth_mbps: 250
+  auto_tune: true
   # Optional local environment ceiling clamping every endpoint via min(global, endpoint)
   # max_bandwidth_mbps: 1000
-  # Optional asymmetric RX/TX ceilings (each clamped by max_bandwidth_mbps and negotiated per direction)
   # max_down_bandwidth_mbps: 1000
   # max_up_bandwidth_mbps: 100
   brutal_max_loss: 0.50
   brutal_burst_kb: 48
 
-# Serve OpenClash proxy-providers YAML at http://<public_host>:18080/proxies.yaml
+# Serve OpenClash YAML & live telemetry at http://<public_host>:18080/{clash,merge,proxies}.yaml and /status.json
 clash_provider:
   listen: "0.0.0.0:18080"
   public_host: "192.168.1.4"
@@ -41,12 +44,13 @@ endpoints:
     vless:
       listen: "0.0.0.0:10811"
       uuid: "11111111-2222-3333-4444-555555555555"
-    # Optional per-node local HTTP/HTTPS proxy (distinct port per node)
     http:
       listen: "127.0.0.1:10821"
 
   - name: "node-b-faketcp-vless"
     server_addr: "203.0.113.11:40443"
+    # Optional per-endpoint zero-privilege override:
+    # transport: udp
     vless:
       listen: "0.0.0.0:10812"
       uuid: "11111111-2222-3333-4444-555555555555"

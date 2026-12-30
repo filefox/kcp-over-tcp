@@ -8,7 +8,7 @@ import (
 	kcp "github.com/xtaci/kcp-go/v5"
 	"github.com/xtaci/smux"
 
-	"kcp-over-tcp/internal/config"
+	"kot/internal/config"
 )
 
 const maxSafeKCPWindow = 32768

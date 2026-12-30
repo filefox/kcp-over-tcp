@@ -10,24 +10,83 @@ import (
 )
 
 const (
-	winRuleInName  = "kcp-over-tcp-in"
-	winRuleOutName = "kcp-over-tcp-out"
-	nftTableName   = "kcp_over_tcp"
-	nftShareTable  = "kcp_over_tcp_share"
+	winRuleInName  = "kot-in"
+	winRuleOutName = "kot-out"
+	nftTableName   = "kot"
+	nftShareTable  = "kot_share"
 	iptShareChain  = "KCP_SHARE_IN"
 	// Distinct fwmark / conntrack mark values for kernel-native port sharing (share_port: true).
 	// Unauthenticated flows receive MarkSharePass and continue natively to the existing service (e.g. Caddy).
-	// Authenticated kcp-over-tcp flows receive MarkShareHijack and are dropped from kernel TCP input/output.
+	// Authenticated kot flows receive MarkShareHijack and are dropped from kernel TCP input/output.
 	MarkSharePass   uint32 = 0x4b430100
 	MarkShareHijack uint32 = 0x4b430200
 	// pfAnchor lives under the stock macOS `anchor "com.apple/*"` hook in
 	// /etc/pf.conf, so loading it never touches the user's main ruleset.
-	pfAnchor = "com.apple/kcp-over-tcp"
+	pfAnchor = "com.apple/kot"
 )
 
+// PortRange represents an inclusive TCP/UDP port interval [Start, End].
+type PortRange struct {
+	Start uint16
+	End   uint16
+}
+
 type Target struct {
-	IP   string
-	Port uint16
+	IP      string
+	Port    uint16
+	PortEnd uint16 // optional inclusive end port (> Port for range rules)
+}
+
+func (t Target) portRange() PortRange {
+	if t.PortEnd > t.Port {
+		return PortRange{Start: t.Port, End: t.PortEnd}
+	}
+	return PortRange{Start: t.Port, End: t.Port}
+}
+
+func normalizePortRanges(ranges []PortRange) ([]PortRange, error) {
+	if len(ranges) == 0 {
+		return nil, errors.New("at least one port range is required")
+	}
+	valid := make([]PortRange, 0, len(ranges))
+	for _, r := range ranges {
+		if r.Start == 0 || r.End == 0 || r.Start > r.End {
+			return nil, fmt.Errorf("invalid port range %d-%d", r.Start, r.End)
+		}
+		valid = append(valid, r)
+	}
+	sort.Slice(valid, func(i, j int) bool {
+		if valid[i].Start != valid[j].Start {
+			return valid[i].Start < valid[j].Start
+		}
+		return valid[i].End < valid[j].End
+	})
+	out := make([]PortRange, 0, len(valid))
+	cur := valid[0]
+	for _, next := range valid[1:] {
+		if uint32(next.Start) <= uint32(cur.End)+1 {
+			if next.End > cur.End {
+				cur.End = next.End
+			}
+			continue
+		}
+		out = append(out, cur)
+		cur = next
+	}
+	out = append(out, cur)
+	return out, nil
+}
+
+func coalescePortsToRanges(ports []uint16) ([]PortRange, error) {
+	norm, err := normalizePorts(ports)
+	if err != nil {
+		return nil, err
+	}
+	raw := make([]PortRange, len(norm))
+	for i, p := range norm {
+		raw[i] = PortRange{Start: p, End: p}
+	}
+	return normalizePortRanges(raw)
 }
 
 type listenIPInfo struct {

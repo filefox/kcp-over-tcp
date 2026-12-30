@@ -5,8 +5,8 @@ import (
 	"errors"
 	"time"
 
-	"kcp-over-tcp/internal/crypto"
-	"kcp-over-tcp/internal/packet"
+	"kot/internal/crypto"
+	"kot/internal/packet"
 )
 
 func (s *ServerConn) rxWorkerLoop(shard int, ch chan rxDecryptJob) {
@@ -77,7 +77,7 @@ func (s *ServerConn) handleAuthenticatedClose(peer *activePeer, endSeq uint32) {
 		if cnLen > 0 {
 			cnWin := peer.winTrack.advertise(len(s.rxCh), cap(s.rxCh), cnSeq)
 			if frameLen, err := peer.buildDataFrame(cnBuf[:], cnLen, cnSeq, endSeq, packet.FlagPSH|packet.FlagACK, cnWin); err == nil {
-				_ = s.link.WritePacketData(cnBuf[:frameLen])
+				_ = s.writeLinkPacket(cnBuf[:frameLen])
 			}
 		}
 		s.pool.Put(cnBuf)
@@ -87,14 +87,14 @@ func (s *ServerConn) handleAuthenticatedClose(peer *activePeer, endSeq uint32) {
 	finWin := peer.winTrack.advertise(len(s.rxCh), cap(s.rxCh), finSeq)
 	finBuf := s.pool.Get()
 	if finLen, err := peer.buildDataFrame(finBuf[:], 0, finSeq, finAck, packet.FlagFIN|packet.FlagACK, finWin); err == nil {
-		_ = s.link.WritePacketData(finBuf[:finLen])
+		_ = s.writeLinkPacket(finBuf[:finLen])
 	}
 	s.pool.Put(finBuf)
 	s.notifyPeerClose(peer.addr)
 }
 
 func (s *ServerConn) recordPeerRxData(peer *activePeer, seq, wireLen uint32, nowNs int64) {
-	peer.recordRxData(s.pool, s.link.WritePacketData, seq, wireLen, nowNs, len(s.rxCh), cap(s.rxCh))
+	peer.recordRxData(s.pool, s.writeLinkPacket, seq, wireLen, nowNs, len(s.rxCh), cap(s.rxCh))
 }
 
 func (s *ServerConn) clearCachedAuth(peer *activePeer) {
@@ -115,14 +115,25 @@ func (s *ServerConn) noteKeepaliveMeta(peer *activePeer, nowNs int64, isPing boo
 	peer.lastSeen.Store(nowNs)
 	peer.lastAuthRx.Store(nowNs)
 	if isPing {
-		go peer.sendV2Keepalive(s.pool, peer.cipher, s.link.WritePacketData, true, len(s.rxCh), cap(s.rxCh))
+		go peer.sendV2Keepalive(s.pool, peer.cipher, s.writeLinkPacket, true, len(s.rxCh), cap(s.rxCh))
 	}
 }
 
-func (s *ServerConn) deliverDecrypted(peer *activePeer, endSeq uint32, outBuf *[packet.MaxFrameSize]byte, outOff, outLen int, nowNs int64) {
+func (s *ServerConn) deliverDecryptedTyped(peer *activePeer, endSeq uint32, outBuf *[packet.MaxFrameSize]byte, outOff, outLen int, frameKind byte, nowNs int64) {
 	s.clearCachedAuth(peer)
 	peer.lastSeen.Store(nowNs)
 	peer.lastAuthRx.Store(nowNs)
+
+	if frameKind == crypto.FrameKindDatagram || frameKind == crypto.FrameKindDatagramFEC {
+		if s.cfg.Hooks.OnRx != nil {
+			s.cfg.Hooks.OnRx(outLen)
+		}
+		if fnPtr := s.datagramHandler.Load(); fnPtr != nil && *fnPtr != nil {
+			(*fnPtr)(peer.addr, frameKind, outBuf[outOff:outOff+outLen])
+		}
+		s.pool.Put(outBuf)
+		return
+	}
 
 	if !peer.cipher.IsTLSMode() && outLen == len(closeNoticePayload) && bytes.Equal(outBuf[outOff:outOff+outLen], closeNoticePayload) {
 		s.pool.Put(outBuf)
@@ -146,10 +157,11 @@ func (s *ServerConn) deliverDecrypted(peer *activePeer, endSeq uint32, outBuf *[
 
 // decryptAndDeliver decrypts payload (in-place when ownedBuf != nil, otherwise
 // into a pooled buffer), handles multi-record TLS/GRO coalescing and v2 keepalives,
-// and forwards plaintext to s.rxCh. Takes ownership of ownedBuf if non-nil.
+// and forwards plaintext to s.rxCh (or datagramHandler for native datagrams).
+// Takes ownership of ownedBuf if non-nil.
 func (s *ServerConn) decryptAndDeliver(peer *activePeer, seq uint32, payload []byte, ownedBuf *[packet.MaxFrameSize]byte, nowNs int64) {
-	onPlain := func(endSeq uint32, sb *[packet.MaxFrameSize]byte, n int) {
-		s.deliverDecrypted(peer, endSeq, sb, 0, n, nowNs)
+	onPlain := func(endSeq uint32, sb *[packet.MaxFrameSize]byte, n int, kind byte) {
+		s.deliverDecryptedTyped(peer, endSeq, sb, 0, n, kind, nowNs)
 	}
 	onKeepalive := func(isPing bool) {
 		s.noteKeepaliveMeta(peer, nowNs, isPing)
@@ -176,14 +188,15 @@ func (s *ServerConn) decryptAndDeliver(peer *activePeer, seq uint32, payload []b
 
 	var outBuf *[packet.MaxFrameSize]byte
 	var outOff, outLen int
+	var frameKind byte
 	var err error
 	if ownedBuf != nil {
-		outOff, outLen, err = peer.cipher.OpenInPlace(payload)
+		outOff, outLen, frameKind, err = peer.cipher.OpenTypedInPlace(payload)
 		outBuf = ownedBuf
 	} else {
 		outBuf = s.pool.Get()
 		var plain []byte
-		plain, err = peer.cipher.OpenInto(outBuf[:], payload)
+		plain, frameKind, err = peer.cipher.OpenTypedInto(outBuf[:], payload)
 		outLen = len(plain)
 	}
 	if err != nil {
@@ -194,7 +207,7 @@ func (s *ServerConn) decryptAndDeliver(peer *activePeer, seq uint32, payload []b
 			return
 		}
 		// Small-packet NIC GRO coalescing fallback (<= maxTCPPayload).
-		// Only safe when OpenInto was used (OpenInPlace may have mutated payload in-place).
+		// Only safe when OpenTypedInto was used (OpenTypedInPlace may have mutated payload in-place).
 		if ownedBuf == nil && len(payload) >= 48 {
 			if _, delivered := decryptCoalescedFrames(s.pool, peer.cipher, payload, seq, peer.cipher.IsTLSMode(), onPlain, onKeepalive); delivered {
 				s.recordPeerRxData(peer, seq, uint32(len(payload)), nowNs)
@@ -210,7 +223,7 @@ func (s *ServerConn) decryptAndDeliver(peer *activePeer, seq uint32, payload []b
 	}
 
 	s.recordPeerRxData(peer, seq, uint32(len(payload)), nowNs)
-	s.deliverDecrypted(peer, seq+uint32(len(payload)), outBuf, outOff, outLen, nowNs)
+	s.deliverDecryptedTyped(peer, seq+uint32(len(payload)), outBuf, outOff, outLen, frameKind, nowNs)
 }
 
 func (s *ServerConn) handleDataPeer(key PeerKey, peer *activePeer, pkt *packet.ParsedFrame, nowNs int64) {

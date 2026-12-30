@@ -4,8 +4,8 @@ import (
 	"encoding/binary"
 	"testing"
 
-	"kcp-over-tcp/internal/crypto"
-	"kcp-over-tcp/internal/packet"
+	"kot/internal/crypto"
+	"kot/internal/packet"
 )
 
 func makeFakeSmallTLSFrame(pool *packet.FramePool, hdrLen int, payLen int) (*[packet.MaxFrameSize]byte, int) {

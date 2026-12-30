@@ -15,8 +15,8 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"kcp-over-tcp/internal/config"
-	"kcp-over-tcp/internal/proxyutil"
+	"kot/internal/config"
+	"kot/internal/proxyutil"
 )
 
 type ProviderDoc struct {
@@ -432,7 +432,7 @@ func (p *ProviderServer) handleProvider(w http.ResponseWriter, _ *http.Request) 
 
 func (p *ProviderServer) handleProfile(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
-	w.Header().Set("Content-Disposition", `attachment; filename="kcp-over-tcp-clash.yaml"`)
+	w.Header().Set("Content-Disposition", `attachment; filename="kot-clash.yaml"`)
 	w.Header().Set("profile-update-interval", "24")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(p.docs.Load().profile))

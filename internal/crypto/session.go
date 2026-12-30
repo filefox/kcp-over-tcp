@@ -16,7 +16,7 @@ import (
 
 	"golang.org/x/crypto/chacha20poly1305"
 
-	"kcp-over-tcp/internal/packet"
+	"kot/internal/packet"
 )
 
 const (
@@ -47,8 +47,18 @@ var (
 const (
 	V2CloseNotifyLen   = 24
 	v2EnvMaxPad        = 48
+	v2EnvBaseStream    = 0x00 // 0x00..0x30: FrameKindStream with padLen = b0
+	v2EnvBaseDatagram  = 0x40 // 0x40..0x70: FrameKindDatagram with padLen = b0 - 0x40
+	v2EnvBaseDgramFEC  = 0x80 // 0x80..0xB0: FrameKindDatagramFEC with padLen = b0 - 0x80
 	v2EnvKeepalivePing = 0xFF
 	v2EnvKeepalivePong = 0xFE
+
+	// Canonical decoded frame kinds shared across Fake-TCP and zero-privilege transports.
+	FrameKindStream      byte = 0x01
+	FrameKindKeepalive   byte = 0x02
+	FrameKindCloseNotify byte = 0x03
+	FrameKindDatagram    byte = 0x04
+	FrameKindDatagramFEC byte = 0x05
 )
 
 type SessionCipher struct {
@@ -186,15 +196,59 @@ func (s *SessionCipher) nextPadRandLocked() uint64 {
 	return x
 }
 
+func v2EnvBaseForKind(frameKind byte) (byte, bool) {
+	switch frameKind {
+	case 0, FrameKindStream:
+		return v2EnvBaseStream, true
+	case FrameKindDatagram:
+		return v2EnvBaseDatagram, true
+	case FrameKindDatagramFEC:
+		return v2EnvBaseDgramFEC, true
+	default:
+		return 0, false
+	}
+}
+
+func nativeWireByteForKind(frameKind byte) (byte, bool) {
+	switch frameKind {
+	case 0, FrameKindStream:
+		return FrameData, true
+	case FrameKindDatagram:
+		return FrameDatagram, true
+	case FrameKindDatagramFEC:
+		return FrameDatagramFEC, true
+	default:
+		return 0, false
+	}
+}
+
+func frameKindFromNativeByte(b byte) (byte, bool) {
+	switch b {
+	case FrameData:
+		return FrameKindStream, true
+	case FrameDatagram:
+		return FrameKindDatagram, true
+	case FrameDatagramFEC:
+		return FrameKindDatagramFEC, true
+	default:
+		return 0, false
+	}
+}
+
 func (s *SessionCipher) wrapV2WithPadLocked(pt []byte, padLen int) ([]byte, bool) {
-	if padLen < 0 || padLen > v2EnvMaxPad {
+	return s.wrapV2KindWithPadLocked(FrameKindStream, pt, padLen)
+}
+
+func (s *SessionCipher) wrapV2KindWithPadLocked(frameKind byte, pt []byte, padLen int) ([]byte, bool) {
+	base, ok := v2EnvBaseForKind(frameKind)
+	if !ok || padLen < 0 || padLen > v2EnvMaxPad {
 		return nil, false
 	}
 	envLen := 1 + len(pt) + padLen
 	if envLen > len(s.txScratch) {
 		return nil, false
 	}
-	s.txScratch[0] = byte(padLen)
+	s.txScratch[0] = base | byte(padLen)
 	copy(s.txScratch[1:1+len(pt)], pt)
 	if padLen > 0 {
 		clear(s.txScratch[1+len(pt) : envLen])
@@ -203,6 +257,10 @@ func (s *SessionCipher) wrapV2WithPadLocked(pt []byte, padLen int) ([]byte, bool
 }
 
 func (s *SessionCipher) wrapV2Locked(pt []byte) ([]byte, bool) {
+	return s.wrapV2KindLocked(FrameKindStream, pt)
+}
+
+func (s *SessionCipher) wrapV2KindLocked(frameKind byte, pt []byte) ([]byte, bool) {
 	padLen := 0
 	if len(pt) < 256 {
 		padLen = 1 + int(s.nextPadRandLocked()%v2EnvMaxPad)
@@ -212,34 +270,55 @@ func (s *SessionCipher) wrapV2Locked(pt []byte) ([]byte, bool) {
 		// keeping full-MTU bulk packets (>1340B) at 0B extra overhead.
 		padLen = 1 + int(s.nextPadRandLocked()%16)
 	}
-	return s.wrapV2WithPadLocked(pt, padLen)
+	return s.wrapV2KindWithPadLocked(frameKind, pt, padLen)
 }
 
-func unwrapV2EnvelopeOffsets(buf []byte, off, n int) (int, int, error) {
+func unwrapV2EnvelopeTypedOffsets(buf []byte, off, n int) (int, int, byte, error) {
 	if n < 1 {
-		return 0, 0, ErrInvalidDataFrame
+		return 0, 0, 0, ErrInvalidDataFrame
 	}
 	b0 := buf[off]
 	switch b0 {
 	case v2EnvKeepalivePing:
-		return 0, 0, ErrV2KeepalivePing
+		return 0, 0, FrameKindKeepalive, ErrV2KeepalivePing
 	case v2EnvKeepalivePong:
-		return 0, 0, ErrV2KeepalivePong
+		return 0, 0, FrameKindKeepalive, ErrV2KeepalivePong
 	}
-	padLen := int(b0)
+	var kind byte
+	switch b0 & 0xC0 {
+	case v2EnvBaseStream:
+		kind = FrameKindStream
+	case v2EnvBaseDatagram:
+		kind = FrameKindDatagram
+	case v2EnvBaseDgramFEC:
+		kind = FrameKindDatagramFEC
+	default:
+		return 0, 0, 0, ErrInvalidDataFrame
+	}
+	padLen := int(b0 & 0x3F)
 	if padLen > v2EnvMaxPad || 1+padLen > n {
-		return 0, 0, ErrInvalidDataFrame
+		return 0, 0, 0, ErrInvalidDataFrame
 	}
-	return off + 1, n - 1 - padLen, nil
+	return off + 1, n - 1 - padLen, kind, nil
+}
+
+func unwrapV2EnvelopeOffsets(buf []byte, off, n int) (int, int, error) {
+	o, l, _, err := unwrapV2EnvelopeTypedOffsets(buf, off, n)
+	return o, l, err
+}
+
+func unwrapV2EnvelopeTyped(plain []byte) ([]byte, byte, error) {
+	off, n, kind, err := unwrapV2EnvelopeTypedOffsets(plain, 0, len(plain))
+	if err != nil {
+		return nil, kind, err
+	}
+	copy(plain[:n], plain[off:off+n])
+	return plain[:n], kind, nil
 }
 
 func unwrapV2Envelope(plain []byte) ([]byte, error) {
-	off, n, err := unwrapV2EnvelopeOffsets(plain, 0, len(plain))
-	if err != nil {
-		return nil, err
-	}
-	copy(plain[:n], plain[off:off+n])
-	return plain[:n], nil
+	p, _, err := unwrapV2EnvelopeTyped(plain)
+	return p, err
 }
 
 func fillNonce(dst *[12]byte, iv *[12]byte, counter uint64) {
@@ -296,12 +375,22 @@ func (s *SessionCipher) VerifyV2CloseNotify(framePayload []byte, seq uint32) boo
 	return hmac.Equal(framePayload[5:V2CloseNotifyLen], tag[:])
 }
 
-// SealInto encrypts plaintext directly into dst with zero heap allocations.
+// SealInto encrypts a stream plaintext directly into dst with zero heap allocations.
 // Native mode: [0x03][8B Counter][Ciphertext][16B Tag]
 // TLS mode:    [0x17 0x03 0x03 2B-Len][8B HP-Masked Counter][Ciphertext][16B Tag]
 func (s *SessionCipher) SealInto(dst []byte, plaintext []byte) (int, error) {
+	return s.SealTypedInto(dst, FrameKindStream, plaintext)
+}
+
+// SealTypedInto encrypts plaintext tagged with frameKind (FrameKindStream,
+// FrameKindDatagram, or FrameKindDatagramFEC) with zero extra wire bytes.
+func (s *SessionCipher) SealTypedInto(dst []byte, frameKind byte, plaintext []byte) (int, error) {
 	if s.tlsMode {
-		return s.sealTLSInto(dst, plaintext)
+		return s.sealTLSTypedInto(dst, frameKind, plaintext)
+	}
+	wireByte, ok := nativeWireByteForKind(frameKind)
+	if !ok {
+		return 0, ErrInvalidDataFrame
 	}
 	needed := packet.AEADHeaderLen + len(plaintext) + packet.AEADTagLen
 	if len(dst) < needed {
@@ -315,7 +404,7 @@ func (s *SessionCipher) SealInto(dst []byte, plaintext []byte) (int, error) {
 	}
 	s.txCounter++
 	counter := s.txCounter
-	dst[0] = FrameData
+	dst[0] = wireByte
 	binary.BigEndian.PutUint64(dst[1:9], counter)
 	fillNonce(&s.txNonce, &s.txIV, counter)
 	s.txAEAD.Seal(dst[9:9], s.txNonce[:], plaintext, dst[:9])
@@ -326,59 +415,79 @@ func (s *SessionCipher) SealInto(dst []byte, plaintext []byte) (int, error) {
 // OpenInto checks anti-replay, verifies AEAD, decrypts directly into dst, and
 // commits the counter to the replay window only on authentication success.
 func (s *SessionCipher) OpenInto(dst []byte, framePayload []byte) ([]byte, error) {
+	plain, _, err := s.OpenTypedInto(dst, framePayload)
+	return plain, err
+}
+
+// OpenTypedInto behaves like OpenInto and also returns the decoded frameKind.
+func (s *SessionCipher) OpenTypedInto(dst []byte, framePayload []byte) ([]byte, byte, error) {
 	if s.tlsMode {
-		return s.openTLSInto(dst, framePayload)
+		return s.openTLSTypedInto(dst, framePayload)
 	}
-	if len(framePayload) < packet.AEADHeaderLen+packet.AEADTagLen || framePayload[0] != FrameData {
-		return nil, ErrInvalidDataFrame
+	if len(framePayload) < packet.AEADHeaderLen+packet.AEADTagLen {
+		return nil, 0, ErrInvalidDataFrame
+	}
+	kind, ok := frameKindFromNativeByte(framePayload[0])
+	if !ok {
+		return nil, 0, ErrInvalidDataFrame
 	}
 	plainLen := len(framePayload) - packet.AEADHeaderLen - packet.AEADTagLen
 	if cap(dst) < plainLen {
-		return nil, ErrDstTooSmall
+		return nil, 0, ErrDstTooSmall
 	}
 
 	counter := binary.BigEndian.Uint64(framePayload[1:9])
 	s.rxMu.Lock()
 	if !s.rxWindow.Check(counter) {
 		s.rxMu.Unlock()
-		return nil, ErrReplay
+		return nil, 0, ErrReplay
 	}
 	fillNonce(&s.rxNonce, &s.rxIV, counter)
 	plain, err := s.rxAEAD.Open(dst[:0], s.rxNonce[:], framePayload[9:], framePayload[:9])
 	if err != nil {
 		s.rxMu.Unlock()
-		return nil, err
+		return nil, 0, err
 	}
 	s.rxWindow.Accept(counter)
 	s.rxMu.Unlock()
 	s.recordRxContLen(len(framePayload))
-	return plain, nil
+	return plain, kind, nil
 }
 
 // OpenInPlace verifies anti-replay and AEAD, decrypting ciphertext in-place inside
 // framePayload and returning the plaintext slice offset and length within framePayload.
 // Callers retain ownership of framePayload's backing buffer with zero extra pool allocation.
 func (s *SessionCipher) OpenInPlace(framePayload []byte) (int, int, error) {
+	off, n, _, err := s.OpenTypedInPlace(framePayload)
+	return off, n, err
+}
+
+// OpenTypedInPlace behaves like OpenInPlace and also returns the decoded frameKind.
+func (s *SessionCipher) OpenTypedInPlace(framePayload []byte) (int, int, byte, error) {
 	if s.tlsMode {
-		return s.openTLSInPlace(framePayload)
+		return s.openTLSTypedInPlace(framePayload)
 	}
-	if len(framePayload) < packet.AEADHeaderLen+packet.AEADTagLen || framePayload[0] != FrameData {
-		return 0, 0, ErrInvalidDataFrame
+	if len(framePayload) < packet.AEADHeaderLen+packet.AEADTagLen {
+		return 0, 0, 0, ErrInvalidDataFrame
+	}
+	kind, ok := frameKindFromNativeByte(framePayload[0])
+	if !ok {
+		return 0, 0, 0, ErrInvalidDataFrame
 	}
 	counter := binary.BigEndian.Uint64(framePayload[1:9])
 	s.rxMu.Lock()
 	if !s.rxWindow.Check(counter) {
 		s.rxMu.Unlock()
-		return 0, 0, ErrReplay
+		return 0, 0, 0, ErrReplay
 	}
 	fillNonce(&s.rxNonce, &s.rxIV, counter)
 	plain, err := s.rxAEAD.Open(framePayload[9:9], s.rxNonce[:], framePayload[9:], framePayload[:9])
 	if err != nil {
 		s.rxMu.Unlock()
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	s.rxWindow.Accept(counter)
 	s.rxMu.Unlock()
 	s.recordRxContLen(len(framePayload))
-	return 9, len(plain), nil
+	return 9, len(plain), kind, nil
 }

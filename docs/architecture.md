@@ -32,7 +32,7 @@
   Dual-Stack Stateful Fake-TCP (IPv4/IPv6, 2-block SACK, 4-way FIN, ClientMux / Multi-Port Demux)
         │ (Eth + IPv4/IPv6 + TCP L2 Frames)                        ▲
         ▼                                                          │
-  fastcgo libpcap / Npcap / AF_PACKET / bpf(4) ◄═ Net ═► fastcgo libpcap / AF_PACKET
+  AF_PACKET / bpf(4) / WinDivert / Npcap ◄═ Net ═► AF_PACKET / bpf(4)
   (+ nftables / iptables / netsh / pf RST drop)      (+ NFQUEUE share_port + safe SOCK_DESTROY
                                                       + listen_ports auto-split + nftables/iptables)
 ```
@@ -43,21 +43,30 @@
 
 | Path | Responsibility |
 | :--- | :--- |
-| `cmd/kcp-over-tcp` | CLI entrypoint, multi-port auto-split (`listen_ports`), DNS hot-switch loop, firewall setup, and version info |
-| `internal/config` | YAML parsing, defaults, domain/IPv4/IPv6 `server_addr` parsing, `listen_ports`, and validation |
-| `internal/rawlink` | Platform L2 backends (`fastcgo` libpcap, `AF_PACKET`, `wpcap.dll`, `/dev/bpf`), cBPF programs, `SYS_SENDMMSG`, and route/MAC discovery |
+| `pkg/dns` | Built-in RFC 1035 split DNS server (DoH/TCP/UDP upstreams, TTL LRU cache, dual-stack FakeIP pool & reverse lookup) |
+| `pkg/routing` | TLS SNI / HTTP Host / QUIC v1 Initial SNI sniffers, domain trie & CIDR sets, `.srs`/text rule-sets, built-in CN/private/ad rules, channel-aware `Balancer`, and unified TCP/UDP `Dispatcher` |
+| `pkg/inbound/mixed` | Single-port adaptive inbound multiplexing SOCKS5 (TCP+UDP), SOCKS4/4a, HTTP/CONNECT, and optional VLESS v0 |
+| `pkg/inbound/tun` | Cross-platform TUN NIC (Linux `/dev/net/tun`, macOS `utun`, Windows Wintun) + gVisor user-space TCP/UDP stack (stubbed in `-tags lite`) |
+| `pkg/inbound/tproxy` | Linux transparent TCP/UDP proxy (`IP_TRANSPARENT`, `SO_MARK` reply bypass, isolated `inet kot_tproxy` nftables table) |
+| `pkg/inbound/sysproxy` | OS system proxy automation (Windows Registry / macOS `networksetup` / Linux GNOME `gsettings`) with snapshot restore |
+| `pkg/transport` | Unified multi-transport abstractions (`Capabilities`, `PacketSession`, `ServerPacketConn`, `StreamSession`, `Dialer`) and Happy Eyeballs v3 racer |
+| `pkg/transport/udpmasq` | Tier-2 zero-privilege UDP/HTTP3-Masquerade: real RFC 9000/9001 QUIC v1 Initial (`QUICChrome_146` / `Firefox 148` / `Safari 26.3`, `X25519MLKEM768` + `AES-128-ECB` HP), Handshake flight, 1-RTT Short Header HP (`0x40..0x7F`), masquerade proxy, busy-port skip & in-place `HopPort` |
+| `pkg/transport/xhttp` | Tier-3 zero-privilege split `GET`/`POST` HTTP/2+TLS or plain HTTP stream fallback with time-windowed HMAC, inner X25519+PSK AEAD & reverse-proxy fallback |
+| `pkg/uri` | `kot://` share URI encode/decode and terminal QR rendering (UTF-8 half-block / pure ASCII) |
+| `cmd/kot` | CLI entrypoint, `init`/`run`/`share`, multi-transport privileged/unprivileged dispatch, local roaming watcher, `SIGHUP` hot-reload, and firewall management |
+| `internal/config` | YAML parsing, `v3.0.0` zero-config optimal defaults (including `mixed`, `tun`, `tproxy`, `dns`, `routing`, `sysproxy`), O(1) `PortRange` coalescing & deterministic sampling, and transport validation |
+| `internal/rawlink` | Platform capture/probe backends (default zero-CGO Linux `AF_PACKET`, L3 raw TCP, `wpcap.dll`, dynamic `WinDivert.dll`, `/dev/bpf`, privilege probing, and `NetWatcher`) |
 | `internal/nfqueue` | Pure-Go zero-CGO Linux `NFQUEUE` (`fail-open bypass`) and `conntrack mark` port sharing |
-| `internal/firewall` | `nftables` / `iptables` / `netsh` / `pf` RST-suppression, `share_port` kernel-plane `hijack_v4`/`hijack_v6` dynamic timeout sets, and 3-tier Linux `< 5.3` fallback chain (`nftables` dynamic sets → legacy `ct mark` `nftables` → `iptables`) |
-| `internal/netbind` | Cross-platform server-side `outbound_interface` egress binding for TCP/UDP, fallback, TLS probe, and DNS dials (`SO_BINDTODEVICE` + source-IP bind on Linux, `IP_BOUND_IF` on macOS, `IP_UNICAST_IF` on Windows) |
-| `internal/packet` | Ethernet/IPv4/IPv6/TCP frame encoding/decoding, incremental RFC 1071 checksums, and AVX2 `TCPChecksum` (`sumBytesAVX2`) |
-| `internal/faketcp` | Dual-stack stateful Fake-TCP, `ClientMux` (`rxInFlight` FIFO + coarse timestamps), multi-port server demux, shared-port `SYN-ACK` hijack + cookie-verified `SOCK_DESTROY`, RFC 2018 2-block SACK & on-demand RFC 7323 Timestamps, active-probe fallback, and bidirectional `close_notify` + 4-way `FIN` |
-| `internal/crypto` | AEAD session framing (`v2` envelope with small/medium padding, variable keepalive Ping/Pong, `24B` `close_notify`), hybrid PQ **X25519MLKEM768** TLS 1.3 handshake (`crypto/mlkem`), `cipher: auto` negotiation, 256-bit `VAES+VPCLMULQDQ` AES-GCM & 8-block batched `VAES` HP, 8128-packet replay window, and real-site `ServerHello` flight sampling |
-| `internal/tunnel` | KCP session setup, hybrid `auto_tune` (with asymmetric hard-policer overrun protection), dynamic `StreamFEC` / Type-II RS-HARQ, bidirectional `auto-stripe` + Express lane, single-stream `ctrlOpInitV2 (0x06)`, and diurnal `fec-memory.json` |
-| `internal/vless` | VLESS inbound server and TCP port forwarding (`forward`) |
+| `internal/firewall` | `nftables` / `iptables` / `netsh` / `pf` RST-suppression, O(1) port-range rules, `share_port` dynamic timeout sets, and 3-tier Linux `< 5.3` fallback |
+| `internal/netbind` | Cross-platform server-side `outbound_interface` egress binding for TCP/UDP, Full-Cone NAT, fallback, TLS probe, and DNS dials |
+| `internal/packet` | Ethernet/IPv4/IPv6/TCP frame encoding/decoding, incremental RFC 1071 checksums, and AVX2 `TCPChecksum` |
+| `internal/faketcp` | Dual-stack stateful Fake-TCP, `ClientMux` (`rxInFlight` FIFO), O(R) port-range demux, `share_port` hijack + cookie-verified `SOCK_DESTROY`, 2-block SACK, on-demand Timestamps & bidirectional `close_notify` + 4-way `FIN` |
+| `internal/crypto` | AEAD session framing (`v2` typed envelope: stream / datagram / datagram FEC), hybrid PQ **X25519MLKEM768** TLS 1.3 handshake, `cipher: auto`, 8128-pkt replay window & `ServerHello` sampling |
+| `internal/tunnel` | KCP/reliable-stream dual mode, `auto_tune` + burst-policer depth estimator, dynamic `StreamFEC`, native zero-HoL datagrams + Full-Cone NAT, 4-bucket size shaper, port hopping & `auto-stripe` |
+| `internal/vless` | VLESS inbound server (TCP + native UDP) and TCP port forwarding (`forward`) |
 | `internal/httpproxy` | HTTP/HTTPS (`CONNECT`) proxy inbound |
-| `internal/socks5` | SOCKS5 proxy inbound (TCP/UDP) |
-| `internal/clash` | Clash `/clash.yaml`, `/merge.yaml`, and `/proxies.yaml` provider and anti-loop rules |
-| `internal/fastcgo` | `linux/amd64` assembly trampolines (zero `//go:linkname`) |
+| `internal/socks5` | SOCKS5 proxy inbound (TCP + native UDP) |
+| `internal/clash` | Clash `/clash.yaml`, `/merge.yaml`, `/proxies.yaml` provider and live `/status.json` telemetry |
 | `internal/stats` | Runtime throughput, retransmission, FEC, and connection counters |
 
 ---
@@ -75,7 +84,7 @@
   - **Encrypted Variable Keepalive & Bidirectional `close_notify` + 4-Way `FIN`**: Idle connections send randomized `[12s, 22s)` variable-length (`46..110B` wire) encrypted `v2` Keepalive Ping/Pong records. Graceful closes send an exact **`24B` `close_notify`** record (`V2CloseNotifyLen = 24`, HMAC-SHA256 keyed by per-direction HP key and TCP `seq`) followed by a real 4-way TCP `FIN`/`FIN-ACK`/`ACK` teardown (replacing legacy `KFIN`), while unauthenticated plaintext `FIN`/`RST` remain silently dropped.
 
 ### 2. Kernel-Native Port Sharing (`share_port`), Safe `SOCK_DESTROY` & Multi-Port Server (`listen_ports`)
-- **Port Sharing (default on Linux `:443`)**: Pure-Go zero-CGO `NFQUEUE` (`fail-open bypass`) plus `conntrack mark` (`internal/nfqueue`) allows `kcp-over-tcp` to coexist with Caddy / Nginx / Xray on `:443`. Unauthenticated traffic stays on the kernel TCP stack; authenticated handshakes capture outbound kernel `SYN-ACK` (including `CHECKSUM_PARTIAL` offloaded packets, with bounded `10ms` `synAckSeen` wait) in `readLoop()` to learn `isnS` and L2/L3 tuples before hijacking transparently. The primary port remains in `NFQUEUE` during listener restarts, and slow-split active-probe fast-pass is tightened (`1180B / 150ms`).
+- **Port Sharing (default on Linux `:443`)**: Pure-Go zero-CGO `NFQUEUE` (`fail-open bypass`) plus `conntrack mark` (`internal/nfqueue`) allows `kot` to coexist with Caddy / Nginx / Xray on `:443`. Unauthenticated traffic stays on the kernel TCP stack; authenticated handshakes capture outbound kernel `SYN-ACK` (including `CHECKSUM_PARTIAL` offloaded packets, with bounded `10ms` `synAckSeen` wait) in `readLoop()` to learn `isnS` and L2/L3 tuples before hijacking transparently. The primary port remains in `NFQUEUE` during listener restarts, and slow-split active-probe fast-pass is tightened (`1180B / 150ms`).
   - **Cookie-Verified Two-Phase `SOCK_DESTROY` (`v2.0.0`)**: After hijacking a `share_port` flow, `internal/faketcp/sockdestroy_linux.go` reaps the orphaned kernel TCP socket via a two-phase netlink flow: (1) `SOCK_DIAG_BY_FAMILY` lookup verifying exact 4-tuple, address family, and destroyable non-`TCP_LISTEN` state (`ESTABLISHED|SYN_RECV|FIN_WAIT1|FIN_WAIT2|CLOSE_WAIT`); (2) `SOCK_DESTROY` bound to the exact 64-bit `idiag_cookie`. Because Linux's exact `SOCK_DESTROY` falls back to `listening_hash` when given `INET_DIAG_NOCOOKIE`, cookie binding guarantees co-hosted `:443` listeners (Caddy / Nginx / Xray) can **never** be aborted.
   - **Kernel-Plane `nftables` Hijack Sets**: In `nftables` mode, `RenderSharePortMultiRules` creates scoped dynamic timeout sets `hijack_v4` / `hijack_v6` (`size 65535; flags dynamic,timeout; timeout 5m;`), populated on `MarkShareHijack` alongside `ct mark`. A separated `SYN` `delete @hijack_*` rule runs before `SYN ct mark set 0 accept` (avoiding `NFT_BREAK` on missing-key deletes so client ephemeral-port reuse works seamlessly). Packets matching `@hijack_*` drop in-kernel with a `5m` TTL refresh before `ct mark` / `fin|rst` / `queue` checks (eliminating `conntrack`-expiry `NFQUEUE` storms and kernel `FIN`/`RST` leaks), and `filter_output` drops outbound kernel packets matching `@hijack_*`.
   - **Old-Kernel Automatic Fallback (Linux `< 5.3`)**: `Manager.Apply()` automatically falls back when dynamic timeout sets are unsupported: explicit `nftables` falls back from dynamic sets to legacy `ct mark`-only `nftables` (Linux 3.13+); `auto` cascades across `nftables` dynamic sets → legacy `ct mark` `nftables` → `iptables`/`ip6tables`.
@@ -128,10 +137,15 @@
 
 ### 6. Zero-Allocation Pipeline & Platform Backends
 - **Hot-Path Buffers, 256-bit `VAES+VPCLMULQDQ` AES-GCM, Strict-FIFO `rxInFlight` & Linux `sendmmsg`/GRO**: Pooled `[1600]byte` buffers with 54-byte headroom pair with 256-bit `VAES+VPCLMULQDQ` AES-GCM and 8-block batched `VAES` HP masks (init self-test fallback), AVX2 `TCPChecksum` (`sumBytesAVX2`), and a zero-alloc 32768-bit `segmentHeap` bitmap. Both `ServerConn` and `ClientMux` enforce strict FIFO ordering on inline small-packet RX fast-paths via `rxInFlight` and cache coarse RX timestamps (`coarseNowNs`, refreshed every 32 packets) to avoid per-packet `time.Now()` overhead. Linux TX uses `SYS_SENDMMSG` batching (64 frames/syscall) by default to preserve per-packet Brutal/BBR pacing and virtual-interface compatibility, with opt-in `PACKET_VNET_HDR` TCP GSO via `KCP_ENABLE_GSO=1`; RX rings accept full `64 KiB` GRO frames de-coalesced per flow by `SplitCoalescedFrames`.
-- **`fastcgo` Assembly Trampolines (`linux/amd64`, zero `//go:linkname`)**: Reduces libpcap CGO overhead from `23.64 ns/op` to `3.14 ns/op` with `unix.Poll` idle sleep.
 - **Pure-Go Zero-CGO Linux Backend (`CGO_ENABLED=0`)**: Native `AF_PACKET` + kernel cBPF for older glibc (`<2.32`), Alpine, and `linux/arm64`.
 - **Windows Npcap Backend**: Zero-CGO build; dynamically loads `wpcap.dll` via `syscall.NewLazyDLL` at runtime and skips virtual TUN/Wintun adapters.
-- **macOS `bpf(4)` + `pf` Backend (Demo — Untested on Real Mac)**: Zero-CGO cross-compile using `/dev/bpfN` and a scoped `com.apple/kcp-over-tcp` `pf` anchor (client mode only, requires `sudo`).
+- **macOS `bpf(4)` + `pf` Backend (Demo — Untested on Real Mac)**: Zero-CGO cross-compile using `/dev/bpfN` and a scoped `com.apple/kot` `pf` anchor (client mode only, requires `sudo`).
+
+### 7. Multi-Transport Zero-Privilege Stack, Autonomous Inbounds, Native Datagrams, Size Shaper & Port Hopping (`v3.0.0`)
+- **Three-Tier Transports & Happy Eyeballs v3**: `pkg/transport` unifies `PacketSession` / `ServerPacketConn` / `StreamSession`. `transport: auto` runs non-intrusive `ProbeRawPrivilege()` first: privileged environments use Tier-1 Fake-TCP (Linux L2 `AF_PACKET`, L3 `ppp0`/`tun0`/`wg0`, Windows dynamic `WinDivert.dll` / Npcap, macOS `/dev/bpf`); unprivileged hosts skip `rawlink`/firewall cleanly and race Tier-2 `udp-h3masq` against Tier-3 `xhttp` (`180ms` stagger, 5-minute sticky cache, instant failure demotion).
+- **Real RFC 9000/9001 QUIC v1 `udpmasq` & `xhttp`**: `udpmasq` (`kot-udp-v3-*`) emits standards-compliant RFC 9001 QUIC v1 Initial packets (auto-decrypted by Wireshark/`tshark 4.4.19`) carrying `QUICChrome_146` / `Firefox 148` / `Safari 26.3` TLS 1.3 `ClientHello`s with `X25519MLKEM768 (0x11ec)`, `ALPN=h3`, Chrome 146 QTPs (`0x3127`, `0x3128="10AF"`, `0x0011`, `0x0020=65536`, GREASE), Server Initial `ACK` + `ServerHello`, synthetic Handshake flights, and AES-128-ECB HP-protected 1-RTT Short Headers (uniform byte-0 spread across `0x40..0x7F` with unmasked DCID for zero-drop `HopPort`). Unauthenticated probes forward to `udp.masquerade_addr`, and busy ports (e.g., Caddy HTTP/3 on UDP `:443`) are skipped automatically when free ports exist in `listen_ports`. `xhttp` (`kot-xhttp-v1-*`, `X-Kot-Auth`) splits `GET`/`POST` over HTTP/2+TLS (`h2` ALPN) and bypasses KCP/FEC to run `smux` directly.
+- **Native Zero-HoL UDP Datagrams & RTT-Aware Size Shaper**: `FrameKindDatagram` / `FrameKindDatagramFEC` bypass KCP ARQ and `smux` while sharing Brutal/BBR pacing, featuring 6B fragmentation/reassembly (2s TTL, 256 slots), non-blocking `<= 8ms` forward XOR FEC, and session-level RFC 4787 Full-Cone NAT; the 4-bucket (`[64..384]`..`[1101..1460]`) size ladder interleaves probes with RTT-scaled timeouts and congestion guards (`linkRawLoss < 0.25`, `max(45ms, baseRTT/2)`) to adapt `kcp.mtu` without false clamps on congested WAN links.
+- **O(1) Port Ranges & Smooth Hopping**: Coalesced ranges compile into O(1) cBPF `JGE`/`JGT` and firewall range rules (`udpmasq` deterministically binds up to 64 sockets), supporting time/byte-triggered in-place `HopPort` (UDP) and make-before-break draining (Fake-TCP).
 
 ---
 
@@ -160,25 +174,27 @@
 
 ## Build From Source
 
-> Patched `kcp-go` is vendored under `third_party/kcp-go` (wired via `replace` in `go.mod`). Pass `-X main.version=v2.0.0 -X main.commit=<sha> -X main.buildDate=<rfc3339>` to embed release metadata.
+> Patched `kcp-go` is vendored under `third_party/kcp-go` (wired via `replace` in `go.mod`). Linux, Windows, and macOS builds are all **pure-Go zero-CGO static binaries** (`Makefile` default), plus `-tags lite` for routers (excluding the embedded gVisor TUN stack in favor of zero-copy Linux TProxy). Legacy CGO `fastcgo`/`libpcap` (`-tags pcap`) has been completely removed.
 
 ```bash
-git clone https://github.com/filefox/kcp-over-tcp.git && cd kcp-over-tcp
+git clone https://github.com/filefox/kcp-over-tcp.git && cd kot
 
-# 1. Linux amd64 fastcgo + libpcap (recommended; requires libpcap-dev & gcc)
-CGO_ENABLED=1 go build -tags pcap -trimpath -ldflags="-s -w" -o kcp-over-tcp ./cmd/kcp-over-tcp
+# 1. Default build / zero-CGO static cross-compilation (recommended)
+make build          # current platform full static build (linux/amd64 ~15.6 MiB)
+make build-all      # linux/{amd64,arm64,armv7,mipsle} + windows/amd64 + darwin/arm64
 
-# 2. Linux amd64 / arm64 pure-Go static binary (zero CGO, native AF_PACKET + kernel cBPF)
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o kcp-over-tcp-static ./cmd/kcp-over-tcp
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o kcp-over-tcp-linux-arm64 ./cmd/kcp-over-tcp
+# 2. Router / embedded lite build (drops gVisor TUN, keeps TProxy + Mixed + DNS + Routing)
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags lite -trimpath -ldflags="-s -w" -o kot-lite ./cmd/kot     # ~13.3 MiB
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -tags lite -trimpath -ldflags="-s -w" -o kot-arm64-lite ./cmd/kot # ~11.4 MiB
+CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -tags lite -trimpath -ldflags="-s -w" -o kot-armv7-lite ./cmd/kot # ~11.8 MiB
+CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat go build -tags lite -trimpath -ldflags="-s -w" -o kot-mipsle-lite ./cmd/kot # ~13.5 MiB
 
-# 3. Windows amd64 single-file binary (zero CGO build; loads Npcap wpcap.dll at runtime)
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o kcp-over-tcp.exe ./cmd/kcp-over-tcp
+# 2. Manual zero-CGO static builds
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o kot ./cmd/kot
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o kot-linux-arm64 ./cmd/kot
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o kot.exe ./cmd/kot
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o kot-darwin-arm64 ./cmd/kot
 
-# 4. macOS Apple Silicon & Intel client binaries (Demo, zero CGO; /dev/bpf + pf)
-CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o kcp-over-tcp-darwin-arm64 ./cmd/kcp-over-tcp
-CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o kcp-over-tcp-darwin-amd64 ./cmd/kcp-over-tcp
-
-# Run full test suite with race detector & fuzz regression corpus
-go test -tags pcap ./... -race
+# Run full test suite with race detector
+go test -race ./...
 ```

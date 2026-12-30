@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"net/url"
 	"strings"
 )
 
@@ -38,10 +39,21 @@ func (c *Config) Validate(mode string) error {
 			return fmt.Errorf("invalid clash_provider.listen %q: %w", c.ClashProvider.Listen, err)
 		}
 	}
+	if mode == "client" {
+		if err := c.validateAutonomous(); err != nil {
+			return err
+		}
+	}
 	if mode == "client" && len(c.Endpoints) > 0 {
 		seenListen := make(map[string]string)
 		if c.ClashProvider.Listen != "" {
 			seenListen[c.ClashProvider.Listen] = "clash_provider"
+		}
+		for _, top := range c.topLevelListeners() {
+			if prev, dup := seenListen[top.addr]; dup {
+				return fmt.Errorf("duplicate listen address %q shared by %q and %q", top.addr, prev, top.name)
+			}
+			seenListen[top.addr] = top.name
 		}
 		for _, ep := range c.ResolvedEndpoints() {
 			if err := ep.validateSingle("client"); err != nil {
@@ -62,6 +74,114 @@ func (c *Config) Validate(mode string) error {
 	return c.validateSingle(mode)
 }
 
+func (c *Config) topLevelListeners() []inboundListener {
+	var out []inboundListener
+	if c.Mixed.Listen != "" {
+		out = append(out, inboundListener{"mixed.listen", c.Mixed.Listen})
+	}
+	if c.TProxy.Enabled && c.TProxy.Listen != "" {
+		out = append(out, inboundListener{"tproxy.listen", c.TProxy.Listen})
+	}
+	if c.TProxy.Enabled && c.TProxy.Listen6 != "" {
+		out = append(out, inboundListener{"tproxy.listen6", c.TProxy.Listen6})
+	}
+	if c.DNS.Listen != "" && c.DNS.IsEnabled(c.TUN.Enabled) {
+		out = append(out, inboundListener{"dns.listen", c.DNS.Listen})
+	}
+	return out
+}
+
+func (c *Config) validateAutonomous() error {
+	if c.Mixed.Listen != "" {
+		if _, _, err := net.SplitHostPort(c.Mixed.Listen); err != nil {
+			return fmt.Errorf("invalid mixed.listen %q: %w", c.Mixed.Listen, err)
+		}
+	}
+	if (c.Mixed.Username == "") != (c.Mixed.Password == "") {
+		return errors.New("mixed.username and mixed.password must both be set or both be empty")
+	}
+	if c.Mixed.UUID != "" {
+		if _, err := ParseUUID(c.Mixed.UUID); err != nil {
+			return fmt.Errorf("invalid mixed.uuid: %w", err)
+		}
+	}
+	if c.TUN.Enabled {
+		if c.TUN.Address != "" {
+			if _, err := netip.ParsePrefix(c.TUN.Address); err != nil {
+				return fmt.Errorf("invalid tun.address %q: %w", c.TUN.Address, err)
+			}
+		}
+		if c.TUN.Address6 != "" {
+			if _, err := netip.ParsePrefix(c.TUN.Address6); err != nil {
+				return fmt.Errorf("invalid tun.address6 %q: %w", c.TUN.Address6, err)
+			}
+		}
+		if c.TUN.MTU != 0 {
+			if err := checkIntRange("tun.mtu", c.TUN.MTU, 1280, 65535); err != nil {
+				return err
+			}
+		}
+		for _, cidr := range c.TUN.ExcludedCIDRs {
+			if _, err := netip.ParsePrefix(strings.TrimSpace(cidr)); err != nil {
+				return fmt.Errorf("invalid tun.excluded_cidrs entry %q: %w", cidr, err)
+			}
+		}
+	}
+	if c.TProxy.Enabled {
+		if c.TProxy.Listen != "" {
+			if _, _, err := net.SplitHostPort(c.TProxy.Listen); err != nil {
+				return fmt.Errorf("invalid tproxy.listen %q: %w", c.TProxy.Listen, err)
+			}
+		}
+		if c.TProxy.Listen6 != "" {
+			if _, _, err := net.SplitHostPort(c.TProxy.Listen6); err != nil {
+				return fmt.Errorf("invalid tproxy.listen6 %q: %w", c.TProxy.Listen6, err)
+			}
+		}
+		for _, cidr := range c.TProxy.ExcludedCIDRs {
+			if _, err := netip.ParsePrefix(strings.TrimSpace(cidr)); err != nil {
+				return fmt.Errorf("invalid tproxy.excluded_cidrs entry %q: %w", cidr, err)
+			}
+		}
+	}
+	if c.DNS.Listen != "" {
+		if _, _, err := net.SplitHostPort(c.DNS.Listen); err != nil {
+			return fmt.Errorf("invalid dns.listen %q: %w", c.DNS.Listen, err)
+		}
+	}
+	if c.DNS.FakeIPRange != "" {
+		if p, err := netip.ParsePrefix(c.DNS.FakeIPRange); err != nil || !p.Addr().Is4() {
+			return fmt.Errorf("invalid dns.fake_ip_range %q: must be IPv4 CIDR", c.DNS.FakeIPRange)
+		}
+	}
+	if c.DNS.FakeIPRange6 != "" {
+		if p, err := netip.ParsePrefix(c.DNS.FakeIPRange6); err != nil || !p.Addr().Is6() {
+			return fmt.Errorf("invalid dns.fake_ip_range6 %q: must be IPv6 CIDR", c.DNS.FakeIPRange6)
+		}
+	}
+	if c.DNS.CacheSize < 0 {
+		return errors.New("dns.cache_size must be >= 0")
+	}
+	switch c.Routing.Mode {
+	case "", "rule", "global", "direct":
+	default:
+		return fmt.Errorf("unsupported routing.mode %q: must be rule, global, or direct", c.Routing.Mode)
+	}
+	switch c.Routing.Balancer {
+	case "", "auto", "fallback", "round-robin":
+	default:
+		return fmt.Errorf("unsupported routing.balancer %q: must be auto, fallback, or round-robin", c.Routing.Balancer)
+	}
+	for _, list := range [][]string{c.Routing.DirectCIDRs, c.Routing.ProxyCIDRs, c.Routing.BlockCIDRs} {
+		for _, cidr := range list {
+			if _, err := netip.ParsePrefix(strings.TrimSpace(cidr)); err != nil {
+				return fmt.Errorf("invalid routing CIDR %q: %w", cidr, err)
+			}
+		}
+	}
+	return nil
+}
+
 func (c *Config) validateSingle(mode string) error {
 	if strings.TrimSpace(c.PSK) == "" {
 		return errors.New("psk is required")
@@ -70,6 +190,9 @@ func (c *Config) validateSingle(mode string) error {
 	case "auto", "aes-128-gcm", "aes-256-gcm", "chacha20-poly1305":
 	default:
 		return fmt.Errorf("unsupported cipher %q: must be auto, aes-128-gcm, aes-256-gcm, or chacha20-poly1305", c.Cipher)
+	}
+	if err := c.validateTransports(mode); err != nil {
+		return err
 	}
 	if err := c.validateKCP(); err != nil {
 		return err
@@ -132,6 +255,64 @@ func (c *Config) validateKCP() error {
 	return nil
 }
 
+func (c *Config) validateTransports(mode string) error {
+	if mode == "client" {
+		switch c.Transport {
+		case "", "auto", "faketcp", "udp", "xhttp":
+		default:
+			return fmt.Errorf("unsupported transport %q: must be auto, faketcp, udp, or xhttp", c.Transport)
+		}
+	} else {
+		for _, tx := range c.Transports {
+			switch tx {
+			case "auto", "faketcp", "udp", "xhttp":
+			default:
+				return fmt.Errorf("unsupported server transport %q: must be auto, faketcp, udp, or xhttp", tx)
+			}
+		}
+	}
+	if c.PortHop.MinInterval < 0 || c.PortHop.MaxInterval < 0 {
+		return errors.New("port_hop intervals must be >= 0")
+	}
+	if c.PortHop.MaxInterval > 0 && c.PortHop.MinInterval > c.PortHop.MaxInterval {
+		return errors.New("port_hop.min_interval must be <= port_hop.max_interval")
+	}
+	if err := checkIntRange("port_hop.max_bytes_mb", c.PortHop.MaxBytesMB, 0, 4096); err != nil {
+		return err
+	}
+	switch c.Datagram.FEC {
+	case "", "auto", "on", "off":
+	default:
+		return fmt.Errorf("unsupported datagram.fec %q: must be auto, on, or off", c.Datagram.FEC)
+	}
+	if c.Datagram.NATTimeout < 0 {
+		return errors.New("datagram.nat_timeout must be >= 0")
+	}
+	if err := checkIntRange("udp.max_bind_ports", c.UDP.MaxBindPorts, 1, 256); err != nil {
+		return err
+	}
+	if c.XHTTP.Listen != "" && mode == "server" {
+		if _, _, err := net.SplitHostPort(c.XHTTP.Listen); err != nil {
+			return fmt.Errorf("invalid xhttp.listen %q: %w", c.XHTTP.Listen, err)
+		}
+	}
+	if c.XHTTP.Path != "" && !strings.HasPrefix(c.XHTTP.Path, "/") {
+		return fmt.Errorf("xhttp.path %q must start with '/'", c.XHTTP.Path)
+	}
+	if c.XHTTP.Proxy != "" {
+		u, err := url.Parse(c.XHTTP.Proxy)
+		if err != nil || u.Host == "" {
+			return fmt.Errorf("invalid xhttp.proxy %q: must be a valid URL with host", c.XHTTP.Proxy)
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "http", "https", "socks5", "socks5h":
+		default:
+			return fmt.Errorf("unsupported xhttp.proxy scheme %q: must be http, https, socks5, or socks5h", u.Scheme)
+		}
+	}
+	return nil
+}
+
 func (c *Config) validateTunnelAddr(mode string) (netip.Addr, error) {
 	if mode == "client" {
 		_, port, ip, err := ParseServerAddr(c.ServerAddr)
@@ -139,13 +320,13 @@ func (c *Config) validateTunnelAddr(mode string) (netip.Addr, error) {
 			return netip.Addr{}, fmt.Errorf("invalid server_addr: %w", err)
 		}
 		if len(c.ServerPorts) > 0 {
-			if _, err := c.ResolvedServerPorts(port); err != nil {
+			if _, err := c.ResolvedServerPortRanges(port); err != nil {
 				return netip.Addr{}, fmt.Errorf("invalid server_ports: %w", err)
 			}
 		}
 		return ip, nil
 	}
-	ip, _, err := c.ResolvedListenAddrPorts()
+	ip, _, err := c.ResolvedListenAddrPortRanges()
 	if err != nil {
 		return netip.Addr{}, fmt.Errorf("invalid listen config: %w", err)
 	}
@@ -225,8 +406,8 @@ func (c *Config) validateInbounds() error {
 		}
 		seenLocal[in.addr] = in.name
 	}
-	if len(seenLocal) == 0 {
-		return errors.New("at least one inbound (socks5.listen, http.listen, vless.listen, or forward.listen) must be configured")
+	if len(seenLocal) == 0 && !c.HasAutonomousInbound() {
+		return errors.New("at least one inbound (socks5.listen, http.listen, vless.listen, forward.listen, mixed.listen, tun.enabled, or tproxy.enabled) must be configured")
 	}
 	if c.VLESS.Listen != "" {
 		if _, err := ParseUUID(c.VLESS.UUID); err != nil {

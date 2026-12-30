@@ -105,12 +105,22 @@ func NewManager(osName, mode, serverIP string, serverPort uint16, backend string
 // NewServerMultiPortManager creates a standalone RST-suppression firewall Manager
 // covering one or more server listen ports.
 func NewServerMultiPortManager(osName, listenIP string, ports []uint16, backend string, execFn func(cmd string) error) (*Manager, error) {
-	normPorts, err := normalizePorts(ports)
+	ranges, err := coalescePortsToRanges(ports)
 	if err != nil {
 		return nil, err
 	}
-	if len(normPorts) == 1 {
-		return NewManager(osName, "server", listenIP, normPorts[0], backend, execFn)
+	return NewServerPortRangeManager(osName, listenIP, ranges, backend, execFn)
+}
+
+// NewServerPortRangeManager creates a standalone RST-suppression firewall Manager
+// covering coalesced server port intervals with O(1) rules per interval.
+func NewServerPortRangeManager(osName, listenIP string, ranges []PortRange, backend string, execFn func(cmd string) error) (*Manager, error) {
+	normRanges, err := normalizePortRanges(ranges)
+	if err != nil {
+		return nil, err
+	}
+	if len(normRanges) == 1 && normRanges[0].Start == normRanges[0].End {
+		return NewManager(osName, "server", listenIP, normRanges[0].Start, backend, execFn)
 	}
 	osNameLower := strings.ToLower(osName)
 	if strings.EqualFold(backend, "auto") {
@@ -118,14 +128,14 @@ func NewServerMultiPortManager(osName, listenIP string, ports []uint16, backend 
 			return nil, fmt.Errorf("multi-port server firewall rules are only supported on linux, got %q", osNameLower)
 		}
 		return newAutoLinuxManager(lookPathWithSbin, func(b string) (*Manager, error) {
-			return NewServerMultiPortManager(osNameLower, listenIP, normPorts, b, execFn)
+			return NewServerPortRangeManager(osNameLower, listenIP, normRanges, b, execFn)
 		})
 	}
 	resolved, err := resolveBackend(osNameLower, backend)
 	if err != nil {
 		return nil, err
 	}
-	applyRules, err := RenderServerMultiPortRules(osNameLower, listenIP, normPorts, resolved)
+	applyRules, err := RenderServerPortRangeRules(osNameLower, listenIP, normRanges, resolved)
 	if err != nil {
 		return nil, err
 	}
@@ -162,26 +172,47 @@ func NewSharePortManager(osName, listenIP string, port, queueNum uint16, backend
 }
 
 func newAutoSharePortMultiManager(osName, listenIP string, ports []uint16, queueNum uint16, execFn func(cmd string) error, lookPath func(string) (string, error)) (*Manager, error) {
+	ranges, err := coalescePortsToRanges(ports)
+	if err != nil {
+		return nil, err
+	}
+	return newAutoSharePortRangeManager(osName, listenIP, ranges, queueNum, execFn, lookPath)
+}
+
+func newAutoSharePortRangeManager(osName, listenIP string, ranges []PortRange, queueNum uint16, execFn func(cmd string) error, lookPath func(string) (string, error)) (*Manager, error) {
 	osNameLower := strings.ToLower(osName)
 	if osNameLower != "linux" {
 		return nil, fmt.Errorf("share_port firewall rules are only supported on linux, got %q", osNameLower)
 	}
 	return newAutoLinuxManager(lookPath, func(b string) (*Manager, error) {
-		return NewSharePortMultiManager(osNameLower, listenIP, ports, queueNum, b, execFn)
+		return NewSharePortRangeManager(osNameLower, listenIP, ranges, queueNum, b, execFn)
 	})
 }
 
 // NewSharePortMultiManager creates a firewall Manager for multi-port kernel-native port sharing.
 func NewSharePortMultiManager(osName, listenIP string, ports []uint16, queueNum uint16, backend string, execFn func(cmd string) error) (*Manager, error) {
-	osNameLower := strings.ToLower(osName)
-	if strings.EqualFold(backend, "auto") {
-		return newAutoSharePortMultiManager(osNameLower, listenIP, ports, queueNum, execFn, lookPathWithSbin)
-	}
-	applyRules, err := RenderSharePortMultiRules(osNameLower, listenIP, ports, queueNum, backend)
+	ranges, err := coalescePortsToRanges(ports)
 	if err != nil {
 		return nil, err
 	}
-	cleanupRules, err := RenderSharePortMultiCleanupRules(osNameLower, listenIP, ports, queueNum, backend)
+	return NewSharePortRangeManager(osName, listenIP, ranges, queueNum, backend, execFn)
+}
+
+// NewSharePortRangeManager creates a firewall Manager for range-based kernel-native port sharing.
+func NewSharePortRangeManager(osName, listenIP string, ranges []PortRange, queueNum uint16, backend string, execFn func(cmd string) error) (*Manager, error) {
+	normRanges, err := normalizePortRanges(ranges)
+	if err != nil {
+		return nil, err
+	}
+	osNameLower := strings.ToLower(osName)
+	if strings.EqualFold(backend, "auto") {
+		return newAutoSharePortRangeManager(osNameLower, listenIP, normRanges, queueNum, execFn, lookPathWithSbin)
+	}
+	applyRules, err := RenderSharePortRangeRules(osNameLower, listenIP, normRanges, queueNum, backend)
+	if err != nil {
+		return nil, err
+	}
+	cleanupRules, err := RenderSharePortRangeCleanupRules(osNameLower, listenIP, normRanges, queueNum, backend)
 	if err != nil {
 		return nil, err
 	}
@@ -204,16 +235,14 @@ func NewSharePortMultiManager(osName, listenIP string, ports []uint16, queueNum 
 		execFn:           execFn,
 	}
 	if resolvedBackend == "nftables" {
-		if normPorts, err := normalizePorts(ports); err == nil {
-			if legacyRules, err := renderSharePortMultiNFTLegacyRules(listenIP, normPorts, queueNum); err == nil {
-				appendFallback(mgr, &Manager{
-					osName:       osNameLower,
-					backend:      "nftables",
-					applyRules:   legacyRules,
-					cleanupRules: cleanupRules,
-					execFn:       execFn,
-				})
-			}
+		if legacyRules, err := renderSharePortRangeNFTLegacyRules(listenIP, normRanges, queueNum); err == nil {
+			appendFallback(mgr, &Manager{
+				osName:       osNameLower,
+				backend:      "nftables",
+				applyRules:   legacyRules,
+				cleanupRules: cleanupRules,
+				execFn:       execFn,
+			})
 		}
 	}
 	return mgr, nil
@@ -242,7 +271,7 @@ func NewMultiClientManager(osName string, targets []Target, backend string, exec
 	if strings.EqualFold(backend, "auto") {
 		return newAutoMultiClientManager(osName, targets, execFn, lookPathWithSbin)
 	}
-	if len(targets) == 1 {
+	if len(targets) == 1 && targets[0].PortEnd <= targets[0].Port {
 		return NewManager(osName, "client", targets[0].IP, targets[0].Port, backend, execFn)
 	}
 
@@ -280,37 +309,78 @@ func NewMultiClientManager(osName string, targets []Target, backend string, exec
 			if ip.Is6() {
 				ipFam = "ip6"
 			}
+			pExpr := nftPortRangeExpr([]PortRange{t.portRange()})
 			applyRules = append(applyRules,
-				fmt.Sprintf("nft add rule inet %s raw_prerouting %s saddr %s tcp sport %d notrack", nftTableName, ipFam, ip.String(), t.Port),
-				fmt.Sprintf("nft add rule inet %s raw_output %s daddr %s tcp dport %d notrack", nftTableName, ipFam, ip.String(), t.Port),
-				fmt.Sprintf("nft add rule inet %s filter_input %s saddr %s tcp sport %d drop", nftTableName, ipFam, ip.String(), t.Port),
-				fmt.Sprintf("nft add rule inet %s filter_output %s daddr %s tcp dport %d tcp flags '&' rst == rst drop", nftTableName, ipFam, ip.String(), t.Port),
+				fmt.Sprintf("nft add rule inet %s raw_prerouting %s saddr %s tcp sport %s notrack", nftTableName, ipFam, ip.String(), pExpr),
+				fmt.Sprintf("nft add rule inet %s raw_output %s daddr %s tcp dport %s notrack", nftTableName, ipFam, ip.String(), pExpr),
+				fmt.Sprintf("nft add rule inet %s filter_input %s saddr %s tcp sport %s drop", nftTableName, ipFam, ip.String(), pExpr),
+				fmt.Sprintf("nft add rule inet %s filter_output %s daddr %s tcp dport %s tcp flags '&' rst == rst drop", nftTableName, ipFam, ip.String(), pExpr),
 			)
 		}
 		cleanupRules = []string{fmt.Sprintf("nft delete table inet %s", nftTableName)}
 	default:
 		for i, t := range targets {
-			r, err := RenderRules(osNameLower, "client", t.IP, t.Port, backendLower)
-			if err != nil {
-				return nil, err
-			}
-			c, err := RenderCleanupRules(osNameLower, "client", t.IP, t.Port, backendLower)
-			if err != nil {
-				return nil, err
-			}
-			if backendLower == "netsh" {
-				suffix := fmt.Sprintf("-%d", i+1)
-				for j := range r {
-					r[j] = strings.Replace(r[j], winRuleInName, winRuleInName+suffix, 1)
-					r[j] = strings.Replace(r[j], winRuleOutName, winRuleOutName+suffix, 1)
+			pr := t.portRange()
+			if pr.End <= pr.Start {
+				r, err := RenderRules(osNameLower, "client", t.IP, pr.Start, backendLower)
+				if err != nil {
+					return nil, err
 				}
-				for j := range c {
-					c[j] = strings.Replace(c[j], winRuleInName, winRuleInName+suffix, 1)
-					c[j] = strings.Replace(c[j], winRuleOutName, winRuleOutName+suffix, 1)
+				c, err := RenderCleanupRules(osNameLower, "client", t.IP, pr.Start, backendLower)
+				if err != nil {
+					return nil, err
 				}
+				if backendLower == "netsh" {
+					suffix := fmt.Sprintf("-%d", i+1)
+					for j := range r {
+						r[j] = strings.Replace(r[j], winRuleInName, winRuleInName+suffix, 1)
+						r[j] = strings.Replace(r[j], winRuleOutName, winRuleOutName+suffix, 1)
+					}
+					for j := range c {
+						c[j] = strings.Replace(c[j], winRuleInName, winRuleInName+suffix, 1)
+						c[j] = strings.Replace(c[j], winRuleOutName, winRuleOutName+suffix, 1)
+					}
+				}
+				applyRules = append(applyRules, r...)
+				cleanupRules = append(cleanupRules, c...)
+				continue
 			}
-			applyRules = append(applyRules, r...)
-			cleanupRules = append(cleanupRules, c...)
+			ip, err := parseFirewallIP(t.IP)
+			if err != nil {
+				return nil, fmt.Errorf("client mode requires valid IPv4 or IPv6 serverIP, got %q", t.IP)
+			}
+			switch backendLower {
+			case "iptables":
+				bin := "iptables"
+				if ip.Is6() {
+					bin = "ip6tables"
+				}
+				r := []string{
+					fmt.Sprintf("%s -t raw -I PREROUTING -s %s -p tcp --sport %d:%d -j CT --notrack", bin, ip.String(), pr.Start, pr.End),
+					fmt.Sprintf("%s -t raw -I OUTPUT -d %s -p tcp --dport %d:%d -j CT --notrack", bin, ip.String(), pr.Start, pr.End),
+					fmt.Sprintf("%s -I INPUT -s %s -p tcp --sport %d:%d -j DROP", bin, ip.String(), pr.Start, pr.End),
+					fmt.Sprintf("%s -I OUTPUT -d %s -p tcp --dport %d:%d --tcp-flags RST RST -j DROP", bin, ip.String(), pr.Start, pr.End),
+				}
+				c := make([]string, len(r))
+				for j, cmd := range r {
+					c[j] = strings.Replace(cmd, " -I ", " -D ", 1)
+				}
+				applyRules = append(applyRules, r...)
+				cleanupRules = append(cleanupRules, c...)
+			case "netsh":
+				inName := fmt.Sprintf("%s-%d", winRuleInName, i+1)
+				outName := fmt.Sprintf("%s-%d", winRuleOutName, i+1)
+				applyRules = append(applyRules,
+					fmt.Sprintf(`netsh advfirewall firewall add rule name="%s" dir=in action=block protocol=TCP remoteip=%s remoteport=%d-%d`, inName, ip.String(), pr.Start, pr.End),
+					fmt.Sprintf(`netsh advfirewall firewall add rule name="%s" dir=out action=block protocol=TCP remoteip=%s remoteport=%d-%d`, outName, ip.String(), pr.Start, pr.End),
+				)
+				cleanupRules = append(cleanupRules,
+					fmt.Sprintf(`netsh advfirewall firewall delete rule name="%s"`, inName),
+					fmt.Sprintf(`netsh advfirewall firewall delete rule name="%s"`, outName),
+				)
+			default:
+				return nil, fmt.Errorf("unsupported backend %q for port range target", backendLower)
+			}
 		}
 	}
 

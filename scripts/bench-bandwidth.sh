@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# kcp-over-tcp lightweight bandwidth sizing & single-thread inflection-point helper
+# kot lightweight bandwidth sizing & single-thread inflection-point helper
 # Designed for both metered/pay-per-GB VPSes (~3-15 MiB per test) and 10M-10G links.
 # Modes:
 #   server  - Run on VPS: low-traffic upload probe (~3-13 MiB) + kcp.bandwidth_mbps recommendation
@@ -46,7 +46,7 @@ Modes:
                steady-state upload (~43 MiB total) to bypass cloud NIC burst buckets and
                measure true sustained port speed without burning 300+ MiB on Ookla speedtest.
            Options:
-             --fec <d/p>          FEC ratio used in kcp-over-tcp (default: 10/3; use 0/0 to save traffic)
+             --fec <d/p>          FEC ratio used in kot (default: 10/3; use 0/0 to save traffic)
              --local-down <Mbps>  Optional: your local broadband download speed in Mbps
              --method <mode>      curl (default, low traffic) | speedtest (opt-in, heavy traffic)
              --detailed           Detailed mode: uses Ookla speedtest if installed, else longer
@@ -73,14 +73,14 @@ Modes:
            VPS server.yaml bandwidth_mbps >= max rate in ladder before sweeping higher rates.
            Options:
              --proxy <url>        Required. Local SOCKS5/HTTP proxy bound to the target node
-             --config <path>      Client YAML config (default: /etc/kcp-over-tcp/client.yaml)
+             --config <path>      Client YAML config (default: /etc/kot/client.yaml)
              --endpoint <name>    Endpoint name inside multi-endpoint client.yaml (optional)
              --preset <tier>      Preset ladder: small (10,14,18,24) | medium (60,110,160,220) | large (200,350,500,700)
              --rates <csv>        Custom comma-separated Mbps ladder (default: 15,30,60,120,250)
              --size-mb <N>        Download size per run in MiB (default: 4)
              --runs <N>           Runs per rate step (default: 1)
              --max-time <sec>     Per-run curl timeout in seconds (default: 10)
-             --service <name>     systemd service to restart (default: kcp-over-tcp-client)
+             --service <name>     systemd service to restart (default: kot-client)
              --wait <sec>         Seconds to wait after restart (default: 2.0)
              --no-early-stop      Test every rate in ladder without stopping at plateau/drop
              --apply              Write the winning optimal bandwidth_mbps into --config
@@ -288,7 +288,7 @@ cmd_server() {
     fec_factor=$(awk -v d="$ds" -v p="$ps" 'BEGIN { printf "%.2f", (d + p) / d }')
   fi
 
-  echo -e "${BOLD}=== kcp-over-tcp Lightweight Server Bandwidth Sizing Tool ===${NC}"
+  echo -e "${BOLD}=== kot Lightweight Server Bandwidth Sizing Tool ===${NC}"
   info "FEC=${ds}/${ps} (FEC factor=${fec_factor}x) | Method=${method}$( (( detailed )) && echo " (detailed)" ) | Interface=${iface:-auto} | Local downlink=${local_down:-not specified}"
 
   local res="" vps_up="" used_mib="" min_run="" max_run=""
@@ -493,7 +493,7 @@ cmd_probe() {
     url="https://speed.cloudflare.com/__down?bytes=${bytes}"
   fi
 
-  echo -e "${BOLD}=== kcp-over-tcp Low-Traffic Single-Thread Probe ===${NC}"
+  echo -e "${BOLD}=== kot Low-Traffic Single-Thread Probe ===${NC}"
   info "Proxy: ${proxy} | Runs: ${runs} x ${size_mb} MiB (max ${max_time}s/run)"
 
   if [[ -n "$server_ip" ]] && command -v ping >/dev/null 2>&1; then
@@ -575,14 +575,14 @@ patch_yaml_bw() {
 
 cmd_sweep() {
   local proxy=""
-  local cfg="/etc/kcp-over-tcp/client.yaml"
+  local cfg="/etc/kot/client.yaml"
   local endpoint=""
   local preset=""
   local rates_csv=""
   local size_mb="4"
   local runs="1"
   local max_time="10"
-  local service="kcp-over-tcp-client"
+  local service="kot-client"
   local wait_sec="2.0"
   local early_stop="1"
   local apply_win="0"
@@ -655,7 +655,7 @@ cmd_sweep() {
   local bytes=$(( size_mb * 1024 * 1024 ))
   local url="https://speed.cloudflare.com/__down?bytes=${bytes}"
 
-  echo -e "${BOLD}=== kcp-over-tcp Low-Traffic Inflection Sweep (Single-Thread) ===${NC}"
+  echo -e "${BOLD}=== kot Low-Traffic Inflection Sweep (Single-Thread) ===${NC}"
   info "Config: ${cfg} | Endpoint: ${endpoint:-default} | Proxy: ${proxy}"
   info "Ladder: ${rates_csv} Mbps | ${runs}x ${size_mb} MiB/step (max ${max_time}s) | Early-stop: $( (( early_stop )) && echo ON || echo OFF )"
   warn "Reminder: v1.2+ negotiates min(server, client). Ensure server bandwidth_mbps >= max tested rate!"
@@ -742,7 +742,7 @@ cmd_sweep() {
   echo ""
   if [[ -n "$winner_rate" ]]; then
     ok "Optimal Inflection Point: bandwidth_mbps = ${BOLD}${winner_rate}${NC} (avg ${winner_avg} MB/s) | total payload=${used_mib} MiB"
-    echo "  Apply 'bandwidth_mbps: ${winner_rate}' on BOTH your VPS (/etc/kcp-over-tcp/server.yaml) and client."
+    echo "  Apply 'bandwidth_mbps: ${winner_rate}' on BOTH your VPS (/etc/kot/server.yaml) and client."
     if [[ "$apply_win" == "1" ]]; then
       patch_yaml_bw "$cfg" "$endpoint" "$winner_rate"
       systemctl restart "$service"

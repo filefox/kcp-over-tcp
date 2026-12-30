@@ -1,4 +1,4 @@
-//go:build linux && !pcap
+//go:build linux
 
 package rawlink
 
@@ -16,10 +16,6 @@ import (
 
 	"golang.org/x/sys/unix"
 )
-
-func htons(v uint16) uint16 {
-	return (v << 8) | (v >> 8)
-}
 
 // buildAFPacketBPF converts the shared Fake-TCP flow cBPF program into the
 // Linux struct sock_filter representation for SO_ATTACH_FILTER.
@@ -60,6 +56,11 @@ type afPacketLink struct {
 	closed  atomic.Bool
 }
 
+// CaptureBackend reports the active raw packet capture/injection backend name.
+func CaptureBackend() string {
+	return "af_packet-tpacket_v3"
+}
+
 // OpenLive opens a pure-Go zero-CGO Linux AF_PACKET raw Ethernet socket with a
 // kernel-attached cBPF filter, TPACKET_V3 zero-copy mmap RX ring (with automatic
 // fallback to recvfrom), and 8MB socket buffers.
@@ -67,6 +68,9 @@ func OpenLive(ifaceName string, spec FilterSpec) (RawLink, error) {
 	iface, err := net.InterfaceByName(ifaceName)
 	if err != nil {
 		return nil, fmt.Errorf("interface %q: %w", ifaceName, err)
+	}
+	if isLayer3Interface(iface) {
+		return openRawIPLink(ifaceName, spec)
 	}
 
 	proto := htons(unix.ETH_P_ALL)

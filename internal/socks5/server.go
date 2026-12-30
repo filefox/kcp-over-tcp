@@ -8,8 +8,8 @@ import (
 	"sync"
 	"time"
 
-	"kcp-over-tcp/internal/netbind"
-	"kcp-over-tcp/internal/tunnelproto"
+	"kot/internal/netbind"
+	"kot/internal/tunnelproto"
 )
 
 const udpCacheTTL = 30 * time.Second

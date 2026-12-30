@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"kcp-over-tcp/internal/crypto"
-	"kcp-over-tcp/internal/packet"
-	"kcp-over-tcp/internal/rawlink"
+	"kot/internal/crypto"
+	"kot/internal/packet"
+	"kot/internal/rawlink"
 )
 
 type discardRawLink struct{}
@@ -213,19 +213,26 @@ func FuzzServerHandleFrameUntrusted(f *testing.F) {
 			PendingTimeout: 5 * time.Second,
 			SessionTimeout: 90 * time.Second,
 		},
+		localAddr: NewPeerAddr(srvIP, 443),
+		pool:      packet.NewFramePool(),
+		pending:   make(map[PeerKey]*pendingEntry),
+		active:    initActive,
+		fallbacks: make(map[PeerKey]*fallbackPeer),
+		rxCh:      make(chan rxItem, 64),
+		readDL:    newDeadlineSignal(),
+		doneCh:    make(chan struct{}),
+	}
+	srv.portCfg.Store(&serverPortConfig{
 		singlePort:       true,
 		singleListenPort: 443,
-		listenPortSet:    map[uint16]struct{}{443: {}},
-		link:             discardRawLink{},
-		localAddr:        NewPeerAddr(srvIP, 443),
-		pool:             packet.NewFramePool(),
-		pending:          make(map[PeerKey]*pendingEntry),
-		active:           initActive,
-		fallbacks:        make(map[PeerKey]*fallbackPeer),
-		rxCh:             make(chan rxItem, 64),
-		readDL:           newDeadlineSignal(),
-		doneCh:           make(chan struct{}),
-	}
+		listenRanges:     []rawlink.PortRange{{Start: 443, End: 443}},
+	})
+	srv.rtCfg.Store(&serverRuntimeConfig{
+		psk:    psk,
+		cipher: crypto.CipherAuto,
+		tls:    opts,
+	})
+	srv.linkSnap.Store(&serverLinkBundle{link: discardRawLink{}})
 	keyV2 := PeerKey{IP: cliIP, Port: 50001}
 	peerV2 := &activePeer{
 		key:        keyV2,

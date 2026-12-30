@@ -5,8 +5,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"kcp-over-tcp/internal/packet"
-	"kcp-over-tcp/internal/rawlink"
+	"kot/internal/packet"
+	"kot/internal/rawlink"
 )
 
 const rxInlineFastPathMaxBytes = 256
@@ -18,6 +18,7 @@ type muxPortHandler struct {
 	onOversized   func(*packet.ParsedFrame) bool
 	onAuthDrop    func()
 	onRxQueueDrop func()
+	onGatewayMAC  func(oldMAC, newMAC [6]byte)
 }
 
 type muxRXJob struct {
@@ -207,7 +208,25 @@ func (m *ClientMux) AllocatePort(handler func(*packet.ParsedFrame)) (uint16, err
 }
 
 func (m *ClientMux) allocatePortOwned(onFrame func(*packet.ParsedFrame), onOwned func(*packet.ParsedFrame, *[packet.MaxFrameSize]byte), cipherHint func() (bool, int), onAuthDrop, onRxQueueDrop func()) (uint16, error) {
-	return m.allocatePortHandlers(muxPortHandler{onFrame: onFrame, onOwnedFrame: onOwned, cipherHint: cipherHint, onAuthDrop: onAuthDrop, onRxQueueDrop: onRxQueueDrop})
+	return m.allocatePortOwnedWithMAC(onFrame, onOwned, cipherHint, onAuthDrop, onRxQueueDrop, nil)
+}
+
+func (m *ClientMux) allocatePortOwnedWithMAC(onFrame func(*packet.ParsedFrame), onOwned func(*packet.ParsedFrame, *[packet.MaxFrameSize]byte), cipherHint func() (bool, int), onAuthDrop, onRxQueueDrop func(), onGatewayMAC func(oldMAC, newMAC [6]byte)) (uint16, error) {
+	return m.allocatePortHandlers(muxPortHandler{onFrame: onFrame, onOwnedFrame: onOwned, cipherHint: cipherHint, onAuthDrop: onAuthDrop, onRxQueueDrop: onRxQueueDrop, onGatewayMAC: onGatewayMAC})
+}
+
+// UpdateGatewayMAC notifies every active ClientConn sharing this mux to patch
+// outgoing Ethernet destination MAC bytes in-place when oldMAC matches (or is zero).
+func (m *ClientMux) UpdateGatewayMAC(oldMAC, newMAC [6]byte) {
+	snap := m.handlersSnap.Load()
+	if snap == nil {
+		return
+	}
+	for _, h := range *snap {
+		if h.onGatewayMAC != nil {
+			h.onGatewayMAC(oldMAC, newMAC)
+		}
+	}
 }
 
 func (m *ClientMux) allocatePortHandlers(h muxPortHandler) (uint16, error) {

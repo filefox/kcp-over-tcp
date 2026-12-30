@@ -13,6 +13,7 @@
 | `http://127.0.0.1:18080/clash.yaml` | **独立完整订阅** — 直接粘贴到 Clash Verge Rev / Mihomo Party / FlClash 一键导入（已自动生成 `proxy-groups` 及所有服务端 IP 的防回环 `DIRECT` 规则，完全兼容 TUN 模式） |
 | `http://127.0.0.1:18080/merge.yaml` | **合并到现有订阅** — 粘贴到 Clash Verge Rev / Mihomo Party 的 Merge/全局覆写中，将 FakeTCP 节点和防回环规则安全并入已有订阅 |
 | `http://127.0.0.1:18080/proxies.yaml` | **纯 `proxy-providers` 节点源** — 供 OpenClash 或自定义 Mihomo 配置引用 |
+| `http://127.0.0.1:18080/status.json` | **实时 JSON 遥测** — 输出当前生效传输层（`faketcp`/`udp-h3masq`/`xhttp`）、活跃端口、自适应 MTU、原生 UDP 状态、FEC、速率以及 v3.0.0 `routing` / 负载均衡评分 |
 
 ---
 
@@ -87,19 +88,23 @@ endpoints:
 
 ## 防火墙与内核 `RST` 抑制
 
-由于 `kcp-over-tcp` 在操作系统协议栈之下直接收发原始二层 TCP 帧，宿主机防火墙**必须**拦截入站 Fake-TCP 数据包，避免内核协议栈将其误判为未知连接并回发 `RST` 导致 NAT 状态中断。
+> **无特权模式免防火墙说明（`v3.0.0`）**：当使用 `transport: udp` / `xhttp` 或 `transports: ["udp", "xhttp"]` 时，以及 `auto` 模式在无 root / 无 Npcap / 无防火墙权限环境下自动降级至 `udp-h3masq` / `xhttp` 时，**完全无需宿主机防火墙规则、无需 root/管理员权限、无需安装 Npcap**。
 
-自 `v1.5.4` 起，程序**默认内置自动防火墙**（`--auto-firewall=true --firewall-backend=auto`），启动时自动探测并幂等下发防 `RST` 规则（Linux 下优先 `nftables`，失败自动回退 `iptables`/`ip6tables`；`iptables` 采用 `-C || -I` 防重复），并在收到 `SIGINT`/`SIGTERM` 优雅退出时自动清理；传 `--auto-firewall=false` 可手动关闭。
+仅在使用 **Fake-TCP 传输** 时，由于 `kot` 在操作系统协议栈之下直接收发原始 TCP 帧，宿主机防火墙**必须**拦截入站 Fake-TCP 数据包，避免内核协议栈回发 `RST`（**Windows 若加载了动态 `WinDivert.dll` 则由驱动直接拦 `RST`，免配 `netsh` 与防火墙**）。
 
-在 `v2.0.0` 中，Linux `share_port` 在 `nftables` 模式下结合内核态 `hijack_v4` / `hijack_v6` 动态超时集合（`5m` 自动续期，并在 `SYN ct mark set 0 accept` 前设独立 `SYN` 清理规则，在客户端复用临时端口时自动清除陈旧条目并消除 `conntrack` 过期引发的 `NFQUEUE` 泛洪）与两阶段 cookie 校验的安全 `SOCK_DESTROY`（先通过 `SOCK_DIAG_BY_FAMILY` 校验非 `TCP_LISTEN` 状态与精确四元组，再携带精确 64-bit `idiag_cookie` 销毁被劫持的内核孤儿套接字，绝不影响同端口共存的 Caddy / Nginx / Xray 监听进程）。在不支持动态超时集合的低版本 Linux 内核（`< 5.3`）上，`Manager.Apply()` 会自动按三级链回退：`nftables` 动态集合 → 旧版纯 `ct mark` `nftables`（Linux 3.13+）→ `iptables`/`ip6tables`。也可手动打印各平台规则：
+程序**默认内置自动防火墙**（`--auto-firewall=true --firewall-backend=auto`），启动时自动探测并幂等下发防 `RST` 规则（Linux 下优先 `nftables`，失败自动回退 `iptables`/`ip6tables`；`iptables` 采用 `-C || -I` 防重复），并在收到 `SIGINT`/`SIGTERM` 优雅退出时自动清理；传 `--auto-firewall=false` 可手动关闭。`listen_ports` / `server_ports` 中的大端口区间（如 `"40000-45000"`）会合并编译为 O(1) 单条区间规则（`40000-45000` / `40000:45000`）。
+
+> **自治透明代理（`v3.0.0`）**：Linux `tproxy.enabled: true` 使用独立 `inet kot_tproxy` nftables 表（含 `fib daddr type local return` 与透明回包 `SO_MARK` 旁路），绝不干扰 `kot` 或 `kot_share`，优雅退出时自动销毁表与策略路由；内置 `tun` 使用 `fwmark` 策略路由（`table 2022`）并自动清理。
+
+Linux `share_port` 在 `nftables` 模式下结合内核态 `hijack_v4` / `hijack_v6` 动态超时集合（`5m` 自动续期，并在 `SYN ct mark set 0 accept` 前设独立 `SYN` 清理规则，在客户端复用临时端口时自动清除陈旧条目并消除 `conntrack` 过期引发的 `NFQUEUE` 泛洪）与两阶段 cookie 校验的安全 `SOCK_DESTROY`（先通过 `SOCK_DIAG_BY_FAMILY` 校验非 `TCP_LISTEN` 状态与精确四元组，再携带精确 64-bit `idiag_cookie` 销毁被劫持的内核孤儿套接字，绝不影响同端口共存的 Caddy / Nginx / Xray 监听进程）。在不支持动态超时集合的低版本 Linux 内核（`< 5.3`）上，`Manager.Apply()` 会自动按三级链回退：`nftables` 动态集合 → 旧版纯 `ct mark` `nftables`（Linux 3.13+）→ `iptables`/`ip6tables`。也可手动打印各平台规则：
 
 ```bash
-./kcp-over-tcp firewall-rules -c configs/server.example.yaml --os linux --backend nftables
-./kcp-over-tcp firewall-rules -c configs/server.example.yaml --os linux --backend iptables
-./kcp-over-tcp firewall-rules -c configs/client.example.yaml --os windows --backend netsh
-./kcp-over-tcp firewall-rules -c configs/client.macos-clash.example.yaml --os darwin --backend pf
+./kot firewall-rules -c configs/server.example.yaml --os linux --backend nftables
+./kot firewall-rules -c configs/server.example.yaml --os linux --backend iptables
+./kot firewall-rules -c configs/client.example.yaml --os windows --backend netsh
+./kot firewall-rules -c configs/client.macos-clash.example.yaml --os darwin --backend pf
 ```
 
 > **Windows 客户端注意**：请确保已安装 **Npcap** 且 **Windows Defender 防火墙处于开启状态**，否则系统 `tcpip.sys` 会向远端回发 TCP `RST`。
 >
-> **macOS 客户端（Demo）注意**：请使用 `--auto-firewall --firewall-backend pf`（`install-macos.sh` 已默认启用），规则挂载于独立 `com.apple/kcp-over-tcp` `pf` anchor，不修改 `/etc/pf.conf` 原有规则，退出时自动清理；尚未经真实 Mac 设备实测。
+> **macOS 客户端（Demo）注意**：请使用 `--auto-firewall --firewall-backend pf`（`install-macos.sh` 已默认启用），规则挂载于独立 `com.apple/kot` `pf` anchor，不修改 `/etc/pf.conf` 原有规则，退出时自动清理；尚未经真实 Mac 设备实测。

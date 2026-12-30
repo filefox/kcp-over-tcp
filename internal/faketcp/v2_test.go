@@ -11,11 +11,11 @@ import (
 
 	"golang.org/x/net/ipv4"
 
-	"kcp-over-tcp/internal/crypto"
-	"kcp-over-tcp/internal/firewall"
-	"kcp-over-tcp/internal/nfqueue"
-	"kcp-over-tcp/internal/packet"
-	"kcp-over-tcp/internal/rawlink"
+	"kot/internal/crypto"
+	"kot/internal/firewall"
+	"kot/internal/nfqueue"
+	"kot/internal/packet"
+	"kot/internal/rawlink"
 )
 
 func TestV2LowMSSPQServerHelloReassemblyAndCloseNotify(t *testing.T) {

@@ -7,8 +7,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"kcp-over-tcp/internal/netbind"
-	"kcp-over-tcp/internal/packet"
+	"kot/internal/netbind"
+	"kot/internal/packet"
 )
 
 const (
@@ -101,7 +101,7 @@ func (fp *fallbackPeer) ingestLocked(seq uint32, payload []byte, hasFIN bool) (r
 }
 
 func (s *ServerConn) startFallback(key PeerKey, pe *pendingEntry, pkt *packet.ParsedFrame) {
-	if s.cfg.FallbackAddr == "" {
+	if s.currentRuntimeCfg().fallbackAddr == "" {
 		return
 	}
 
@@ -195,7 +195,7 @@ func (s *ServerConn) sendFallbackACK(fp *fallbackPeer) {
 	} else {
 		n = fp.tpl.BuildACKWithWindow(buf[:], seq, ack, win, uint16(fp.ipID.Add(1)))
 	}
-	_ = s.link.WritePacketData(buf[:n])
+	_ = s.writeLinkPacket(buf[:n])
 	s.pool.Put(buf)
 }
 
@@ -214,7 +214,7 @@ func (s *ServerConn) sendFallbackFIN(fp *fallbackPeer) {
 		n, err = fp.tpl.BuildDataFrameWithOpts(buf[:], 0, seq, ack, packet.FlagFIN|packet.FlagACK, win, uint16(fp.ipID.Add(1)))
 	}
 	if err == nil {
-		_ = s.link.WritePacketData(buf[:n])
+		_ = s.writeLinkPacket(buf[:n])
 	}
 	s.pool.Put(buf)
 }
@@ -253,7 +253,7 @@ func (s *ServerConn) sendFallbackData(fp *fallbackPeer, data []byte) {
 			frameLen, err = fp.tpl.BuildDataFrameWithOpts(buf[:], n, seq, ack, flags, win, uint16(fp.ipID.Add(1)))
 		}
 		if err == nil {
-			_ = s.link.WritePacketData(buf[:frameLen])
+			_ = s.writeLinkPacket(buf[:frameLen])
 		}
 		s.pool.Put(buf)
 	}
@@ -324,8 +324,9 @@ func (s *ServerConn) runFallback(fp *fallbackPeer) {
 	dialCtx, dialCancel := context.WithTimeout(context.Background(), fallbackDialTimeout)
 	go s.cancelFallbackDialOnClose(fp, dialCtx, dialCancel)
 
-	dialer := netbind.NewDialer(fallbackDialTimeout, s.cfg.OutboundInterface)
-	up, err := dialer.DialContext(dialCtx, "tcp", s.cfg.FallbackAddr)
+	rc := s.currentRuntimeCfg()
+	dialer := netbind.NewDialer(fallbackDialTimeout, rc.outboundInterface)
+	up, err := dialer.DialContext(dialCtx, "tcp", rc.fallbackAddr)
 	dialCancel()
 	if err != nil {
 		s.sendFallbackFIN(fp)

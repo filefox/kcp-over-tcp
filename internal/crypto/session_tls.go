@@ -4,7 +4,7 @@ import (
 	"encoding/binary"
 	"math"
 
-	"kcp-over-tcp/internal/packet"
+	"kot/internal/packet"
 )
 
 // sealTLSHeaderSegmentLocked seals an enveloped payload into a TLS 1.3 Application Data
@@ -58,13 +58,20 @@ func (s *SessionCipher) sealTLSContSegmentLocked(dst, env []byte, segLen int, de
 	return counter
 }
 
-func (s *SessionCipher) sealTLSInto(dst []byte, plaintext []byte) (int, error) {
+func (s *SessionCipher) sealTLSTypedInto(dst []byte, frameKind byte, plaintext []byte) (int, error) {
 	s.txMu.Lock()
 	if s.txCounter == math.MaxUint64 {
 		s.txMu.Unlock()
 		return 0, ErrCounterExhausted
 	}
-	pt, ok := s.wrapV2Locked(plaintext)
+	var pt []byte
+	var ok bool
+	if frameKind == FrameKindDatagram || frameKind == FrameKindDatagramFEC {
+		// Keep datagrams lean (no extra bulk padding that could trip size cliffs).
+		pt, ok = s.wrapV2KindWithPadLocked(frameKind, plaintext, 0)
+	} else {
+		pt, ok = s.wrapV2KindLocked(frameKind, plaintext)
+	}
 	if !ok {
 		s.txMu.Unlock()
 		return 0, ErrDstTooSmall
@@ -321,11 +328,11 @@ func (s *SessionCipher) prepareTLSContLocked(framePayload []byte) uint64 {
 	return binary.BigEndian.Uint64(s.rxAAD[5:13])
 }
 
-func (s *SessionCipher) openTLSInto(dst []byte, framePayload []byte) ([]byte, error) {
+func (s *SessionCipher) openTLSTypedInto(dst []byte, framePayload []byte) ([]byte, byte, error) {
 	const minContLen = 8 + packet.AEADTagLen                      // 24B
 	const minHdrLen = packet.TLSDataHeaderLen + packet.AEADTagLen // 29B
 	if len(framePayload) < minContLen {
-		return nil, ErrInvalidDataFrame
+		return nil, 0, ErrInvalidDataFrame
 	}
 
 	s.rxMu.Lock()
@@ -336,7 +343,7 @@ func (s *SessionCipher) openTLSInto(dst []byte, framePayload []byte) ([]byte, er
 	if recLen, counter, ok := s.prepareTLSHeaderCandidateLocked(framePayload); ok {
 		if cap(dst) < len(framePayload)-minHdrLen {
 			s.rxMu.Unlock()
-			return nil, ErrDstTooSmall
+			return nil, 0, ErrDstTooSmall
 		}
 		if s.rxWindow.Check(counter) {
 			fillNonce(&s.rxNonce, &s.rxIV, counter)
@@ -346,41 +353,41 @@ func (s *SessionCipher) openTLSInto(dst []byte, framePayload []byte) ([]byte, er
 				if recLen > len(framePayload)-packet.TLSRecordHeaderLen {
 					s.recordRxContLen(len(framePayload) - packet.TLSRecordHeaderLen)
 				}
-				return unwrapV2Envelope(plain)
+				return unwrapV2EnvelopeTyped(plain)
 			}
 		} else if recLen == len(framePayload)-packet.TLSRecordHeaderLen {
 			// Exact standalone record with replayed counter.
 			s.rxMu.Unlock()
-			return nil, ErrReplay
+			return nil, 0, ErrReplay
 		}
 	}
 
 	// Fast path 2: Continuation segment of a virtual multi-segment TLS record (no 5B prefix).
 	if cap(dst) < len(framePayload)-minContLen {
 		s.rxMu.Unlock()
-		return nil, ErrDstTooSmall
+		return nil, 0, ErrDstTooSmall
 	}
 	counter := s.prepareTLSContLocked(framePayload)
 	if !s.rxWindow.Check(counter) {
 		s.rxMu.Unlock()
-		return nil, ErrReplay
+		return nil, 0, ErrReplay
 	}
 	fillNonce(&s.rxNonce, &s.rxIV, counter)
 	plain, err := s.rxAEAD.Open(dst[:0], s.rxNonce[:], framePayload[8:], s.rxAAD[:])
 	if err != nil {
 		s.rxMu.Unlock()
-		return nil, err
+		return nil, 0, err
 	}
 	s.rxWindow.Accept(counter)
 	s.rxMu.Unlock()
 	s.recordRxContLen(len(framePayload))
-	return unwrapV2Envelope(plain)
+	return unwrapV2EnvelopeTyped(plain)
 }
 
-func (s *SessionCipher) openTLSInPlace(framePayload []byte) (int, int, error) {
+func (s *SessionCipher) openTLSTypedInPlace(framePayload []byte) (int, int, byte, error) {
 	const minContLen = 8 + packet.AEADTagLen // 24B
 	if len(framePayload) < minContLen {
-		return 0, 0, ErrInvalidDataFrame
+		return 0, 0, 0, ErrInvalidDataFrame
 	}
 
 	s.rxMu.Lock()
@@ -398,14 +405,14 @@ func (s *SessionCipher) openTLSInPlace(framePayload []byte) (int, int, error) {
 				if recLen > len(framePayload)-packet.TLSRecordHeaderLen {
 					s.recordRxContLen(len(framePayload) - packet.TLSRecordHeaderLen)
 				}
-				return unwrapV2EnvelopeOffsets(framePayload, 13, len(plain))
+				return unwrapV2EnvelopeTypedOffsets(framePayload, 13, len(plain))
 			}
 			// In-place Open mutated framePayload[13:], so we must not fall through.
 			s.rxMu.Unlock()
-			return 0, 0, ErrInvalidDataFrame
+			return 0, 0, 0, ErrInvalidDataFrame
 		} else if recLen == len(framePayload)-packet.TLSRecordHeaderLen {
 			s.rxMu.Unlock()
-			return 0, 0, ErrReplay
+			return 0, 0, 0, ErrReplay
 		}
 	}
 
@@ -413,16 +420,16 @@ func (s *SessionCipher) openTLSInPlace(framePayload []byte) (int, int, error) {
 	counter := s.prepareTLSContLocked(framePayload)
 	if !s.rxWindow.Check(counter) {
 		s.rxMu.Unlock()
-		return 0, 0, ErrReplay
+		return 0, 0, 0, ErrReplay
 	}
 	fillNonce(&s.rxNonce, &s.rxIV, counter)
 	plain, err := s.rxAEAD.Open(framePayload[8:8], s.rxNonce[:], framePayload[8:], s.rxAAD[:])
 	if err != nil {
 		s.rxMu.Unlock()
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	s.rxWindow.Accept(counter)
 	s.rxMu.Unlock()
 	s.recordRxContLen(len(framePayload))
-	return unwrapV2EnvelopeOffsets(framePayload, 8, len(plain))
+	return unwrapV2EnvelopeTypedOffsets(framePayload, 8, len(plain))
 }

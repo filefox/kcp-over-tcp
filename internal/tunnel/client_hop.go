@@ -1,0 +1,239 @@
+package tunnel
+
+import (
+	"context"
+	"time"
+
+	kcp "github.com/xtaci/kcp-go/v5"
+	"github.com/xtaci/smux"
+
+	"kot/pkg/transport"
+)
+
+type drainingSlotSession struct {
+	pktSess    transport.PacketSession
+	streamSess transport.StreamSession
+	paced      *PacedPacketConn
+	kcpSess    *kcp.UDPSession
+	smuxSess   *smux.Session
+	since      time.Time
+}
+
+func (d *drainingSlotSession) close() {
+	if d.smuxSess != nil {
+		_ = d.smuxSess.Close()
+		d.smuxSess = nil
+	}
+	if d.kcpSess != nil {
+		_ = d.kcpSess.Close()
+		d.kcpSess = nil
+	}
+	if d.pktSess != nil {
+		_ = d.pktSess.Close()
+		d.pktSess = nil
+	}
+	if d.streamSess != nil {
+		_ = d.streamSess.Close()
+		d.streamSess = nil
+	}
+}
+
+func (p *ClientPool) scheduleSlotHop(now time.Time) (hopAt time.Time, byteLimit uint64) {
+	cfg := p.currentCfg()
+	lo := cfg.PortHop.MinInterval
+	hi := cfg.PortHop.MaxInterval
+	if lo <= 0 {
+		lo = 20 * time.Second
+	}
+	if hi < lo {
+		hi = lo
+	}
+	dur := lo
+	if hi > lo {
+		dur += time.Duration(cryptoRandIntn(int((hi-lo)/time.Millisecond)+1)) * time.Millisecond
+	}
+	hopAt = now.Add(dur)
+	mb := cfg.PortHop.MaxBytesMB
+	if mb <= 0 {
+		mb = 128
+	}
+	baseBytes := uint64(mb) * 1024 * 1024
+	jitter := uint64(75 + cryptoRandIntn(51)) // 75%..125%
+	byteLimit = (baseBytes * jitter) / 100
+	return hopAt, byteLimit
+}
+
+func (p *ClientPool) enqueueDrainingSession(ds drainingSlotSession) {
+	if ds.smuxSess == nil || ds.smuxSess.IsClosed() || ds.smuxSess.NumStreams() == 0 {
+		ds.close()
+		return
+	}
+	p.drainingMu.Lock()
+	p.drainingList = append(p.drainingList, ds)
+	p.drainingMu.Unlock()
+}
+
+func (p *ClientPool) reapDrainingSessions(now time.Time) {
+	p.drainingMu.Lock()
+	if len(p.drainingList) == 0 {
+		p.drainingMu.Unlock()
+		return
+	}
+	keep := p.drainingList[:0]
+	var toClose []drainingSlotSession
+	for _, ds := range p.drainingList {
+		if ds.smuxSess == nil || ds.smuxSess.IsClosed() || ds.smuxSess.NumStreams() == 0 || now.Sub(ds.since) >= slotDrainAbortAfter {
+			toClose = append(toClose, ds)
+			continue
+		}
+		keep = append(keep, ds)
+	}
+	p.drainingList = keep
+	p.drainingMu.Unlock()
+	for _, ds := range toClose {
+		ds.close()
+	}
+}
+
+func (p *ClientPool) closeAllDrainingSessions() {
+	p.drainingMu.Lock()
+	all := p.drainingList
+	p.drainingList = nil
+	p.drainingMu.Unlock()
+	for _, ds := range all {
+		ds.close()
+	}
+}
+
+// maybeHopPorts checks active slots for time/byte-triggered port hopping.
+// Supports both zero-downtime in-place HopPort (UDP/H3-Masquerade) and
+// make-before-break replacement (Fake-TCP) with zero dropped streams.
+func (p *ClientPool) maybeHopPorts(ctx context.Context, now time.Time) {
+	cfg := p.currentCfg()
+	target := p.target.Load()
+	if p.isClosed() || target == nil || target.ports == nil {
+		return
+	}
+	totalPorts := target.ports.TotalPorts()
+	if totalPorts < 2 || !cfg.PortHop.EffectiveEnabled(totalPorts) {
+		return
+	}
+	for _, slot := range p.slots {
+		if p.isClosed() {
+			return
+		}
+		p.maybeHopSingleSlot(ctx, target, slot, now)
+	}
+}
+
+func (p *ClientPool) maybeHopSingleSlot(ctx context.Context, target *poolTarget, slot *poolSlot, now time.Time) {
+	slot.mu.Lock()
+	if !slot.isHealthyLocked() || slot.draining.Load() || slot.hopping.Load() {
+		slot.mu.Unlock()
+		return
+	}
+	if slot.hopAt.IsZero() {
+		slot.hopAt, slot.hopByteLimit = p.scheduleSlotHop(now)
+		slot.mu.Unlock()
+		return
+	}
+	dueTime := !now.Before(slot.hopAt)
+	dueBytes := slot.hopByteLimit > 0 && slot.hopBytes.Load() >= slot.hopByteLimit
+	if !dueTime && !dueBytes {
+		slot.mu.Unlock()
+		return
+	}
+	curPort := slot.port
+	pktSess := slot.pktSess
+	canInPlace := pktSess != nil && slot.caps.SupportsPortHop
+	slot.hopping.Store(true)
+	slot.mu.Unlock()
+
+	defer slot.hopping.Store(false)
+
+	nextPort := target.ports.pickHopPort(curPort, now)
+	if nextPort == 0 || nextPort == curPort {
+		return
+	}
+
+	// Fast path: in-place UDP socket/remote port migration (zero reconnect, zero drain).
+	if canInPlace {
+		hctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		err := pktSess.HopPort(hctx, nextPort)
+		cancel()
+		if err == nil {
+			target.ports.recordSuccess(nextPort, now)
+			slot.mu.Lock()
+			slot.port = nextPort
+			slot.hopBytes.Store(0)
+			slot.hopAt, slot.hopByteLimit = p.scheduleSlotHop(time.Now())
+			slot.mu.Unlock()
+			p.logf("[port-hop] node=%s slot[%d] in-place hop %d -> %d", p.currentServerAddr(), slot.slotIdx, curPort, nextPort)
+			return
+		}
+		target.ports.recordFail(nextPort, now)
+	}
+
+	// Make-Before-Break path (Fake-TCP): dial the replacement session without locking
+	// or closing the old slot, swap atomically, and gracefully drain the old session.
+	dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	res, err := p.dialTargetPort(dctx, target, nextPort)
+	cancel()
+	if err != nil {
+		target.ports.recordFail(nextPort, time.Now())
+		return
+	}
+	target.ports.recordSuccess(nextPort, time.Now())
+	if p.isClosed() || p.target.Load() != target {
+		_ = res.Close()
+		return
+	}
+
+	paced, kcpSess, smuxSess, err := p.buildSlotSessionFromResult(res)
+	if err != nil {
+		_ = res.Close()
+		return
+	}
+
+	p.drainWarmEntriesForSlot(slot)
+	nowSwap := time.Now()
+	slot.mu.Lock()
+	old := drainingSlotSession{
+		pktSess:    slot.pktSess,
+		streamSess: slot.streamSess,
+		paced:      slot.paced,
+		kcpSess:    slot.kcpSess,
+		smuxSess:   slot.smuxSess,
+		since:      nowSwap,
+	}
+	slot.pktSess = res.Packet
+	slot.streamSess = res.Stream
+	slot.caps = res.Caps
+	slot.paced = paced
+	slot.kcpSess = kcpSess
+	slot.smuxSess = smuxSess
+	slot.port = nextPort
+	slot.draining.Store(false)
+	slot.drainSince = time.Time{}
+	slot.outlierSince = time.Time{}
+	slot.hasSession.Store(true)
+	slot.dialedAt = nowSwap
+	slot.rotateAfter = nextSlotRotateAfter(time.Duration(p.slotRotateMinAge.Load()))
+	slot.hopBytes.Store(0)
+	slot.hopAt, slot.hopByteLimit = p.scheduleSlotHop(nowSwap)
+	slot.lastStreamAt.Store(nowSwap.UnixNano())
+	slot.mu.Unlock()
+
+	p.launchSlotInitAndWatch(slot, res, paced, kcpSess, smuxSess)
+	p.enqueueDrainingSession(old)
+	p.kickWarm()
+	p.logf("[port-hop] node=%s slot[%d] make-before-break hop %d -> %d (old_streams=%d)",
+		p.currentServerAddr(), slot.slotIdx, curPort, nextPort, safeStreamCount(old.smuxSess))
+}
+
+func safeStreamCount(ss *smux.Session) int {
+	if ss == nil {
+		return 0
+	}
+	return ss.NumStreams()
+}

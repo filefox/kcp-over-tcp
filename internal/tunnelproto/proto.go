@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"sync"
 
-	"kcp-over-tcp/internal/proxyutil"
+	"kot/internal/proxyutil"
 )
 
 const (

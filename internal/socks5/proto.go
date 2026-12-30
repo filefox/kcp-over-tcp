@@ -9,8 +9,8 @@ import (
 	"net/netip"
 	"strconv"
 
-	"kcp-over-tcp/internal/proxyutil"
-	"kcp-over-tcp/internal/tunnelproto"
+	"kot/internal/proxyutil"
+	"kot/internal/tunnelproto"
 )
 
 const (

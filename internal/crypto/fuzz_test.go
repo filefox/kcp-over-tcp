@@ -6,7 +6,7 @@ import (
 	"math"
 	"testing"
 
-	"kcp-over-tcp/internal/packet"
+	"kot/internal/packet"
 )
 
 func FuzzTLSHandshakeParsers(f *testing.F) {

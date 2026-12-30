@@ -7,7 +7,7 @@ import (
 
 func (hp *hostPacer) computeBBRDrainTimingLocked(reason string, netSRTT int32, srttInflated, fromStartup, wasColdBulkResume bool) (gain float64, drainDur, cruiseDur time.Duration) {
 	excessMs := max(netSRTT-hp.minSRTTMs, 30)
-	gentlePolicerDrain := !srttInflated && (reason == "loss-overload" || reason == "policer-down")
+	gentlePolicerDrain := !srttInflated && (reason == "loss-overload" || reason == "policer-down" || reason == "burst-policer")
 	switch {
 	case gentlePolicerDrain:
 		gain = 0.85
@@ -34,7 +34,9 @@ func (hp *hostPacer) computeBBRDrainTimingLocked(reason string, netSRTT int32, s
 		}
 		drainDur = clampDuration(drainDur, 350*time.Millisecond, 2500*time.Millisecond)
 	}
-	if fromStartup || wasColdBulkResume {
+	if reason == "burst-policer" {
+		cruiseDur = clampDuration(drainDur+time.Duration(hp.capConfirmCount)*5*time.Second, 10*time.Second, 20*time.Second)
+	} else if fromStartup || wasColdBulkResume {
 		cruiseDur = clampDuration(drainDur+2500*time.Millisecond, 3*time.Second, 5*time.Second)
 	} else {
 		cruiseDur = clampDuration(drainDur+time.Duration(hp.capConfirmCount)*4*time.Second, 5*time.Second, 16*time.Second)
@@ -56,7 +58,7 @@ func (hp *hostPacer) resolveBBRDrainBottleneckLocked(w *windowState, reason stri
 			bottle = hp.effectiveTargetBps * 0.85
 		}
 	}
-	if validBottle && (reason == "loss-overload" || reason == "policer-down" || reason == "policer-overrun") {
+	if validBottle && (reason == "loss-overload" || reason == "policer-down" || reason == "policer-overrun" || reason == "burst-policer") {
 		hp.bwFilter.Reset(w.now, bottle)
 		hp.peakDelivWireBps = bottle
 		hp.peakDelivAt = w.now
@@ -109,12 +111,20 @@ func (p *PacedPacketConn) enterBBRDrainLocked(hp *hostPacer, w *windowState, rea
 	var validBottle, originLimitedBloat bool
 	bottle, validBottle, originLimitedBloat = hp.resolveBBRDrainBottleneckLocked(w, reason, bottle, allowPeakFallback, fromStartup, wasIdleResetStartup, wasColdBulkResume)
 
-	strongPolicer := reason == "policer-overrun" &&
-		(w.retransLoss >= 0.15 || w.sampleLoss >= 0.15 || (w.peerLossFresh && hp.peerRawLoss >= 0.25))
+	isBurstPolicer := reason == "burst-policer"
+	strongPolicer := isBurstPolicer || (reason == "policer-overrun" &&
+		(w.retransLoss >= 0.15 || w.sampleLoss >= 0.15 || (w.peerLossFresh && hp.peerRawLoss >= 0.25)))
 	pinCap := validBottle && !wasColdBulkResume && !originLimitedBloat &&
 		(strongPolicer || !(fromStartup && hp.ceilingTargetBps > 0 && bottle < hp.ceilingTargetBps*0.25))
 	if pinCap {
-		if hp.knownWireCapBps > 0 && bottle >= hp.knownWireCapBps*0.85 && bottle <= hp.knownWireCapBps*1.15 {
+		if isBurstPolicer {
+			if hp.capConfirmCount < 4 {
+				hp.capConfirmCount++
+			}
+			if hp.capConfirmCount < 2 {
+				hp.capConfirmCount = 2
+			}
+		} else if hp.knownWireCapBps > 0 && bottle >= hp.knownWireCapBps*0.85 && bottle <= hp.knownWireCapBps*1.15 {
 			if hp.capConfirmCount < 4 {
 				hp.capConfirmCount++
 			}
@@ -125,7 +135,11 @@ func (p *PacedPacketConn) enterBBRDrainLocked(hp *hostPacer, w *windowState, rea
 		hp.capConfirmCount = 0
 	}
 
-	newTarget := clampFloat64(bottle*0.98, w.floorBps, w.probeMax)
+	targetScale := 0.98
+	if isBurstPolicer {
+		targetScale = 0.95
+	}
+	newTarget := clampFloat64(bottle*targetScale, w.floorBps, w.probeMax)
 	oldMbps := bpsToMbps(hp.effectiveTargetBps)
 	newMbps := bpsToMbps(newTarget)
 	hp.effectiveTargetBps = newTarget
@@ -643,6 +657,9 @@ func (p *PacedPacketConn) stepProbeCruiseLocked(hp *hostPacer, w *windowState) {
 			hp.probeUpDelivCnt = 0
 			hp.probeUpMaxSentBps = 0
 			hp.fate.ResetProbe()
+			hp.burstPolicer.resetEpisode()
+			hp.burstPolicer.episodeActive = true
+			hp.burstPolicer.episodeStartAt = w.now
 		}
 	}
 }
@@ -874,6 +891,9 @@ func (p *PacedPacketConn) rejectProbeUpLocked(hp *hostPacer, w *windowState, avg
 	if capBase <= 0 {
 		capBase = avgUp
 	}
+	if isPolicer && avgUp >= w.floorBps && avgUp < capBase*0.70 {
+		capBase = avgUp
+	}
 	capBase = clampFloat64(capBase, w.floorBps, w.probeMax)
 	if hp.effectiveTargetBps > 0 && capBase > hp.effectiveTargetBps {
 		capBase = hp.effectiveTargetBps
@@ -919,6 +939,17 @@ func (p *PacedPacketConn) stepProbeUpLocked(hp *hostPacer, w *windowState, coldB
 	upDur := 350 * time.Millisecond
 	if hp.lastSRTTMs > 0 {
 		upDur = clampDuration(time.Duration(hp.lastSRTTMs)*3*time.Millisecond, 350*time.Millisecond, 1000*time.Millisecond)
+	}
+	if hp.burstPolicer.detected && hp.knownWireCapBps > 0 && w.now.Sub(hp.burstPolicer.detectedAt) < 5*time.Minute {
+		probeWire := hp.effectiveTargetBps * hp.probeGain
+		if probeWire > hp.burstPolicer.steadyCapBps*1.05 {
+			extra := max(probeWire-hp.burstPolicer.steadyCapBps, 1)
+			drainSec := hp.burstPolicer.estBucketBytes / extra
+			minUp := clampDuration(time.Duration(drainSec*1000)*time.Millisecond, 500*time.Millisecond, 2500*time.Millisecond)
+			if minUp > upDur {
+				upDur = minUp
+			}
+		}
 	}
 	rttCongested := w.srttInflated && !w.losslessRate && !w.reverseOnlyRTT
 	if !rttCongested && w.now.Sub(hp.probeStartAt) < upDur {
@@ -1008,6 +1039,117 @@ func (p *PacedPacketConn) stepBBRProbeBWLocked(hp *hostPacer, w *windowState, es
 	return false
 }
 
+func (hp *hostPacer) observeBurstPolicerLocked(w *windowState, obsSamples, obsLost uint64) (triggered bool, steadyCapBps float64) {
+	ep := &hp.burstPolicer
+	inProbeUp := hp.bbrState == bbrProbeBW && hp.probeSubState == probeUp
+	inStartup := hp.bbrState == bbrStartup
+	inCruiseEp := hp.bbrState == bbrProbeBW && hp.probeSubState == probeCruise && ep.episodeActive
+	if !inStartup && !inProbeUp && !inCruiseEp {
+		return false, 0
+	}
+
+	obsLoss := max(w.retransLoss, w.sampleLoss)
+	if obsSamples >= 16 {
+		if f := float64(obsLost) / float64(obsSamples); f > obsLoss {
+			obsLoss = f
+		}
+	}
+	if w.peerLossFresh && hp.peerRawLoss > obsLoss {
+		obsLoss = hp.peerRawLoss
+	}
+	stepLoss := obsLoss
+	if hp.randomLossProven {
+		stepLoss = max(obsLoss-hp.randomLossEst, 0)
+	}
+
+	// Phase 1: Track short high-delivery burst episode while loss stays below the step threshold.
+	if stepLoss < 0.15 && w.isBulkWindow && w.estBottleWireBps >= w.floorBps {
+		if !ep.episodeActive {
+			ep.episodeActive = true
+			ep.episodeStartAt = w.now
+			ep.peakDelivBps = w.estBottleWireBps
+			ep.peakDelivAt = w.now
+			ep.peakSendBps = w.curSentWireBps
+			ep.burstBytes = w.estBottleWireBps * w.elapsedSec
+			ep.cliffStreak = 0
+			ep.cliffDelivSum = 0
+			ep.cliffDelivCnt = 0
+			ep.cliffStartAt = time.Time{}
+			return false, 0
+		}
+		if w.now.Sub(ep.episodeStartAt) > 4*time.Second && ep.cliffStreak == 0 {
+			// High rate sustained cleanly >4s: genuine high-bandwidth path, not a burst bucket.
+			ep.resetEpisode()
+			return false, 0
+		}
+		if w.estBottleWireBps > ep.peakDelivBps {
+			ep.peakDelivBps = w.estBottleWireBps
+			ep.peakDelivAt = w.now
+		}
+		if w.curSentWireBps > ep.peakSendBps {
+			ep.peakSendBps = w.curSentWireBps
+		}
+		ep.burstBytes += w.estBottleWireBps * w.elapsedSec
+		ep.cliffStreak = 0
+		ep.cliffDelivSum = 0
+		ep.cliffDelivCnt = 0
+		ep.cliffStartAt = time.Time{}
+		return false, 0
+	}
+
+	// Phase 2: Detect step physical loss (>15%) + >=2.0x delivery cliff after burst exhaustion.
+	if !ep.episodeActive || ep.peakDelivBps < w.floorBps*2.0 {
+		return false, 0
+	}
+	inWindow := w.now.Sub(ep.episodeStartAt) >= 250*time.Millisecond && w.now.Sub(ep.peakDelivAt) <= 3500*time.Millisecond
+	highSend := (w.isBulkWindow || w.retransLoss >= 0.35) &&
+		w.curSentWireBps >= w.estBottleWireBps*1.45 &&
+		(w.curSentWireBps >= hp.wireBps*0.60 || (ep.peakSendBps > 0 && w.curSentWireBps >= ep.peakSendBps*0.60))
+	stepCliff := stepLoss > 0.15 &&
+		(w.sampleLoss >= 0.12 || w.retransLoss >= 0.15 || (w.peerLossFresh && hp.peerRawLoss > 0.15)) &&
+		w.estBottleWireBps <= ep.peakDelivBps/2.0
+	if !inWindow || !highSend || !stepCliff {
+		if w.now.Sub(ep.peakDelivAt) > 3500*time.Millisecond {
+			ep.resetEpisode()
+		}
+		return false, 0
+	}
+	if ep.cliffStreak == 0 {
+		ep.cliffStartAt = w.now
+	}
+	ep.cliffStreak++
+	steadySample := max(w.estBottleWireBps, w.floorBps)
+	ep.cliffDelivSum += steadySample
+	ep.cliffDelivCnt++
+	if ep.cliffStreak < 2 {
+		return false, 0
+	}
+
+	steadyCap := ep.cliffDelivSum / float64(ep.cliffDelivCnt)
+	if w.estBottleWireBps >= w.floorBps && steadySample < steadyCap {
+		// The first cliff window often straddles burst-bucket exhaustion (mixing
+		// burst-rate tail with steady-rate delivery); prefer the lower settled
+		// post-exhaustion sample when it carries real delivery.
+		steadyCap = steadySample
+	}
+	steadyCap = clampFloat64(steadyCap, w.floorBps, w.probeMax)
+	burstDur := ep.cliffStartAt.Sub(ep.episodeStartAt).Seconds()
+	if burstDur <= 0 {
+		burstDur = ep.peakDelivAt.Sub(ep.episodeStartAt).Seconds()
+	}
+	if burstDur < 0.1 {
+		burstDur = 0.1
+	}
+	estBucket := max(ep.burstBytes-steadyCap*burstDur, (ep.peakDelivBps-steadyCap)*burstDur)
+	ep.detected = true
+	ep.steadyCapBps = steadyCap
+	ep.estBucketBytes = clampFloat64(estBucket, 64*1024, 128*1024*1024)
+	ep.detectedAt = w.now
+	ep.confirmCount++
+	ep.resetEpisode()
+	return true, steadyCap
+}
+
 func (p *PacedPacketConn) runBBRStateMachineLocked(hp *hostPacer, w *windowState, cleanCond bool, fecChg *fecChange, tuneChg *autoTuneChange) {
 	var obsSamples, obsLost uint64
 	if hp.peerRawLossValid && hp.peerWinInit {
@@ -1052,6 +1194,29 @@ func (p *PacedPacketConn) runBBRStateMachineLocked(hp *hostPacer, w *windowState
 		warmDur = clampDuration(time.Duration(hp.minSRTTMs)*8*time.Millisecond, 1200*time.Millisecond, 2500*time.Millisecond)
 	}
 	coldBulkResume := !hp.bulkResumedAt.IsZero() && w.now.Sub(hp.bulkResumedAt) < warmDur
+
+	if triggered, steadyCap := hp.observeBurstPolicerLocked(w, obsSamples, obsLost); triggered {
+		hp.bwFilter.Reset(w.now, steadyCap)
+		hp.peakDelivWireBps = steadyCap
+		hp.peakDelivAt = w.now
+		hp.probeCruiseDelivEWMA = steadyCap
+		if hp.burstLearnedBps > steadyCap {
+			hp.burstLearnedBps = steadyCap
+		}
+		if hp.maxDeliveredBps > steadyCap {
+			hp.maxDeliveredBps = steadyCap
+		}
+		hp.policerCapActive = true
+		hp.fecPolicerCapUntil = w.now.Add(20 * time.Second)
+		capPct := policerFECCapPctLocked(hp)
+		hp.fecPolicerCapPct = capPct
+		if curPct := int(hp.activeFECPct.Load()); curPct > capPct {
+			p.setActiveFECLocked(hp, capPct)
+			*fecChg = fecChange{oldPct: curPct, newPct: capPct, reason: "policer-cap", loss: w.sampleLoss}
+		}
+		p.enterBBRDrainLocked(hp, w, "burst-policer", steadyCap, false, coldBulkResume, tuneChg)
+		return
+	}
 
 	var queueBackedOff bool
 	switch hp.bbrState {

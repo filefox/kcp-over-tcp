@@ -16,38 +16,84 @@ func nftBaseTableChains(table string) []string {
 	}
 }
 
-func nftPortExpr(ports []uint16) string {
-	if len(ports) == 1 {
-		return strconv.Itoa(int(ports[0]))
+func nftPortRangeExpr(ranges []PortRange) string {
+	if len(ranges) == 1 {
+		r := ranges[0]
+		if r.Start == r.End {
+			return strconv.Itoa(int(r.Start))
+		}
+		return fmt.Sprintf("%d-%d", r.Start, r.End)
 	}
-	parts := make([]string, len(ports))
-	for i, p := range ports {
-		parts[i] = strconv.Itoa(int(p))
+	parts := make([]string, len(ranges))
+	for i, r := range ranges {
+		if r.Start == r.End {
+			parts[i] = strconv.Itoa(int(r.Start))
+		} else {
+			parts[i] = fmt.Sprintf("%d-%d", r.Start, r.End)
+		}
 	}
 	return "{ " + strings.Join(parts, ", ") + " }"
 }
 
-// iptPortMatchChunks splits ports into iptables-compatible match flags
-// (using plain --dport/--sport for 1 port, or -m multiport in chunks of 15).
-func iptPortMatchChunks(dir string, ports []uint16) []string {
-	if len(ports) == 1 {
-		return []string{fmt.Sprintf("--%s %d", dir, ports[0])}
+// iptPortRangeMatchChunks splits port ranges into iptables-compatible flags
+// respecting xt_multiport's 15-slot ceiling (each lo:hi range consumes 2 slots).
+func iptPortRangeMatchChunks(dir string, ranges []PortRange) []string {
+	if len(ranges) == 1 {
+		r := ranges[0]
+		if r.Start == r.End {
+			return []string{fmt.Sprintf("--%s %d", dir, r.Start)}
+		}
+		return []string{fmt.Sprintf("--%s %d:%d", dir, r.Start, r.End)}
 	}
-	const maxPerMultiport = 15
+	const maxSlotsPerMultiport = 15
 	var out []string
-	for i := 0; i < len(ports); i += maxPerMultiport {
-		chunk := ports[i:min(i+maxPerMultiport, len(ports))]
-		if len(chunk) == 1 {
-			out = append(out, fmt.Sprintf("--%s %d", dir, chunk[0]))
-			continue
+	var cur []string
+	curSlots := 0
+	flush := func() {
+		if len(cur) == 0 {
+			return
 		}
-		parts := make([]string, len(chunk))
-		for j, p := range chunk {
-			parts[j] = strconv.Itoa(int(p))
+		if len(cur) == 1 {
+			out = append(out, fmt.Sprintf("--%s %s", dir, cur[0]))
+		} else {
+			out = append(out, fmt.Sprintf("-m multiport --%ss %s", dir, strings.Join(cur, ",")))
 		}
-		out = append(out, fmt.Sprintf("-m multiport --%ss %s", dir, strings.Join(parts, ",")))
+		cur = nil
+		curSlots = 0
 	}
+	for _, r := range ranges {
+		slots := 1
+		tok := strconv.Itoa(int(r.Start))
+		if r.Start < r.End {
+			slots = 2
+			tok = fmt.Sprintf("%d:%d", r.Start, r.End)
+		}
+		if curSlots+slots > maxSlotsPerMultiport {
+			flush()
+		}
+		cur = append(cur, tok)
+		curSlots += slots
+	}
+	flush()
 	return out
+}
+
+func nftPortExpr(ports []uint16) string {
+	ranges, err := coalescePortsToRanges(ports)
+	if err != nil {
+		return ""
+	}
+	return nftPortRangeExpr(ranges)
+}
+
+// iptPortMatchChunks splits ports into iptables-compatible match flags
+// (using plain --dport/--sport for 1 port/range, or -m multiport in chunks of 15 slots).
+func iptPortMatchChunks(dir string, ports []uint16) []string {
+	ranges, err := coalescePortsToRanges(ports)
+	if err != nil {
+		return nil
+	}
+	return iptPortRangeMatchChunks(dir, ranges)
 }
 
 func (li listenIPInfo) nftAddrMatch() (inMatch, outMatch string) {
@@ -78,14 +124,14 @@ func (li listenIPInfo) iptBinaries() []string {
 	return []string{"iptables"}
 }
 
-func renderLinuxServerRules(listenIP string, normPorts []uint16, backend string) ([]string, error) {
+func renderLinuxServerRangeRules(listenIP string, ranges []PortRange, backend string) ([]string, error) {
 	li, err := parseListenIP(listenIP)
 	if err != nil {
 		return nil, fmt.Errorf("server mode %w", err)
 	}
 	switch backend {
 	case "nftables":
-		pExpr := nftPortExpr(normPorts)
+		pExpr := nftPortRangeExpr(ranges)
 		rules := nftBaseTableChains(nftTableName)
 		return append(rules,
 			fmt.Sprintf("nft add rule inet %s raw_prerouting tcp dport %s notrack", nftTableName, pExpr),
@@ -94,8 +140,8 @@ func renderLinuxServerRules(listenIP string, normPorts []uint16, backend string)
 			fmt.Sprintf("nft add rule inet %s filter_output tcp sport %s tcp flags '&' rst == rst drop", nftTableName, pExpr),
 		), nil
 	case "iptables":
-		dChunks := iptPortMatchChunks("dport", normPorts)
-		sChunks := iptPortMatchChunks("sport", normPorts)
+		dChunks := iptPortRangeMatchChunks("dport", ranges)
+		sChunks := iptPortRangeMatchChunks("sport", ranges)
 		var out []string
 		for _, bin := range li.iptBinaries() {
 			for _, dc := range dChunks {
@@ -115,6 +161,14 @@ func renderLinuxServerRules(listenIP string, normPorts []uint16, backend string)
 	default:
 		return nil, fmt.Errorf("unsupported linux backend %q (expected iptables or nftables)", backend)
 	}
+}
+
+func renderLinuxServerRules(listenIP string, normPorts []uint16, backend string) ([]string, error) {
+	ranges, err := coalescePortsToRanges(normPorts)
+	if err != nil {
+		return nil, err
+	}
+	return renderLinuxServerRangeRules(listenIP, ranges, backend)
 }
 
 func renderLinuxRules(mode, serverIP string, serverPort uint16, backend string) ([]string, error) {
@@ -160,8 +214,8 @@ func renderLinuxRules(mode, serverIP string, serverPort uint16, backend string) 
 // RenderSharePortRules returns Linux firewall commands for kernel-native port sharing
 // (share_port: true), allowing an existing TCP service on port (e.g. Caddy on :443) to
 // keep handling all unauthenticated traffic natively in the kernel while diverting only
-// authenticated kcp-over-tcp flows to rawlink. Uses --queue-bypass / `queue ... bypass`
-// so the existing service stays reachable even if kcp-over-tcp stops unexpectedly.
+// authenticated kot flows to rawlink. Uses --queue-bypass / `queue ... bypass`
+// so the existing service stays reachable even if kot stops unexpectedly.
 func RenderSharePortRules(osName, listenIP string, port, queueNum uint16, backend string) ([]string, error) {
 	return RenderSharePortMultiRules(osName, listenIP, []uint16{port}, queueNum, backend)
 }
@@ -169,10 +223,20 @@ func RenderSharePortRules(osName, listenIP string, port, queueNum uint16, backen
 // RenderSharePortMultiRules returns Linux firewall commands for kernel-native port
 // sharing across one or more server ports sharing a single NFQUEUE number.
 func RenderSharePortMultiRules(osName, listenIP string, ports []uint16, queueNum uint16, backend string) ([]string, error) {
+	ranges, err := coalescePortsToRanges(ports)
+	if err != nil {
+		return nil, err
+	}
+	return RenderSharePortRangeRules(osName, listenIP, ranges, queueNum, backend)
+}
+
+// RenderSharePortRangeRules returns Linux firewall commands for kernel-native port
+// sharing across one or more coalesced port intervals sharing a single NFQUEUE.
+func RenderSharePortRangeRules(osName, listenIP string, ranges []PortRange, queueNum uint16, backend string) ([]string, error) {
 	if !strings.EqualFold(osName, "linux") {
 		return nil, fmt.Errorf("share_port firewall rules are only supported on linux, got %q", osName)
 	}
-	normPorts, err := normalizePorts(ports)
+	normRanges, err := normalizePortRanges(ranges)
 	if err != nil {
 		return nil, err
 	}
@@ -189,9 +253,9 @@ func RenderSharePortMultiRules(osName, listenIP string, ports []uint16, queueNum
 	}
 	switch resolved {
 	case "nftables":
-		return renderSharePortNFTRules(li, normPorts, queueNum), nil
+		return renderSharePortNFTRangeRules(li, normRanges, queueNum), nil
 	case "iptables":
-		return renderSharePortIPTRules(li, normPorts, queueNum), nil
+		return renderSharePortIPTRangeRules(li, normRanges, queueNum), nil
 	default:
 		return nil, fmt.Errorf("unsupported linux backend %q (expected iptables or nftables)", resolved)
 	}
@@ -207,8 +271,8 @@ func appendDualFamilyNFTRules(rules []string, wantV4, wantV6 bool, v4Rule, v6Rul
 	return rules
 }
 
-func renderSharePortNFTRules(li listenIPInfo, normPorts []uint16, queueNum uint16) []string {
-	pExpr := nftPortExpr(normPorts)
+func renderSharePortNFTRangeRules(li listenIPInfo, ranges []PortRange, queueNum uint16) []string {
+	pExpr := nftPortRangeExpr(ranges)
 	wantV4 := li.ipStr == "" || !li.isV6
 	wantV6 := li.ipStr == "" || li.isV6
 	inMatch, outMatch := li.nftAddrMatch()
@@ -263,9 +327,9 @@ func renderSharePortNFTRules(li listenIPInfo, normPorts []uint16, queueNum uint1
 	)
 }
 
-func renderSharePortIPTRules(li listenIPInfo, normPorts []uint16, queueNum uint16) []string {
-	dChunks := iptPortMatchChunks("dport", normPorts)
-	sChunks := iptPortMatchChunks("sport", normPorts)
+func renderSharePortIPTRangeRules(li listenIPInfo, ranges []PortRange, queueNum uint16) []string {
+	dChunks := iptPortRangeMatchChunks("dport", ranges)
+	sChunks := iptPortRangeMatchChunks("sport", ranges)
 	dMatch, sMatch := li.iptAddrMatch()
 	var out []string
 	for _, bin := range li.iptBinaries() {
@@ -300,10 +364,19 @@ func RenderSharePortCleanupRules(osName, listenIP string, port, queueNum uint16,
 
 // RenderSharePortMultiCleanupRules returns shell commands to remove multi-port share_port rules.
 func RenderSharePortMultiCleanupRules(osName, listenIP string, ports []uint16, queueNum uint16, backend string) ([]string, error) {
+	ranges, err := coalescePortsToRanges(ports)
+	if err != nil {
+		return nil, err
+	}
+	return RenderSharePortRangeCleanupRules(osName, listenIP, ranges, queueNum, backend)
+}
+
+// RenderSharePortRangeCleanupRules returns shell commands to remove range-based share_port rules.
+func RenderSharePortRangeCleanupRules(osName, listenIP string, ranges []PortRange, queueNum uint16, backend string) ([]string, error) {
 	if !strings.EqualFold(osName, "linux") {
 		return nil, fmt.Errorf("share_port firewall rules are only supported on linux, got %q", osName)
 	}
-	normPorts, err := normalizePorts(ports)
+	normRanges, err := normalizePortRanges(ranges)
 	if err != nil {
 		return nil, err
 	}
@@ -319,8 +392,8 @@ func RenderSharePortMultiCleanupRules(osName, listenIP string, ports []uint16, q
 	case "nftables":
 		return []string{fmt.Sprintf("nft delete table inet %s", nftShareTable)}, nil
 	case "iptables":
-		dChunks := iptPortMatchChunks("dport", normPorts)
-		sChunks := iptPortMatchChunks("sport", normPorts)
+		dChunks := iptPortRangeMatchChunks("dport", normRanges)
+		sChunks := iptPortRangeMatchChunks("sport", normRanges)
 		dMatch, sMatch := li.iptAddrMatch()
 		var out []string
 		for _, bin := range li.iptBinaries() {
@@ -341,10 +414,10 @@ func RenderSharePortMultiCleanupRules(osName, listenIP string, ports []uint16, q
 	}
 }
 
-// renderSharePortMultiNFTLegacyRules emits a ct-mark-only nftables ruleset
+// renderSharePortRangeNFTLegacyRules emits a ct-mark-only nftables ruleset
 // compatible with older Linux kernels (< 5.3) lacking dynamic timeout sets or
 // packet-path `delete @set`.
-func renderSharePortMultiNFTLegacyRules(listenIP string, normPorts []uint16, queueNum uint16) ([]string, error) {
+func renderSharePortRangeNFTLegacyRules(listenIP string, ranges []PortRange, queueNum uint16) ([]string, error) {
 	if queueNum == 0 {
 		queueNum = 4430
 	}
@@ -352,7 +425,7 @@ func renderSharePortMultiNFTLegacyRules(listenIP string, normPorts []uint16, que
 	if err != nil {
 		return nil, err
 	}
-	pExpr := nftPortExpr(normPorts)
+	pExpr := nftPortRangeExpr(ranges)
 	inMatch, outMatch := li.nftAddrMatch()
 	return []string{
 		fmt.Sprintf("nft add table inet %s", nftShareTable),

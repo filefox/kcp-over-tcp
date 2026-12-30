@@ -14,12 +14,13 @@ import (
 	kcp "github.com/xtaci/kcp-go/v5"
 	"github.com/xtaci/smux"
 
-	"kcp-over-tcp/internal/config"
-	"kcp-over-tcp/internal/crypto"
-	"kcp-over-tcp/internal/faketcp"
-	"kcp-over-tcp/internal/rawlink"
-	"kcp-over-tcp/internal/socks5"
-	"kcp-over-tcp/internal/tunnelproto"
+	"kot/internal/config"
+	"kot/internal/crypto"
+	"kot/internal/faketcp"
+	"kot/internal/rawlink"
+	"kot/internal/socks5"
+	"kot/internal/tunnelproto"
+	"kot/pkg/transport"
 )
 
 type portDropLink struct {
@@ -186,7 +187,7 @@ func TestClientPoolAvoidsSilentSuspectSlotAndProbesKeepalive(t *testing.T) {
 	we := warmStreamEntry{
 		pipes:     []net.Conn{warmPipe0},
 		sessions:  []*smux.Session{slot0Sess},
-		conns:     []*faketcp.ClientConn{slot0Conn},
+		conns:     []transport.PacketSession{slot0Conn},
 		slots:     []*poolSlot{pool.slots[0]},
 		createdAt: time.Now(),
 	}
@@ -415,6 +416,7 @@ func TestPeerLossDecayAndDrainAbortBackoff(t *testing.T) {
 	sl0 := pool.slots[0]
 	sl1 := pool.slots[1]
 	sl1.mu.Lock()
+	sl1.pktSess = fc
 	sl1.fakeConn = fc
 	sl1.kcpSess = ks
 	sl1.smuxSess = ss
@@ -443,7 +445,6 @@ func TestPeerLossDecayAndDrainAbortBackoff(t *testing.T) {
 	}
 
 	// 3. advanceDrainingSlot abort must install drainBackoffUntil so subsequent rotation skips it.
-	// Open a dummy stream so userStreamCountLocked() > 0 keeps the slot draining until abort.
 	st, err := ss.OpenStream()
 	if err != nil {
 		t.Fatal(err)
@@ -473,7 +474,6 @@ func TestPeerLossDecayAndDrainAbortBackoff(t *testing.T) {
 }
 
 func TestHandleServerTCPDialFailCleanEOFOnStripedConn(t *testing.T) {
-	// Reserve and immediately close a localhost TCP port so dialing fails reliably.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
