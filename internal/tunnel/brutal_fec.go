@@ -5,6 +5,8 @@ import (
 	"time"
 
 	kcp "github.com/xtaci/kcp-go/v5"
+
+	"kot/pkg/transport"
 )
 
 const (
@@ -955,7 +957,7 @@ func (p *PacedPacketConn) setActiveFECLocked(hp *hostPacer, pct int) {
 			gsoAllow = false
 		}
 	}
-	gsoCtrl, hasGSO := p.PacketConn.(interface{ SetPeerGSOAllowed(net.Addr, bool) })
+	gsoCtrl, hasGSO := p.PacketConn.(transport.GSOController)
 	for sess := range hp.sessions {
 		p.applySessionFECLocked(hp, sess, pct, tailP)
 		if hasGSO {

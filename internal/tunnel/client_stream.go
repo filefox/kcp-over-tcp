@@ -21,6 +21,7 @@ type warmStreamEntry struct {
 	metricFns []func() PipeMetrics
 	sessions  []*smux.Session
 	conns     []transport.PacketSession
+	streams   []transport.StreamSession
 	slots     []*poolSlot
 	createdAt time.Time
 }
@@ -42,24 +43,36 @@ func (e warmStreamEntry) isValid(maxAge time.Duration) bool {
 	}
 	nowNs := time.Now().UnixNano()
 	for i := range e.pipes {
-		if e.pipes[i] == nil || e.sessions[i] == nil || e.sessions[i].IsClosed() || e.conns[i] == nil {
+		var ss transport.StreamSession
+		if i < len(e.streams) {
+			ss = e.streams[i]
+		}
+		if e.pipes[i] == nil || e.sessions[i] == nil || e.sessions[i].IsClosed() || (e.conns[i] == nil && ss == nil) {
 			return false
 		}
-		select {
-		case <-e.conns[i].Done():
-			return false
-		default:
-		}
-		if e.conns[i].IsTLSMode() {
-			thresh := effectiveSilentSuspectNoRx()
-			if thresh <= 0 {
-				thresh = slotSilentStallNoRx
+		if e.conns[i] != nil {
+			select {
+			case <-e.conns[i].Done():
+				return false
+			default:
 			}
-			if thresh > 0 {
-				if lastRx := e.conns[i].LastAuthRxUnixNano(); lastRx > 0 && nowNs-lastRx >= int64(thresh) {
-					e.conns[i].ProbeKeepalive()
-					return false
+			if e.conns[i].IsTLSMode() {
+				thresh := effectiveSilentSuspectNoRx()
+				if thresh <= 0 {
+					thresh = slotSilentStallNoRx
 				}
+				if thresh > 0 {
+					if lastRx := e.conns[i].LastAuthRxUnixNano(); lastRx > 0 && nowNs-lastRx >= int64(thresh) {
+						e.conns[i].ProbeKeepalive()
+						return false
+					}
+				}
+			}
+		} else if ss != nil {
+			select {
+			case <-ss.Done():
+				return false
+			default:
 			}
 		}
 	}
@@ -253,11 +266,28 @@ func (p *ClientPool) desiredBWStripePipesLocked(serverAddr string, now time.Time
 				p.bwStripePrevRateMbps = m.LiveRateMbps
 				p.bwStripeSteppedAt = now
 				bwWant = stepped
-				p.hostPacers.NoteStripeProbe(serverAddr)
+				p.noteStripeProbe(serverAddr)
 			}
 		}
 	}
 	return bwWant, false
+}
+
+func (p *ClientPool) hostAutoStripeMetrics(serverAddr string) HostAutoStripeMetrics {
+	if m := p.hostPacers.AutoStripeMetrics(serverAddr); m.HasSample {
+		return m
+	}
+	if p.streamMetrics != nil {
+		return p.streamMetrics.AutoStripeMetrics(serverAddr)
+	}
+	return HostAutoStripeMetrics{}
+}
+
+func (p *ClientPool) noteStripeProbe(serverAddr string) {
+	p.hostPacers.NoteStripeProbe(serverAddr)
+	if p.streamMetrics != nil {
+		p.streamMetrics.NoteStripeProbe(serverAddr)
+	}
 }
 
 func (p *ClientPool) activeStripeConns() int {
@@ -266,7 +296,7 @@ func (p *ClientPool) activeStripeConns() int {
 		return min(min(int(cfg.StripeConns), len(p.slots)), stripeMaxPipes)
 	}
 	serverAddr := p.currentServerAddr()
-	m := p.hostPacers.AutoStripeMetrics(serverAddr)
+	m := p.hostAutoStripeMetrics(serverAddr)
 	loss := max(m.RawLoss, m.TxLoss)
 	capMbps := m.WireCapMbps
 	srttMs := m.SRTTMs
@@ -396,6 +426,7 @@ func (p *ClientPool) buildSingleWarmEntry() (warmStreamEntry, bool) {
 				metricFns: []func() PipeMetrics{metricFn},
 				sessions:  []*smux.Session{ss},
 				conns:     []transport.PacketSession{fc},
+				streams:   []transport.StreamSession{slot.streamSession()},
 				slots:     []*poolSlot{slot},
 				createdAt: time.Now(),
 			}, true
@@ -443,6 +474,7 @@ func (p *ClientPool) buildWarmEntry() (warmStreamEntry, bool) {
 		metricFns: make([]func() PipeMetrics, stripeN),
 		sessions:  make([]*smux.Session, stripeN),
 		conns:     make([]transport.PacketSession, stripeN),
+		streams:   make([]transport.StreamSession, stripeN),
 		slots:     make([]*poolSlot, stripeN),
 		createdAt: time.Now(),
 	}
@@ -458,6 +490,7 @@ func (p *ClientPool) buildWarmEntry() (warmStreamEntry, bool) {
 		entry.metricFns[i] = metricFn
 		entry.sessions[i] = ss
 		entry.conns[i] = fc
+		entry.streams[i] = slot.streamSession()
 		entry.slots[i] = slot
 	}
 

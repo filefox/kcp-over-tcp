@@ -89,6 +89,15 @@ type StreamSession interface {
 	LastAuthRxUnixNano() int64
 }
 
+// GSOController is optionally implemented by packet transports that support
+// toggling loss-aware super-frame GSO coalescing per peer (such as Fake-TCP,
+// where a dropped super-frame affects loss isolation). UDP transports keep
+// independent per-datagram wire semantics under UDP_SEGMENT and intentionally
+// omit this interface.
+type GSOController interface {
+	SetPeerGSOAllowed(addr net.Addr, allowed bool)
+}
+
 // DialResult holds the winning session returned by a transport Dialer or Happy Eyeballs race.
 // Exactly one of Packet or Stream is non-nil on success.
 type DialResult struct {

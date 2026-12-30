@@ -42,6 +42,7 @@ type poolSlot struct {
 	fakeConn      *faketcp.ClientConn // non-nil only when active transport is Fake-TCP (compat for tests)
 	pktSess       transport.PacketSession
 	streamSess    transport.StreamSession
+	streamMetrics *StreamMetricsTracker
 	caps          transport.Capabilities
 	paced         *PacedPacketConn
 	kcpSess       *kcp.UDPSession
@@ -239,6 +240,7 @@ func (s *poolSlot) closeLocked() {
 		_ = s.streamSess.Close()
 		s.streamSess = nil
 	}
+	s.streamMetrics = nil
 	s.fakeConn = nil
 	s.caps = transport.Capabilities{}
 	s.hopAt = time.Time{}
@@ -250,10 +252,20 @@ func (s *poolSlot) userStreamCountLocked() int {
 }
 
 func (s *poolSlot) pipeCallbacksLocked() (func() int, func() PipeMetrics) {
-	if s.paced == nil || s.pktSess == nil {
-		return nil, nil
+	if s.paced != nil && s.pktSess != nil {
+		return s.paced.PipeCallbacks(s.pktSess.RemoteAddr())
 	}
-	return s.paced.PipeCallbacks(s.pktSess.RemoteAddr())
+	if s.streamMetrics != nil && s.streamSess != nil {
+		return s.streamMetrics.PipeCallbacks(s.streamSess, s.smuxSess)
+	}
+	return nil, nil
+}
+
+func (s *poolSlot) streamSession() transport.StreamSession {
+	s.mu.Lock()
+	ss := s.streamSess
+	s.mu.Unlock()
+	return ss
 }
 
 func (s *poolSlot) inspect() (healthy, busy bool, score int) {
@@ -315,6 +327,13 @@ func (s *poolSlot) inspectWithState(splitBulk bool) (healthy, busy, suspect bool
 			busy = s.paced.IsPeerBulk(addr)
 		}
 		score = s.paced.PeerBusyScore(addr)
+	} else if s.streamMetrics != nil && s.streamSess != nil {
+		if splitBulk {
+			busy = s.streamMetrics.IsPeerStripeBulk(s.streamSess, numStreams > 0)
+		} else {
+			busy = s.streamMetrics.IsPeerBulk(s.streamSess)
+		}
+		score = s.streamMetrics.PeerBusyScore(s.streamSess)
 	}
 	score += numStreams*4 + int(s.decayedAttained(nowNs)>>18)
 	s.mu.Unlock()
@@ -402,6 +421,7 @@ type ClientPool struct {
 	v2Logged             atomic.Bool
 	dgramMux             *clientDatagramMux
 	hostPacers           *HostPacerTable
+	streamMetrics        *StreamMetricsTracker
 	drainingMu           sync.Mutex
 	drainingList         []drainingSlotSession
 	stripeReinject       atomic.Bool
@@ -502,6 +522,7 @@ func newClientPoolCore(cfg *config.Config, onReconnect func()) (*ClientPool, err
 		fecMemory:       fecMem,
 		dgramMux:        newClientDatagramMux(),
 		hostPacers:      NewHostPacerTable(),
+		streamMetrics:   NewStreamMetricsTracker(),
 		warmCh:          make(chan warmStreamEntry, 2),
 		warmKick:        make(chan struct{}, 1),
 		slotDialKick:    make(chan struct{}, 1),
@@ -512,6 +533,7 @@ func newClientPoolCore(cfg *config.Config, onReconnect func()) (*ClientPool, err
 	}
 	if cfg.AutoStripeEnabled() {
 		p.hostPacers.SetOnStripeHint(p.kickStripeCheck)
+		p.streamMetrics.SetOnStripeHint(p.kickStripeCheck)
 	}
 	p.slotRotateMinAge.Store(int64(15 * time.Minute))
 	p.slotIdleRotate.Store(int64(30 * time.Second))
@@ -915,8 +937,11 @@ func dialTargetAttempt(ctx context.Context, target *poolTarget, slotIdx int, exc
 	return &transport.DialResult{Packet: fakeConn, Caps: fakeConn.Capabilities()}, 0, excludePort, nil
 }
 
-func (p *ClientPool) buildSlotSessionFromResult(res *transport.DialResult) (*PacedPacketConn, *kcp.UDPSession, *smux.Session, error) {
+func (p *ClientPool) buildSlotSessionFromResult(res *transport.DialResult, dialRTT time.Duration) (*PacedPacketConn, *kcp.UDPSession, *smux.Session, error) {
 	if res.Stream != nil && res.Caps.Reliable {
+		if p.streamMetrics != nil {
+			res.Stream = p.streamMetrics.Wrap(p.currentServerAddr(), res.Stream, dialRTT)
+		}
 		smuxSess, err := smux.Client(res.Stream, NewSmuxConfig(false))
 		if err != nil {
 			return nil, nil, nil, err
@@ -1005,6 +1030,8 @@ func (p *ClientPool) applyInitV2Response(params slotInitParams, resp ctrlInitV2R
 		if resp.EffMaxDownMbps > 0 {
 			params.paced.SetHostDownMaxTargetMbps(params.remoteAddr, resp.EffMaxDownMbps)
 		}
+	} else if p.streamMetrics != nil && (resp.EffMaxDownMbps > 0 || resp.EffMaxUpMbps > 0) {
+		p.streamMetrics.SetHostMaxTargetMbps(p.currentServerAddr(), resp.EffMaxDownMbps, resp.EffMaxUpMbps)
 	}
 	if (resp.EffMaxDownMbps > 0 || resp.EffMaxUpMbps > 0) && p.maxBWNegotiated.CompareAndSwap(false, true) {
 		p.logf("[auto-tune] node=%s negotiated max_bandwidth_mbps (down=%d up=%d)",
@@ -1177,7 +1204,9 @@ func (p *ClientPool) dialSlotWithExcludeLocked(ctx context.Context, slot *poolSl
 			return ErrPoolClosed
 		}
 		target := p.target.Load()
+		dialStart := time.Now()
 		res, dialedPort, nextExclude, err := dialTargetAttempt(ctx, target, slot.slotIdx, excludePort)
+		dialRTT := time.Since(dialStart)
 		excludePort = nextExclude
 		if err != nil {
 			lastErr = err
@@ -1200,7 +1229,7 @@ func (p *ClientPool) dialSlotWithExcludeLocked(ctx context.Context, slot *poolSl
 			return ErrPoolClosed
 		}
 
-		paced, kcpSess, smuxSess, err := p.buildSlotSessionFromResult(res)
+		paced, kcpSess, smuxSess, err := p.buildSlotSessionFromResult(res, dialRTT)
 		if err != nil {
 			_ = res.Close()
 			lastErr = err
@@ -1210,6 +1239,11 @@ func (p *ClientPool) dialSlotWithExcludeLocked(ctx context.Context, slot *poolSl
 		nowDial := time.Now()
 		slot.pktSess = res.Packet
 		slot.streamSess = res.Stream
+		if res.Stream != nil {
+			slot.streamMetrics = p.streamMetrics
+		} else {
+			slot.streamMetrics = nil
+		}
 		slot.caps = res.Caps
 		if fc, ok := res.Packet.(*faketcp.ClientConn); ok {
 			slot.fakeConn = fc
@@ -1488,12 +1522,20 @@ type slotQualitySample struct {
 func sampleSlotQuality(slot *poolSlot, idx int, pt *portTracker, now time.Time) (slotQualitySample, bool) {
 	slot.mu.Lock()
 	defer slot.mu.Unlock()
-	if !slot.isHealthyLocked() || slot.paced == nil || slot.pktSess == nil || slot.pktSess.RemoteAddr() == nil {
+	if !slot.isHealthyLocked() {
 		return slotQualitySample{}, false
 	}
-	m := slot.paced.PeerPipeMetrics(slot.pktSess.RemoteAddr().String())
-	if m.SRTTMs <= 0 && slot.kcpSess != nil {
-		m.SRTTMs = slot.kcpSess.GetTelemetry().SRTTMs
+	var m PipeMetrics
+	switch {
+	case slot.paced != nil && slot.pktSess != nil && slot.pktSess.RemoteAddr() != nil:
+		m = slot.paced.PeerPipeMetrics(slot.pktSess.RemoteAddr().String())
+		if m.SRTTMs <= 0 && slot.kcpSess != nil {
+			m.SRTTMs = slot.kcpSess.GetTelemetry().SRTTMs
+		}
+	case slot.streamMetrics != nil && slot.streamSess != nil:
+		m = slot.streamMetrics.PeerPipeMetrics(slot.streamSess)
+	default:
+		return slotQualitySample{}, false
 	}
 	if m.SRTTMs <= 0 {
 		return slotQualitySample{}, false

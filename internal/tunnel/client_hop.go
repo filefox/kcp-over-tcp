@@ -183,7 +183,9 @@ func (p *ClientPool) maybeHopSingleSlot(ctx context.Context, target *poolTarget,
 	// Make-Before-Break path (Fake-TCP): dial the replacement session without locking
 	// or closing the old slot, swap atomically, and gracefully drain the old session.
 	dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	dialStart := time.Now()
 	res, err := p.dialTargetPort(dctx, target, nextPort)
+	dialRTT := time.Since(dialStart)
 	cancel()
 	if err != nil {
 		target.ports.recordFail(nextPort, time.Now())
@@ -195,7 +197,7 @@ func (p *ClientPool) maybeHopSingleSlot(ctx context.Context, target *poolTarget,
 		return
 	}
 
-	paced, kcpSess, smuxSess, err := p.buildSlotSessionFromResult(res)
+	paced, kcpSess, smuxSess, err := p.buildSlotSessionFromResult(res, dialRTT)
 	if err != nil {
 		_ = res.Close()
 		return
@@ -226,6 +228,11 @@ func (p *ClientPool) maybeHopSingleSlot(ctx context.Context, target *poolTarget,
 	}
 	slot.pktSess = res.Packet
 	slot.streamSess = res.Stream
+	if res.Stream != nil {
+		slot.streamMetrics = p.streamMetrics
+	} else {
+		slot.streamMetrics = nil
+	}
 	slot.caps = res.Caps
 	slot.paced = paced
 	slot.kcpSess = kcpSess
