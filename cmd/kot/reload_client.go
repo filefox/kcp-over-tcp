@@ -22,13 +22,42 @@ func sameEndpointInbounds(a, b *config.Config) bool {
 		a.Forward == b.Forward
 }
 
+func normOptBool(p *bool, def bool) bool {
+	if p == nil {
+		return def
+	}
+	return *p
+}
+
+func sameXHTTPConfig(xa, xb config.XHTTPTransportConfig) bool {
+	if xa.Path == "" {
+		xa.Path = config.DefaultXHTTPPath
+	}
+	if xb.Path == "" {
+		xb.Path = config.DefaultXHTTPPath
+	}
+	if xa.Host != xb.Host || xa.Path != xb.Path || xa.Proxy != xb.Proxy || xa.PlainHTTP != xb.PlainHTTP {
+		return false
+	}
+	if normOptBool(xa.InsecureSkipVerify, true) != normOptBool(xb.InsecureSkipVerify, true) {
+		return false
+	}
+	if xa.CFDynamic.IsEnabled() != xb.CFDynamic.IsEnabled() {
+		return false
+	}
+	if !xa.CFDynamic.IsEnabled() && !xb.CFDynamic.IsEnabled() {
+		return true
+	}
+	return reflect.DeepEqual(xa.CFDynamic.ResolvedDomains(), xb.CFDynamic.ResolvedDomains())
+}
+
 func sameEndpointTunnelCore(a, b *config.Config) bool {
 	if a == nil || b == nil {
 		return false
 	}
 	return a.PSK == b.PSK &&
 		a.Cipher == b.Cipher &&
-		a.Transport == b.Transport &&
+		a.ResolvedTransport() == b.ResolvedTransport() &&
 		a.Interface == b.Interface &&
 		a.LocalIP == b.LocalIP &&
 		a.GatewayMAC == b.GatewayMAC &&
@@ -36,7 +65,7 @@ func sameEndpointTunnelCore(a, b *config.Config) bool {
 		a.KeepaliveInterval == b.KeepaliveInterval &&
 		a.PendingTimeout == b.PendingTimeout &&
 		reflect.DeepEqual(a.UDP, b.UDP) &&
-		reflect.DeepEqual(a.XHTTP, b.XHTTP) &&
+		sameXHTTPConfig(a.XHTTP, b.XHTTP) &&
 		reflect.DeepEqual(a.PortHop, b.PortHop) &&
 		reflect.DeepEqual(a.Datagram, b.Datagram) &&
 		reflect.DeepEqual(a.DropWindow, b.DropWindow) &&
@@ -292,7 +321,8 @@ func (r *clientRuntime) applyClientConfig(ctx context.Context, newCfg *config.Co
 				}
 			} else {
 				dialer := r.buildUnprivilegedDialer(old, cand.serverIP)
-				_ = oldPool.UpdateTransportTarget(newAddr, cand.serverPortRanges, cand.serverPort, dialer, true)
+				forceReconnect := !sameTarget || oldEP.PSK != cand.ep.PSK || oldEP.Cipher != cand.ep.Cipher || oldEP.ResolvedTransport() != cand.ep.ResolvedTransport()
+				_ = oldPool.UpdateTransportTarget(newAddr, cand.serverPortRanges, cand.serverPort, dialer, forceReconnect)
 			}
 			if !sameBW {
 				oldPool.UpdateBandwidthLimits(cand.ep.KCP)
