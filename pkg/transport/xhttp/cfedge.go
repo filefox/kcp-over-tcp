@@ -17,18 +17,21 @@ const (
 	cfEdgeCacheTTL     = 5 * time.Minute
 	cfEdgeFailCacheTTL = 60 * time.Second
 	cfEdgeProbeMax     = 16
+	cfEdgeTopK         = 4
 	cfEdgeProbeWindow  = 3 * time.Second
 )
 
 type cfEdgeCacheEntry struct {
-	addr    string
+	addrs   []string
+	nextIdx uint64
 	failed  bool
 	expires time.Time
 }
 
 var (
-	cfEdgeCacheMu sync.Mutex
-	cfEdgeCache   = make(map[string]cfEdgeCacheEntry)
+	cfEdgeCacheMu        sync.Mutex
+	cfEdgeCache          = make(map[string]cfEdgeCacheEntry)
+	xhttpTLSSessionCache = tls.NewLRUClientSessionCache(256)
 )
 
 // EffectiveCFEdgePort returns port if it is supported by Cloudflare's proxy edge
@@ -109,8 +112,19 @@ func invalidateCFEdge(targets []string, useTLS bool, badAddr string) {
 	}
 	key := cfEdgeCacheKey(targets, useTLS)
 	cfEdgeCacheMu.Lock()
-	if ent, ok := cfEdgeCache[key]; ok && ent.addr == badAddr {
-		delete(cfEdgeCache, key)
+	if ent, ok := cfEdgeCache[key]; ok && !ent.failed {
+		kept := ent.addrs[:0]
+		for _, a := range ent.addrs {
+			if a != badAddr {
+				kept = append(kept, a)
+			}
+		}
+		if len(kept) == 0 {
+			delete(cfEdgeCache, key)
+		} else {
+			ent.addrs = append([]string(nil), kept...)
+			cfEdgeCache[key] = ent
+		}
 	}
 	cfEdgeCacheMu.Unlock()
 }
@@ -200,11 +214,17 @@ func selectCFEdge(
 	now := time.Now()
 	cfEdgeCacheMu.Lock()
 	if ent, ok := cfEdgeCache[key]; ok && now.Before(ent.expires) {
-		cfEdgeCacheMu.Unlock()
 		if ent.failed {
+			cfEdgeCacheMu.Unlock()
 			return "", fmt.Errorf("xhttp: preferred Cloudflare edges recently failed (cached)")
 		}
-		return ent.addr, nil
+		if len(ent.addrs) > 0 {
+			picked := ent.addrs[ent.nextIdx%uint64(len(ent.addrs))]
+			ent.nextIdx++
+			cfEdgeCache[key] = ent
+			cfEdgeCacheMu.Unlock()
+			return picked, nil
+		}
 	}
 	cfEdgeCacheMu.Unlock()
 
@@ -213,8 +233,11 @@ func selectCFEdge(
 	if timeout > 0 && timeout < probeTimeout {
 		probeTimeout = timeout
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
-	defer cancel()
+	// Detach background Top-K collection from the caller's dial ctx so once the
+	// #1 fastest edge wins, runners-up (up to cfEdgeTopK) still populate the
+	// cache without delaying the first dial.
+	probeCtx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	stopCallerCancel := context.AfterFunc(ctx, cancel)
 
 	type probeRes struct {
 		addr string
@@ -234,6 +257,7 @@ func selectCFEdge(
 						ServerName:         sni,
 						InsecureSkipVerify: skipVerify,
 						NextProtos:         []string{"h2", "http/1.1"},
+						ClientSessionCache: xhttpTLSSessionCache,
 					},
 				}
 				conn, err = td.DialContext(probeCtx, "tcp", addr)
@@ -257,14 +281,54 @@ func selectCFEdge(
 	for i := 0; i < len(cands); i++ {
 		r := <-resCh
 		if r.err == nil {
-			cancel()
+			stopCallerCancel()
+			expires := time.Now().Add(cfEdgeCacheTTL)
 			cfEdgeCacheMu.Lock()
-			cfEdgeCache[key] = cfEdgeCacheEntry{addr: r.addr, expires: time.Now().Add(cfEdgeCacheTTL)}
+			cfEdgeCache[key] = cfEdgeCacheEntry{
+				addrs:   []string{r.addr},
+				nextIdx: 1, // next dial prefers 2nd edge once collected
+				expires: expires,
+			}
 			cfEdgeCacheMu.Unlock()
+
+			remaining := len(cands) - 1 - i
+			if remaining > 0 && cfEdgeTopK > 1 {
+				winner := r.addr
+				go func() {
+					defer cancel()
+					seen := map[string]struct{}{winner: {}}
+					limit := time.NewTimer(min(probeTimeout, 1500*time.Millisecond))
+					defer limit.Stop()
+					for rem := remaining; rem > 0 && len(seen) < cfEdgeTopK; rem-- {
+						select {
+						case next := <-resCh:
+							if next.err != nil {
+								continue
+							}
+							if _, dup := seen[next.addr]; dup {
+								continue
+							}
+							seen[next.addr] = struct{}{}
+							cfEdgeCacheMu.Lock()
+							if cur, ok := cfEdgeCache[key]; ok && !cur.failed && cur.expires.Equal(expires) && len(cur.addrs) < cfEdgeTopK {
+								cur.addrs = append(cur.addrs, next.addr)
+								cfEdgeCache[key] = cur
+							}
+							cfEdgeCacheMu.Unlock()
+						case <-limit.C:
+							return
+						}
+					}
+				}()
+			} else {
+				cancel()
+			}
 			return r.addr, nil
 		}
 		lastErr = r.err
 	}
+	stopCallerCancel()
+	cancel()
 	cfEdgeCacheMu.Lock()
 	cfEdgeCache[key] = cfEdgeCacheEntry{failed: true, expires: time.Now().Add(cfEdgeFailCacheTTL)}
 	cfEdgeCacheMu.Unlock()

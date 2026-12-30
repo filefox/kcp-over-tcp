@@ -180,6 +180,11 @@ func ListenServer(cfg ServerConfig) (*Server, error) {
 	s.httpSrv = &http.Server{
 		Handler:           s,
 		ReadHeaderTimeout: 15 * time.Second,
+		HTTP2: &http.HTTP2Config{
+			MaxReadFrameSize:              256 * 1024,
+			MaxReceiveBufferPerConnection: 3 * 1024 * 1024,
+			MaxReceiveBufferPerStream:     3 * 1024 * 1024,
+		},
 	}
 	go s.gcLoop()
 	go func() {

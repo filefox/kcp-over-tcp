@@ -1,6 +1,7 @@
 package tunnel
 
 import (
+	"net"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,6 +17,7 @@ const (
 	streamAutoStaleDur     = 3 * time.Second
 	streamPeakBucketDur    = 5 * time.Second
 	streamPeakBucketCount  = 12 // 60s rolling peak window
+	streamWriteStallNs     = int64(250 * time.Millisecond)
 )
 
 // TransportMetricsProvider is the unified host-level telemetry interface shared
@@ -197,6 +199,45 @@ func (t *StreamMetricsTracker) SetHostMaxTargetMbps(serverAddr string, downMbps,
 	h.mu.Unlock()
 }
 
+type netConnStreamAdapter struct {
+	net.Conn
+	peerKey string
+	done    chan struct{}
+	once    sync.Once
+}
+
+func (a *netConnStreamAdapter) Capabilities() transport.Capabilities {
+	return transport.Capabilities{Name: "xhttp", Reliable: true}
+}
+func (a *netConnStreamAdapter) PeerKey() string          { return a.peerKey }
+func (a *netConnStreamAdapter) LastAuthRxUnixNano() int64 { return 0 }
+func (a *netConnStreamAdapter) NegotiatedCipher() string  { return "" }
+func (a *netConnStreamAdapter) UsedPQ() bool              { return false }
+func (a *netConnStreamAdapter) Done() <-chan struct{}     { return a.done }
+func (a *netConnStreamAdapter) Close() error {
+	a.once.Do(func() { close(a.done) })
+	return a.Conn.Close()
+}
+
+// WrapConn wraps a raw reliable net.Conn (such as a server-accepted XHTTP
+// stream) with throughput and write-stall metering for StripedConn ECF/BLEST.
+func (t *StreamMetricsTracker) WrapConn(hostAddr string, c net.Conn, initialRTT time.Duration) (net.Conn, transport.StreamSession) {
+	if t == nil || c == nil {
+		return c, nil
+	}
+	if ss, ok := c.(transport.StreamSession); ok {
+		w := t.Wrap(hostAddr, ss, initialRTT)
+		return w, w
+	}
+	adapter := &netConnStreamAdapter{
+		Conn:    c,
+		peerKey: hostAddr,
+		done:    make(chan struct{}),
+	}
+	w := t.Wrap(hostAddr, adapter, initialRTT)
+	return w, w
+}
+
 // Wrap wraps inner with lock-free RX/TX throughput metering and per-pipe ID
 // tracking scoped to serverAddr. If inner is already wrapped by t, it is
 // returned unchanged.
@@ -373,11 +414,13 @@ type meteredStreamConn struct {
 	txBpsAtomic    atomic.Int64
 	lastRxRateNs   atomic.Int64
 	lastTxRateNs   atomic.Int64
-	lastBulkRxNs   atomic.Int64
-	lastBulkTxNs   atomic.Int64
-	lastActiveNs   atomic.Int64
-	srttMsAtomic   atomic.Int32
-	closed         atomic.Bool
+	lastBulkRxNs     atomic.Int64
+	lastBulkTxNs     atomic.Int64
+	lastActiveNs     atomic.Int64
+	srttMsAtomic     atomic.Int32
+	inWriteSinceNs   atomic.Int64
+	writeLatMsAtomic atomic.Int32
+	closed           atomic.Bool
 }
 
 func (m *meteredStreamConn) setInitialRTT(d time.Duration) {
@@ -412,18 +455,34 @@ func (m *meteredStreamConn) txBpsAt(nowNs int64) float64 {
 	return float64(bps)
 }
 
+func (m *meteredStreamConn) writeStallPenalty(nowNs int64) (penalty int, stalled bool) {
+	since := m.inWriteSinceNs.Load()
+	if since <= 0 || nowNs <= since {
+		return 0, false
+	}
+	waitNs := nowNs - since
+	if waitNs < int64(30*time.Millisecond) {
+		return 0, false
+	}
+	return int(waitNs / int64(10*time.Millisecond)), waitNs >= streamWriteStallNs
+}
+
 func (m *meteredStreamConn) busyScore() int {
 	nowNs := time.Now().UnixNano()
-	return int(m.rxBpsAt(nowNs)/16384.0) + int(m.txBpsAt(nowNs)/16384.0)
+	wPen, _ := m.writeStallPenalty(nowNs)
+	return int(m.rxBpsAt(nowNs)/16384.0) + int(m.txBpsAt(nowNs)/16384.0) + wPen
 }
 
 func (m *meteredStreamConn) pipeMetrics() PipeMetrics {
 	nowNs := time.Now().UnixNano()
 	deliv := max(m.rxBpsAt(nowNs), m.txBpsAt(nowNs))
+	wPen, wStalled := m.writeStallPenalty(nowNs)
 	return PipeMetrics{
 		SRTTMs:       m.srttMsAtomic.Load(),
+		RTTVarMs:     m.writeLatMsAtomic.Load(),
+		InFlight:     wPen,
 		DelivBps:     deliv,
-		Stalled:      m.closed.Load(),
+		Stalled:      m.closed.Load() || wStalled,
 		LastActiveNs: m.lastActiveNs.Load(),
 	}
 }
@@ -514,8 +573,20 @@ func (m *meteredStreamConn) Read(p []byte) (int, error) {
 }
 
 func (m *meteredStreamConn) Write(p []byte) (int, error) {
+	startNs := time.Now().UnixNano()
+	m.inWriteSinceNs.Store(startNs)
 	n, err := m.StreamSession.Write(p)
+	endNs := time.Now().UnixNano()
+	m.inWriteSinceNs.Store(0)
 	if n > 0 {
+		if durMs := int32((endNs - startNs) / int64(time.Millisecond)); durMs > 0 {
+			old := m.writeLatMsAtomic.Load()
+			if old <= 0 {
+				m.writeLatMsAtomic.Store(durMs)
+			} else {
+				m.writeLatMsAtomic.Store((old*3 + durMs) / 4)
+			}
+		}
 		m.recordDir(false, n)
 	}
 	return n, err

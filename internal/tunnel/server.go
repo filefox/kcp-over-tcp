@@ -25,10 +25,11 @@ type Server struct {
 	cfgMu    sync.RWMutex
 	cfg      *config.Config
 	handler  func(stream net.Conn)
-	listener *kcp.Listener
-	paced    *PacedPacketConn
-	stripes  *stripeHub
-	natTable *datagramNATTable
+	listener      *kcp.Listener
+	paced         *PacedPacketConn
+	streamMetrics *StreamMetricsTracker
+	stripes       *stripeHub
+	natTable      *datagramNATTable
 
 	capsMu         sync.RWMutex
 	hostReinject   map[string]bool
@@ -51,6 +52,7 @@ func NewServer(conn transport.ServerPacketConn, cfg *config.Config, handler func
 		conn:           conn,
 		cfg:            cfg,
 		handler:        handler,
+		streamMetrics:  NewStreamMetricsTracker(),
 		stripes:        newStripeHub(),
 		hostReinject:   make(map[string]bool),
 		peerClientKeys: make(map[string]string),
@@ -166,8 +168,15 @@ func (s *Server) ServeStreamListener(ctx context.Context, ln net.Listener) error
 }
 
 func (s *Server) serveReliableStream(ctx context.Context, c net.Conn) {
-	defer c.Close()
-	smuxSess, err := smux.Server(c, NewStreamSmuxConfig())
+	var (
+		wrappedConn net.Conn = c
+		streamSess  transport.StreamSession
+	)
+	if s.streamMetrics != nil {
+		wrappedConn, streamSess = s.streamMetrics.WrapConn(hostKey(c.RemoteAddr()), c, 50*time.Millisecond)
+	}
+	defer wrappedConn.Close()
+	smuxSess, err := smux.Server(wrappedConn, NewStreamSmuxConfig())
 	if err != nil {
 		return
 	}
@@ -179,12 +188,17 @@ func (s *Server) serveReliableStream(ctx context.Context, c net.Conn) {
 		case <-smuxSess.CloseChan():
 		}
 	}()
+	var loadFn func() int
+	var metricFn func() PipeMetrics
+	if s.streamMetrics != nil && streamSess != nil {
+		loadFn, metricFn = s.streamMetrics.PipeCallbacks(streamSess, smuxSess)
+	}
 	for {
 		stream, err := smuxSess.AcceptStream()
 		if err != nil {
 			return
 		}
-		go s.dispatchStream(stream, c.RemoteAddr(), nil, nil, nil)
+		go s.dispatchStream(stream, c.RemoteAddr(), nil, loadFn, metricFn)
 	}
 }
 
@@ -442,7 +456,7 @@ func (s *Server) dispatchStream(stream net.Conn, peerAddr net.Addr, kcpSess *kcp
 		}
 		if bonded := s.stripes.addPipe(flowID, count, idx, stream, loadFn, metricFn); bonded != nil {
 			if s.hostReinjectEnabled(peerAddr) {
-				if s.paced != nil && peerAddr != nil {
+				if kcpSess != nil && s.paced != nil && peerAddr != nil {
 					pa := peerAddr
 					paced := s.paced
 					bonded.SetReinjectPolicy(func() (bool, time.Duration) {

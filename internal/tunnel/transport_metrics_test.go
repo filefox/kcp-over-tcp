@@ -408,3 +408,49 @@ func TestDesiredBWStripeHighRTTEvalWindow(t *testing.T) {
 		t.Fatalf("unexpected NewStreamSmuxConfig buffers: stream=%d recv=%d", smuxCfg.MaxStreamBuffer, smuxCfg.MaxReceiveBuffer)
 	}
 }
+
+func TestStreamMetricsWriteStallDetectionForServerStripedConn(t *testing.T) {
+	tr := NewStreamMetricsTracker()
+	c1, s1 := net.Pipe()
+	defer c1.Close()
+	defer s1.Close()
+
+	wrapped, ss := tr.WrapConn("203.0.113.60:8443", c1, 50*time.Millisecond)
+	defer wrapped.Close()
+	loadFn, metricFn := tr.PipeCallbacks(ss, nil)
+	if loadFn == nil || metricFn == nil {
+		t.Fatal("expected non-nil PipeCallbacks from WrapConn")
+	}
+
+	// Block a Write on c1 (no reader on s1) and verify busyScore spikes and Stalled flips true.
+	writeDone := make(chan struct{})
+	go func() {
+		defer close(writeDone)
+		_, _ = wrapped.Write([]byte("blocked-chunk"))
+	}()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if metricFn().Stalled && loadFn() >= 25 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	m := metricFn()
+	if !m.Stalled || loadFn() < 25 {
+		t.Fatalf("expected stalled pipe detection while Write is blocked, got metrics=%+v load=%d", m, loadFn())
+	}
+
+	// Unblock reader and verify stall clears + write latency recorded.
+	buf := make([]byte, 32)
+	if _, err := s1.Read(buf); err != nil {
+		t.Fatalf("unblock read: %v", err)
+	}
+	<-writeDone
+	mAfter := metricFn()
+	if mAfter.Stalled {
+		t.Fatalf("expected Stalled=false after Write completed, got %+v", mAfter)
+	}
+	if mAfter.RTTVarMs <= 0 {
+		t.Fatalf("expected write latency EWMA (RTTVarMs) > 0 after slow write, got %+v", mAfter)
+	}
+}

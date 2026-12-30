@@ -4,6 +4,7 @@
 package xhttp
 
 import (
+	"bufio"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
@@ -47,8 +48,9 @@ const (
 	// Server HS frame: [1B ver=1][1B negCipher][32B srvPub][16B srvNonce][32B HMAC]
 	hsServerLen = 1 + 1 + 32 + 16 + 32 // 82
 
-	maxRecordPayload = 16384
-	recordTagLen     = 16
+	maxRecordPayload    = 16384
+	maxRecordWriteBatch = 4 * maxRecordPayload // coalesce up to 64 KiB per underlying Flush/Write
+	recordTagLen        = 16
 
 	cipherIDAuto      byte = 0
 	cipherIDAES128GCM byte = 1
@@ -455,6 +457,7 @@ func makeRecordNonce(iv [12]byte, seq uint64) [12]byte {
 // length-prefixed AEAD record layer implementing net.Conn.
 type aeadStreamConn struct {
 	r          io.Reader
+	rawR       io.Reader
 	w          io.Writer
 	localAddr  net.Addr
 	remoteAddr net.Addr
@@ -467,6 +470,7 @@ type aeadStreamConn struct {
 
 	txMu  sync.Mutex
 	txSeq uint64
+	txBuf []byte
 
 	rxMu    sync.Mutex
 	rxSeq   uint64
@@ -479,14 +483,17 @@ type aeadStreamConn struct {
 }
 
 func newAEADStreamConn(r io.Reader, w io.Writer, txAEAD cipher.AEAD, txIV [12]byte, rxAEAD cipher.AEAD, rxIV [12]byte, cipherName string) *aeadStreamConn {
+	br := bufio.NewReaderSize(r, 64*1024)
 	c := &aeadStreamConn{
-		r:          r,
+		r:          br,
+		rawR:       r,
 		w:          w,
 		txAEAD:     txAEAD,
 		txIV:       txIV,
 		rxAEAD:     rxAEAD,
 		rxIV:       rxIV,
 		cipherName: cipherName,
+		txBuf:      make([]byte, 0, maxRecordWriteBatch+4*(2+recordTagLen)),
 		doneCh:     make(chan struct{}),
 	}
 	c.lastRx.Store(time.Now().UnixNano())
@@ -536,26 +543,38 @@ func (c *aeadStreamConn) Read(p []byte) (int, error) {
 }
 
 func (c *aeadStreamConn) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
 	c.txMu.Lock()
 	defer c.txMu.Unlock()
 	total := 0
 	var hdr [2]byte
-	var out [2 + maxRecordPayload + recordTagLen]byte
 	for total < len(p) {
-		chunk := p[total:]
-		if len(chunk) > maxRecordPayload {
-			chunk = chunk[:maxRecordPayload]
+		batchEnd := total + maxRecordWriteBatch
+		if batchEnd > len(p) {
+			batchEnd = len(p)
 		}
-		recLen := len(chunk) + recordTagLen
-		binary.BigEndian.PutUint16(hdr[:], uint16(recLen))
-		copy(out[0:2], hdr[:])
-		nonce := makeRecordNonce(c.txIV, c.txSeq)
-		c.txSeq++
-		c.txAEAD.Seal(out[2:2], nonce[:], chunk, hdr[:])
-		if _, err := c.w.Write(out[:2+recLen]); err != nil {
+		buf := c.txBuf[:0]
+		batchPlain := 0
+		for total+batchPlain < batchEnd {
+			chunk := p[total+batchPlain : batchEnd]
+			if len(chunk) > maxRecordPayload {
+				chunk = chunk[:maxRecordPayload]
+			}
+			recLen := len(chunk) + recordTagLen
+			binary.BigEndian.PutUint16(hdr[:], uint16(recLen))
+			buf = append(buf, hdr[0], hdr[1])
+			nonce := makeRecordNonce(c.txIV, c.txSeq)
+			c.txSeq++
+			buf = c.txAEAD.Seal(buf, nonce[:], chunk, hdr[:])
+			batchPlain += len(chunk)
+		}
+		c.txBuf = buf
+		if _, err := c.w.Write(buf); err != nil {
 			return total, err
 		}
-		total += len(chunk)
+		total += batchPlain
 	}
 	return total, nil
 }
@@ -597,7 +616,7 @@ func (c *aeadStreamConn) SetDeadline(t time.Time) error {
 }
 
 func (c *aeadStreamConn) SetReadDeadline(t time.Time) error {
-	if d, ok := c.r.(interface{ SetReadDeadline(time.Time) error }); ok {
+	if d, ok := c.rawR.(interface{ SetReadDeadline(time.Time) error }); ok {
 		return d.SetReadDeadline(t)
 	}
 	return nil

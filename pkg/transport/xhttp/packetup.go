@@ -21,7 +21,16 @@ const (
 	maxPacketUpClientBuf  = 2 << 20        // 2 MiB client write buffer backpressure
 	packetUpPostTimeout   = 20 * time.Second
 	packetUpMaxRetries    = 2
+	packetUpCoalesceBytes = 32 * 1024      // dispatch immediately once >=32 KiB queued
+	packetUpCoalesceDelay = 10 * time.Millisecond
 )
+
+var packetUpChunkPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, maxPacketUpBatch)
+		return &b
+	},
+}
 
 type packetUpSendFunc func(ctx context.Context, seq uint64, payload []byte) error
 
@@ -96,11 +105,33 @@ func (w *packetUpWriter) loop() {
 			w.mu.Unlock()
 			return
 		}
+		// Adaptive micro-batching: when idle (inFlight == 0) dispatch immediately
+		// with 0ms latency; while a POST is already in flight, briefly coalesce
+		// tiny frames (e.g., 12B smux cmdUPD window updates) up to 32 KiB or 10ms
+		// to dramatically cut Cloudflare Worker POST request consumption.
+		if w.inFlight > 0 && len(w.buf) < packetUpCoalesceBytes && !w.closed && w.err == nil {
+			var expired atomic.Bool
+			timer := time.AfterFunc(packetUpCoalesceDelay, func() {
+				expired.Store(true)
+				w.mu.Lock()
+				w.cond.Broadcast()
+				w.mu.Unlock()
+			})
+			for w.inFlight > 0 && len(w.buf) < packetUpCoalesceBytes && !w.closed && w.err == nil && !expired.Load() {
+				w.cond.Wait()
+			}
+			timer.Stop()
+			if w.err != nil || (w.closed && len(w.buf) == 0) {
+				w.mu.Unlock()
+				return
+			}
+		}
 		n := len(w.buf)
 		if n > maxPacketUpBatch {
 			n = maxPacketUpBatch
 		}
-		chunk := make([]byte, n)
+		pooled := packetUpChunkPool.Get().(*[]byte)
+		chunk := (*pooled)[:n]
 		copy(chunk, w.buf[:n])
 		w.buf = append(w.buf[:0], w.buf[n:]...)
 		seq := w.nextSeq
@@ -110,8 +141,9 @@ func (w *packetUpWriter) loop() {
 		w.mu.Unlock()
 
 		w.wg.Add(1)
-		go func(s uint64, data []byte) {
+		go func(s uint64, data []byte, poolRef *[]byte) {
 			defer w.wg.Done()
+			defer packetUpChunkPool.Put(poolRef)
 			var err error
 			retryLoop:
 			for attempt := 0; attempt <= packetUpMaxRetries; attempt++ {
@@ -154,7 +186,7 @@ func (w *packetUpWriter) loop() {
 			if triggerFatal && fatalFn != nil {
 				fatalFn()
 			}
-		}(seq, chunk)
+		}(seq, chunk, pooled)
 	}
 }
 

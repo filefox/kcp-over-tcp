@@ -238,8 +238,15 @@ func dialClientClean(ctx context.Context, cfg ClientConfig, addr, reqHost, path,
 		sni = cfg.ServerIP.Unmap().String()
 	}
 	if useCFDynamic && !explicitProxy && len(cfg.CFPreferredIPs) > 0 {
+		// Bare preferred SaaS domains/IPs (without explicit :port) default to
+		// standard Cloudflare edge ports (443/80) because many preferred proxies
+		// only expose 443 and Workers route origin_port independently.
+		prefPort := uint16(80)
+		if cfg.UseTLS {
+			prefPort = 443
+		}
 		var terr error
-		cfTargets, terr = NormalizeCFPreferredTargets(cfg.CFPreferredIPs, effectivePort)
+		cfTargets, terr = NormalizeCFPreferredTargets(cfg.CFPreferredIPs, prefPort)
 		if terr != nil {
 			return nil, 0, terr
 		}
@@ -287,12 +294,17 @@ func dialClientClean(ctx context.Context, cfg ClientConfig, addr, reqHost, path,
 			ServerName:         sni,
 			InsecureSkipVerify: cfg.SkipVerify,
 			NextProtos:         []string{"h2", "http/1.1"},
+			ClientSessionCache: xhttpTLSSessionCache,
 		}
-		// Detect silent mobile NAT / Wi-Fi<->5G / CF edge drops instead of hanging forever.
+		// High-BDP HTTP/2 flow-control windows (3 MiB vs Go's 1 MiB default) plus
+		// keepalive pings to detect silent mobile NAT / Wi-Fi<->5G / CF edge drops.
 		tr.HTTP2 = &http.HTTP2Config{
-			SendPingTimeout:  15 * time.Second,
-			PingTimeout:      10 * time.Second,
-			WriteByteTimeout: 20 * time.Second,
+			MaxReadFrameSize:              256 * 1024,
+			MaxReceiveBufferPerConnection: 3 * 1024 * 1024,
+			MaxReceiveBufferPerStream:     3 * 1024 * 1024,
+			SendPingTimeout:               15 * time.Second,
+			PingTimeout:                   10 * time.Second,
+			WriteByteTimeout:              20 * time.Second,
 		}
 	}
 	client := &http.Client{Transport: tr}

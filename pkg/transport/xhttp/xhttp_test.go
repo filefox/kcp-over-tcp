@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -773,21 +774,199 @@ func TestBuildFallbackProxyDefaultsToHTTPSInsecure(t *testing.T) {
 
 func TestInvalidateCFEdgeSingleTarget(t *testing.T) {
 	clearCFEdgeCache()
-	targets := []string{"saas.example.invalid:8443"}
+	targets := []string{"saas.example.invalid:443"}
 	key := cfEdgeCacheKey(targets, true)
 	cfEdgeCacheMu.Lock()
 	cfEdgeCache[key] = cfEdgeCacheEntry{
-		addr:    "203.0.113.9:8443",
+		addrs:   []string{"203.0.113.9:443"},
 		expires: time.Now().Add(time.Minute),
 	}
 	cfEdgeCacheMu.Unlock()
 
-	invalidateCFEdge(targets, true, "203.0.113.9:8443")
+	invalidateCFEdge(targets, true, "203.0.113.9:443")
 
 	cfEdgeCacheMu.Lock()
 	_, stillCached := cfEdgeCache[key]
 	cfEdgeCacheMu.Unlock()
 	if stillCached {
 		t.Fatal("expected invalidateCFEdge to evict cached IP even for a single preferred domain target")
+	}
+}
+
+func TestSelectCFEdgeTopKRoundRobinAndSurgicalInvalidate(t *testing.T) {
+	clearCFEdgeCache()
+	lns := make([]net.Listener, 3)
+	addrs := make([]string, 3)
+	for i := range lns {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		lns[i] = ln
+		addrs[i] = ln.Addr().String()
+		go func(l net.Listener) {
+			for {
+				c, err := l.Accept()
+				if err != nil {
+					return
+				}
+				_ = c.Close()
+			}
+		}(ln)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	first, err := selectCFEdge(ctx, addrs, true, false, "", true, time.Second, nil)
+	if err != nil {
+		t.Fatalf("selectCFEdge: %v", err)
+	}
+	// Wait briefly for background Top-K collection to gather the remaining 2 edges.
+	key := cfEdgeCacheKey(addrs, false)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		cfEdgeCacheMu.Lock()
+		n := len(cfEdgeCache[key].addrs)
+		cfEdgeCacheMu.Unlock()
+		if n == 3 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	seen := map[string]bool{first: true}
+	for i := 0; i < 6; i++ {
+		picked, err := selectCFEdge(ctx, addrs, true, false, "", true, time.Second, nil)
+		if err != nil {
+			t.Fatalf("selectCFEdge round %d: %v", i, err)
+		}
+		seen[picked] = true
+	}
+	if len(seen) < 2 {
+		t.Fatalf("expected Top-K round-robin across multiple cached edges, only saw %v", seen)
+	}
+
+	// Surgically invalidating one bad edge must keep the other healthy cached edges.
+	invalidateCFEdge(addrs, false, first)
+	cfEdgeCacheMu.Lock()
+	remaining := append([]string(nil), cfEdgeCache[key].addrs...)
+	cfEdgeCacheMu.Unlock()
+	if len(remaining) == 0 {
+		t.Fatal("expected sibling healthy edges to remain cached after single-IP invalidation")
+	}
+	for _, a := range remaining {
+		if a == first {
+			t.Fatalf("expected invalidated edge %q to be removed, still in %v", first, remaining)
+		}
+	}
+}
+
+func TestPacketUpCoalescesSmallWritesWhileInFlight(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var posts atomic.Int32
+	gate := make(chan struct{})
+	var rxMu sync.Mutex
+	var rxAll []byte
+
+	pw := newPacketUpWriter(ctx, 1, func(_ context.Context, seq uint64, payload []byte) error {
+		n := posts.Add(1)
+		if n == 1 {
+			<-gate // hold first POST in flight while small writes arrive
+		}
+		rxMu.Lock()
+		rxAll = append(rxAll, payload...)
+		rxMu.Unlock()
+		return nil
+	})
+	defer pw.Close()
+
+	// 1st write dispatches immediately (inFlight==0).
+	if _, err := pw.Write([]byte("init")); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && posts.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	if posts.Load() != 1 {
+		t.Fatalf("expected immediate first POST with 0ms delay, got %d", posts.Load())
+	}
+
+	// Burst 10 tiny 16-byte writes while POST #1 is in flight; they should
+	// coalesce instead of firing 10 separate Worker POSTs.
+	for i := 0; i < 10; i++ {
+		if _, err := pw.Write([]byte("0123456789abcdef")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	close(gate)
+	_ = pw.Close()
+	pw.wg.Wait()
+
+	if got := posts.Load(); got > 3 {
+		t.Fatalf("expected tiny in-flight writes to coalesce into <=3 POSTs, got %d", got)
+	}
+	if len(rxAll) != 4+10*16 {
+		t.Fatalf("received %d bytes, want %d", len(rxAll), 4+10*16)
+	}
+}
+
+type countingWriter struct {
+	mu     sync.Mutex
+	writes int
+	buf    bytes.Buffer
+}
+
+func (w *countingWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.writes++
+	return w.buf.Write(p)
+}
+
+func TestAEADStreamConnCoalescedWriteAndBufioRead(t *testing.T) {
+	psk := []byte("coalesce-test-psk")
+	sid := "0123456789abcdef01234567"
+	pr1, pw1 := io.Pipe()
+	cw := &countingWriter{}
+
+	priv, cliNonce, cFrame, err := prepareClientHandshake(psk, sid, "aes-128-gcm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		_, _ = pw1.Write(cFrame[:])
+	}()
+	srvResp := &bytes.Buffer{}
+	srvConn, err := serverStreamHandshake(pr1, srvResp, psk, sid, "aes-128-gcm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliConn, err := finishClientHandshake(bytes.NewReader(srvResp.Bytes()), cw, psk, sid, priv, cliNonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cliConn.Close()
+	defer srvConn.Close()
+
+	// Writing a 60 KiB smux-sized frame must coalesce all four 16 KiB AEAD
+	// records into a single underlying writer call (instead of 4 separate flushes).
+	payload := bytes.Repeat([]byte("A"), 60*1024)
+	if _, err := cliConn.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if cw.writes != 1 {
+		t.Fatalf("expected 60 KiB write to coalesce into 1 underlying Write, got %d", cw.writes)
+	}
+	// Verify wire compatibility by decrypting with server side.
+	srvConn.r = bytes.NewReader(cw.buf.Bytes())
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(srvConn, got); err != nil {
+		t.Fatalf("server ReadFull: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatal("decrypted payload mismatch")
 	}
 }
