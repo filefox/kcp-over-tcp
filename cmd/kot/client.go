@@ -248,7 +248,12 @@ func (r *clientRuntime) buildXHTTPCandidate(item *resolvedClientEndpoint, server
 				nowNs := time.Now().UnixNano()
 				prev := lastErrLog.Load()
 				if nowNs-prev >= int64(5*time.Second) && lastErrLog.CompareAndSwap(prev, nowNs) {
-					r.logger.Printf("[%s][xhttp] dial failed: %v", epName, err)
+					msg := err.Error()
+					if strings.Contains(msg, "status 521") || strings.Contains(msg, "status 525") || strings.Contains(msg, "status 526") {
+						r.logger.Printf("[%s][xhttp] dial failed: %s (hint: check Worker origin_protocol/origin_port, e.g. http:8080)", epName, msg)
+					} else {
+						r.logger.Printf("[%s][xhttp] dial failed: %s", epName, msg)
+					}
 				}
 				return nil, err
 			}

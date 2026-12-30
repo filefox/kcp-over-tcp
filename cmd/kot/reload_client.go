@@ -406,14 +406,18 @@ func (r *clientRuntime) applyClientConfig(ctx context.Context, newCfg *config.Co
 			removed = append(removed, old)
 		}
 	}
+	var removedPools []*tunnel.ClientPool
+	var removedMuxes []*managedClientMux
 	for _, rem := range removed {
 		if rem.inbounds != nil {
 			rem.inbounds.stop()
 		}
 		if p := rem.currentPool(); p != nil {
-			_ = p.Close()
+			removedPools = append(removedPools, p)
 		}
-		r.releaseManagedMux(rem.mux)
+		if rem.mux != nil {
+			removedMuxes = append(removedMuxes, rem.mux)
+		}
 		statsRemoved++
 	}
 	_ = added
@@ -435,6 +439,16 @@ func (r *clientRuntime) applyClientConfig(ctx context.Context, newCfg *config.Co
 	r.updateAutonomousOnReload(newCfg)
 	r.ensureDNSWatcher(parentCtx)
 
+	// Close removed pools asynchronously so a stalled/retrying old node never
+	// blocks reload() or holds rebindMu while switching to the new node.
+	for _, p := range removedPools {
+		pool := p
+		go func() { _ = pool.Close() }()
+	}
+	for _, mm := range removedMuxes {
+		m := mm
+		go func() { r.releaseManagedMux(m) }()
+	}
 	for _, p := range deferredClosePools {
 		pool := p
 		time.AfterFunc(2*time.Second, func() { _ = pool.Close() })
