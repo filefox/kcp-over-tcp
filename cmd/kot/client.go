@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
 	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -126,6 +128,7 @@ type clientRuntime struct {
 	probeFakeTCPFn   func() error
 	rawPrivOnce      sync.Once
 	rawPrivErr       error
+	rawPrivLogged    atomic.Bool
 	discoverNetEnvFn func(targetIP netip.Addr, ifaceOverride, localIPOverride, gatewayMACOverride string) (*rawlink.NetEnv, error)
 	openLiveFn       func(ifaceName string, spec rawlink.FilterSpec) (rawlink.RawLink, error)
 	watchNetFn       func(ctx context.Context, opts rawlink.NetWatcherOptions) (<-chan rawlink.NetChangeEvent, error)
@@ -152,6 +155,14 @@ func (r *clientRuntime) probeFakeTCP() error {
 		return r.probeFakeTCPFn()
 	}
 	r.rawPrivOnce.Do(func() {
+		if os.Getenv("KOT_SKIP_RAW_PROBE") == "1" {
+			reason := strings.TrimSpace(os.Getenv("KOT_SKIP_RAW_PROBE_REASON"))
+			if reason == "" {
+				reason = "cached unprivileged device result"
+			}
+			r.rawPrivErr = errors.New(reason)
+			return
+		}
 		r.rawPrivErr = rawlink.ProbeRawPrivilege()
 	})
 	return r.rawPrivErr
@@ -451,7 +462,9 @@ func (r *clientRuntime) endpointUsesFakeTCP(item *resolvedClientEndpoint) bool {
 	}
 	// mode == "auto": probe raw socket privilege cleanly without failing.
 	if err := r.probeFakeTCP(); err != nil {
-		r.logger.Printf("[%s] Fake-TCP unavailable (%v); using zero-privilege auto transports (Tier-2 udp-h3masq -> Tier-3 xhttp)", item.ep.Name, err)
+		if r.rawPrivLogged.CompareAndSwap(false, true) {
+			r.logger.Printf("[%s] Fake-TCP unavailable (%v); using zero-privilege auto transports (Tier-2 udp-h3masq -> Tier-3 xhttp)", item.ep.Name, err)
+		}
 		item.useFakeTCP = false
 		return false
 	}

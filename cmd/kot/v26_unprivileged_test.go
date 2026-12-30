@@ -560,3 +560,24 @@ kcp:
 		t.Fatalf("expected active transport xhttp (Tier-3), got %q (tier=%d)", st.Transport, st.TransportTier)
 	}
 }
+
+func TestSkipRawProbeEnvAndSingleLog(t *testing.T) {
+	t.Setenv("KOT_SKIP_RAW_PROBE", "1")
+	t.Setenv("KOT_SKIP_RAW_PROBE_REASON", "cached permission denied")
+
+	var logBuf bytes.Buffer
+	logger := log.New(&logBuf, "", 0)
+	rt := newClientRuntime(&config.Config{}, "", false, "auto", &stats.Counters{}, logger)
+
+	if err := rt.probeFakeTCP(); err == nil || !bytes.Contains([]byte(err.Error()), []byte("cached permission denied")) {
+		t.Fatalf("expected cached skip error, got %v", err)
+	}
+	ep1 := &resolvedClientEndpoint{ep: &config.Config{Name: "node-1", Transport: "auto"}}
+	ep2 := &resolvedClientEndpoint{ep: &config.Config{Name: "node-2", Transport: "auto"}}
+	if rt.endpointUsesFakeTCP(ep1) || rt.endpointUsesFakeTCP(ep2) {
+		t.Fatal("expected both endpoints to skip Fake-TCP under KOT_SKIP_RAW_PROBE=1")
+	}
+	if got := bytes.Count(logBuf.Bytes(), []byte("Fake-TCP unavailable")); got != 1 {
+		t.Fatalf("expected Fake-TCP unavailable logged once, got %d in %q", got, logBuf.String())
+	}
+}
