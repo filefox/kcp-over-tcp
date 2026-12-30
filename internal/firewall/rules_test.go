@@ -724,3 +724,22 @@ func TestSharePortOldKernelNFTFallbackChain(t *testing.T) {
 		t.Fatalf("expected combined error with nftables and iptables reasons, got %v", err)
 	}
 }
+
+func TestSharePortUDPNFTRules(t *testing.T) {
+	rules, err := RenderSharePortUDPNFTRules("linux", "::", []uint16{443}, 4431)
+	if err != nil {
+		t.Fatalf("RenderSharePortUDPNFTRules: %v", err)
+	}
+	joined := strings.Join(rules, "\n")
+	for _, want := range []string{
+		"udp dport 443 meta mark 0x4b430100 ct mark set 0x4b430100 accept",
+		"udp dport 443 meta mark 0x4b430200 ct mark set 0x4b430200 drop",
+		"udp dport 443 ct mark 0x4b430100 accept",
+		"udp dport 443 ct mark 0x4b430200 queue num 4431 bypass",
+		"udp dport 443 meta mark 0 queue num 4431 bypass",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing expected UDP share rule %q in:\n%s", want, joined)
+		}
+	}
+}

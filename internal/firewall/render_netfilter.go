@@ -327,6 +327,40 @@ func renderSharePortNFTRangeRules(li listenIPInfo, ranges []PortRange, queueNum 
 	)
 }
 
+// RenderSharePortUDPNFTRules returns nftables commands to coexist UDP (e.g.
+// kot udp-h3masq) with an existing kernel UDP listener (e.g. Caddy/Nginx HTTP/3)
+// on the same port(s) inside inet kot_share. Non-kot flows are marked with
+// MarkSharePass and accepted directly by the kernel; authenticated kot flows are
+// marked with MarkShareHijack and delivered exclusively via udpQueueNum.
+func RenderSharePortUDPNFTRules(osName, listenIP string, ports []uint16, udpQueueNum uint16) ([]string, error) {
+	if osName != "linux" {
+		return nil, fmt.Errorf("UDP share_port firewall rules only supported on linux, got %s", osName)
+	}
+	if len(ports) == 0 || udpQueueNum == 0 {
+		return nil, fmt.Errorf("ports and udpQueueNum are required")
+	}
+	li, err := parseListenIP(listenIP)
+	if err != nil {
+		return nil, err
+	}
+	ranges, err := coalescePortsToRanges(ports)
+	if err != nil {
+		return nil, err
+	}
+	pExpr := nftPortRangeExpr(ranges)
+	inMatch, _ := li.nftAddrMatch()
+	return []string{
+		fmt.Sprintf("nft add table inet %s", nftShareTable),
+		fmt.Sprintf("nft add chain inet %s filter_input '{ type filter hook input priority filter; policy accept; }'", nftShareTable),
+		fmt.Sprintf(`nft add rule inet %s filter_input iifname "lo" return`, nftShareTable),
+		fmt.Sprintf("nft add rule inet %s filter_input %sudp dport %s meta mark 0x%x ct mark set 0x%x accept", nftShareTable, inMatch, pExpr, MarkSharePass, MarkSharePass),
+		fmt.Sprintf("nft add rule inet %s filter_input %sudp dport %s meta mark 0x%x ct mark set 0x%x drop", nftShareTable, inMatch, pExpr, MarkShareHijack, MarkShareHijack),
+		fmt.Sprintf("nft add rule inet %s filter_input %sudp dport %s ct mark 0x%x accept", nftShareTable, inMatch, pExpr, MarkSharePass),
+		fmt.Sprintf("nft add rule inet %s filter_input %sudp dport %s ct mark 0x%x queue num %d bypass", nftShareTable, inMatch, pExpr, MarkShareHijack, udpQueueNum),
+		fmt.Sprintf("nft add rule inet %s filter_input %sudp dport %s meta mark 0 queue num %d bypass", nftShareTable, inMatch, pExpr, udpQueueNum),
+	}, nil
+}
+
 func renderSharePortIPTRangeRules(li listenIPInfo, ranges []PortRange, queueNum uint16) []string {
 	dChunks := iptPortRangeMatchChunks("dport", ranges)
 	sChunks := iptPortRangeMatchChunks("sport", ranges)

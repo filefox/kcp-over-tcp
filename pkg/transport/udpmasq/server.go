@@ -62,8 +62,10 @@ type serverPeer struct {
 	baseEpoch  *epochState
 	dual       *dualEpochCipher
 
-	txAddr atomic.Pointer[net.UDPAddr]
-	txSock atomic.Pointer[net.UDPConn]
+	txAddr        atomic.Pointer[net.UDPAddr]
+	txSock        atomic.Pointer[net.UDPConn]
+	sharedLocalIP atomic.Pointer[netip.Addr]
+	sharedDstPort atomic.Uint32
 
 	lastRxNs atomic.Int64
 	wireCap  atomic.Int32
@@ -86,6 +88,7 @@ type ServerConn struct {
 	sessTimeout time.Duration
 	masq        *masqueradeRelay
 	nonces      *nonceReplayCache
+	shareSender *rawUDPResponder
 
 	rtCfg atomic.Pointer[runtimeCfg]
 
@@ -305,29 +308,7 @@ func (s *ServerConn) readLoop(sock *net.UDPConn) {
 			peer.pqMu.Unlock()
 		}
 
-		switch fk {
-		case transport.FrameKindStream:
-			if len(pl) > 2048 {
-				return
-			}
-			fb := getUDPFrame()
-			n := copy(fb[:], pl)
-			select {
-			case s.rxCh <- rxItem{addr: peer.stableAddr, buf: fb, n: n}:
-			default:
-				putUDPFrame(fb)
-			}
-		case transport.FrameKindDatagram, transport.FrameKindDatagramFEC:
-			if fnPtr := s.dgHandler.Load(); fnPtr != nil && *fnPtr != nil {
-				(*fnPtr)(peer.stableAddr, fk, pl)
-			}
-		case transport.FrameKindKeepalive:
-			// Refreshed lastRxNs and return addr/sock above.
-		case transport.FrameKindCloseNotify:
-			s.removePeer(peer, true)
-		case frameKindTransportCtrl:
-			s.handleCtrl(peer, pl, rt.obfs)
-		}
+		s.processPeerFrame(peer, fk, pl, rt)
 	}
 	for {
 		err := bs.readBatch(onPacket)
@@ -476,6 +457,32 @@ func (s *ServerConn) handleInitial(sock *net.UDPConn, src *net.UDPAddr, pkt, raw
 	return true
 }
 
+func (s *ServerConn) processPeerFrame(peer *serverPeer, fk byte, pl []byte, rt *runtimeCfg) {
+	switch fk {
+	case transport.FrameKindStream:
+		if len(pl) > 2048 {
+			return
+		}
+		fb := getUDPFrame()
+		n := copy(fb[:], pl)
+		select {
+		case s.rxCh <- rxItem{addr: peer.stableAddr, buf: fb, n: n}:
+		default:
+			putUDPFrame(fb)
+		}
+	case transport.FrameKindDatagram, transport.FrameKindDatagramFEC:
+		if fnPtr := s.dgHandler.Load(); fnPtr != nil && *fnPtr != nil {
+			(*fnPtr)(peer.stableAddr, fk, pl)
+		}
+	case transport.FrameKindKeepalive:
+		// Refreshed lastRxNs and return addr/sock above.
+	case transport.FrameKindCloseNotify:
+		s.removePeer(peer, true)
+	case frameKindTransportCtrl:
+		s.handleCtrl(peer, pl, rt.obfs)
+	}
+}
+
 func (s *ServerConn) handleCtrl(peer *serverPeer, pl []byte, obfs string) {
 	if len(pl) < pqHdrLen {
 		return
@@ -549,14 +556,14 @@ func (s *ServerConn) sendPeerFrame(peer *serverPeer, frameKind byte, payload []b
 	}
 	sock := peer.txSock.Load()
 	addr := peer.txAddr.Load()
-	if sock == nil || addr == nil {
+	if addr == nil || (sock == nil && peer.sharedDstPort.Load() == 0) {
 		if wrapBuf != nil {
 			putUDPFrame(wrapBuf)
 		}
 		putUDPFrame(sealBuf)
 		return 0, errors.New("udpmasq: peer route unavailable")
 	}
-	_, err = sock.WriteToUDP(wire, addr)
+	err = s.sendReplyForPeer(peer, sock, addr, wire)
 	if wrapBuf != nil {
 		putUDPFrame(wrapBuf)
 	}
@@ -762,7 +769,29 @@ func (s *ServerConn) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 		}
 		sock := peer.txSock.Load()
 		txAddr := peer.txAddr.Load()
-		if sock == nil || txAddr == nil {
+		if txAddr == nil || (sock == nil && peer.sharedDstPort.Load() == 0) {
+			continue
+		}
+		if sock == nil {
+			if err := flush(); err != nil {
+				return sent, err
+			}
+			plain := flattenMsgBuffers(ms[i].Buffers, scratch[:])
+			sealBuf := getUDPFrame()
+			pooled = append(pooled, sealBuf)
+			wire, err := peer.dual.seal(sealBuf[:0], transport.FrameKindStream, plain)
+			if err != nil {
+				return sent, err
+			}
+			if obfs != "" {
+				wrapBuf := getUDPFrame()
+				pooled = append(pooled, wrapBuf)
+				wire = obfsWrapInto(wrapBuf[:0], wire, obfs)
+			}
+			if err := s.sendReplyForPeer(peer, nil, txAddr, wire); err != nil {
+				return sent, err
+			}
+			sent++
 			continue
 		}
 		if len(runPkts) > 0 && (sock != runSock || key != runKey) {
@@ -950,6 +979,13 @@ func (s *ServerConn) Close() error {
 		if err := sock.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
+	}
+	s.mu.Lock()
+	sender := s.shareSender
+	s.shareSender = nil
+	s.mu.Unlock()
+	if sender != nil {
+		_ = sender.close()
 	}
 	s.wg.Wait()
 	return firstErr

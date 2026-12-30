@@ -43,6 +43,8 @@ type serverRuntime struct {
 	queueNum        uint16
 	nfq             *nfqueue.Queue
 	nfqCancel       context.CancelFunc
+	udpNFQ          *nfqueue.Queue
+	udpNFQCancel    context.CancelFunc
 	fwState         *serverFirewallState
 	activeLink      rawlink.RawLink
 	outboundIface   atomic.Pointer[string]
@@ -637,6 +639,12 @@ func runServer(ctx context.Context, cfg *config.Config, cfgPath string, autoFW b
 		if sr.nfq != nil {
 			_ = sr.nfq.Close()
 		}
+		if sr.udpNFQCancel != nil {
+			sr.udpNFQCancel()
+		}
+		if sr.udpNFQ != nil {
+			_ = sr.udpNFQ.Close()
+		}
 		if sr.fwState != nil {
 			sr.fwState.cleanup()
 		}
@@ -698,7 +706,19 @@ func runServer(ctx context.Context, cfg *config.Config, cfgPath string, autoFW b
 					}
 				}()
 				if skipped := uConn.SkippedPorts(); len(skipped) > 0 {
-					logger.Printf("UDP/H3-Masquerade server ready (zero-privilege) ip=%s ports=%v skipped=%v", listenIP, uConn.BoundPorts(), skipped)
+					// If an existing web service (e.g. Caddy/Nginx HTTP/3) occupies UDP :443,
+					// coexist via NFQUEUE (queueNum+1) just like Fake-TCP share_port.
+					if cfg.SharePortEnabled() && runtime.GOOS == "linux" {
+						udpQ := sr.queueNum + 1
+						if uq, ucancel, ok := startSharedUDPSharePort(ctx, listenIP.String(), skipped, udpQ, autoFW, uConn, logger); ok {
+							sr.udpNFQ = uq
+							sr.udpNFQCancel = ucancel
+						} else {
+							logger.Printf("UDP/H3-Masquerade server ready (zero-privilege) ip=%s ports=%v skipped=%v", listenIP, uConn.BoundPorts(), skipped)
+						}
+					} else {
+						logger.Printf("UDP/H3-Masquerade server ready (zero-privilege) ip=%s ports=%v skipped=%v", listenIP, uConn.BoundPorts(), skipped)
+					}
 				} else {
 					logger.Printf("UDP/H3-Masquerade server ready (zero-privilege) ip=%s ports=%v", listenIP, uConn.BoundPorts())
 				}
@@ -710,7 +730,22 @@ func runServer(ctx context.Context, cfg *config.Config, cfgPath string, autoFW b
 	if wantXHTTP && (cfg.XHTTP.Listen != "" || !fakeTCPActive) {
 		xAddr := strings.TrimSpace(cfg.XHTTP.Listen)
 		if xAddr == "" {
-			xAddr = net.JoinHostPort(listenIP.String(), fmt.Sprintf("%d", primaryPort))
+			xPort := primaryPort
+			// If primaryPort (e.g. :443) is occupied/shared with an existing web service,
+			// automatically reuse kot's first non-shared startup port (e.g. :40443).
+			// When :443 is free, XHTTP uses :443 directly.
+			if sr.useSharePort && len(sr.dedicatedRanges) > 0 && sr.dedicatedRanges[0].Start > 0 {
+				xPort = sr.dedicatedRanges[0].Start
+			} else if !sr.useSharePort {
+				_, _, dedR := splitServerPortRanges(cfg, listenRanges, logger)
+				if len(dedR) > 0 && dedR[0].Start > 0 && dedR[0].Start != primaryPort {
+					// If Fake-TCP wasn't active (e.g. unprivileged), check whether primaryPort is free.
+					if listeners := detectKernelTCPListenersInRanges([]config.PortRange{{Start: primaryPort, End: primaryPort}}); listeners[primaryPort] {
+						xPort = dedR[0].Start
+					}
+				}
+			}
+			xAddr = net.JoinHostPort(listenIP.String(), fmt.Sprintf("%d", xPort))
 		}
 		xSrv, xerr := xhttp.ListenServer(xhttp.ServerConfig{
 			ListenAddr:   xAddr,
