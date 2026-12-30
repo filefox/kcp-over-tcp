@@ -35,8 +35,8 @@ bash scripts/cf-worker-deploy.sh \
   --token "<CLOUDFLARE_API_TOKEN>" \
   --domain "xx.com" \
   --random-path --random-header \
-  --origin-protocol "http:" \
-  --origin-port "8080" \
+  --origin-protocol "https:" \
+  --origin-port "8443" \
   --verify
 ```
 
@@ -50,7 +50,7 @@ bash scripts/cf-worker-deploy.sh \
 | `--worker-name` | `edge-gateway` | Worker 脚本名称 |
 | `--prefix` | `*` | 泛域名解析与路由前缀（免费版 Universal SSL 覆盖 `*.xx.com`） |
 | `--origin-dns-suffix` | `nip.io` | 回源泛解析后缀，规避 CF Workers Error 1003（传 `""` 直连裸 IP） |
-| `--origin-port` | 沿用请求端口 | 覆盖回源端口（如 `80`、`8080`、`8443`） |
+| `--origin-port` | `8443` | 覆盖回源端口（默认 `8443` HTTPS，客户端无需配置） |
 | `--allowed-path` | `/api/v2/stream` | 限制仅转发指定路径（传 `""` 关闭限制） |
 | `--allowed-ips` | 空 | 可选源站 IPv4 白名单（逗号分隔） |
 | `--dry-run` | — | 仅打印生成的 Worker JS，不调用 Cloudflare API |
@@ -92,17 +92,19 @@ xhttp:
 
 修改后执行 `kill -HUP $(pidof kot)` 即可热重载生效。
 
-### 服务端 YAML（Worker 使用 `--origin-protocol "http:"` 时）
+### 服务端 YAML（默认推荐：`https:` `:8443` + 认证）
 
 ```yaml
 mode: server
 psk: "your-strong-random-psk"
-listen_addr: "[::]:8080"
-transports: ["xhttp"]
+listen_addr: "[::]:443"
+listen_ports: [8443, 2087, 2083, 2096]
+share_port: true
+transports: ["auto"]
 xhttp:
-  listen: "0.0.0.0:8080"
+  listen: ""                        # 留空自动选用 :8443（TLS + PSK/HMAC 认证）
   path: "/assets/sync"
-  plain_http: true
+  plain_http: false
 ```
 
 ---
@@ -112,10 +114,10 @@ xhttp:
 - **Cloudflare 支持的代理与回源端口**：
   - HTTPS：`443`、`2053`、`2083`、`2087`、`2096`、`8443`
   - HTTP：`80`、`8080`、`8880`、`2052`、`2082`、`2086`、`2095`
-  - **重要提醒**：Cloudflare Worker **不允许**回源到非上述列表的任意高位端口（如 `:40443`）。因此 `kot init` 默认生成监听 **`443, 2087, 2083, 2096, 8443`**（全部兼容 Cloudflare HTTPS 回源）。
+  - **重要提醒**：Cloudflare Worker **不允许**回源到非上述列表的任意高位端口（如 `:40443`）。因此 `kot init` 默认生成监听 **`443, 8443, 2087, 2083, 2096`**（全部兼容 Cloudflare HTTPS 回源）。
 - **与已有 Web 服务（Caddy / Nginx / Go HTTPS）共存及端口复用**：
   - **`:443`（Fake-TCP + UDP）**：开启 `share_port: true` 时，`Fake-TCP`（`nfqueue 4430`）与 `udp-h3masq`（`nfqueue 4431`）均支持与现有 `:443` Web 服务共存——HMAC 鉴权通过走 `kot`，未认证/普通浏览流量原样放行回流至原 `:443` 服务。
-  - **`xhttp` 端口复用**：`xhttp.listen` 留空时，若 `:443` 空闲则**直接使用 `:443`**；若 `:443` 已被占用，则自动复用 `listen_ports` 中的首个空闲启动端口（如 `:2087`）。
+  - **`xhttp` 默认 `:8443`（HTTPS + 认证）**：`xhttp.listen` 留空时，若 `:8443` 在监听端口中且空闲则优先使用 **`:8443`**（启用 TLS + `kot` PSK/HMAC 认证，**不再使用明文 `8080`**）；客户端留空 `origin_port` 即由 Worker 自动回源 `https:<ip>.nip.io:8443`（使用自签名证书时 Cloudflare SSL/TLS 模式需设为 **Full**，而非 Full (strict)）。
   - **回流 SSL**：`tls.fallback_addr`（裸 `host:port`）在 `xhttp` 反向回流时**默认走 HTTPS/SSL 并忽略证书错误**（`InsecureSkipVerify: true`），以兼容自签名/本地回环证书。
 - **Error 1003 与 IPv4**：Cloudflare Workers `fetch()` 直连裸 IP 会返回 `403 error code: 1003`，脚本默认使用 `--origin-dns-suffix nip.io`（也可改用 `sslip.io`）规避。当前仅支持 IPv4 源站地址。
 - **优选 IP 建议**：建议仅填入已验证吞吐稳定的优选 IP/域名（如搭配 `CloudflareST` 筛选），避免混入握手快但大流量限速/丢包的公共域名。

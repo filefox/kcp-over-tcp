@@ -19,8 +19,8 @@ AUTH_HEADER="${CF_AUTH_HEADER:-X-Client-Signature}"
 HOST_FORMAT="${CF_HOST_FORMAT:-masked}"    # masked（默认）或 dashed
 WORKER_NAME="${CF_WORKER_NAME:-edge-gateway}"
 SUBDOMAIN_PREFIX="${CF_SUBDOMAIN_PREFIX:-*}"
-ORIGIN_PROTOCOL="${CF_ORIGIN_PROTOCOL:-http:}"
-ORIGIN_PORT="${CF_ORIGIN_PORT:-}"          # 留空沿用请求端口
+ORIGIN_PROTOCOL="${CF_ORIGIN_PROTOCOL:-https:}"
+ORIGIN_PORT="${CF_ORIGIN_PORT:-8443}"      # 默认 8443（留空沿用请求端口）
 ORIGIN_DNS_SUFFIX="${CF_ORIGIN_DNS_SUFFIX:-nip.io}"  # 规避 CF Error 1003；"" 为裸 IP
 ALLOWED_PATH="${CF_ALLOWED_PATH-/api/v2/stream}"     # "" 不限制
 ALLOWED_IPS="${CF_ALLOWED_IPS:-}"          # 逗号分隔 IPv4 白名单；"" 不限制
@@ -62,8 +62,8 @@ Options:
   --host-format <masked|dashed> Subdomain encoding (default: masked)
   --worker-name <name>         Worker script name (default: edge-gateway)
   --prefix <prefix>            Wildcard prefix (default: *)
-  --origin-protocol <http:|https:> Origin protocol (default: http:)
-  --origin-port <port>         Default origin port when subdomain omits port (1..65535)
+  --origin-protocol <http:|https:> Origin protocol (default: https:)
+  --origin-port <port>         Default origin port when subdomain omits port (default: 8443, 1..65535)
   --origin-dns-suffix <suffix> Origin DNS suffix to avoid Error 1003 (default: nip.io; "" for raw IP)
   --allowed-path <path>        Restrict forwarded path (default: /api/v2/stream; "" disables)
   --random-path                Generate a random neutral ALLOWED_PATH
@@ -334,7 +334,7 @@ export default {
     const cfAllowed = targetUrl.protocol === "https:" ? CF_HTTPS_PORTS : CF_HTTP_PORTS;
     if (!cfAllowed.has(effPortNum)) {
       targetUrl.protocol = "https:";
-      targetUrl.port = "443";
+      targetUrl.port = DEFAULT_ORIGIN_PORT || "443";
     }
 
     const newHeaders = new Headers(request.headers);

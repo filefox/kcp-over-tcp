@@ -35,8 +35,8 @@ bash scripts/cf-worker-deploy.sh \
   --token "<CLOUDFLARE_API_TOKEN>" \
   --domain "xx.com" \
   --random-path --random-header \
-  --origin-protocol "http:" \
-  --origin-port "8080" \
+  --origin-protocol "https:" \
+  --origin-port "8443" \
   --verify
 ```
 
@@ -50,7 +50,7 @@ Common flags (also via `CF_*` env vars):
 | `--worker-name` | `edge-gateway` | Worker script name |
 | `--prefix` | `*` | Wildcard DNS/route prefix (free Universal SSL covers `*.xx.com`) |
 | `--origin-dns-suffix` | `nip.io` | Origin DNS suffix to bypass Cloudflare Workers Error 1003 (`""` uses raw IP) |
-| `--origin-port` | request port | Override origin port (e.g. `80`, `8080`, `8443`) |
+| `--origin-port` | `8443` | Override origin port (default `8443` HTTPS; clients leave unset) |
 | `--allowed-path` | `/api/v2/stream` | Restrict forwarded URL path (`""` disables) |
 | `--allowed-ips` | empty | Optional comma-separated IPv4 origin allowlist |
 | `--dry-run` | — | Print generated Worker JS without calling Cloudflare API |
@@ -92,17 +92,19 @@ If multiple Workers were deployed with the same `--auth-token`, you can place `a
 
 Run `kill -HUP $(pidof kot)` to hot-reload config changes.
 
-### Server YAML (when Worker uses `--origin-protocol "http:"`)
+### Server YAML (Recommended default: `https:` `:8443` + auth)
 
 ```yaml
 mode: server
 psk: "your-strong-random-psk"
-listen_addr: "[::]:8080"
-transports: ["xhttp"]
+listen_addr: "[::]:443"
+listen_ports: [8443, 2087, 2083, 2096]
+share_port: true
+transports: ["auto"]
 xhttp:
-  listen: "0.0.0.0:8080"
+  listen: ""                        # auto-selects :8443 (TLS + PSK/HMAC auth)
   path: "/assets/sync"
-  plain_http: true
+  plain_http: false
 ```
 
 ---
@@ -112,10 +114,10 @@ xhttp:
 - **Supported CF proxy & origin ports**:
   - HTTPS: `443`, `2053`, `2083`, `2087`, `2096`, `8443`
   - HTTP: `80`, `8080`, `8880`, `2052`, `2082`, `2086`, `2095`
-  - **Important**: Cloudflare Workers **cannot** connect back to arbitrary non-CF origin ports (such as `:40443`). `kot init` therefore defaults to **`443, 2087, 2083, 2096, 8443`** (all CF HTTPS-compatible).
+  - **Important**: Cloudflare Workers **cannot** connect back to arbitrary non-CF origin ports (such as `:40443`). `kot init` therefore defaults to **`443, 8443, 2087, 2083, 2096`** (all CF HTTPS-compatible).
 - **Coexistence with existing web services (Caddy / Nginx / Go HTTPS) & port reuse**:
   - **`:443` (Fake-TCP + UDP)**: with `share_port: true`, both `Fake-TCP` (`nfqueue 4430`) and `udp-h3masq` (`nfqueue 4431`) coexist with an existing `:443` web server — authenticated `kot` flows enter `kot`, while normal traffic passes back to the original `:443` listener.
-  - **`xhttp` port reuse**: when `xhttp.listen` is omitted, `xhttp` binds `:443` directly if free, or automatically reuses the first non-shared startup port in `listen_ports` (e.g. `:2087`) when `:443` is occupied.
+  - **`xhttp` defaults to `:8443` (HTTPS + auth)**: when `xhttp.listen` is omitted, `xhttp` prefers **`:8443`** whenever it is listed and free (TLS + `kot` PSK/HMAC auth instead of plaintext `8080`). Clients omit `origin_port` so the Worker automatically targets `https:<ip>.nip.io:8443` (use Cloudflare SSL/TLS mode **Full** — not Full (strict) — with ephemeral self-signed certs).
   - **SSL fallback**: bare `host:port` values in `tls.fallback_addr` default to **HTTPS/SSL with certificate verification skipped** (`InsecureSkipVerify: true`) so self-signed or loopback certificates work seamlessly.
 - **Error 1003 & IPv4**: Cloudflare Workers `fetch()` rejects bare IP literals with `403 error code: 1003`; the deploy script defaults to `--origin-dns-suffix nip.io` (or `sslip.io`) to avoid it. Only IPv4 origin addresses are supported.
 - **Preferred IPs**: Prefer verified low-loss edges (e.g. from `CloudflareST`) rather than mixing unverified public domains, because a fast TLS handshake alone does not guarantee sustained bulk throughput.

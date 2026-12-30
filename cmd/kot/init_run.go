@@ -243,9 +243,10 @@ func runInit(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			}
 		}
 	} else if _, pStr, err := net.SplitHostPort(listenAddr); err == nil && pStr == "443" {
-		// Default to Cloudflare HTTPS-compatible ports so XHTTP / CF Worker origin
-		// reuse works out of the box even when :443 is shared with an existing web service.
-		listenPorts = []string{"2087", "2083", "2096", "8443"}
+		// Default to Cloudflare HTTPS-compatible ports with :8443 first so XHTTP
+		// (TLS + auth) and CF Worker origin reuse work out of the box even when :443
+		// is shared with an existing web service.
+		listenPorts = []string{"8443", "2087", "2083", "2096"}
 	}
 
 	txVal := strings.ToLower(strings.TrimSpace(*txMode))

@@ -432,6 +432,48 @@ func effectiveServerUDPObfs(cfg *config.Config) string {
 	return obfs
 }
 
+func rangesContainPort(ranges []config.PortRange, target uint16) bool {
+	for _, r := range ranges {
+		if target >= r.Start && target <= r.End {
+			return true
+		}
+	}
+	return false
+}
+
+// selectAutoXHTTPPort chooses the automatic XHTTP listen port when xhttp.listen
+// is empty: prefer 8443 whenever it is among the non-shared startup ports (so
+// XHTTP runs over TLS+auth on a Cloudflare HTTPS origin port instead of 8080 or
+// colliding with Fake-TCP on :443). Otherwise fall back to the first non-shared
+// port when primaryPort is occupied/shared, or primaryPort if free.
+func selectAutoXHTTPPort(primaryPort uint16, useSharePort bool, dedicatedRanges, listenRanges []config.PortRange, cfg *config.Config, logger *log.Logger) uint16 {
+	const preferredXHTTPPort uint16 = 8443
+	if useSharePort {
+		if rangesContainPort(dedicatedRanges, preferredXHTTPPort) {
+			return preferredXHTTPPort
+		}
+		if len(dedicatedRanges) > 0 && dedicatedRanges[0].Start > 0 {
+			return dedicatedRanges[0].Start
+		}
+		return primaryPort
+	}
+	_, _, dedR := splitServerPortRanges(cfg, listenRanges, logger)
+	if rangesContainPort(dedR, preferredXHTTPPort) {
+		return preferredXHTTPPort
+	}
+	if rangesContainPort(listenRanges, preferredXHTTPPort) {
+		if listeners := detectKernelTCPListenersInRanges([]config.PortRange{{Start: preferredXHTTPPort, End: preferredXHTTPPort}}); !listeners[preferredXHTTPPort] {
+			return preferredXHTTPPort
+		}
+	}
+	if len(dedR) > 0 && dedR[0].Start > 0 && dedR[0].Start != primaryPort {
+		if listeners := detectKernelTCPListenersInRanges([]config.PortRange{{Start: primaryPort, End: primaryPort}}); listeners[primaryPort] {
+			return dedR[0].Start
+		}
+	}
+	return primaryPort
+}
+
 func runServer(ctx context.Context, cfg *config.Config, cfgPath string, autoFW bool, fwBackend string, counters *stats.Counters, logger *log.Logger) int {
 	wantAuto, wantFakeTCP, wantUDP, wantXHTTP := resolveServerTransportPlan(cfg)
 	fakeTCPSole := wantFakeTCP && !wantAuto && !wantUDP && !wantXHTTP
@@ -730,21 +772,7 @@ func runServer(ctx context.Context, cfg *config.Config, cfgPath string, autoFW b
 	if wantXHTTP && (cfg.XHTTP.Listen != "" || !fakeTCPActive) {
 		xAddr := strings.TrimSpace(cfg.XHTTP.Listen)
 		if xAddr == "" {
-			xPort := primaryPort
-			// If primaryPort (e.g. :443) is occupied/shared with an existing web service,
-			// automatically reuse kot's first non-shared startup port (e.g. :40443).
-			// When :443 is free, XHTTP uses :443 directly.
-			if sr.useSharePort && len(sr.dedicatedRanges) > 0 && sr.dedicatedRanges[0].Start > 0 {
-				xPort = sr.dedicatedRanges[0].Start
-			} else if !sr.useSharePort {
-				_, _, dedR := splitServerPortRanges(cfg, listenRanges, logger)
-				if len(dedR) > 0 && dedR[0].Start > 0 && dedR[0].Start != primaryPort {
-					// If Fake-TCP wasn't active (e.g. unprivileged), check whether primaryPort is free.
-					if listeners := detectKernelTCPListenersInRanges([]config.PortRange{{Start: primaryPort, End: primaryPort}}); listeners[primaryPort] {
-						xPort = dedR[0].Start
-					}
-				}
-			}
+			xPort := selectAutoXHTTPPort(primaryPort, sr.useSharePort, sr.dedicatedRanges, listenRanges, cfg, logger)
 			xAddr = net.JoinHostPort(listenIP.String(), fmt.Sprintf("%d", xPort))
 		}
 		xSrv, xerr := xhttp.ListenServer(xhttp.ServerConfig{

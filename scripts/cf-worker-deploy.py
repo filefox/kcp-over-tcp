@@ -48,8 +48,8 @@ AUTH_HEADER = "X-Client-Signature"  # CF_AUTH_HEADER（自定义中性认证头�
 HOST_FORMAT = "masked"              # CF_HOST_FORMAT: "masked"（默认）或 "dashed"
 WORKER_NAME = "edge-gateway"        # CF_WORKER_NAME（默认中性名称）
 SUBDOMAIN_PREFIX = "*"              # CF_SUBDOMAIN_PREFIX（默认 "*"，一级泛解析）
-ORIGIN_PROTOCOL = "http:"           # CF_ORIGIN_PROTOCOL: "http:" 或 "https:"
-ORIGIN_PORT = ""                    # CF_ORIGIN_PORT（留空沿用请求端口）
+ORIGIN_PROTOCOL = "https:"          # CF_ORIGIN_PROTOCOL: "https:"（默认）或 "http:"
+ORIGIN_PORT = "8443"                # CF_ORIGIN_PORT（默认 8443；"" 沿用请求端口）
 ORIGIN_DNS_SUFFIX = "nip.io"        # CF_ORIGIN_DNS_SUFFIX（规避 CF Error 1003；"" 为裸 IP）
 ALLOWED_PATH = "/api/v2/stream"     # CF_ALLOWED_PATH（限制转发路径；"" 不限制）
 ALLOWED_IPS = ""                    # CF_ALLOWED_IPS（逗号分隔源站 IPv4 白名单；"" 不限制）
@@ -303,7 +303,7 @@ export default {{
     const cfAllowed = targetUrl.protocol === "https:" ? CF_HTTPS_PORTS : CF_HTTP_PORTS;
     if (!cfAllowed.has(effPortNum)) {{
       targetUrl.protocol = "https:";
-      targetUrl.port = "443";
+      targetUrl.port = DEFAULT_ORIGIN_PORT || "443";
     }}
 
     const newHeaders = new Headers(request.headers);

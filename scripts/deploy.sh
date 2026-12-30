@@ -141,7 +141,7 @@ Common Options:
 Server Options:
   --listen-ip <ip>           Bind IP (default: "::" dual-stack)
   --port <port>              Listen port (default: 443 as root, 8443 without root)
-  --listen-ports <ports>     Extra listen ports/ranges (default: 2087,2083,2096,8443 alongside :443)
+  --listen-ports <ports>     Extra listen ports/ranges (default: 8443,2087,2083,2096 alongside :443)
   --outbound-interface <if>  Bind server outbound dials to NIC (alias: --outbound-iface; "none" disables)
   --share-port               Enable NFQUEUE port sharing (default: on when privileged)
   --no-share-port            Disable share_port
@@ -900,7 +900,7 @@ deploy_server() {
     fi
 
     if [ "$LISTEN_PORTS_SET" != "true" ] && [ "$PORT" = "443" ]; then
-        LISTEN_PORTS="2087,2083,2096,8443"
+        LISTEN_PORTS="8443,2087,2083,2096"
     fi
 
     local listen_addr advertise_ip advertise_ip6

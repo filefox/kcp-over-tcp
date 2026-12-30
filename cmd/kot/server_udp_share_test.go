@@ -4,9 +4,34 @@ package main
 
 import (
 	"encoding/binary"
+	"io"
+	"log"
 	"net/netip"
 	"testing"
+
+	"kot/internal/config"
 )
+
+func TestSelectAutoXHTTPPort(t *testing.T) {
+	logger := log.New(io.Discard, "", 0)
+	cfg := &config.Config{}
+	// Shared :443 with 8443 listed after 40443 -> must prefer 8443 (never 40443 or 8080).
+	ded := []config.PortRange{{Start: 40443, End: 40443}, {Start: 8443, End: 8443}, {Start: 2087, End: 2087}}
+	listen := []config.PortRange{{Start: 443, End: 443}, {Start: 40443, End: 40443}, {Start: 8443, End: 8443}}
+	if got := selectAutoXHTTPPort(443, true, ded, listen, cfg, logger); got != 8443 {
+		t.Fatalf("expected preferred XHTTP port 8443, got %d", got)
+	}
+	// Shared :443 without 8443 -> falls back to first dedicated port.
+	dedNo8443 := []config.PortRange{{Start: 2087, End: 2087}, {Start: 2083, End: 2083}}
+	if got := selectAutoXHTTPPort(443, true, dedNo8443, listen, cfg, logger); got != 2087 {
+		t.Fatalf("expected fallback dedicated port 2087, got %d", got)
+	}
+	// Unshared :443 without 8443 in listen_ports -> stays 443.
+	only443 := []config.PortRange{{Start: 443, End: 443}}
+	if got := selectAutoXHTTPPort(443, false, nil, only443, cfg, logger); got != 443 {
+		t.Fatalf("expected primary port 443, got %d", got)
+	}
+}
 
 func TestParseIPUDPPacket(t *testing.T) {
 	// IPv4 (20B) + UDP (8B) + payload ("hello")
