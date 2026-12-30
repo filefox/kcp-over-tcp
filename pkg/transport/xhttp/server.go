@@ -497,6 +497,14 @@ func (s *Server) Close() error {
 	}
 	close(s.doneCh)
 	s.closeMu.Unlock()
+	s.mu.Lock()
+	for k, p := range s.pending {
+		if p.pktStream != nil {
+			p.pktStream.close()
+		}
+		delete(s.pending, k)
+	}
+	s.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	_ = s.httpSrv.Shutdown(ctx)

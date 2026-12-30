@@ -19,10 +19,15 @@ const (
 	maxPacketUpOutOfOrder = 128            // max buffered out-of-order seq chunks
 	maxPacketUpInFlight   = 4              // concurrent pipelined HTTP/2 POSTs
 	maxPacketUpClientBuf  = 2 << 20        // 2 MiB client write buffer backpressure
-	packetUpPostTimeout   = 20 * time.Second
-	packetUpMaxRetries    = 2
+	packetUpMaxRetries    = 3
 	packetUpCoalesceBytes = 32 * 1024      // dispatch immediately once >=32 KiB queued
 	packetUpCoalesceDelay = 10 * time.Millisecond
+)
+
+var (
+	// Tunable for deterministic tail-hedging and timeout unit tests.
+	packetUpPostTimeout = 8 * time.Second
+	packetUpHedgeDelay  = 2500 * time.Millisecond
 )
 
 var packetUpChunkPool = sync.Pool{
@@ -37,32 +42,40 @@ type packetUpSendFunc func(ctx context.Context, seq uint64, payload []byte) erro
 // packetUpWriter batches Write calls and dispatches them as ordered, pipelined
 // Content-Length POST requests (seq=1, 2, ... after handshake seq=0).
 type packetUpWriter struct {
-	ctx      context.Context
-	send     packetUpSendFunc
-	onFatal  func()
-	nextSeq  uint64
-	mu       sync.Mutex
-	cond     *sync.Cond
-	buf      []byte
-	inFlight int
-	err      error
-	closed   bool
-	doneCh   chan struct{}
-	stopCtx  func() bool
-	wg       sync.WaitGroup
+	ctx         context.Context
+	cancel      context.CancelFunc
+	send        packetUpSendFunc
+	onFatal     func()
+	hedgeDelay  time.Duration
+	postTimeout time.Duration
+	nextSeq     uint64
+	mu          sync.Mutex
+	cond        *sync.Cond
+	buf         []byte
+	inFlight    int
+	err         error
+	closed      bool
+	doneCh      chan struct{}
+	stopCtx     func() bool
+	wg          sync.WaitGroup
 }
 
 func newPacketUpWriter(ctx context.Context, startSeq uint64, send packetUpSendFunc) *packetUpWriter {
+	wctx, wcancel := context.WithCancel(ctx)
 	pw := &packetUpWriter{
-		ctx:     ctx,
-		send:    send,
-		nextSeq: startSeq,
-		doneCh:  make(chan struct{}),
+		ctx:         wctx,
+		cancel:      wcancel,
+		send:        send,
+		hedgeDelay:  packetUpHedgeDelay,
+		postTimeout: packetUpPostTimeout,
+		nextSeq:     startSeq,
+		doneCh:      make(chan struct{}),
 	}
 	pw.cond = sync.NewCond(&pw.mu)
 	// Wake any Write blocked on backpressure if the session context is cancelled.
-	pw.stopCtx = context.AfterFunc(ctx, func() {
+	pw.stopCtx = context.AfterFunc(wctx, func() {
 		pw.mu.Lock()
+		pw.buf = nil
 		pw.cond.Broadcast()
 		pw.mu.Unlock()
 	})
@@ -95,7 +108,12 @@ func (w *packetUpWriter) Write(p []byte) (int, error) {
 }
 
 func (w *packetUpWriter) loop() {
-	defer w.wg.Done()
+	defer func() {
+		w.mu.Lock()
+		w.buf = nil
+		w.mu.Unlock()
+		w.wg.Done()
+	}()
 	for {
 		w.mu.Lock()
 		for (len(w.buf) == 0 || w.inFlight >= maxPacketUpInFlight) && !w.closed && w.err == nil {
@@ -143,35 +161,9 @@ func (w *packetUpWriter) loop() {
 		w.wg.Add(1)
 		go func(s uint64, data []byte, poolRef *[]byte) {
 			defer w.wg.Done()
-			defer packetUpChunkPool.Put(poolRef)
-			var err error
-			retryLoop:
-			for attempt := 0; attempt <= packetUpMaxRetries; attempt++ {
-				err = w.send(w.ctx, s, data)
-				if err == nil || w.ctx.Err() != nil {
-					break
-				}
-				w.mu.Lock()
-				closed := w.closed
-				w.mu.Unlock()
-				if closed || attempt == packetUpMaxRetries {
-					break
-				}
-				// Do not retry non-transient client/auth errors (400/401/403).
-				if se, ok := err.(*httpStatusError); ok && se.code >= 400 && se.code < 500 && se.code != http.StatusTooManyRequests && se.code != http.StatusRequestTimeout {
-					break
-				}
-				backoff := time.Duration(150*(attempt+1)) * time.Millisecond
-				t := time.NewTimer(backoff)
-				select {
-				case <-t.C:
-				case <-w.ctx.Done():
-					t.Stop()
-					break retryLoop
-				case <-w.doneCh:
-					t.Stop()
-					break retryLoop
-				}
+			err, safeToRecycle := w.sendWithHedgingAndRetry(s, data)
+			if safeToRecycle {
+				packetUpChunkPool.Put(poolRef)
 			}
 			w.mu.Lock()
 			w.inFlight--
@@ -190,6 +182,128 @@ func (w *packetUpWriter) loop() {
 	}
 }
 
+func isNonRetryablePacketUpErr(err error) bool {
+	if se, ok := err.(*httpStatusError); ok {
+		// Do not retry client/auth/quota errors: 429 should trigger immediate
+		// multi-domain CF failover rather than stalling on an exhausted Worker.
+		return se.code >= 400 && se.code < 500 && se.code != http.StatusRequestTimeout
+	}
+	return false
+}
+
+// sendWithHedgingAndRetry transmits one idempotent seq POST chunk with:
+//  1. Tail-latency request hedging (Dean & Barroso, CACM 2013): if attempt 0
+//     stalls past packetUpHedgeDelay (e.g. silent CDN HTTP/2 stream drop), a
+//     hedged duplicate is launched in parallel since server packetUpStream.push
+//     is strictly idempotent by seq; the first success cancels the slow twin.
+//  2. Exponential backoff retries on transient 5xx/network errors.
+//
+// safeToRecycle is false if a background twin/canceled send may still reference
+// data, preventing any pool reuse data race.
+func (w *packetUpWriter) sendWithHedgingAndRetry(seq uint64, data []byte) (err error, safeToRecycle bool) {
+	// Attempt 0 with optional idempotent tail hedge.
+	if hedge := w.hedgeDelay; hedge > 0 && hedge < w.postTimeout {
+		raceCtx, cancelRace := context.WithCancel(w.ctx)
+		resCh := make(chan error, 2)
+		w.wg.Add(1)
+		go func() {
+			defer w.wg.Done()
+			resCh <- w.send(raceCtx, seq, data)
+		}()
+
+		hedgeTimer := time.NewTimer(hedge)
+		var firstErr error
+		hedged := false
+		select {
+		case firstErr = <-resCh:
+			hedgeTimer.Stop()
+			if firstErr == nil {
+				cancelRace()
+				return nil, true
+			}
+		case <-hedgeTimer.C:
+			hedged = true
+			hedgeCopy := append([]byte(nil), data...)
+			w.wg.Add(1)
+			go func() {
+				defer w.wg.Done()
+				resCh <- w.send(raceCtx, seq, hedgeCopy)
+			}()
+		case <-w.ctx.Done():
+			hedgeTimer.Stop()
+			cancelRace()
+			return w.ctx.Err(), false
+		}
+		if hedged {
+			select {
+			case err1 := <-resCh:
+				if err1 == nil {
+					cancelRace()
+					return nil, false
+				}
+				select {
+				case err2 := <-resCh:
+					cancelRace()
+					if err2 == nil {
+						return nil, true
+					}
+					firstErr = err2
+				case <-w.ctx.Done():
+					cancelRace()
+					return w.ctx.Err(), false
+				}
+			case <-w.ctx.Done():
+				cancelRace()
+				return w.ctx.Err(), false
+			}
+		} else {
+			cancelRace()
+		}
+		if w.ctx.Err() != nil || isNonRetryablePacketUpErr(firstErr) {
+			return firstErr, !hedged
+		}
+		return w.retryRemaining(seq, data, firstErr), !hedged
+	}
+
+	err = w.send(w.ctx, seq, data)
+	if err == nil || w.ctx.Err() != nil || isNonRetryablePacketUpErr(err) {
+		return err, true
+	}
+	return w.retryRemaining(seq, data, err), true
+}
+
+func (w *packetUpWriter) retryRemaining(seq uint64, data []byte, lastErr error) error {
+	backoff := 120 * time.Millisecond
+	for attempt := 1; attempt <= packetUpMaxRetries; attempt++ {
+		w.mu.Lock()
+		closed := w.closed
+		w.mu.Unlock()
+		if closed || w.ctx.Err() != nil {
+			return lastErr
+		}
+		t := time.NewTimer(backoff)
+		select {
+		case <-t.C:
+		case <-w.ctx.Done():
+			t.Stop()
+			return w.ctx.Err()
+		case <-w.doneCh:
+			t.Stop()
+			return io.ErrClosedPipe
+		}
+		err := w.send(w.ctx, seq, data)
+		if err == nil || w.ctx.Err() != nil {
+			return err
+		}
+		lastErr = err
+		if isNonRetryablePacketUpErr(err) {
+			return err
+		}
+		backoff = min((backoff*5)/2, 1000*time.Millisecond)
+	}
+	return lastErr
+}
+
 func (w *packetUpWriter) Close() error {
 	w.mu.Lock()
 	if !w.closed {
@@ -202,6 +316,24 @@ func (w *packetUpWriter) Close() error {
 	}
 	w.mu.Unlock()
 	return nil
+}
+
+// Abort immediately cancels all in-flight POSTs and discards queued uplink data.
+func (w *packetUpWriter) Abort() {
+	w.mu.Lock()
+	w.buf = nil
+	if !w.closed {
+		w.closed = true
+		close(w.doneCh)
+		if w.stopCtx != nil {
+			w.stopCtx()
+		}
+		w.cond.Broadcast()
+	}
+	w.mu.Unlock()
+	if w.cancel != nil {
+		w.cancel()
+	}
 }
 
 func doPacketUpPost(

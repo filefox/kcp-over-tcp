@@ -454,6 +454,43 @@ func sealAndFlushBatchRun(
 		plainBytes += len(p)
 	}
 
+	// RFC 3449 ACK prioritization + unbroken TCP GSO super-frames:
+	// when a batch mixes tiny control/ACK frames (<=128B, non-FEC) with larger
+	// data segments, stably partition tiny frames to the front of the run before
+	// sealing so KCP ACKs cut ahead of bulk queues AND data segments remain
+	// contiguous for maximum GSO coalescing.
+	if runLen >= 3 {
+		hasCtrl, hasData := false, false
+		for i := runStart; i < runEnd; i++ {
+			pl := st.plainSlice[i]
+			if len(pl) <= 128 && !isFECRepairPlain(pl) {
+				hasCtrl = true
+			} else {
+				hasData = true
+			}
+			if hasCtrl && hasData {
+				break
+			}
+		}
+		if hasCtrl && hasData {
+			var ctrlPlains [maxFakeTCPBatch][]byte
+			var dataPlains [maxFakeTCPBatch][]byte
+			nc, nd := 0, 0
+			for i := runStart; i < runEnd; i++ {
+				pl := st.plainSlice[i]
+				if len(pl) <= 128 && !isFECRepairPlain(pl) {
+					ctrlPlains[nc] = pl
+					nc++
+				} else {
+					dataPlains[nd] = pl
+					nd++
+				}
+			}
+			copy(st.plainSlice[runStart:runStart+nc], ctrlPlains[:nc])
+			copy(st.plainSlice[runStart+nc:runEnd], dataPlains[:nd])
+		}
+	}
+
 	if _, serr := cipher.SealBatchInto(
 		st.dstSlices[runStart:runEnd],
 		st.plainSlice[runStart:runEnd],

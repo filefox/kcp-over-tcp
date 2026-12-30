@@ -113,6 +113,13 @@ func markCFDomainFailure(entries []CFDomainEntry, domain string, statusCode int)
 	if len(entries) <= 1 {
 		return
 	}
+	// Cloudflare 521/522/523/525/526 are origin-specific VPS errors (not Worker
+	// account faults). Cooling down a shared Worker domain on one dead VPS origin
+	// would unnecessarily disrupt healthy sibling endpoints sharing the Worker.
+	switch statusCode {
+	case 521, 522, 523, 525, 526:
+		return
+	}
 	d := NormalizeCFDomain(domain)
 	dur := cfFailCooldown
 	if statusCode == http.StatusTooManyRequests {

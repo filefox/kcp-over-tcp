@@ -159,7 +159,7 @@ func DialClient(ctx context.Context, cfg ClientConfig) (*ClientSession, error) {
 
 	ordered := orderedCFDomains(cfPool, time.Now())
 	var lastErr error
-	for _, entry := range ordered {
+	for i, entry := range ordered {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -189,7 +189,23 @@ func DialClient(ctx context.Context, cfg ClientConfig) (*ClientSession, error) {
 				markCFDomainFailure(cfPool, entry.Domain, statusCode)
 			}
 		}
-		sess, statusCode, dialErr := dialClientClean(ctx, attemptCfg, addr, cfHost, path, scheme, timeout, true, entry.AuthToken, entry.AuthHeader, effectivePort, onQuota)
+		// Bound non-final CF domain attempts so one blackholed/slow Worker domain
+		// cannot consume the entire caller context and starve healthy backup domains.
+		attemptCtx := ctx
+		attemptCancel := func() {}
+		attemptTimeout := timeout
+		if i < len(ordered)-1 {
+			if dl, ok := ctx.Deadline(); ok {
+				rem := time.Until(dl)
+				if rem > 1200*time.Millisecond {
+					budget := min(rem/2, timeout)
+					attemptCtx, attemptCancel = context.WithTimeout(ctx, budget)
+					attemptTimeout = budget
+				}
+			}
+		}
+		sess, statusCode, dialErr := dialClientClean(attemptCtx, attemptCfg, addr, cfHost, path, scheme, attemptTimeout, true, entry.AuthToken, entry.AuthHeader, effectivePort, onQuota)
+		attemptCancel()
 		if dialErr == nil {
 			markCFDomainSuccess(cfPool, entry.Domain)
 			return sess, nil
@@ -284,9 +300,12 @@ func dialClientClean(ctx context.Context, cfg ClientConfig, addr, reqHost, path,
 	tr := &http.Transport{
 		Proxy:                 proxyFn,
 		ForceAttemptHTTP2:     cfg.UseTLS,
+		DisableCompression:    true,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   8,
 		DialContext:           dialCtxFn,
 		TLSHandshakeTimeout:   tlsHandshakeTimeout,
-		IdleConnTimeout:       60 * time.Second,
+		IdleConnTimeout:       30 * time.Second,
 		ExpectContinueTimeout: 2 * time.Second,
 	}
 	if cfg.UseTLS {
@@ -358,11 +377,15 @@ func dialClientClean(ctx context.Context, cfg ClientConfig, addr, reqHost, path,
 			resp, err := client.Do(postReq)
 			if err != nil {
 				_ = pr.CloseWithError(err)
+				// Immediately cancel the split GET downlink so an aborted/reset POST
+				// never leaves a half-open zombie waiting 45s for smux keepalive.
+				cancel()
 				return
 			}
 			_, _ = io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
 			_ = pr.CloseWithError(io.ErrClosedPipe)
+			cancel()
 		}()
 	}
 
@@ -475,7 +498,11 @@ func dialClientClean(ctx context.Context, cfg ClientConfig, addr, reqHost, path,
 
 	ac.setAddrs(dummyAddr("xhttp-client"), dummyAddr(addr))
 	ac.setCloseFn(func() error {
-		_ = uplink.Close()
+		if pu, ok := uplink.(*packetUpWriter); ok {
+			pu.Abort()
+		} else {
+			_ = uplink.Close()
+		}
 		_ = getResp.Body.Close()
 		cancel()
 		tr.CloseIdleConnections()

@@ -288,7 +288,7 @@ func dialClientInternal(ctx context.Context, link rawlink.RawLink, mux *ClientMu
 		authDoneCh:     make(chan struct{}),
 		shFlightDoneCh: make(chan struct{}),
 		peerFinCh:      make(chan struct{}),
-		rxCh:           make(chan rxItem, 4096),
+		rxCh:           make(chan rxItem, 2048),
 		readDL:         newDeadlineSignal(),
 		doneCh:         make(chan struct{}),
 	}
@@ -436,38 +436,51 @@ func (c *ClientConn) directReadLoop() {
 	}
 }
 
-func (c *ClientConn) waitHandshakeSYNACK(ctx context.Context) (uint32, error) {
-	backoff := 200 * time.Millisecond
+func (c *ClientConn) waitHandshakeSYNACK(ctx context.Context) (uint32, time.Duration, error) {
+	// RFC 6298 / RFC 9002 initial handshake PTO: start at 280ms so 200-270ms
+	// transoceanic paths complete in 1 RTT without firing premature duplicate SYNs.
+	backoff := 280 * time.Millisecond
 	txSent := 0
 	txDrops := 0
 	var lastTXErr error
+	var firstSYNSentAt time.Time
 	for {
+		now := time.Now()
 		if err := c.sendSYN(); err != nil {
 			if errors.Is(err, rawlink.ErrTXCongested) {
 				txDrops++
 				lastTXErr = err
 			} else {
-				return 0, fmt.Errorf("%w: send SYN: %v", ErrHandshakeFail, err)
+				return 0, 0, fmt.Errorf("%w: send SYN: %v", ErrHandshakeFail, err)
 			}
 		} else {
 			txSent++
+			if txSent == 1 {
+				firstSYNSentAt = now
+			}
 		}
 		timer := time.NewTimer(backoff)
 		select {
 		case isnS := <-c.synAckCh:
 			timer.Stop()
-			return isnS, nil
+			// Karn's algorithm (RFC 6298 §3): only sample handshake RTT from an
+			// unambiguous non-retransmitted SYN.
+			var synRTT time.Duration
+			if txSent == 1 && !firstSYNSentAt.IsZero() {
+				synRTT = time.Since(firstSYNSentAt)
+			}
+			return isnS, synRTT, nil
 		case <-c.doneCh:
 			timer.Stop()
-			return 0, c.getClosedErr()
+			return 0, 0, c.getClosedErr()
 		case <-ctx.Done():
 			timer.Stop()
 			if txDrops > 0 {
-				return 0, fmt.Errorf("%w: %w (tx_sent=%d tx_drops=%d last_tx_err=%v): %v", ErrHandshakeFail, ErrSYNACKTimeout, txSent, txDrops, lastTXErr, ctx.Err())
+				return 0, 0, fmt.Errorf("%w: %w (tx_sent=%d tx_drops=%d last_tx_err=%v): %v", ErrHandshakeFail, ErrSYNACKTimeout, txSent, txDrops, lastTXErr, ctx.Err())
 			}
-			return 0, fmt.Errorf("%w: %w (tx_sent=%d tx_drops=0): %v", ErrHandshakeFail, ErrSYNACKTimeout, txSent, ctx.Err())
+			return 0, 0, fmt.Errorf("%w: %w (tx_sent=%d tx_drops=0): %v", ErrHandshakeFail, ErrSYNACKTimeout, txSent, ctx.Err())
 		case <-timer.C:
-			backoff = min(backoff+100*time.Millisecond, 400*time.Millisecond)
+			backoff = min((backoff*3)/2, 1000*time.Millisecond)
 		}
 	}
 }
@@ -496,7 +509,7 @@ func (c *ClientConn) completeServerAuthFlight() error {
 }
 
 func (c *ClientConn) performHandshake(ctx context.Context) error {
-	isnS, err := c.waitHandshakeSYNACK(ctx)
+	isnS, synRTT, err := c.waitHandshakeSYNACK(ctx)
 	if err != nil {
 		return err
 	}
@@ -533,9 +546,16 @@ func (c *ClientConn) performHandshake(ctx context.Context) error {
 		return fmt.Errorf("%w: send ACK: %v", ErrHandshakeFail, err)
 	}
 
-	// Send 1-RTT ClientAuth with fixed authSeq on retry, stepping down MSS on timeout
-	// to tolerate un-clamped low-MTU tunnel blackholes.
-	backoff := 200 * time.Millisecond
+	// Send 1-RTT ClientAuth with fixed authSeq on retry, sizing the initial RTO
+	// from the measured SYN-ACK RTT (RFC 6298 / RFC 9002 PTO) so high-RTT links
+	// avoid false duplicate ClientHello flights and spurious MSS step-downs.
+	backoff := 280 * time.Millisecond
+	if synRTT > 0 {
+		pto := synRTT*2 + 80*time.Millisecond
+		if pto > backoff {
+			backoff = min(pto, 1200*time.Millisecond)
+		}
+	}
 	attempt := 0
 	for {
 		localMSS := localMTUtoMSS(c.localMTU, c.tpl.IsIPv6())
@@ -564,7 +584,7 @@ func (c *ClientConn) performHandshake(ctx context.Context) error {
 			return fmt.Errorf("%w: ServerAuth timeout: %v", ErrHandshakeFail, ctx.Err())
 		case <-timer.C:
 			attempt++
-			backoff = min(backoff+100*time.Millisecond, 400*time.Millisecond)
+			backoff = min((backoff*3)/2, 1200*time.Millisecond)
 		}
 	}
 }
@@ -1172,15 +1192,19 @@ func (c *ClientConn) Close() error {
 	c.sendCloseNotice()
 	c.sendFIN()
 	if wasEstablished {
-		// Briefly wait (<=120ms) for server's close_notify + FIN|ACK so we reply
-		// with the final TCP ACK and complete a standard 4-way teardown.
-		t := time.NewTimer(120 * time.Millisecond)
-		select {
-		case <-c.peerFinCh:
-			t.Stop()
-		case <-c.doneCh:
-			t.Stop()
-		case <-t.C:
+		// Only wait briefly (<=120ms) for server's close_notify + FIN|ACK when the
+		// peer was recently reachable; skip the wait on dead/blackholed slots so
+		// shutdown, roaming, and hibernation teardown never stall 120ms per slot.
+		lastRx := c.lastRxNano.Load()
+		if lastRx > 0 && time.Now().UnixNano()-lastRx < int64(5*time.Second) {
+			t := time.NewTimer(120 * time.Millisecond)
+			select {
+			case <-c.peerFinCh:
+				t.Stop()
+			case <-c.doneCh:
+				t.Stop()
+			case <-t.C:
+			}
 		}
 	}
 	c.fail(ErrConnClosed)
