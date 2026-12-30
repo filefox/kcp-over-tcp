@@ -124,6 +124,8 @@ type clientRuntime struct {
 
 	// Injectable hooks for deterministic unit/integration testing.
 	probeFakeTCPFn   func() error
+	rawPrivOnce      sync.Once
+	rawPrivErr       error
 	discoverNetEnvFn func(targetIP netip.Addr, ifaceOverride, localIPOverride, gatewayMACOverride string) (*rawlink.NetEnv, error)
 	openLiveFn       func(ifaceName string, spec rawlink.FilterSpec) (rawlink.RawLink, error)
 	watchNetFn       func(ctx context.Context, opts rawlink.NetWatcherOptions) (<-chan rawlink.NetChangeEvent, error)
@@ -139,7 +141,6 @@ func newClientRuntime(cfg *config.Config, cfgPath string, autoFW bool, fwBackend
 		autoFW:           autoFW,
 		fwBackend:        fwBackend,
 		activeMuxes:      make(map[*managedClientMux]struct{}),
-		probeFakeTCPFn:   rawlink.ProbeRawPrivilege,
 		discoverNetEnvFn: rawlink.DiscoverNetEnv,
 		openLiveFn:       rawlink.OpenLive,
 		watchNetFn:       rawlink.WatchNetChanges,
@@ -150,7 +151,10 @@ func (r *clientRuntime) probeFakeTCP() error {
 	if r.probeFakeTCPFn != nil {
 		return r.probeFakeTCPFn()
 	}
-	return rawlink.ProbeRawPrivilege()
+	r.rawPrivOnce.Do(func() {
+		r.rawPrivErr = rawlink.ProbeRawPrivilege()
+	})
+	return r.rawPrivErr
 }
 
 func (r *clientRuntime) effectiveUDPObfs(ep *config.Config) string {

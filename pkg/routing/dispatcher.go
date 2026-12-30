@@ -26,6 +26,29 @@ type Dispatcher struct {
 	DirectDial  func(ctx context.Context, network, addr string) (net.Conn, error)
 	DirectUDP   func(ctx context.Context) (net.PacketConn, error)
 	OnError     func(dir string, err error)
+	OnTraffic   func(tx, rx uint64)
+	OnStream    func(delta int64)
+}
+
+type trafficConn struct {
+	net.Conn
+	onTraffic func(tx, rx uint64)
+}
+
+func (c *trafficConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 && c.onTraffic != nil {
+		c.onTraffic(0, uint64(n))
+	}
+	return n, err
+}
+
+func (c *trafficConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 && c.onTraffic != nil {
+		c.onTraffic(uint64(n), 0)
+	}
+	return n, err
 }
 
 // HandleTCP processes an accepted TCP connection targeted at target (host:port or ip:port).
@@ -120,10 +143,18 @@ func (d *Dispatcher) relayProxyTCP(ctx context.Context, conn net.Conn, target, e
 		return err
 	}
 	defer stream.Close()
+	if d.OnStream != nil {
+		d.OnStream(1)
+		defer d.OnStream(-1)
+	}
 	if err := tunnelproto.WriteStreamHeader(stream, tunnelproto.CmdTCP, target); err != nil {
 		return err
 	}
-	proxyutil.Relay(conn, stream, "proxy<-client", "client<-proxy", d.OnError)
+	var rc net.Conn = stream
+	if d.OnTraffic != nil {
+		rc = &trafficConn{Conn: stream, onTraffic: d.OnTraffic}
+	}
+	proxyutil.Relay(conn, rc, "proxy<-client", "client<-proxy", d.OnError)
 	return nil
 }
 

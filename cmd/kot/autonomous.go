@@ -263,6 +263,22 @@ func (r *clientRuntime) startAutonomousServices(ctx context.Context) error {
 		OnError: func(dir string, err error) {
 			r.logger.Printf("[routing] relay error (%s): %v", dir, err)
 		},
+		OnTraffic: func(tx, rx uint64) {
+			if r.counters == nil {
+				return
+			}
+			if tx > 0 {
+				r.counters.TxBytes.Add(tx)
+			}
+			if rx > 0 {
+				r.counters.RxBytes.Add(rx)
+			}
+		},
+		OnStream: func(delta int64) {
+			if r.counters != nil {
+				r.counters.ActiveStreams.Add(delta)
+			}
+		},
 	}
 
 	r.stateMu.Lock()
