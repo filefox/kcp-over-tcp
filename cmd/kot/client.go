@@ -238,11 +238,18 @@ func (r *clientRuntime) buildXHTTPClientConfig(item *resolvedClientEndpoint, ser
 }
 
 func (r *clientRuntime) buildXHTTPCandidate(item *resolvedClientEndpoint, serverIP netip.Addr) transport.Candidate {
+	epName := item.ep.Name
+	var lastErrLog atomic.Int64
 	return transport.Candidate{
 		Name: "xhttp",
 		Dial: func(dctx context.Context, _ uint16) (*transport.DialResult, error) {
 			sess, err := xhttp.DialClient(dctx, r.buildXHTTPClientConfig(item, serverIP))
 			if err != nil {
+				nowNs := time.Now().UnixNano()
+				prev := lastErrLog.Load()
+				if nowNs-prev >= int64(5*time.Second) && lastErrLog.CompareAndSwap(prev, nowNs) {
+					r.logger.Printf("[%s][xhttp] dial failed: %v", epName, err)
+				}
 				return nil, err
 			}
 			return &transport.DialResult{Stream: sess, Caps: sess.Capabilities(), Port: item.serverPort}, nil

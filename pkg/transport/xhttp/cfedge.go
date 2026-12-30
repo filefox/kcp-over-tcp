@@ -14,13 +14,15 @@ import (
 )
 
 const (
-	cfEdgeCacheTTL    = 5 * time.Minute
-	cfEdgeProbeMax    = 16
-	cfEdgeProbeWindow = 3 * time.Second
+	cfEdgeCacheTTL     = 5 * time.Minute
+	cfEdgeFailCacheTTL = 60 * time.Second
+	cfEdgeProbeMax     = 16
+	cfEdgeProbeWindow  = 3 * time.Second
 )
 
 type cfEdgeCacheEntry struct {
 	addr    string
+	failed  bool
 	expires time.Time
 }
 
@@ -198,9 +200,11 @@ func selectCFEdge(
 	now := time.Now()
 	cfEdgeCacheMu.Lock()
 	if ent, ok := cfEdgeCache[key]; ok && now.Before(ent.expires) {
-		addr := ent.addr
 		cfEdgeCacheMu.Unlock()
-		return addr, nil
+		if ent.failed {
+			return "", fmt.Errorf("xhttp: preferred Cloudflare edges recently failed (cached)")
+		}
+		return ent.addr, nil
 	}
 	cfEdgeCacheMu.Unlock()
 
@@ -261,5 +265,8 @@ func selectCFEdge(
 		}
 		lastErr = r.err
 	}
+	cfEdgeCacheMu.Lock()
+	cfEdgeCache[key] = cfEdgeCacheEntry{failed: true, expires: time.Now().Add(cfEdgeFailCacheTTL)}
+	cfEdgeCacheMu.Unlock()
 	return "", fmt.Errorf("xhttp: all %d preferred Cloudflare edges failed: %w", len(cands), lastErr)
 }

@@ -410,7 +410,7 @@ func dialClientClean(ctx context.Context, cfg ClientConfig, addr, reqHost, path,
 		cancel()
 		_ = pw.Close()
 		tr.CloseIdleConnections()
-		if selectedCFEdge != "" && getResp.StatusCode >= 500 {
+		if selectedCFEdge != "" && (getResp.StatusCode == http.StatusForbidden || getResp.StatusCode >= 500) {
 			invalidateCFEdge(cfTargets, cfg.UseTLS, selectedCFEdge)
 		}
 		return nil, getResp.StatusCode, fmt.Errorf("xhttp: GET status %d", getResp.StatusCode)
