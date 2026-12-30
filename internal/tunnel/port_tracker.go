@@ -311,5 +311,23 @@ func (pt *portTracker) pickPort(slotIdx int, excludePort uint16, now time.Time) 
 		pt.ensureStatLocked(p, now).lastTriedAt = now
 		return p
 	}
-	return pt.ports[0]
+	// All ports are in cooldown: rotate to the least recently tried port so
+	// retries never stay pinned to a single dead port (e.g. Caddy on UDP :443).
+	best := pt.ports[0]
+	var bestTime time.Time
+	if st := pt.stats[best]; st != nil {
+		bestTime = st.lastTriedAt
+	}
+	for _, p := range pt.ports[1:] {
+		var t time.Time
+		if st := pt.stats[p]; st != nil {
+			t = st.lastTriedAt
+		}
+		if t.Before(bestTime) {
+			best = p
+			bestTime = t
+		}
+	}
+	pt.ensureStatLocked(best, now).lastTriedAt = now
+	return best
 }

@@ -153,8 +153,6 @@ func DialClient(ctx context.Context, cfg ClientConfig) (*ClientConn, error) {
 	_ = udpConn.SetWriteBuffer(4 * 1024 * 1024)
 
 	fp := normalizeFP(cfg.Fingerprint)
-	var dcid [dcidLen]byte
-	_, _ = rand.Read(dcid[:])
 	var scid []byte
 	switch fp {
 	case "firefox":
@@ -166,17 +164,38 @@ func DialClient(ctx context.Context, cfg ClientConfig) (*ClientConn, error) {
 	}
 
 	cipherPref := cipherIDFromName(cfg.Cipher)
-	flight, cliPriv, mlkemDK, cliNonce, err := buildQUICClientInitialFlight(
-		cfg.PSK, dcid[:], scid, cipherPref, cfg.SNI, fp, serverIP.Is6(), time.Now(),
-	)
+	type pendingInit struct {
+		dcid          [dcidLen]byte
+		cliPriv       *ecdh.PrivateKey
+		mlkemDK       *mlkem.DecapsulationKey768
+		cliNonce      [12]byte
+		wrappedFlight [][]byte
+		reasm         cryptoReassembler
+	}
+	newAttempt := func() (*pendingInit, error) {
+		att := &pendingInit{}
+		_, _ = rand.Read(att.dcid[:])
+		flight, cliPriv, mlkemDK, cliNonce, ferr := buildQUICClientInitialFlight(
+			cfg.PSK, att.dcid[:], scid, cipherPref, cfg.SNI, fp, serverIP.Is6(), time.Now(),
+		)
+		if ferr != nil {
+			return nil, ferr
+		}
+		att.cliPriv = cliPriv
+		att.mlkemDK = mlkemDK
+		att.cliNonce = cliNonce
+		att.wrappedFlight = make([][]byte, len(flight))
+		for i, dg := range flight {
+			att.wrappedFlight[i] = obfsWrap(dg, cfg.Obfs)
+		}
+		return att, nil
+	}
+	firstAtt, err := newAttempt()
 	if err != nil {
 		_ = udpConn.Close()
 		return nil, err
 	}
-	wrappedFlight := make([][]byte, len(flight))
-	for i, dg := range flight {
-		wrappedFlight[i] = obfsWrap(dg, cfg.Obfs)
-	}
+	attempts := []*pendingInit{firstAtt}
 	srvUDP := &net.UDPAddr{IP: net.IP(serverIP.AsSlice()), Port: int(cfg.ServerPort)}
 
 	hsCtx, cancelHS := context.WithTimeout(ctx, hsTimeout)
@@ -184,11 +203,23 @@ func DialClient(ctx context.Context, cfg ClientConfig) (*ClientConn, error) {
 
 	var es *epochState
 	var sessDCID [dcidLen]byte
-	backoff := 150 * time.Millisecond
+	// Start backoff above typical intercontinental RTT so we do not trigger a
+	// duplicate Initial flight while ServerHello is already in transit.
+	backoff := 350 * time.Millisecond
 	var buf [2048]byte
 	var unwrapBuf [2048]byte
-	for {
-		for _, dg := range wrappedFlight {
+	for round := 0; ; round++ {
+		sendAtt := attempts[len(attempts)-1]
+		// Round 0 sends flight #0, round 1 retransmits flight #0 (recovers a lost
+		// client fragment). Round >=2 generates a fresh cliNonce/dcid so a lost
+		// ServerHello on an earlier round is never dropped by the server replay cache.
+		if round >= 2 {
+			if fresh, ferr := newAttempt(); ferr == nil {
+				attempts = append(attempts, fresh)
+				sendAtt = fresh
+			}
+		}
+		for _, dg := range sendAtt.wrappedFlight {
 			if _, err := udpConn.WriteToUDP(dg, srvUDP); err != nil {
 				_ = udpConn.Close()
 				return nil, fmt.Errorf("udpmasq: send initial: %w", err)
@@ -211,44 +242,45 @@ func DialClient(ctx context.Context, cfg ClientConfig) (*ClientConn, error) {
 			if !ok {
 				continue
 			}
-			dec, derr := openQUICInitialPacket(raw, dcid[:], false)
-			if derr != nil {
-				continue
+			for _, att := range attempts {
+				dec, derr := openQUICInitialPacket(raw, att.dcid[:], false)
+				if derr != nil || len(dec.scid) != dcidLen {
+					continue
+				}
+				shMsg, complete := att.reasm.add(dec.cryptoFrags)
+				if !complete {
+					continue
+				}
+				negCipher, srvNonce, srvXPub, mlkemCT, perr := parseAndVerifyQUICServerHello(shMsg, att.dcid[:], att.cliNonce, cfg.PSK)
+				if perr != nil {
+					continue
+				}
+				srvPub, err := ecdh.X25519().NewPublicKey(srvXPub[:])
+				if err != nil {
+					continue
+				}
+				xShared, err := att.cliPriv.ECDH(srvPub)
+				if err != nil {
+					continue
+				}
+				mlkemShared, err := att.mlkemDK.Decapsulate(mlkemCT)
+				if err != nil {
+					continue
+				}
+				ek, err := deriveV3PQSessionKeys(xShared, mlkemShared, cfg.PSK, att.cliNonce[:], srvNonce[:], true)
+				if err != nil {
+					continue
+				}
+				copy(sessDCID[:], dec.scid)
+				es, err = newEpochState(0, sessDCID, negCipher, ek)
+				if err == nil {
+					// Emit a realistic ~68B QUIC Handshake Client Finished packet for wire symmetry.
+					hsFin := obfsWrap(buildSyntheticQUICHandshake(sessDCID[:], scid, 0, 68), cfg.Obfs)
+					_, _ = udpConn.WriteToUDP(hsFin, srvUDP)
+					break
+				}
 			}
-			if len(dec.scid) != dcidLen {
-				continue
-			}
-			var reasm cryptoReassembler
-			shMsg, complete := reasm.add(dec.cryptoFrags)
-			if !complete {
-				continue
-			}
-			negCipher, srvNonce, srvXPub, mlkemCT, perr := parseAndVerifyQUICServerHello(shMsg, dcid[:], cliNonce, cfg.PSK)
-			if perr != nil {
-				continue
-			}
-			srvPub, err := ecdh.X25519().NewPublicKey(srvXPub[:])
-			if err != nil {
-				continue
-			}
-			xShared, err := cliPriv.ECDH(srvPub)
-			if err != nil {
-				continue
-			}
-			mlkemShared, err := mlkemDK.Decapsulate(mlkemCT)
-			if err != nil {
-				continue
-			}
-			ek, err := deriveV3PQSessionKeys(xShared, mlkemShared, cfg.PSK, cliNonce[:], srvNonce[:], true)
-			if err != nil {
-				continue
-			}
-			copy(sessDCID[:], dec.scid)
-			es, err = newEpochState(0, sessDCID, negCipher, ek)
-			if err == nil {
-				// Emit a realistic ~68B QUIC Handshake Client Finished packet for wire symmetry.
-				hsFin := obfsWrap(buildSyntheticQUICHandshake(sessDCID[:], scid, 0, 68), cfg.Obfs)
-				_, _ = udpConn.WriteToUDP(hsFin, srvUDP)
+			if es != nil {
 				break
 			}
 		}
