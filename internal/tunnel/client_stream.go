@@ -13,7 +13,10 @@ import (
 	"kot/pkg/transport"
 )
 
-const warmStreamMaxAge = 25 * time.Second
+const (
+	warmStreamMaxAge    = 25 * time.Second
+	streamAutoStripeMax = 4 // cap reliable-stream (XHTTP/CF) auto-stripe below CF Worker isolate concurrency limits
+)
 
 type warmStreamEntry struct {
 	pipes     []net.Conn
@@ -281,14 +284,14 @@ func (p *ClientPool) desiredBWStripePipesLocked(serverAddr string, now time.Time
 	return bwWant, false
 }
 
-func (p *ClientPool) hostAutoStripeMetrics(serverAddr string) HostAutoStripeMetrics {
+func (p *ClientPool) hostAutoStripeMetrics(serverAddr string) (HostAutoStripeMetrics, bool) {
 	if m := p.hostPacers.AutoStripeMetrics(serverAddr); m.HasSample {
-		return m
+		return m, false
 	}
 	if p.streamMetrics != nil {
-		return p.streamMetrics.AutoStripeMetrics(serverAddr)
+		return p.streamMetrics.AutoStripeMetrics(serverAddr), true
 	}
-	return HostAutoStripeMetrics{}
+	return HostAutoStripeMetrics{}, false
 }
 
 func (p *ClientPool) noteStripeProbe(serverAddr string) {
@@ -304,7 +307,7 @@ func (p *ClientPool) activeStripeConns() int {
 		return min(min(int(cfg.StripeConns), len(p.slots)), stripeMaxPipes)
 	}
 	serverAddr := p.currentServerAddr()
-	m := p.hostAutoStripeMetrics(serverAddr)
+	m, fromStream := p.hostAutoStripeMetrics(serverAddr)
 	loss := max(m.RawLoss, m.TxLoss)
 	capMbps := m.WireCapMbps
 	srttMs := m.SRTTMs
@@ -337,7 +340,11 @@ func (p *ClientPool) activeStripeConns() int {
 		want = max(lossWant, bwWant)
 	}
 
-	want = min(min(want, len(p.slots)), autoStripeMax)
+	maxPipes := autoStripeMax
+	if fromStream {
+		maxPipes = min(maxPipes, streamAutoStripeMax)
+	}
+	want = min(min(want, len(p.slots)), maxPipes)
 	if !m.Interactive && !m.Congested && want > 1 {
 		p.lastStripeBulkAt = now
 	}

@@ -475,7 +475,7 @@ func (m *meteredStreamConn) recordDir(isRX bool, n int) {
 	old := float64(bpsPtr.Load())
 	ewma := inst
 	if old > 0 && nowNs-rateNsPtr.Load() <= streamRateStaleNs {
-		ewma = 0.5*old + 0.5*inst
+		ewma = 0.75*old + 0.25*inst
 	}
 	bpsPtr.Store(int64(ewma))
 	rateNsPtr.Store(nowNs)

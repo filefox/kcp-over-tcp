@@ -976,7 +976,7 @@ func (p *ClientPool) buildSlotSessionFromResult(res *transport.DialResult, dialR
 		if p.streamMetrics != nil {
 			res.Stream = p.streamMetrics.Wrap(p.currentServerAddr(), res.Stream, dialRTT)
 		}
-		smuxSess, err := smux.Client(res.Stream, NewSmuxConfig(false))
+		smuxSess, err := smux.Client(res.Stream, NewStreamSmuxConfig())
 		if err != nil {
 			return nil, nil, nil, err
 		}

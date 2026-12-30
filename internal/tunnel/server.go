@@ -167,7 +167,7 @@ func (s *Server) ServeStreamListener(ctx context.Context, ln net.Listener) error
 
 func (s *Server) serveReliableStream(ctx context.Context, c net.Conn) {
 	defer c.Close()
-	smuxSess, err := smux.Server(c, NewSmuxConfig(false))
+	smuxSess, err := smux.Server(c, NewStreamSmuxConfig())
 	if err != nil {
 		return
 	}

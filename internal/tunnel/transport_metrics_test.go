@@ -382,4 +382,29 @@ func TestDesiredBWStripeHighRTTEvalWindow(t *testing.T) {
 	if reverted || want != 3 {
 		t.Fatalf("high-RTT XHTTP step prematurely reverted at 3.5s: want=%d reverted=%v", want, reverted)
 	}
+
+	// Verify XHTTP (reliable stream) auto-stripe caps at streamAutoStripeMax (4)
+	// rather than expanding to 6-8 pipes and hitting CF Worker isolate limits.
+	pool.autoStripeMu.Lock()
+	pool.curAutoStripe.Store(4)
+	pool.bwStripePrevPipes = 0
+	pool.bwStripeSteppedAt = time.Time{}
+	pool.autoStripeMu.Unlock()
+	if err := pool.ensureSlotDialed(context.Background(), pool.slots[0]); err != nil {
+		t.Fatalf("ensureSlotDialed: %v", err)
+	}
+	pool.slots[0].mu.Lock()
+	mc := pool.slots[0].streamSess.(*meteredStreamConn)
+	pool.slots[0].mu.Unlock()
+	mc.srttMsAtomic.Store(800)
+	mc.lastRxSampleNs.Store(time.Now().Add(-500 * time.Millisecond).UnixNano())
+	mc.recordDir(true, 4*1024*1024) // ~64 Mbps
+	pool.streamMetrics.SetHostMaxTargetMbps(cfg.ServerAddr, 1000, 1000)
+	if got := pool.activeStripeConns(); got > streamAutoStripeMax {
+		t.Fatalf("XHTTP auto-stripe exceeded cap %d: got %d", streamAutoStripeMax, got)
+	}
+	smuxCfg := NewStreamSmuxConfig()
+	if smuxCfg.MaxStreamBuffer != 2*1024*1024 || smuxCfg.MaxReceiveBuffer != 8*1024*1024 {
+		t.Fatalf("unexpected NewStreamSmuxConfig buffers: stream=%d recv=%d", smuxCfg.MaxStreamBuffer, smuxCfg.MaxReceiveBuffer)
+	}
 }

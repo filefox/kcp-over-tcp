@@ -133,3 +133,14 @@ func NewSmuxConfig(disableKeepAlive bool) *smux.Config {
 	cfg.MaxStreamBuffer = 24 * 1024 * 1024
 	return cfg
 }
+
+// NewStreamSmuxConfig returns a bounded-buffer smux v2 configuration for
+// reliable stream transports (Tier-3 XHTTP over TCP/HTTP2/Cloudflare) where
+// oversized 24 MiB per-stream windows cause severe TCP/CDN head-of-line
+// blocking when a bulk stream is canceled or shares a pipe with new requests.
+func NewStreamSmuxConfig() *smux.Config {
+	cfg := NewSmuxConfig(false)
+	cfg.MaxReceiveBuffer = 8 * 1024 * 1024
+	cfg.MaxStreamBuffer = 2 * 1024 * 1024
+	return cfg
+}
