@@ -735,3 +735,22 @@ func TestXHTTPCFMultiDomainFailoverOnQuota429(t *testing.T) {
 		t.Fatal("expected hits on acct-b.invalid")
 	}
 }
+
+func TestSelectCFEdgeProbesSingleTargetWhenAutoSelect(t *testing.T) {
+	deadLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadAddr := deadLn.Addr().String()
+	_ = deadLn.Close()
+
+	clearCFEdgeCache()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := selectCFEdge(ctx, []string{deadAddr}, true, true, "probe.invalid", true, time.Second, nil); err == nil {
+		t.Fatal("expected autoSelect=true to probe and reject dead single preferred target")
+	}
+	if got, err := selectCFEdge(ctx, []string{deadAddr}, false, true, "probe.invalid", true, time.Second, nil); err != nil || got != deadAddr {
+		t.Fatalf("expected autoSelect=false to return pinned target verbatim, got %q (err=%v)", got, err)
+	}
+}

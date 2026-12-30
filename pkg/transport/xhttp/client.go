@@ -243,13 +243,14 @@ func dialClientClean(ctx context.Context, cfg ClientConfig, addr, reqHost, path,
 		if terr != nil {
 			return nil, 0, terr
 		}
-		selectedCFEdge, terr = selectCFEdge(ctx, cfTargets, cfAutoSelect, cfg.UseTLS, sni, cfg.SkipVerify, timeout, cfg.Control)
-		if terr != nil {
-			return nil, 0, terr
+		if edge, selErr := selectCFEdge(ctx, cfTargets, cfAutoSelect, cfg.UseTLS, sni, cfg.SkipVerify, timeout, cfg.Control); selErr == nil {
+			selectedCFEdge = edge
+			// Connect directly to the selected Cloudflare edge IP without routing through
+			// ambient HTTP(S)_PROXY env vars (which would send plaintext CONNECT to the edge).
+			proxyFn = nil
 		}
-		// Connect directly to the selected Cloudflare edge IP without routing through
-		// ambient HTTP(S)_PROXY env vars (which would send plaintext CONNECT to the edge).
-		proxyFn = nil
+		// If all preferred_ips failed (e.g. dead/challenged edge or DNS timeout on a
+		// custom SaaS domain), fall through and dial the wildcard domain directly.
 	}
 
 	netDialer := &net.Dialer{

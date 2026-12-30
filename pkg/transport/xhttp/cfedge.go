@@ -191,7 +191,7 @@ func selectCFEdge(
 	if len(targets) == 0 {
 		return "", nil
 	}
-	if len(targets) == 1 || !autoSelect {
+	if !autoSelect {
 		return targets[0], nil
 	}
 	key := cfEdgeCacheKey(targets, useTLS)
