@@ -30,6 +30,7 @@ type packetUpSendFunc func(ctx context.Context, seq uint64, payload []byte) erro
 type packetUpWriter struct {
 	ctx      context.Context
 	send     packetUpSendFunc
+	onFatal  func()
 	nextSeq  uint64
 	mu       sync.Mutex
 	cond     *sync.Cond
@@ -38,6 +39,7 @@ type packetUpWriter struct {
 	err      error
 	closed   bool
 	doneCh   chan struct{}
+	stopCtx  func() bool
 	wg       sync.WaitGroup
 }
 
@@ -49,6 +51,12 @@ func newPacketUpWriter(ctx context.Context, startSeq uint64, send packetUpSendFu
 		doneCh:  make(chan struct{}),
 	}
 	pw.cond = sync.NewCond(&pw.mu)
+	// Wake any Write blocked on backpressure if the session context is cancelled.
+	pw.stopCtx = context.AfterFunc(ctx, func() {
+		pw.mu.Lock()
+		pw.cond.Broadcast()
+		pw.mu.Unlock()
+	})
 	pw.wg.Add(1)
 	go pw.loop()
 	return pw
@@ -60,7 +68,7 @@ func (w *packetUpWriter) Write(p []byte) (int, error) {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	for len(w.buf) >= maxPacketUpClientBuf && !w.closed && w.err == nil {
+	for len(w.buf) >= maxPacketUpClientBuf && !w.closed && w.err == nil && w.ctx.Err() == nil {
 		w.cond.Wait()
 	}
 	if w.err != nil {
@@ -68,6 +76,9 @@ func (w *packetUpWriter) Write(p []byte) (int, error) {
 	}
 	if w.closed {
 		return 0, io.ErrClosedPipe
+	}
+	if err := w.ctx.Err(); err != nil {
+		return 0, err
 	}
 	w.buf = append(w.buf, p...)
 	w.cond.Signal()
@@ -114,6 +125,10 @@ func (w *packetUpWriter) loop() {
 				if closed || attempt == packetUpMaxRetries {
 					break
 				}
+				// Do not retry non-transient client/auth errors (400/401/403).
+				if se, ok := err.(*httpStatusError); ok && se.code >= 400 && se.code < 500 && se.code != http.StatusTooManyRequests && se.code != http.StatusRequestTimeout {
+					break
+				}
 				backoff := time.Duration(150*(attempt+1)) * time.Millisecond
 				t := time.NewTimer(backoff)
 				select {
@@ -128,11 +143,17 @@ func (w *packetUpWriter) loop() {
 			}
 			w.mu.Lock()
 			w.inFlight--
+			triggerFatal := false
 			if err != nil && w.err == nil && !w.closed {
 				w.err = err
+				triggerFatal = true
 			}
+			fatalFn := w.onFatal
 			w.cond.Broadcast()
 			w.mu.Unlock()
+			if triggerFatal && fatalFn != nil {
+				fatalFn()
+			}
 		}(seq, chunk)
 	}
 }
@@ -142,6 +163,9 @@ func (w *packetUpWriter) Close() error {
 	if !w.closed {
 		w.closed = true
 		close(w.doneCh)
+		if w.stopCtx != nil {
+			w.stopCtx()
+		}
 		w.cond.Broadcast()
 	}
 	w.mu.Unlock()

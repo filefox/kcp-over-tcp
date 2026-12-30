@@ -253,8 +253,9 @@ func dialClientClean(ctx context.Context, cfg ClientConfig, addr, reqHost, path,
 	}
 
 	netDialer := &net.Dialer{
-		Timeout: timeout,
-		Control: cfg.Control,
+		Timeout:   timeout,
+		KeepAlive: 15 * time.Second,
+		Control:   cfg.Control,
 	}
 	dialCtxFn := netDialer.DialContext
 	if selectedCFEdge != "" {
@@ -268,16 +269,29 @@ func dialClientClean(ctx context.Context, cfg ClientConfig, addr, reqHost, path,
 		}
 	}
 
+	tlsHandshakeTimeout := timeout
+	if tlsHandshakeTimeout <= 0 || tlsHandshakeTimeout > 12*time.Second {
+		tlsHandshakeTimeout = 10 * time.Second
+	}
 	tr := &http.Transport{
-		Proxy:             proxyFn,
-		ForceAttemptHTTP2: cfg.UseTLS,
-		DialContext:       dialCtxFn,
+		Proxy:                 proxyFn,
+		ForceAttemptHTTP2:     cfg.UseTLS,
+		DialContext:           dialCtxFn,
+		TLSHandshakeTimeout:   tlsHandshakeTimeout,
+		IdleConnTimeout:       60 * time.Second,
+		ExpectContinueTimeout: 2 * time.Second,
 	}
 	if cfg.UseTLS {
 		tr.TLSClientConfig = &tls.Config{
 			ServerName:         sni,
 			InsecureSkipVerify: cfg.SkipVerify,
 			NextProtos:         []string{"h2", "http/1.1"},
+		}
+		// Detect silent mobile NAT / Wi-Fi<->5G / CF edge drops instead of hanging forever.
+		tr.HTTP2 = &http.HTTP2Config{
+			SendPingTimeout:  15 * time.Second,
+			PingTimeout:      10 * time.Second,
+			WriteByteTimeout: 20 * time.Second,
 		}
 	}
 	client := &http.Client{Transport: tr}
@@ -427,7 +441,10 @@ func dialClientClean(ctx context.Context, cfg ClientConfig, addr, reqHost, path,
 	if usePacketUp {
 		_ = pw.Close()
 		_ = pr.Close()
-		uplink = newPacketUpWriter(sessCtx, 1, sendSeqFn)
+		pwUp := newPacketUpWriter(sessCtx, 1, sendSeqFn)
+		// Immediately cancel the downlink if uplink fails permanently so kot reconnects cleanly.
+		pwUp.onFatal = cancel
+		uplink = pwUp
 	}
 	ac, err := finishClientHandshake(getResp.Body, uplink, cfg.PSK, streamID, priv, cliNonce)
 	if err != nil {
