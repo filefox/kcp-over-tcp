@@ -11,6 +11,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"os/signal"
@@ -36,8 +37,42 @@ func generateRandomPSK() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(b[:]), nil
 }
 
+func detectPublicIPv4(timeout time.Duration) string {
+	cli := &http.Client{Timeout: timeout}
+	for _, endpoint := range []string{
+		"https://api.ipify.org",
+		"https://checkip.amazonaws.com",
+		"https://ifconfig.me/ip",
+	} {
+		req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+		if err != nil {
+			continue
+		}
+		resp, err := cli.Do(req)
+		if err != nil {
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 128))
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			continue
+		}
+		addr, err := netip.ParseAddr(strings.TrimSpace(string(body)))
+		if err == nil && addr.Is4() && !addr.IsPrivate() && !addr.IsLoopback() && !addr.IsUnspecified() {
+			return addr.String()
+		}
+	}
+	return ""
+}
+
 func detectAdvertisedHost() string {
 	if env, err := rawlink.DiscoverNetEnv(netip.IPv4Unspecified(), "", "", ""); err == nil && env.LocalIP.IsValid() && !env.LocalIP.IsUnspecified() && !env.LocalIP.IsLoopback() {
+		if env.LocalIP.Is4() && !env.LocalIP.IsPrivate() {
+			return env.LocalIP.String()
+		}
+		if pub := detectPublicIPv4(2500 * time.Millisecond); pub != "" {
+			return pub
+		}
 		return env.LocalIP.String()
 	}
 	if addrs, err := net.InterfaceAddrs(); err == nil {
@@ -61,6 +96,9 @@ func detectAdvertisedHost() string {
 			if privateCand == "" && addr.Is4() {
 				privateCand = addr.String()
 			}
+		}
+		if pub := detectPublicIPv4(2500 * time.Millisecond); pub != "" {
+			return pub
 		}
 		if privateCand != "" {
 			return privateCand
@@ -272,25 +310,70 @@ func runInit(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func runShare(args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("share", flag.ContinueOnError)
+func discoverDefaultConfigPath() string {
+	candidates := []string{
+		"/etc/kot/server.yaml",
+		"/etc/kot/client.yaml",
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		candidates = append(candidates,
+			filepath.Join(home, ".config", "kot", "server.yaml"),
+			filepath.Join(home, ".config", "kot", "client.yaml"),
+		)
+	}
+	candidates = append(candidates, "server.yaml", "client.yaml")
+	for _, p := range candidates {
+		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+			return p
+		}
+	}
+	return ""
+}
+
+func runShare(args []string, stdout, stderr io.Writer, defaultNoQR bool) int {
+	cmdName := "share"
+	if defaultNoQR {
+		cmdName = "url"
+	}
+	fs := flag.NewFlagSet(cmdName, flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	cfgPath := fs.String("c", "", "path to YAML config file")
+	cfgPath := fs.String("c", "", "path to YAML config file (auto-discovers /etc/kot/*.yaml if omitted)")
 	host := fs.String("host", "", "public server host/IP override (server mode)")
 	name := fs.String("name", "", "node name override (server mode)")
-	noQR := fs.Bool("no-qr", false, "do not render terminal QR code")
+	noQR := fs.Bool("no-qr", defaultNoQR, "do not render terminal QR code")
 	asciiQR := fs.Bool("ascii-qr", false, "render pure ASCII QR code")
-	if err := fs.Parse(args); err != nil {
+	exportCF := fs.Bool("cf", false, "export kot-cf:// quick-override URL(s) from xhttp.cf_dynamic")
+
+	boolFlags := map[string]bool{
+		"-no-qr":     true,
+		"--no-qr":    true,
+		"-ascii-qr":  true,
+		"--ascii-qr": true,
+		"-cf":        true,
+		"--cf":       true,
+		"-h":         true,
+		"--help":     true,
+		"-help":      true,
+	}
+	flags, pos := reorderRunArgs(args, boolFlags)
+	if err := fs.Parse(flags); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
 		return 2
 	}
-	if *cfgPath == "" {
-		fmt.Fprintln(stderr, "error: -c <config.yaml> is required")
+	path := strings.TrimSpace(*cfgPath)
+	if path == "" && len(pos) > 0 {
+		path = strings.TrimSpace(pos[0])
+	}
+	if path == "" {
+		path = discoverDefaultConfigPath()
+	}
+	if path == "" {
+		fmt.Fprintf(stderr, "error: no config found; pass -c <config.yaml> (usage: kot %s [-c config.yaml] [--host <ip>] [--cf])\n", cmdName)
 		return 2
 	}
-	cfg, err := config.Load(*cfgPath)
+	cfg, err := config.Load(path)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -306,6 +389,33 @@ func runShare(args []string, stdout, stderr io.Writer) int {
 	if err := cfg.Validate(mode); err != nil {
 		fmt.Fprintf(stderr, "error: invalid config: %v\n", err)
 		return 1
+	}
+
+	if *exportCF {
+		domains := cfg.XHTTP.CFDynamic.ResolvedDomains()
+		if len(domains) == 0 {
+			fmt.Fprintf(stderr, "error: no xhttp.cf_dynamic domains configured in %s\n", path)
+			return 1
+		}
+		for _, d := range domains {
+			ov := &uri.CFOverride{
+				Domain:             d.Domain,
+				AuthToken:          d.AuthToken,
+				AuthHeader:         d.AuthHeader,
+				HostFormat:         d.HostFormat,
+				OriginPort:         d.OriginPort,
+				Path:               cfg.XHTTP.Path,
+				PreferredIPs:       d.PreferredIPs,
+				AutoSelectIP:       d.AutoSelectIP,
+				InsecureSkipVerify: cfg.XHTTP.InsecureSkipVerify,
+			}
+			if cfg.XHTTP.PlainHTTP {
+				p := true
+				ov.PlainHTTP = &p
+			}
+			fmt.Fprintln(stdout, ov.String())
+		}
+		return 0
 	}
 
 	var eps []*uri.Endpoint
@@ -342,20 +452,20 @@ func runShare(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// reorderRunArgs separates flag arguments from the positional kot:// URI so both
-// `run [flags] kot://...` and `run kot://... [flags]` work seamlessly with flag.FlagSet.
-func reorderRunArgs(args []string) (flags []string, pos []string) {
-	boolFlags := map[string]bool{
-		"-auto-firewall":  true,
-		"--auto-firewall": true,
-		"-tun":            true,
-		"--tun":           true,
-		"-system-proxy":   true,
-		"--system-proxy":  true,
-		"-h":              true,
-		"--help":          true,
-		"-help":           true,
+// stringSliceFlag collects repeatable string flags (e.g. --cf).
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string { return strings.Join(*s, ",") }
+func (s *stringSliceFlag) Set(v string) error {
+	if trimmed := strings.TrimSpace(v); trimmed != "" {
+		*s = append(*s, trimmed)
 	}
+	return nil
+}
+
+// reorderRunArgs separates flag arguments from positional URIs so both
+// `cmd [flags] <uri>` and `cmd <uri> [flags]` work seamlessly with flag.FlagSet.
+func reorderRunArgs(args []string, boolFlags map[string]bool) (flags []string, pos []string) {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
@@ -375,6 +485,111 @@ func reorderRunArgs(args []string) (flags []string, pos []string) {
 	return flags, pos
 }
 
+func runCFImport(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("cf-import", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cfgPath := fs.String("c", "", "path to client YAML config file")
+	replace := fs.Bool("replace", false, "replace existing cf_dynamic domains instead of merging by domain")
+	prefIPsRaw := fs.String("preferred-ips", "", "optional comma-separated Cloudflare edge IPs/domains override (e.g. saas.sin.fan)")
+	epName := fs.String("endpoint", "", "optional endpoints[].name to override instead of top-level xhttp")
+	dryRun := fs.Bool("dry-run", false, "print resulting xhttp YAML block without modifying config file")
+
+	boolFlags := map[string]bool{
+		"-replace":  true,
+		"--replace": true,
+		"-dry-run":  true,
+		"--dry-run": true,
+		"-h":        true,
+		"--help":    true,
+		"-help":     true,
+	}
+	flags, pos := reorderRunArgs(args, boolFlags)
+	if err := fs.Parse(flags); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if strings.TrimSpace(*cfgPath) == "" || len(pos) == 0 {
+		fmt.Fprintln(stderr, "error: usage: kot cf-import -c <client.yaml> [--replace] [--preferred-ips <list>] [--endpoint <name>] [--dry-run] <kot-cf://...> [kot-cf://...]")
+		return 2
+	}
+
+	overrides := make([]*uri.CFOverride, 0, len(pos))
+	for _, raw := range pos {
+		ov, err := uri.ParseCF(raw)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: invalid kot-cf:// URI: %v\n", err)
+			return 2
+		}
+		overrides = append(overrides, ov)
+	}
+
+	origData, err := os.ReadFile(*cfgPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: read %s: %v\n", *cfgPath, err)
+		return 1
+	}
+	fi, statErr := os.Stat(*cfgPath)
+	mode := os.FileMode(0o600)
+	if statErr == nil {
+		mode = fi.Mode().Perm()
+	}
+
+	var prefIPs []string
+	if strings.TrimSpace(*prefIPsRaw) != "" {
+		prefIPs = strings.Split(*prefIPsRaw, ",")
+	}
+	patched, err := uri.ApplyCFOverridesToYAML(origData, overrides, uri.CFImportOptions{
+		Replace:      *replace,
+		Endpoint:     strings.TrimSpace(*epName),
+		PreferredIPs: prefIPs,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "error: apply cf override: %v\n", err)
+		return 1
+	}
+
+	if *dryRun {
+		section, err := uri.ExtractXHTTPSection(patched, strings.TrimSpace(*epName))
+		if err != nil {
+			fmt.Fprintf(stderr, "error: format preview: %v\n", err)
+			return 1
+		}
+		fmt.Fprint(stdout, section)
+		return 0
+	}
+
+	bakPath := fmt.Sprintf("%s.bak.%d", *cfgPath, time.Now().Unix())
+	if err := os.WriteFile(bakPath, origData, mode); err != nil {
+		fmt.Fprintf(stderr, "error: write backup %s: %v\n", bakPath, err)
+		return 1
+	}
+	tmpPath := fmt.Sprintf("%s.tmp.%d", *cfgPath, os.Getpid())
+	if err := os.WriteFile(tmpPath, patched, mode); err != nil {
+		fmt.Fprintf(stderr, "error: write temp %s: %v\n", tmpPath, err)
+		return 1
+	}
+	if err := os.Rename(tmpPath, *cfgPath); err != nil {
+		_ = os.Remove(tmpPath)
+		fmt.Fprintf(stderr, "error: replace %s: %v\n", *cfgPath, err)
+		return 1
+	}
+
+	domains := make([]string, 0, len(overrides))
+	for _, ov := range overrides {
+		domains = append(domains, ov.Domain)
+	}
+	targetDesc := "top-level xhttp"
+	if n := strings.TrimSpace(*epName); n != "" {
+		targetDesc = fmt.Sprintf("endpoint %q", n)
+	}
+	fmt.Fprintf(stdout, "Updated %s (%s): imported %d CF wildcard domain(s) [%s]\n", *cfgPath, targetDesc, len(overrides), strings.Join(domains, ", "))
+	fmt.Fprintf(stdout, "Backup saved: %s\n", bakPath)
+	fmt.Fprintln(stdout, "Reload running client: kill -HUP $(pidof kot)")
+	return 0
+}
+
 func buildConfigFromRunArgs(args []string, stderr io.Writer) (cfg *config.Config, autoFW bool, fwBackend string, statsInterval time.Duration, pprofAddr string, savePath string, code int) {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -390,6 +605,8 @@ func buildConfigFromRunArgs(args []string, stderr io.Writer) (cfg *config.Config
 	localIP := fs.String("local-ip", "", "explicit local IP override")
 	gwMAC := fs.String("gateway-mac", "", "explicit gateway MAC override")
 	txMode := fs.String("transport", "", "client transport override (auto|faketcp|udp|xhttp)")
+	var cfURIs stringSliceFlag
+	fs.Var(&cfURIs, "cf", "Cloudflare wildcard quick-override URL (kot-cf://...); repeatable for multi-domain failover")
 	maxBW := fs.Int("max-bw", 0, "optional max_bandwidth_mbps override")
 	maxDown := fs.Int("max-down", 0, "optional max_down_bandwidth_mbps override")
 	maxUp := fs.Int("max-up", 0, "optional max_up_bandwidth_mbps override")
@@ -399,7 +616,18 @@ func buildConfigFromRunArgs(args []string, stderr io.Writer) (cfg *config.Config
 	si := fs.Duration("stats-interval", 30*time.Second, "periodic stats logging interval (0 to disable)")
 	pp := registerPprofFlag(fs)
 
-	flags, pos := reorderRunArgs(args)
+	runBoolFlags := map[string]bool{
+		"-auto-firewall":  true,
+		"--auto-firewall": true,
+		"-tun":            true,
+		"--tun":           true,
+		"-system-proxy":   true,
+		"--system-proxy":  true,
+		"-h":              true,
+		"--help":          true,
+		"-help":           true,
+	}
+	flags, pos := reorderRunArgs(args, runBoolFlags)
 	if err := fs.Parse(flags); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil, false, "", 0, "", "", 0
@@ -419,6 +647,21 @@ func buildConfigFromRunArgs(args []string, stderr io.Writer) (cfg *config.Config
 	if err != nil {
 		fmt.Fprintf(stderr, "error: invalid URI config: %v\n", err)
 		return nil, false, "", 0, "", "", 1
+	}
+	if len(cfURIs) > 0 {
+		overrides := make([]*uri.CFOverride, 0, len(cfURIs))
+		for _, rawCF := range cfURIs {
+			ov, cerr := uri.ParseCF(rawCF)
+			if cerr != nil {
+				fmt.Fprintf(stderr, "error: invalid --cf URI: %v\n", cerr)
+				return nil, false, "", 0, "", "", 2
+			}
+			overrides = append(overrides, ov)
+		}
+		if cerr := uri.ApplyCFOverridesToConfig(cfg, overrides); cerr != nil {
+			fmt.Fprintf(stderr, "error: apply --cf override: %v\n", cerr)
+			return nil, false, "", 0, "", "", 1
+		}
 	}
 
 	cfg.SOCKS5.Listen = strings.TrimSpace(*socksListen)

@@ -29,7 +29,8 @@ type ClientConfig struct {
 	CFDomain       string          // optional Cloudflare wildcard base domain; when set, dials encoded subdomain under domain
 	CFAuthToken    string          // required shared secret for edge HMAC header when CFDomain is set
 	CFAuthHeader   string          // optional custom auth header name (defaults to "X-Client-Signature")
-	CFHostFormat   string          // "masked" (default, keyed 8-hex) or "dashed" (a-b-c-d)
+	CFHostFormat   string          // "masked" (default, keyed 8/12-hex) or "dashed" (a-b-c-d[-port])
+	CFOriginPort   uint16          // optional dynamic origin port (1..65535) encoded into subdomain; 0 lets Worker decide
 	CFPreferredIPs []string        // optional Cloudflare preferred edge IPs/domains (optional :port)
 	CFAutoSelectIP *bool           // default true when multiple CFPreferredIPs are provided
 	CFDomains      []CFDomainEntry // optional multi-domain pool for automatic daily-quota (429) failover
@@ -61,6 +62,14 @@ func FormatCFDynamicHost(serverIP netip.Addr, domain string) (string, error) {
 //   - "masked" (default): 8 lowercase hex chars XOR-masked by SHA-256("hm-v1\0"+authToken)
 //   - "dashed": legacy "a-b-c-d" label
 func FormatCFDynamicHostWithMode(serverIP netip.Addr, domain, authToken, format string) (string, error) {
+	return FormatCFDynamicTargetWithMode(serverIP, 0, domain, authToken, format)
+}
+
+// FormatCFDynamicTargetWithMode encodes an IPv4 origin address and optional
+// origin port (1..65535; 0 omits port for backward compatibility) using either:
+//   - "masked" (default): 8 hex (IPv4) or 12 hex (IPv4+portBE) XOR-masked by SHA-256("hm-v1\0"+authToken)
+//   - "dashed": "a-b-c-d" or "a-b-c-d-port"
+func FormatCFDynamicTargetWithMode(serverIP netip.Addr, originPort uint16, domain, authToken, format string) (string, error) {
 	ip := serverIP.Unmap()
 	if !ip.IsValid() || !ip.Is4() {
 		return "", fmt.Errorf("xhttp: cf_dynamic requires a valid IPv4 server address, got %s", serverIP)
@@ -73,12 +82,20 @@ func FormatCFDynamicHostWithMode(serverIP netip.Addr, domain, authToken, format 
 	var label string
 	switch strings.ToLower(strings.TrimSpace(format)) {
 	case "dashed":
-		label = fmt.Sprintf("%d-%d-%d-%d", octets[0], octets[1], octets[2], octets[3])
+		if originPort > 0 {
+			label = fmt.Sprintf("%d-%d-%d-%d-%d", octets[0], octets[1], octets[2], octets[3], originPort)
+		} else {
+			label = fmt.Sprintf("%d-%d-%d-%d", octets[0], octets[1], octets[2], octets[3])
+		}
 	case "", "masked":
 		if strings.TrimSpace(authToken) == "" {
 			return "", errors.New("xhttp: cf_dynamic auth_token is required for masked host format")
 		}
-		label = maskCFIPv4Hex(octets, strings.TrimSpace(authToken))
+		if originPort > 0 {
+			label = maskCFIPv4PortHex(octets, originPort, strings.TrimSpace(authToken))
+		} else {
+			label = maskCFIPv4Hex(octets, strings.TrimSpace(authToken))
+		}
 	default:
 		return "", fmt.Errorf("xhttp: unsupported cf_dynamic host_format %q", format)
 	}
@@ -151,7 +168,7 @@ func DialClient(ctx context.Context, cfg ClientConfig) (*ClientSession, error) {
 			markCFDomainFailure(cfPool, entry.Domain, 0)
 			continue
 		}
-		cfHost, err := FormatCFDynamicHostWithMode(cfg.ServerIP, entry.Domain, entry.AuthToken, entry.HostFormat)
+		cfHost, err := FormatCFDynamicTargetWithMode(cfg.ServerIP, entry.OriginPort, entry.Domain, entry.AuthToken, entry.HostFormat)
 		if err != nil {
 			lastErr = err
 			markCFDomainFailure(cfPool, entry.Domain, 0)
@@ -164,6 +181,7 @@ func DialClient(ctx context.Context, cfg ClientConfig) (*ClientSession, error) {
 		attemptCfg.CFAuthToken = entry.AuthToken
 		attemptCfg.CFAuthHeader = entry.AuthHeader
 		attemptCfg.CFHostFormat = entry.HostFormat
+		attemptCfg.CFOriginPort = entry.OriginPort
 		attemptCfg.CFPreferredIPs = entry.PreferredIPs
 		attemptCfg.CFAutoSelectIP = entry.AutoSelectIP
 		onQuota := func(statusCode int) {

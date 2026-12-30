@@ -171,6 +171,7 @@ func (r *clientRuntime) buildXHTTPClientConfig(item *resolvedClientEndpoint, ser
 	cfAuthToken := ""
 	cfAuthHeader := ""
 	cfHostFormat := ""
+	var cfOriginPort uint16
 	var cfPreferredIPs []string
 	var cfAutoSelectIP *bool
 	var cfDomains []xhttp.CFDomainEntry
@@ -180,6 +181,7 @@ func (r *clientRuntime) buildXHTTPClientConfig(item *resolvedClientEndpoint, ser
 		cfAuthToken = ep.XHTTP.CFDynamic.AuthToken
 		cfAuthHeader = ep.XHTTP.CFDynamic.AuthHeader
 		cfHostFormat = ep.XHTTP.CFDynamic.HostFormat
+		cfOriginPort = ep.XHTTP.CFDynamic.OriginPort
 		cfPreferredIPs = append([]string(nil), ep.XHTTP.CFDynamic.PreferredIPs...)
 		cfAutoSelectIP = ep.XHTTP.CFDynamic.AutoSelectIP
 		for _, d := range ep.XHTTP.CFDynamic.ResolvedDomains() {
@@ -188,6 +190,7 @@ func (r *clientRuntime) buildXHTTPClientConfig(item *resolvedClientEndpoint, ser
 				AuthToken:    d.AuthToken,
 				AuthHeader:   d.AuthHeader,
 				HostFormat:   d.HostFormat,
+				OriginPort:   d.OriginPort,
 				PreferredIPs: append([]string(nil), d.PreferredIPs...),
 				AutoSelectIP: d.AutoSelectIP,
 			})
@@ -206,6 +209,7 @@ func (r *clientRuntime) buildXHTTPClientConfig(item *resolvedClientEndpoint, ser
 		CFAuthToken:    cfAuthToken,
 		CFAuthHeader:   cfAuthHeader,
 		CFHostFormat:   cfHostFormat,
+		CFOriginPort:   cfOriginPort,
 		CFPreferredIPs: cfPreferredIPs,
 		CFAutoSelectIP: cfAutoSelectIP,
 		CFDomains:      cfDomains,

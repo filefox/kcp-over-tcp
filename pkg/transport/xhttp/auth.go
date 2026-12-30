@@ -170,15 +170,15 @@ func verifyReqAuthHeader(psk []byte, method, streamID, header string, now time.T
 	return true
 }
 
-func cfHostMask(token string) [4]byte {
+func cfHostMask(token string) [6]byte {
 	h := sha256.New()
 	h.Write([]byte(domainCFMask))
 	h.Write([]byte{0})
 	h.Write([]byte(token))
 	var sum [32]byte
 	h.Sum(sum[:0])
-	var mask [4]byte
-	copy(mask[:], sum[:4])
+	var mask [6]byte
+	copy(mask[:], sum[:6])
 	return mask
 }
 
@@ -188,6 +188,17 @@ func maskCFIPv4Hex(octets [4]byte, token string) string {
 	for i := 0; i < 4; i++ {
 		out[i] = octets[i] ^ mask[i]
 	}
+	return hex.EncodeToString(out[:])
+}
+
+func maskCFIPv4PortHex(octets [4]byte, port uint16, token string) string {
+	mask := cfHostMask(token)
+	var out [6]byte
+	for i := 0; i < 4; i++ {
+		out[i] = octets[i] ^ mask[i]
+	}
+	out[4] = byte(port>>8) ^ mask[4]
+	out[5] = byte(port) ^ mask[5]
 	return hex.EncodeToString(out[:])
 }
 

@@ -156,7 +156,7 @@ Client Options:
   --socks5-port <port>       Optional SOCKS5 inbound port (e.g. 1080)
   --http-port <port>         Optional local HTTP proxy port (e.g. 10821)
   --clash-port <port>        OpenClash provider HTTP port (default: 18080; "" disables)
-  --public-host <ipv4>       LAN/host IP advertised in OpenClash YAML
+  --public-host <host>       Advertised public IP/domain (server kot:// URI & OpenClash YAML; alias: --host)
 
 Examples:
   ./scripts/deploy.sh server --listen-ports 40443 --no-bench
@@ -319,6 +319,31 @@ gen_uuid() {
 
 detect_local_ipv4() {
     ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}' || true
+}
+
+is_private_ipv4() {
+    local ip="$1" a b
+    [[ "$ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+    a="${BASH_REMATCH[1]}"
+    b="${BASH_REMATCH[2]}"
+    [ "$a" -eq 10 ] || [ "$a" -eq 127 ] || [ "$a" -eq 0 ] \
+        || ([ "$a" -eq 172 ] && [ "$b" -ge 16 ] && [ "$b" -le 31 ]) \
+        || ([ "$a" -eq 192 ] && [ "$b" -eq 168 ]) \
+        || ([ "$a" -eq 100 ] && [ "$b" -ge 64 ] && [ "$b" -le 127 ]) \
+        || ([ "$a" -eq 169 ] && [ "$b" -eq 254 ])
+}
+
+detect_public_ipv4() {
+    local url ip
+    command -v curl >/dev/null 2>&1 || return 1
+    for url in "https://api.ipify.org" "https://checkip.amazonaws.com" "https://ifconfig.me/ip"; do
+        ip="$(curl -4fsS --max-time 3 "$url" 2>/dev/null | tr -d '[:space:]' || true)"
+        if [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && ! is_private_ipv4 "$ip"; then
+            printf '%s' "$ip"
+            return 0
+        fi
+    done
+    return 1
 }
 
 detect_local_ipv6() {
@@ -900,6 +925,21 @@ deploy_server() {
         listen_addr="${LISTEN_IP}:${PORT}"
         advertise_ip="${LISTEN_IP}"
     fi
+    if [ -n "$PUBLIC_HOST" ]; then
+        if [[ "$PUBLIC_HOST" == *:* && "$PUBLIC_HOST" != \[*\] ]]; then
+            advertise_ip="[${PUBLIC_HOST}]"
+        else
+            advertise_ip="$PUBLIC_HOST"
+        fi
+    elif [ "$advertise_ip" = "[::]" ] || is_private_ipv4 "$advertise_ip"; then
+        local pub4
+        pub4="$(detect_public_ipv4 || true)"
+        if [ -n "$pub4" ]; then
+            advertise_ip="$pub4"
+        elif is_private_ipv4 "$advertise_ip"; then
+            warn "Detected private IPv4 (${advertise_ip}); pass --public-host <PUBLIC_IP> if clients connect over WAN."
+        fi
+    fi
     if [ -z "$PSK" ]; then
         PSK="$(gen_psk)"
         info "Auto-generated PSK."
@@ -1039,15 +1079,36 @@ EOF
     echo "------------------------------------------------------------------"
     local share_host="${advertise_ip#[}"
     share_host="${share_host%]}"
-    local kot_uri=""
+    local share_name="$NODE_NAME"
+    if [ "${NODE_NAME_SET:-false}" != "true" ]; then
+        share_name="$(hostname -s 2>/dev/null || echo kot-node)"
+    fi
+    local kot_uri="" kot_uri6="" share_err=""
     if [ -n "$share_host" ] && [ "$share_host" != "::" ]; then
-        kot_uri="$("$INSTALL_BIN" share -c "${CONFIG_DIR}/server.yaml" --host "$share_host" --no-qr 2>/dev/null || true)"
+        if ! kot_uri="$("$INSTALL_BIN" share -c "${CONFIG_DIR}/server.yaml" --host "$share_host" --name "$share_name" --no-qr 2>&1)"; then
+            share_err="$kot_uri"
+            kot_uri=""
+        fi
     else
-        kot_uri="$("$INSTALL_BIN" share -c "${CONFIG_DIR}/server.yaml" --no-qr 2>/dev/null || true)"
+        if ! kot_uri="$("$INSTALL_BIN" share -c "${CONFIG_DIR}/server.yaml" --name "$share_name" --no-qr 2>&1)"; then
+            share_err="$kot_uri"
+            kot_uri=""
+        fi
+    fi
+    if [ -n "$advertise_ip6" ]; then
+        kot_uri6="$("$INSTALL_BIN" share -c "${CONFIG_DIR}/server.yaml" --host "$advertise_ip6" --name "${share_name}-v6" --no-qr 2>/dev/null || true)"
     fi
     if [ -n "$kot_uri" ]; then
-        echo "Share URI:"
+        echo "kot:// 导入链接 (Import URI):"
         echo "  ${kot_uri}"
+        [ -n "$kot_uri6" ] && echo "  ${kot_uri6}"
+        echo "快速启动 (One-line client):"
+        echo "  kot run '${kot_uri}'"
+        echo "随时重新导出 (Re-export):"
+        echo "  ${INSTALL_BIN} url -c ${CONFIG_DIR}/server.yaml"
+        echo "------------------------------------------------------------------"
+    elif [ -n "$share_err" ]; then
+        warn "Failed to generate kot:// import URI: ${share_err}"
         echo "------------------------------------------------------------------"
     fi
     echo "Client deploy command:"
@@ -1827,7 +1888,7 @@ while [ $# -gt 0 ]; do
         --socks5-port)    SOCKS5_PORT="$2"; shift 2 ;;
         --http-port)      HTTP_PORT="$2"; shift 2 ;;
         --clash-port)     CLASH_PORT="$2"; CLASH_PORT_SET="true"; shift 2 ;;
-        --public-host)    PUBLIC_HOST="$2"; shift 2 ;;
+        --public-host|--host) PUBLIC_HOST="$2"; shift 2 ;;
         --interface|--iface) INTERFACE="$2"; INTERFACE_SET="true"; shift 2 ;;
         --outbound-interface|--outbound-iface) OUTBOUND_INTERFACE="$2"; OUTBOUND_INTERFACE_SET="true"; shift 2 ;;
         --fw-backend)     FW_BACKEND="$2"; shift 2 ;;

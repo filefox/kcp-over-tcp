@@ -53,6 +53,7 @@ ORIGIN_PORT = ""                    # CF_ORIGIN_PORT（留空沿用请求端口�
 ORIGIN_DNS_SUFFIX = "nip.io"        # CF_ORIGIN_DNS_SUFFIX（规避 CF Error 1003；"" 为裸 IP）
 ALLOWED_PATH = "/api/v2/stream"     # CF_ALLOWED_PATH（限制转发路径；"" 不限制）
 ALLOWED_IPS = ""                    # CF_ALLOWED_IPS（逗号分隔源站 IPv4 白名单；"" 不限制）
+ALLOWED_PORTS = ""                  # CF_ALLOWED_PORTS（逗号分隔端口/范围白名单；"" 不限制）
 # ========================================================================
 
 BASE_URL = "https://api.cloudflare.com/client/v4"
@@ -76,10 +77,15 @@ def generate_random_header() -> str:
     return secrets.choice(RANDOM_HEADER_PREFIXES) + secrets.token_hex(2).upper()
 
 
-def mask_ipv4_host(ip_str: str, token: str, domain: str) -> str:
+def mask_ipv4_host(ip_str: str, token: str, domain: str, port: int = 0) -> str:
     octets = bytes(int(x) for x in ip_str.split("."))
-    mask = hashlib.sha256(b"hm-v1\x00" + token.encode("utf-8")).digest()[:4]
-    masked = bytes(o ^ m for o, m in zip(octets, mask))
+    if port:
+        raw = octets + struct.pack(">H", port)
+        mask = hashlib.sha256(b"hm-v1\x00" + token.encode("utf-8")).digest()[:6]
+    else:
+        raw = octets
+        mask = hashlib.sha256(b"hm-v1\x00" + token.encode("utf-8")).digest()[:4]
+    masked = bytes(o ^ m for o, m in zip(raw, mask))
     return f"{masked.hex()}.{domain}"
 
 
@@ -120,7 +126,6 @@ def build_worker_code(
         raise ValueError(f"Invalid host_format: {host_format!r} (expected 'masked' or 'dashed')")
 
     suffix = normalize_domain(origin_dns_suffix)
-    port_line = f'    targetUrl.port = "{port}";\n' if port else ""
     target_host_expr = f'`${{parts.join("-")}}.{suffix}`' if suffix else "targetIP"
 
     return f"""const SIG_DOMAIN = "edge-gw-v1";
@@ -128,6 +133,7 @@ const MASK_DOMAIN = "hm-v1";
 const BUCKET_SEC = 30;
 const RAW_SIG_LEN = 48;
 const HOST_FORMAT = "{fmt}";
+const DEFAULT_ORIGIN_PORT = "{port}";
 const enc = new TextEncoder();
 
 function notFound() {{
@@ -181,14 +187,20 @@ async function verifySig(secret, method, hostname, pathname, headerValue, nowSec
   return crypto.subtle.verify("HMAC", key, raw.subarray(16, 48), msg);
 }}
 
-async function decodeTargetParts(hostname, secret) {{
+async function decodeTarget(hostname, secret) {{
   if (HOST_FORMAT === "dashed") {{
-    const m = hostname.match(/^(\\d{{1,3}})-(\\d{{1,3}})-(\\d{{1,3}})-(\\d{{1,3}})\\./);
+    const m = hostname.match(/^(\\d{{1,3}})-(\\d{{1,3}})-(\\d{{1,3}})-(\\d{{1,3}})(?:-(\\d{{1,5}}))?\\./);
     if (!m) return null;
     const parts = [m[1], m[2], m[3], m[4]].map(Number);
-    return parts.some((n) => n < 0 || n > 255) ? null : parts;
+    if (parts.some((n) => n < 0 || n > 255)) return null;
+    let port = null;
+    if (m[5] !== undefined) {{
+      port = Number(m[5]);
+      if (port < 1 || port > 65535) return null;
+    }}
+    return {{ parts, port }};
   }}
-  const m = hostname.match(/^([0-9a-f]{{8}})\\./i);
+  const m = hostname.match(/^([0-9a-f]{{8}}(?:[0-9a-f]{{4}})?)\\./i);
   if (!m) return null;
   const hex = m[1];
   const digest = new Uint8Array(
@@ -198,7 +210,31 @@ async function decodeTargetParts(hostname, secret) {{
   for (let i = 0; i < 4; i++) {{
     parts[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16) ^ digest[i];
   }}
-  return parts;
+  let port = null;
+  if (hex.length === 12) {{
+    const hi = parseInt(hex.slice(8, 10), 16) ^ digest[4];
+    const lo = parseInt(hex.slice(10, 12), 16) ^ digest[5];
+    port = (hi << 8) | lo;
+    if (port < 1 || port > 65535) return null;
+  }}
+  return {{ parts, port }};
+}}
+
+function isPortAllowed(port, rawList) {{
+  if (!rawList) return true;
+  for (const item of rawList.split(",")) {{
+    const s = item.trim();
+    if (!s) continue;
+    const dash = s.indexOf("-");
+    if (dash > 0) {{
+      const lo = Number(s.slice(0, dash).trim());
+      const hi = Number(s.slice(dash + 1).trim());
+      if (port >= lo && port <= hi) return true;
+    }} else if (Number(s) === port) {{
+      return true;
+    }}
+  }}
+  return false;
 }}
 
 function isPrivateOrReserved(parts) {{
@@ -237,9 +273,10 @@ export default {{
       return notFound();
     }}
 
-    const parts = await decodeTargetParts(url.hostname, secret);
-    if (!parts || isPrivateOrReserved(parts)) return notFound();
+    const target = await decodeTarget(url.hostname, secret);
+    if (!target || isPrivateOrReserved(target.parts)) return notFound();
 
+    const {{ parts, port: encodedPort }} = target;
     const targetIP = parts.join(".");
     const allowedIPsRaw = env && typeof env.ALLOWED_IPS === "string" ? env.ALLOWED_IPS.trim() : "";
     if (allowedIPsRaw) {{
@@ -250,10 +287,21 @@ export default {{
     const targetUrl = new URL(request.url);
     targetUrl.hostname = {target_host_expr};
     targetUrl.protocol = "{proto}";
-{port_line}
+    if (encodedPort !== null) {{
+      targetUrl.port = String(encodedPort);
+    }} else if (DEFAULT_ORIGIN_PORT) {{
+      targetUrl.port = DEFAULT_ORIGIN_PORT;
+    }}
+
+    const allowedPortsRaw = env && typeof env.ALLOWED_PORTS === "string" ? env.ALLOWED_PORTS.trim() : "";
+    if (allowedPortsRaw) {{
+      const effPortNum = targetUrl.port ? Number(targetUrl.port) : targetUrl.protocol === "https:" ? 443 : 80;
+      if (!isPortAllowed(effPortNum, allowedPortsRaw)) return notFound();
+    }}
+
     const newHeaders = new Headers(request.headers);
     newHeaders.delete(headerName);
-    newHeaders.set("Host", targetIP);
+    newHeaders.set("Host", targetUrl.port ? `${{targetIP}}:${{targetUrl.port}}` : targetIP);
 
     const newRequest = new Request(targetUrl, {{
       method: request.method,
@@ -371,6 +419,7 @@ def upload_worker(
     auth_header: str,
     allowed_path: str,
     allowed_ips: str,
+    allowed_ports: str = "",
 ):
     boundary = f"----CFBoundary{uuid.uuid4().hex}"
     bindings = [
@@ -381,6 +430,8 @@ def upload_worker(
         bindings.append({"type": "plain_text", "name": "ALLOWED_PATH", "text": allowed_path})
     if allowed_ips:
         bindings.append({"type": "plain_text", "name": "ALLOWED_IPS", "text": allowed_ips})
+    if allowed_ports:
+        bindings.append({"type": "plain_text", "name": "ALLOWED_PORTS", "text": allowed_ports})
 
     metadata = json.dumps({
         "main_module": "worker.js",
@@ -480,16 +531,55 @@ def verify_live_worker(domain: str, prefix: str, auth_token: str, auth_header: s
         print(f"[!] 无认证探测异常: status={status} body={body!r}（可能仍在传播中，稍后重试）")
 
     if test_ip:
+        test_host, test_port = (test_ip.rsplit(":", 1)[0], int(test_ip.rsplit(":", 1)[1])) if ":" in test_ip else (test_ip, 0)
         if host_format == "dashed":
-            signed_host = f"{test_ip.replace('.', '-')}.{base_domain}"
+            dashed = test_host.replace(".", "-")
+            signed_host = f"{dashed}-{test_port}.{base_domain}" if test_port else f"{dashed}.{base_domain}"
         else:
-            signed_host = mask_ipv4_host(test_ip, auth_token, base_domain)
+            signed_host = mask_ipv4_host(test_host, auth_token, base_domain, test_port)
         sig = make_edge_sig(auth_token, "GET", signed_host, path)
         st2, b2 = _get(f"https://{signed_host}{path}", {auth_header: sig})
         print(f"[i] 已签名测试 ({test_ip} -> {signed_host}): status={st2} body={b2!r}")
 
 
-def render_yaml_snippet(cf_domain: str, auth_token: str, auth_header: str, host_format: str, path: str) -> str:
+def build_cf_override_url(
+    cf_domain: str,
+    auth_token: str,
+    auth_header: str,
+    host_format: str,
+    path: str,
+    preferred_ips: str = "",
+) -> str:
+    tok = urllib.parse.quote(auth_token.strip(), safe="-_.~")
+    params = []
+    if auth_header and auth_header != "X-Client-Signature":
+        params.append(("hdr", auth_header))
+    if host_format and host_format != "masked":
+        params.append(("fmt", host_format))
+    if path and path != "/api/v2/stream":
+        params.append(("path", path))
+    prefs = ",".join(s.strip() for s in preferred_ips.split(",") if s.strip())
+    if prefs:
+        params.append(("ips", prefs))
+    base = f"kot-cf://{tok}@{cf_domain}"
+    if params:
+        return f"{base}?{urllib.parse.urlencode(params)}"
+    return base
+
+
+def render_yaml_snippet(
+    cf_domain: str,
+    auth_token: str,
+    auth_header: str,
+    host_format: str,
+    path: str,
+    preferred_ips: str = "",
+) -> str:
+    prefs = [s.strip() for s in preferred_ips.split(",") if s.strip()]
+    if prefs:
+        pref_line = "    preferred_ips: [" + ", ".join(json.dumps(p) for p in prefs) + "]"
+    else:
+        pref_line = '    # preferred_ips: ["saas.sin.fan"]'
     return f"""xhttp:
   path: "{path}"
   plain_http: false
@@ -500,7 +590,7 @@ def render_yaml_snippet(cf_domain: str, auth_token: str, auth_header: str, host_
     auth_token: "{auth_token}"
     auth_header: "{auth_header}"
     host_format: "{host_format}"
-    # preferred_ips: ["saas.sin.fan"]
+{pref_line}
     # auto_select_ip: true
 """
 
@@ -522,9 +612,11 @@ def parse_args():
     p.add_argument("--allowed-path", default=os.environ.get("CF_ALLOWED_PATH", ALLOWED_PATH), help='Restrict forwarded URL path (default "/api/v2/stream"; "" disables)')
     p.add_argument("--random-path", action="store_true", help="Generate a random neutral ALLOWED_PATH")
     p.add_argument("--allowed-ips", default=os.environ.get("CF_ALLOWED_IPS", ALLOWED_IPS), help="Optional comma-separated IPv4 origin allowlist")
+    p.add_argument("--allowed-ports", default=os.environ.get("CF_ALLOWED_PORTS", ALLOWED_PORTS), help="Optional comma-separated origin port/range allowlist (e.g. 8080,8000-9000)")
+    p.add_argument("--preferred-ips", default=os.environ.get("CF_PREFERRED_IPS", ""), help="Optional comma-separated preferred CF edge IPs/domains for exported URL/YAML")
     p.add_argument("--save-yaml", default="", help="Write ready-to-use client YAML snippet (chmod 600)")
     p.add_argument("--verify", action="store_true", help="Probe deployed Worker to confirm unauthenticated 404")
-    p.add_argument("--test-ip", default="", help="Optional public IPv4 to test signed forwarding with --verify")
+    p.add_argument("--test-ip", default="", help="Optional public IPv4 (or IPv4:port) to test signed forwarding with --verify")
     p.add_argument("--uninstall", action="store_true", help="Remove Worker route, placeholder wildcard DNS record, and Worker script")
     p.add_argument("--dry-run", action="store_true", help="Print generated Worker JS without calling Cloudflare API")
     return p.parse_args()
@@ -576,15 +668,18 @@ def main():
     if allowed_path and not allowed_path.startswith("/"):
         allowed_path = "/" + allowed_path
     allowed_ips = ",".join(s.strip() for s in args.allowed_ips.split(",") if s.strip())
+    allowed_ports = ",".join(s.strip() for s in args.allowed_ports.split(",") if s.strip())
 
     print(f"开始部署 ({prefix}.{domain}, worker={args.worker_name}, host_format={args.host_format})...")
     ensure_wildcard_dns(token, zone_id, prefix, domain)
-    upload_worker(token, account_id, args.worker_name, worker_code, auth_token, auth_header, allowed_path, allowed_ips)
+    upload_worker(token, account_id, args.worker_name, worker_code, auth_token, auth_header, allowed_path, allowed_ips, allowed_ports)
     ensure_worker_route(token, zone_id, prefix, domain, args.worker_name)
 
     cf_domain = domain if prefix == "*" else f"{prefix.lstrip('*.')}.{domain}"
     eff_path = allowed_path or "/api/v2/stream"
-    snippet = render_yaml_snippet(cf_domain, auth_token, auth_header, args.host_format, eff_path)
+    preferred_ips = ",".join(s.strip() for s in args.preferred_ips.split(",") if s.strip())
+    override_url = build_cf_override_url(cf_domain, auth_token, auth_header, args.host_format, eff_path, preferred_ips)
+    snippet = render_yaml_snippet(cf_domain, auth_token, auth_header, args.host_format, eff_path, preferred_ips)
 
     if args.save_yaml:
         flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
@@ -601,6 +696,11 @@ def main():
         print(f"路径限制: ALLOWED_PATH={allowed_path}")
     if allowed_ips:
         print(f"源站白名单: ALLOWED_IPS={allowed_ips}")
+    if allowed_ports:
+        print(f"端口白名单: ALLOWED_PORTS={allowed_ports}")
+    print(f"\n快速覆盖配置 URL（kot-cf://）：\n  {override_url}")
+    print(f"\n客户端一键导入命令：\n  kot cf-import -c /etc/kot/client.yaml '{override_url}'")
+    print(f"  # 或直接叠加到 kot:// 启动：\n  kot run --cf '{override_url}' '<kot://...>'")
     print("\n客户端配置（单域名）：\n" + snippet)
     print(f"""多域名容灾池条目（追加到 xhttp.cf_dynamic.domains）：
       - domain: "{cf_domain}"

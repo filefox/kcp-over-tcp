@@ -19,6 +19,7 @@ type CFDomainEntry struct {
 	AuthToken    string
 	AuthHeader   string
 	HostFormat   string
+	OriginPort   uint16
 	PreferredIPs []string
 	AutoSelectIP *bool
 }
@@ -151,6 +152,10 @@ func buildCFDomainPool(cfg ClientConfig) []CFDomainEntry {
 			if fmtMode == "" {
 				fmtMode = strings.ToLower(strings.TrimSpace(cfg.CFHostFormat))
 			}
+			origPort := e.OriginPort
+			if origPort == 0 {
+				origPort = cfg.CFOriginPort
+			}
 			prefs := e.PreferredIPs
 			if len(prefs) == 0 {
 				prefs = cfg.CFPreferredIPs
@@ -164,6 +169,7 @@ func buildCFDomainPool(cfg ClientConfig) []CFDomainEntry {
 				AuthToken:    tok,
 				AuthHeader:   hdr,
 				HostFormat:   fmtMode,
+				OriginPort:   origPort,
 				PreferredIPs: prefs,
 				AutoSelectIP: autoSel,
 			})
@@ -182,6 +188,7 @@ func buildCFDomainPool(cfg ClientConfig) []CFDomainEntry {
 			AuthToken:    strings.TrimSpace(cfg.CFAuthToken),
 			AuthHeader:   hdr,
 			HostFormat:   strings.ToLower(strings.TrimSpace(cfg.CFHostFormat)),
+			OriginPort:   cfg.CFOriginPort,
 			PreferredIPs: cfg.CFPreferredIPs,
 			AutoSelectIP: cfg.CFAutoSelectIP,
 		}}

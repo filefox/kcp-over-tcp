@@ -24,9 +24,12 @@ ORIGIN_PORT="${CF_ORIGIN_PORT:-}"          # 留空沿用请求端口
 ORIGIN_DNS_SUFFIX="${CF_ORIGIN_DNS_SUFFIX:-nip.io}"  # 规避 CF Error 1003；"" 为裸 IP
 ALLOWED_PATH="${CF_ALLOWED_PATH-/api/v2/stream}"     # "" 不限制
 ALLOWED_IPS="${CF_ALLOWED_IPS:-}"          # 逗号分隔 IPv4 白名单；"" 不限制
+ALLOWED_PORTS="${CF_ALLOWED_PORTS:-}"      # 逗号分隔端口/范围白名单（如 8080,8443 或 8000-9000）；"" 不限制
+PREFERRED_IPS="${CF_PREFERRED_IPS:-}"      # 可选，逗号分隔优选 IP/域名，写入导出链接/YAML
 # ========================================================================
 
 BASE_URL="https://api.cloudflare.com/client/v4"
+HEADER_NAME_RE='^[A-Za-z0-9_-]{1,64}$'
 RANDOM_HEADER=0
 RANDOM_PATH=0
 SAVE_YAML=""
@@ -60,14 +63,16 @@ Options:
   --worker-name <name>         Worker script name (default: edge-gateway)
   --prefix <prefix>            Wildcard prefix (default: *)
   --origin-protocol <http:|https:> Origin protocol (default: http:)
-  --origin-port <port>         Optional origin port override (1..65535)
+  --origin-port <port>         Default origin port when subdomain omits port (1..65535)
   --origin-dns-suffix <suffix> Origin DNS suffix to avoid Error 1003 (default: nip.io; "" for raw IP)
   --allowed-path <path>        Restrict forwarded path (default: /api/v2/stream; "" disables)
   --random-path                Generate a random neutral ALLOWED_PATH
   --allowed-ips <list>         Optional comma-separated IPv4 origin allowlist
+  --allowed-ports <list>       Optional comma-separated origin port/range allowlist (e.g. 8080,8000-9000)
+  --preferred-ips <list>       Optional comma-separated preferred CF edge IPs/domains for exported URL/YAML
   --save-yaml <path>           Save client YAML snippet (chmod 600)
   --verify                     Probe deployed Worker to confirm unauthenticated 404
-  --test-ip <ipv4>             Optional public IPv4 for signed check with --verify
+  --test-ip <ipv4[:port]>      Optional public IPv4 (or IPv4:port) for signed check with --verify
   --uninstall                  Remove Worker route, placeholder DNS record (192.0.2.1), and Worker
   --dry-run                    Print generated Worker JS without calling Cloudflare API
   -h, --help                   Show this help message
@@ -126,7 +131,7 @@ generate_random_header() {
 }
 
 build_worker_code() {
-  local proto suffix port_line target_host_expr
+  local proto suffix default_port target_host_expr
   proto="$(printf '%s' "$ORIGIN_PROTOCOL" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
   case "$proto" in
     http|http:) proto="http:" ;;
@@ -134,11 +139,11 @@ build_worker_code() {
     *) die "无效的 --origin-protocol: $ORIGIN_PROTOCOL（应为 http: 或 https:）" ;;
   esac
 
-  port_line=""
+  default_port=""
   if [ -n "$ORIGIN_PORT" ]; then
     [[ "$ORIGIN_PORT" =~ ^[0-9]+$ ]] && [ "$ORIGIN_PORT" -ge 1 ] && [ "$ORIGIN_PORT" -le 65535 ] \
       || die "无效的 --origin-port: $ORIGIN_PORT（应为 1..65535）"
-    port_line="    targetUrl.port = \"${ORIGIN_PORT}\";"$'\n'
+    default_port="$ORIGIN_PORT"
   fi
 
   case "$HOST_FORMAT" in
@@ -159,6 +164,7 @@ const MASK_DOMAIN = "hm-v1";
 const BUCKET_SEC = 30;
 const RAW_SIG_LEN = 48;
 const HOST_FORMAT = "${HOST_FORMAT}";
+const DEFAULT_ORIGIN_PORT = "${default_port}";
 const enc = new TextEncoder();
 
 function notFound() {
@@ -212,14 +218,20 @@ async function verifySig(secret, method, hostname, pathname, headerValue, nowSec
   return crypto.subtle.verify("HMAC", key, raw.subarray(16, 48), msg);
 }
 
-async function decodeTargetParts(hostname, secret) {
+async function decodeTarget(hostname, secret) {
   if (HOST_FORMAT === "dashed") {
-    const m = hostname.match(/^(\d{1,3})-(\d{1,3})-(\d{1,3})-(\d{1,3})\./);
+    const m = hostname.match(/^(\d{1,3})-(\d{1,3})-(\d{1,3})-(\d{1,3})(?:-(\d{1,5}))?\./);
     if (!m) return null;
     const parts = [m[1], m[2], m[3], m[4]].map(Number);
-    return parts.some((n) => n < 0 || n > 255) ? null : parts;
+    if (parts.some((n) => n < 0 || n > 255)) return null;
+    let port = null;
+    if (m[5] !== undefined) {
+      port = Number(m[5]);
+      if (port < 1 || port > 65535) return null;
+    }
+    return { parts, port };
   }
-  const m = hostname.match(/^([0-9a-f]{8})\./i);
+  const m = hostname.match(/^([0-9a-f]{8}(?:[0-9a-f]{4})?)\./i);
   if (!m) return null;
   const hex = m[1];
   const digest = new Uint8Array(
@@ -229,7 +241,31 @@ async function decodeTargetParts(hostname, secret) {
   for (let i = 0; i < 4; i++) {
     parts[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16) ^ digest[i];
   }
-  return parts;
+  let port = null;
+  if (hex.length === 12) {
+    const hi = parseInt(hex.slice(8, 10), 16) ^ digest[4];
+    const lo = parseInt(hex.slice(10, 12), 16) ^ digest[5];
+    port = (hi << 8) | lo;
+    if (port < 1 || port > 65535) return null;
+  }
+  return { parts, port };
+}
+
+function isPortAllowed(port, rawList) {
+  if (!rawList) return true;
+  for (const item of rawList.split(",")) {
+    const s = item.trim();
+    if (!s) continue;
+    const dash = s.indexOf("-");
+    if (dash > 0) {
+      const lo = Number(s.slice(0, dash).trim());
+      const hi = Number(s.slice(dash + 1).trim());
+      if (port >= lo && port <= hi) return true;
+    } else if (Number(s) === port) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isPrivateOrReserved(parts) {
@@ -268,9 +304,10 @@ export default {
       return notFound();
     }
 
-    const parts = await decodeTargetParts(url.hostname, secret);
-    if (!parts || isPrivateOrReserved(parts)) return notFound();
+    const target = await decodeTarget(url.hostname, secret);
+    if (!target || isPrivateOrReserved(target.parts)) return notFound();
 
+    const { parts, port: encodedPort } = target;
     const targetIP = parts.join(".");
     const allowedIPsRaw = env && typeof env.ALLOWED_IPS === "string" ? env.ALLOWED_IPS.trim() : "";
     if (allowedIPsRaw) {
@@ -281,10 +318,21 @@ export default {
     const targetUrl = new URL(request.url);
     targetUrl.hostname = ${target_host_expr};
     targetUrl.protocol = "${proto}";
-${port_line}
+    if (encodedPort !== null) {
+      targetUrl.port = String(encodedPort);
+    } else if (DEFAULT_ORIGIN_PORT) {
+      targetUrl.port = DEFAULT_ORIGIN_PORT;
+    }
+
+    const allowedPortsRaw = env && typeof env.ALLOWED_PORTS === "string" ? env.ALLOWED_PORTS.trim() : "";
+    if (allowedPortsRaw) {
+      const effPortNum = targetUrl.port ? Number(targetUrl.port) : targetUrl.protocol === "https:" ? 443 : 80;
+      if (!isPortAllowed(effPortNum, allowedPortsRaw)) return notFound();
+    }
+
     const newHeaders = new Headers(request.headers);
     newHeaders.delete(headerName);
-    newHeaders.set("Host", targetIP);
+    newHeaders.set("Host", targetUrl.port ? \`\${targetIP}:\${targetUrl.port}\` : targetIP);
 
     const newRequest = new Request(targetUrl, {
       method: request.method,
@@ -392,15 +440,23 @@ find_route_id() {
 }
 
 mask_ipv4_host() {
-  local ip_str="$1" token="$2" domain="$3"
-  local a b c d mask_hex m0 m1 m2 m3
+  local ip_str="$1" token="$2" domain="$3" port="${4:-}"
+  local a b c d mask_hex m0 m1 m2 m3 m4 m5 phi plo
   IFS='.' read -r a b c d <<<"$ip_str"
   mask_hex="$(printf 'hm-v1\0%s' "$token" | openssl dgst -sha256 -binary | od -An -tx1 | tr -d ' \n')"
   m0=$(( 16#${mask_hex:0:2} ))
   m1=$(( 16#${mask_hex:2:2} ))
   m2=$(( 16#${mask_hex:4:2} ))
   m3=$(( 16#${mask_hex:6:2} ))
-  printf '%02x%02x%02x%02x.%s' "$((a ^ m0))" "$((b ^ m1))" "$((c ^ m2))" "$((d ^ m3))" "$domain"
+  if [ -n "$port" ]; then
+    m4=$(( 16#${mask_hex:8:2} ))
+    m5=$(( 16#${mask_hex:10:2} ))
+    phi=$(( (port >> 8) & 255 ))
+    plo=$(( port & 255 ))
+    printf '%02x%02x%02x%02x%02x%02x.%s' "$((a ^ m0))" "$((b ^ m1))" "$((c ^ m2))" "$((d ^ m3))" "$((phi ^ m4))" "$((plo ^ m5))" "$domain"
+  else
+    printf '%02x%02x%02x%02x.%s' "$((a ^ m0))" "$((b ^ m1))" "$((c ^ m2))" "$((d ^ m3))" "$domain"
+  fi
 }
 
 make_edge_sig() {
@@ -444,11 +500,19 @@ verify_live_worker() {
   fi
 
   if [ -n "$TEST_IP" ]; then
-    local signed_host sig st2 b2
+    local test_host="$TEST_IP" test_port="" signed_host sig st2 b2
+    if [[ "$TEST_IP" == *:* ]]; then
+      test_host="${TEST_IP%%:*}"
+      test_port="${TEST_IP##*:}"
+    fi
     if [ "$HOST_FORMAT" = "dashed" ]; then
-      signed_host="${TEST_IP//./-}.${base_domain}"
+      if [ -n "$test_port" ]; then
+        signed_host="${test_host//./-}-${test_port}.${base_domain}"
+      else
+        signed_host="${test_host//./-}.${base_domain}"
+      fi
     else
-      signed_host="$(mask_ipv4_host "$TEST_IP" "$AUTH_TOKEN" "$base_domain")"
+      signed_host="$(mask_ipv4_host "$test_host" "$AUTH_TOKEN" "$base_domain" "$test_port")"
     fi
     sig="$(make_edge_sig "$AUTH_TOKEN" "GET" "$signed_host" "$path")"
     st2="$(curl -sS --max-time 15 -o "$TMPDIR_WORK/probe_signed" -w '%{http_code}' \
@@ -477,6 +541,8 @@ while [ $# -gt 0 ]; do
     --allowed-path) ALLOWED_PATH="${2:?missing value for --allowed-path}"; shift 2 ;;
     --random-path) RANDOM_PATH=1; shift ;;
     --allowed-ips) ALLOWED_IPS="${2:?missing value for --allowed-ips}"; shift 2 ;;
+    --allowed-ports) ALLOWED_PORTS="${2:?missing value for --allowed-ports}"; shift 2 ;;
+    --preferred-ips) PREFERRED_IPS="${2:?missing value for --preferred-ips}"; shift 2 ;;
     --save-yaml) SAVE_YAML="${2:?missing value for --save-yaml}"; shift 2 ;;
     --verify) DO_VERIFY=1; shift ;;
     --test-ip) TEST_IP="${2:?missing value for --test-ip}"; shift 2 ;;
@@ -570,7 +636,48 @@ if [ "$RANDOM_PATH" -eq 1 ]; then
 elif [ -n "$ALLOWED_PATH" ] && [[ "$ALLOWED_PATH" != /* ]]; then
   ALLOWED_PATH="/${ALLOWED_PATH}"
 fi
+url_encode() {
+  local s="$1" out="" i ch hex
+  LC_ALL=C
+  for ((i = 0; i < ${#s}; i++)); do
+    ch="${s:i:1}"
+    case "$ch" in
+      [a-zA-Z0-9.~_-]) out+="$ch" ;;
+      *)
+        printf -v hex '%%%02X' "'$ch"
+        out+="$hex"
+        ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+build_cf_override_url() {
+  local domain="$1" token="$2" header="$3" fmt="$4" path="$5" prefs="$6"
+  local enc_tok qs="" sep=""
+  enc_tok="$(url_encode "$token")"
+  if [ -n "$header" ] && [ "$header" != "X-Client-Signature" ]; then
+    qs+="${sep}hdr=$(url_encode "$header")"; sep="&"
+  fi
+  if [ -n "$fmt" ] && [ "$fmt" != "masked" ]; then
+    qs+="${sep}fmt=$(url_encode "$fmt")"; sep="&"
+  fi
+  if [ -n "$path" ] && [ "$path" != "/api/v2/stream" ]; then
+    qs+="${sep}path=$(url_encode "$path")"; sep="&"
+  fi
+  if [ -n "$prefs" ]; then
+    qs+="${sep}ips=$(url_encode "$prefs")"; sep="&"
+  fi
+  if [ -n "$qs" ]; then
+    printf 'kot-cf://%s@%s?%s' "$enc_tok" "$domain" "$qs"
+  else
+    printf 'kot-cf://%s@%s' "$enc_tok" "$domain"
+  fi
+}
+
 ALLOWED_IPS="$(printf '%s' "$ALLOWED_IPS" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -v '^$' | paste -sd ',' - || true)"
+ALLOWED_PORTS="$(printf '%s' "$ALLOWED_PORTS" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -v '^$' | paste -sd ',' - || true)"
+PREFERRED_IPS="$(printf '%s' "$PREFERRED_IPS" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -v '^$' | paste -sd ',' - || true)"
 
 printf '开始部署 (%s, worker=%s, host_format=%s)...\n' "$FULL_NAME" "$WORKER_NAME" "$HOST_FORMAT"
 
@@ -595,6 +702,9 @@ if [ -n "$ALLOWED_PATH" ]; then
 fi
 if [ -n "$ALLOWED_IPS" ]; then
   bindings="${bindings},{\"type\":\"plain_text\",\"name\":\"ALLOWED_IPS\",\"text\":\"$(json_escape "$ALLOWED_IPS")\"}"
+fi
+if [ -n "$ALLOWED_PORTS" ]; then
+  bindings="${bindings},{\"type\":\"plain_text\",\"name\":\"ALLOWED_PORTS\",\"text\":\"$(json_escape "$ALLOWED_PORTS")\"}"
 fi
 metadata="{\"main_module\":\"worker.js\",\"compatibility_date\":\"2026-01-01\",\"bindings\":[${bindings}]}"
 
@@ -634,6 +744,18 @@ else
   CF_DOMAIN="$(normalize_domain "${SUBDOMAIN_PREFIX}.${DOMAIN}")"
 fi
 EFF_PATH="${ALLOWED_PATH:-/api/v2/stream}"
+CF_OVERRIDE_URL="$(build_cf_override_url "$CF_DOMAIN" "$AUTH_TOKEN" "$AUTH_HEADER" "$HOST_FORMAT" "$EFF_PATH" "$PREFERRED_IPS")"
+PREF_YAML_LINE="    # preferred_ips: [\"saas.sin.fan\"]"
+if [ -n "$PREFERRED_IPS" ]; then
+  pref_items=""
+  IFS=',' read -ra _pref_arr <<<"$PREFERRED_IPS"
+  for _p in "${_pref_arr[@]}"; do
+    [ -n "$_p" ] || continue
+    [ -n "$pref_items" ] && pref_items+=", "
+    pref_items+="\"$(json_escape "$_p")\""
+  done
+  [ -n "$pref_items" ] && PREF_YAML_LINE="    preferred_ips: [${pref_items}]"
+fi
 
 SNIPPET="$(cat <<YAML
 xhttp:
@@ -646,7 +768,7 @@ xhttp:
     auth_token: "${AUTH_TOKEN}"
     auth_header: "${AUTH_HEADER}"
     host_format: "${HOST_FORMAT}"
-    # preferred_ips: ["saas.sin.fan"]
+${PREF_YAML_LINE}
     # auto_select_ip: true
 YAML
 )"
@@ -664,6 +786,10 @@ fi
 printf '\n全部配置完成！请妥善保存下方 auth_token，并可在不再需要更新时删除 Cloudflare API Token。\n'
 [ -n "$ALLOWED_PATH" ] && printf '路径限制: ALLOWED_PATH=%s\n' "$ALLOWED_PATH"
 [ -n "$ALLOWED_IPS" ] && printf '源站白名单: ALLOWED_IPS=%s\n' "$ALLOWED_IPS"
+[ -n "$ALLOWED_PORTS" ] && printf '端口白名单: ALLOWED_PORTS=%s\n' "$ALLOWED_PORTS"
+printf '\n快速覆盖配置 URL（kot-cf://）：\n  %s\n' "$CF_OVERRIDE_URL"
+printf '\n客户端一键导入命令：\n  kot cf-import -c /etc/kot/client.yaml '\''%s'\''\n' "$CF_OVERRIDE_URL"
+printf '  # 或直接叠加到 kot:// 启动：\n  kot run --cf '\''%s'\'' '\''<kot://...>'\''\n' "$CF_OVERRIDE_URL"
 printf '\n客户端配置（单域名）：\n%s\n' "$SNIPPET"
 cat <<YAML
 

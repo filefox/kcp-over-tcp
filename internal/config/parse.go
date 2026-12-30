@@ -545,6 +545,9 @@ func (c *Config) ResolvedEndpoints() []*Config {
 			if x.CFDynamic.HostFormat == "" {
 				x.CFDynamic.HostFormat = c.XHTTP.CFDynamic.HostFormat
 			}
+			if x.CFDynamic.OriginPort == 0 {
+				x.CFDynamic.OriginPort = c.XHTTP.CFDynamic.OriginPort
+			}
 			if len(x.CFDynamic.PreferredIPs) == 0 && len(c.XHTTP.CFDynamic.PreferredIPs) > 0 {
 				x.CFDynamic.PreferredIPs = append([]string(nil), c.XHTTP.CFDynamic.PreferredIPs...)
 			}

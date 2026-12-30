@@ -24,11 +24,13 @@ func main() {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "Usage: kot <init|run|share|client|server|firewall-rules|clash-provider|version> [flags]")
+	fmt.Fprintln(w, "Usage: kot <init|run|share|url|cf-import|client|server|firewall-rules|clash-provider|version> [flags]")
 	fmt.Fprintln(w, "Subcommands:")
 	fmt.Fprintln(w, "  init            Generate minimal v3.0.0 server config, kot:// share URI, and QR code (supports --transport auto|faketcp|udp|xhttp)")
-	fmt.Fprintln(w, "  run             Start client directly from a kot:// share URI (supports --mixed, --tun, --system-proxy, --routing-mode)")
-	fmt.Fprintln(w, "  share           Print kot:// share URI(s) and terminal QR code(s) for an existing config")
+	fmt.Fprintln(w, "  run             Start client directly from a kot:// share URI (supports --cf, --mixed, --tun, --system-proxy, --routing-mode)")
+	fmt.Fprintln(w, "  share           Print kot:// share URI(s) and terminal QR code(s) (auto-discovers config; --cf exports kot-cf://)")
+	fmt.Fprintln(w, "  url             Fast export raw kot:// (or --cf kot-cf://) import URL(s) without QR code")
+	fmt.Fprintln(w, "  cf-import       Import kot-cf:// quick-override URL(s) into client YAML (xhttp.cf_dynamic)")
 	fmt.Fprintln(w, "  client          Run autonomous client (Mixed/TUN/TProxy/DNS/Routing or VLESS/SOCKS5/HTTP/Forward)")
 	fmt.Fprintln(w, "  server          Run multi-transport proxy server (Fake-TCP + zero-privilege UDP-H3Masq + XHTTP)")
 	fmt.Fprintln(w, "  firewall-rules  Print exact OS firewall rules to suppress kernel RST packets")
@@ -48,7 +50,11 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 	case "run":
 		return runFromURI(args[1:], stdout, stderr)
 	case "share":
-		return runShare(args[1:], stdout, stderr)
+		return runShare(args[1:], stdout, stderr, false)
+	case "url":
+		return runShare(args[1:], stdout, stderr, true)
+	case "cf-import":
+		return runCFImport(args[1:], stdout, stderr)
 	case "client":
 		return runProxy("client", args[1:], stdout, stderr)
 	case "server":

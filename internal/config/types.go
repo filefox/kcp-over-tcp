@@ -212,6 +212,7 @@ type XHTTPCloudflareDomain struct {
 	AuthToken    string   `yaml:"auth_token,omitempty"`
 	AuthHeader   string   `yaml:"auth_header,omitempty"`
 	HostFormat   string   `yaml:"host_format,omitempty"`
+	OriginPort   uint16   `yaml:"origin_port,omitempty"`
 	PreferredIPs []string `yaml:"preferred_ips,omitempty"`
 	AutoSelectIP *bool    `yaml:"auto_select_ip,omitempty"`
 }
@@ -246,7 +247,8 @@ type XHTTPCloudflareConfig struct {
 	Domain       string                  `yaml:"domain,omitempty"`
 	AuthToken    string                  `yaml:"auth_token,omitempty"`
 	AuthHeader   string                  `yaml:"auth_header,omitempty"`    // optional custom auth header name (default "X-Client-Signature")
-	HostFormat   string                  `yaml:"host_format,omitempty"`    // "masked" (default, opaque 8-hex) or "dashed" (a-b-c-d)
+	HostFormat   string                  `yaml:"host_format,omitempty"`    // "masked" (default, opaque 8/12-hex) or "dashed" (a-b-c-d[-port])
+	OriginPort   uint16                  `yaml:"origin_port,omitempty"`    // optional origin port (1..65535) encoded into subdomain; 0 lets Worker default
 	PreferredIPs []string                `yaml:"preferred_ips,omitempty"`  // optional Cloudflare edge IPs/domains (optional :port)
 	AutoSelectIP *bool                   `yaml:"auto_select_ip,omitempty"` // default true: race TCP+TLS handshake across preferred_ips and cache fastest
 	Domains      []XHTTPCloudflareDomain `yaml:"domains,omitempty"`        // optional multi-domain pool for automatic daily-quota failover
@@ -267,6 +269,7 @@ func (x XHTTPCloudflareConfig) ResolvedDomains() []XHTTPCloudflareDomain {
 			AuthToken:    strings.TrimSpace(x.AuthToken),
 			AuthHeader:   strings.TrimSpace(x.AuthHeader),
 			HostFormat:   strings.ToLower(strings.TrimSpace(x.HostFormat)),
+			OriginPort:   x.OriginPort,
 			PreferredIPs: append([]string(nil), x.PreferredIPs...),
 			AutoSelectIP: x.AutoSelectIP,
 		})
@@ -288,6 +291,10 @@ func (x XHTTPCloudflareConfig) ResolvedDomains() []XHTTPCloudflareDomain {
 		if fmtMode == "" {
 			fmtMode = strings.ToLower(strings.TrimSpace(x.HostFormat))
 		}
+		origPort := entry.OriginPort
+		if origPort == 0 {
+			origPort = x.OriginPort
+		}
 		prefs := normalizePreferredIPList(entry.PreferredIPs)
 		if len(prefs) == 0 && len(x.PreferredIPs) > 0 {
 			prefs = normalizePreferredIPList(x.PreferredIPs)
@@ -301,6 +308,7 @@ func (x XHTTPCloudflareConfig) ResolvedDomains() []XHTTPCloudflareDomain {
 			AuthToken:    tok,
 			AuthHeader:   hdr,
 			HostFormat:   fmtMode,
+			OriginPort:   origPort,
 			PreferredIPs: prefs,
 			AutoSelectIP: autoSel,
 		})
