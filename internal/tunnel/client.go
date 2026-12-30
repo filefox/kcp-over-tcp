@@ -1177,7 +1177,9 @@ func (p *ClientPool) rotateWorstOutlierSlot(quals []slotQualitySample, now time.
 		inBackoff := !q.drainBackoffUntil.IsZero() && now.Before(q.drainBackoffUntil)
 		stale := q.lastActiveNs > 0 && nowNs-q.lastActiveNs > int64(15*time.Second)
 		rttOutlier := q.srttMs > rttCut && (q.numStream > 0 || q.loss >= 0.15 || q.srttMs >= 450)
-		lossOutlier := q.loss >= 0.25 && q.loss > bestLoss+0.15
+		// On lossy links (bestLoss >= 8%), avoid rotating an active slot with
+		// matching SRTT on moderate burst loss that FEC is already absorbing.
+		lossOutlier := q.loss >= 0.25 && q.loss > bestLoss+0.15 && (bestLoss < 0.08 || q.loss >= 0.40 || q.loss > bestLoss*2.5)
 		isOutlier := !inBackoff && !stale && (rttOutlier || lossOutlier)
 		q.slot.mu.Lock()
 		if !isOutlier || q.age < slotOutlierMinAge {

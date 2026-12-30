@@ -181,5 +181,25 @@ func (pt *portTracker) pickPort(slotIdx int, excludePort uint16, now time.Time) 
 		pt.stats[p].lastTriedAt = now
 		return p
 	}
-	return pt.ports[0]
+	// All ports are in cooldown: rotate to the least recently tried port so
+	// retries never stay pinned to a single dead port.
+	best := pt.ports[0]
+	var bestTime time.Time
+	if st := pt.stats[best]; st != nil {
+		bestTime = st.lastTriedAt
+	}
+	for _, p := range pt.ports[1:] {
+		var t time.Time
+		if st := pt.stats[p]; st != nil {
+			t = st.lastTriedAt
+		}
+		if t.Before(bestTime) {
+			best = p
+			bestTime = t
+		}
+	}
+	if st := pt.stats[best]; st != nil {
+		st.lastTriedAt = now
+	}
+	return best
 }

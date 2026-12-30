@@ -445,7 +445,14 @@ func (p *PacedPacketConn) stepBBRDrainLocked(hp *hostPacer, w *windowState, tune
 	}
 	if (!w.inDrain || fastDrainRebase) && (!w.srttInflated || drainElapsed >= 3*time.Second || fastDrainRebase) {
 		rebased := false
-		if w.srttInflated && (drainElapsed >= 3*time.Second || fastDrainRebase) &&
+		stableForRebase := fastDrainRebase || (drainElapsed >= 3*time.Second &&
+			!w.rtoDominated && w.sampleLoss < 0.08 &&
+			w.deliveredBps > 0 &&
+			(w.netSRTT == 0 || w.netSRTT <= (rebaseMs*140)/100+50) &&
+			(!w.hasTrend || (w.rttSlope > -6.0 && w.rttSlope < 15.0)) &&
+			(hp.drainStartSRTTMs == 0 || rebaseMs >= (hp.drainStartSRTTMs*85)/100) &&
+			rebaseMs <= hp.minSRTTMs*4+200)
+		if w.srttInflated && stableForRebase &&
 			rebaseMs > 0 && hp.minSRTTMs > 0 && rebaseMs > (hp.minSRTTMs*125)/100+25 {
 			rebased = true
 			oldMbps := bpsToMbps(hp.effectiveTargetBps)
