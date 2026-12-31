@@ -191,8 +191,8 @@ func (r *rawUDPResponder) sendBatchFromPort(localIP netip.Addr, srcPort uint16, 
 			frame := encodeRawUDPFrame(b.bufs[chunk][:0], srcPort, uint16(dst.Port), pkts[chunk])
 			b.iovs[chunk] = unix.Iovec{
 				Base: &frame[0],
-				Len:  uint64(len(frame)),
 			}
+			b.iovs[chunk].SetLen(len(frame))
 			b.msgs[chunk] = rawMmsgHdr{
 				hdr: unix.Msghdr{
 					Name:    namePtr,
