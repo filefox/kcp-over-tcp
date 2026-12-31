@@ -27,6 +27,7 @@ var ErrNoEndpoints = errors.New("routing: no proxy endpoints available")
 // EndpointHandle abstracts a tunnel ClientPool for channel-aware selection.
 type EndpointHandle struct {
 	Name         string
+	Group        string
 	OpenStream   func(context.Context) (net.Conn, error)
 	OpenDatagram func(context.Context) (tunnelproto.DatagramSession, error)
 	Status       func() tunnel.EndpointStatus
@@ -122,44 +123,20 @@ func ScoreEndpoint(st tunnel.EndpointStatus, failedRecently bool) float64 {
 	return score
 }
 
-func (b *Balancer) orderedHandles(preferredName string) (strategy string, ordered []EndpointHandle) {
-	now := time.Now()
-	b.mu.RLock()
-	strategy = b.strategy
-	handles := make([]EndpointHandle, len(b.handles))
-	copy(handles, b.handles)
-	failCopy := make(map[string]time.Time, len(b.failUntil))
-	for k, v := range b.failUntil {
-		failCopy[k] = v
-	}
-	b.mu.RUnlock()
-
-	if len(handles) == 0 {
-		return strategy, nil
-	}
-	if preferredName != "" {
-		var match, rest []EndpointHandle
-		for _, h := range handles {
-			if strings.EqualFold(h.Name, preferredName) {
-				match = append(match, h)
-			} else {
-				rest = append(rest, h)
-			}
-		}
-		if len(match) > 0 {
-			return strategy, append(match, rest...)
-		}
+func (b *Balancer) rankHandles(strategy string, handles []EndpointHandle, failCopy map[string]time.Time, now time.Time) []EndpointHandle {
+	if len(handles) <= 1 {
+		return handles
 	}
 	switch strategy {
 	case "fallback":
-		return strategy, handles
+		return handles
 	case "round-robin":
 		start := int(b.rrIdx.Add(1)-1) % len(handles)
 		out := make([]EndpointHandle, 0, len(handles))
 		for i := 0; i < len(handles); i++ {
 			out = append(out, handles[(start+i)%len(handles)])
 		}
-		return strategy, out
+		return out
 	default: // "auto" channel-aware scoring
 		type scored struct {
 			h     EndpointHandle
@@ -189,8 +166,66 @@ func (b *Balancer) orderedHandles(preferredName string) (strategy string, ordere
 		for i := range items {
 			out[i] = items[i].h
 		}
-		return strategy, out
+		return out
 	}
+}
+
+func matchPreferredHandle(h EndpointHandle, preferred string) bool {
+	if strings.HasPrefix(preferred, "@") {
+		grp := strings.TrimSpace(preferred[1:])
+		return grp != "" && strings.EqualFold(strings.TrimSpace(h.Group), grp)
+	}
+	if strings.Contains(preferred, "|") {
+		for _, tok := range strings.Split(preferred, "|") {
+			tok = strings.TrimSpace(tok)
+			if tok == "" {
+				continue
+			}
+			if strings.HasPrefix(tok, "@") {
+				if strings.EqualFold(strings.TrimSpace(h.Group), strings.TrimSpace(tok[1:])) {
+					return true
+				}
+			} else if strings.EqualFold(h.Name, tok) {
+				return true
+			}
+		}
+		return false
+	}
+	return strings.EqualFold(h.Name, preferred)
+}
+
+func (b *Balancer) orderedHandles(preferredName string) (strategy string, ordered []EndpointHandle) {
+	now := time.Now()
+	b.mu.RLock()
+	strategy = b.strategy
+	handles := make([]EndpointHandle, len(b.handles))
+	copy(handles, b.handles)
+	failCopy := make(map[string]time.Time, len(b.failUntil))
+	for k, v := range b.failUntil {
+		failCopy[k] = v
+	}
+	b.mu.RUnlock()
+
+	if len(handles) == 0 {
+		return strategy, nil
+	}
+	pref := strings.TrimSpace(preferredName)
+	if pref != "" {
+		var match, rest []EndpointHandle
+		for _, h := range handles {
+			if matchPreferredHandle(h, pref) {
+				match = append(match, h)
+			} else {
+				rest = append(rest, h)
+			}
+		}
+		if len(match) > 0 {
+			rankedMatch := b.rankHandles(strategy, match, failCopy, now)
+			rankedRest := b.rankHandles(strategy, rest, failCopy, now)
+			return strategy, append(rankedMatch, rankedRest...)
+		}
+	}
+	return strategy, b.rankHandles(strategy, handles, failCopy, now)
 }
 
 func (b *Balancer) markFailed(name string) {

@@ -387,6 +387,7 @@ type ProviderServer struct {
 	docs        atomic.Pointer[renderedClashDocs]
 	statusFn    atomic.Pointer[func() any]
 	delayFn     atomic.Pointer[DelayProbeFunc]
+	reloadFn    atomic.Pointer[func() error]
 }
 
 // Addr returns the listening TCP address.
@@ -410,6 +411,16 @@ func (p *ProviderServer) SetDelayProber(fn DelayProbeFunc) {
 		return
 	}
 	p.delayFn.Store(&fn)
+}
+
+// SetReloadHandler registers a loopback-only callback invoked on POST /reload
+// so Windows/desktop control daemons can trigger zero-downtime hot-reload without SIGHUP.
+func (p *ProviderServer) SetReloadHandler(fn func() error) {
+	if fn == nil {
+		p.reloadFn.Store(nil)
+		return
+	}
+	p.reloadFn.Store(&fn)
 }
 
 // UpdateConfig re-renders /proxies.yaml, /clash.yaml, and /merge.yaml atomically.
@@ -495,6 +506,34 @@ func (p *ProviderServer) handleDelay(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(res)
 }
 
+func (p *ProviderServer) handleReload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	if ip == nil || !ip.IsLoopback() {
+		http.Error(w, "forbidden: loopback only", http.StatusForbidden)
+		return
+	}
+	fnPtr := p.reloadFn.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		http.Error(w, "reload handler not configured", http.StatusNotFound)
+		return
+	}
+	if err := (*fnPtr)(); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(`{"ok":true}`))
+}
+
 func (p *ProviderServer) handleProvider(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
@@ -553,6 +592,7 @@ func StartProviderHTTP(ctx context.Context, listenAddr string, cfg *config.Confi
 	mux.HandleFunc("/status.json", ps.handleStatus)
 	mux.HandleFunc("/delay", ps.handleDelay)
 	mux.HandleFunc("/proxies/", ps.handleDelay)
+	mux.HandleFunc("/reload", ps.handleReload)
 
 	srv := &http.Server{Handler: mux}
 	ps.srv = srv

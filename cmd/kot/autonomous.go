@@ -144,6 +144,7 @@ func (r *clientRuntime) buildBalancerHandlesLocked() []routing.EndpointHandle {
 		name := it.ep.Name
 		handles = append(handles, routing.EndpointHandle{
 			Name:         name,
+			Group:        it.ep.Group,
 			OpenStream:   it.openStream,
 			OpenDatagram: it.openDatagram,
 			Status: func() tunnel.EndpointStatus {

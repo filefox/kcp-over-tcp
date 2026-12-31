@@ -367,3 +367,72 @@ func TestDispatcherTCPAndUDP(t *testing.T) {
 		t.Fatalf("unexpected router counts: d=%d p=%d b=%d", rt.DirectCount.Load(), rt.ProxyCount.Load(), rt.BlockCount.Load())
 	}
 }
+
+func TestBalancerGroupAndMultiNodePolicySelection(t *testing.T) {
+	mkHandle := func(name, group string, srtt int32) EndpointHandle {
+		return EndpointHandle{
+			Name:  name,
+			Group: group,
+			Status: func() tunnel.EndpointStatus {
+				return tunnel.EndpointStatus{Name: name, HealthySlots: 1, SRTTMs: srtt, EffectiveMbps: 100}
+			},
+			OpenStream: func(context.Context) (net.Conn, error) {
+				c1, c2 := net.Pipe()
+				_ = c2.Close()
+				return c1, nil
+			},
+		}
+	}
+	bal := NewBalancer("auto", []EndpointHandle{
+		mkHandle("hk-fast", "HK", 30),
+		mkHandle("us-slow", "US", 190),
+		mkHandle("us-fast", "US", 140),
+		mkHandle("jp-mid", "JP", 80),
+	})
+
+	// 1. Default auto selects globally fastest (hk-fast).
+	c, picked, err := bal.OpenStream(context.Background(), "")
+	if err != nil || picked != "hk-fast" {
+		t.Fatalf("default auto picked %q err=%v, want hk-fast", picked, err)
+	}
+	_ = c.Close()
+
+	// 2. Group selector @US selects fastest node inside US group (us-fast, not hk-fast or us-slow).
+	c, picked, err = bal.OpenStream(context.Background(), "@US")
+	if err != nil || picked != "us-fast" {
+		t.Fatalf("@US picked %q err=%v, want us-fast", picked, err)
+	}
+	_ = c.Close()
+
+	// 3. Explicit node selector pins jp-mid.
+	c, picked, err = bal.OpenStream(context.Background(), "jp-mid")
+	if err != nil || picked != "jp-mid" {
+		t.Fatalf("jp-mid picked %q err=%v, want jp-mid", picked, err)
+	}
+	_ = c.Close()
+
+	// 4. Pipe-separated list picks best among listed candidates.
+	c, picked, err = bal.OpenStream(context.Background(), "us-slow|jp-mid")
+	if err != nil || picked != "jp-mid" {
+		t.Fatalf("us-slow|jp-mid picked %q err=%v, want jp-mid", picked, err)
+	}
+	_ = c.Close()
+
+	// 5. Router parses PROXY:@US cleanly from rule_sets and rules.
+	rt, err := NewRouter(config.RoutingConfig{
+		Mode: "rule",
+		Rules: []string{
+			"DOMAIN-SUFFIX,openai.com,PROXY:@US",
+			"DOMAIN-SUFFIX,netflix.com,PROXY:jp-mid",
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	if dec := rt.Decide("chat.openai.com", netip.Addr{}, 443); dec.Action != ActionProxy || dec.Endpoint != "@US" {
+		t.Fatalf("expected PROXY:@US for openai, got %+v", dec)
+	}
+	if dec := rt.Decide("www.netflix.com", netip.Addr{}, 443); dec.Action != ActionProxy || dec.Endpoint != "jp-mid" {
+		t.Fatalf("expected PROXY:jp-mid for netflix, got %+v", dec)
+	}
+}

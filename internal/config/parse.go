@@ -435,6 +435,7 @@ func (c *Config) ResolvedEndpoints() []*Config {
 		if ec.Name == "" {
 			ec.Name = fmt.Sprintf("endpoint-%d", i+1)
 		}
+		ec.Group = strings.TrimSpace(ep.Group)
 		ec.ServerAddr = ep.ServerAddr
 		if len(ep.ServerPorts) > 0 {
 			ec.ServerPorts = append([]string(nil), ep.ServerPorts...)

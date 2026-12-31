@@ -104,6 +104,7 @@ func (s StripeConnsSetting) MarshalYAML() (any, error) {
 
 type Config struct {
 	Name               string              `yaml:"name"`
+	Group              string              `yaml:"group,omitempty"`
 	Mode               string              `yaml:"mode"`
 	PSK                string              `yaml:"psk"`
 	Cipher             string              `yaml:"cipher"`
@@ -536,6 +537,7 @@ func (c *Config) HasAutonomousInbound() bool {
 
 type EndpointConfig struct {
 	Name        string              `yaml:"name"`
+	Group       string              `yaml:"group,omitempty"`
 	ServerAddr  string              `yaml:"server_addr"`
 	ServerPorts []string            `yaml:"server_ports,omitempty"`
 	PSK         string              `yaml:"psk"`

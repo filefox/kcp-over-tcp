@@ -1043,6 +1043,10 @@ func runClient(ctx context.Context, cfg *config.Config, cfgPath string, autoFW b
 		}
 		ps.SetStatusProvider(rt.buildStatusSnapshot)
 		ps.SetDelayProber(rt.probeEndpointByName)
+		ps.SetReloadHandler(func() error {
+			rt.reloadConfig(ctx)
+			return nil
+		})
 		rt.clashSrv = ps
 		rt.clashCancel = ccancel
 		rt.clashListen = cfg.ClashProvider.Listen

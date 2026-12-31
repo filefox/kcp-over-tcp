@@ -481,6 +481,10 @@ func (r *clientRuntime) updateClashProviderOnReload(ctx context.Context, newCfg 
 			}
 			ps.SetStatusProvider(r.buildStatusSnapshot)
 			ps.SetDelayProber(r.probeEndpointByName)
+			ps.SetReloadHandler(func() error {
+				r.reloadConfig(ctx)
+				return nil
+			})
 			r.clashSrv = ps
 			r.clashCancel = ccancel
 			r.clashListen = newCfg.ClashProvider.Listen
