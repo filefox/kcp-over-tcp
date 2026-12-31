@@ -9,14 +9,17 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"flag"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -26,6 +29,7 @@ import (
 const (
 	defaultUpdateRepo   = "filefox/kot"
 	defaultGitHubAPI    = "https://api.github.com"
+	defaultGitHubWeb    = "https://github.com"
 	maxUpdateAssetBytes = 128 << 20 // 128 MiB safety cap
 )
 
@@ -286,10 +290,264 @@ func newUpdateHTTPClient(proxyRaw string, timeout time.Duration) (*http.Client, 
 	return &http.Client{Transport: tr, Timeout: timeout}, nil
 }
 
+type atomFeed struct {
+	Entries []atomEntry `xml:"entry"`
+}
+
+type atomEntry struct {
+	ID      string     `xml:"id"`
+	Title   string     `xml:"title"`
+	Updated string     `xml:"updated"`
+	Links   []atomLink `xml:"link"`
+	Content string     `xml:"content"`
+}
+
+type atomLink struct {
+	Rel  string `xml:"rel,attr"`
+	Href string `xml:"href,attr"`
+}
+
+var (
+	updateHTMLTagRe    = regexp.MustCompile(`<[^>]+>`)
+	updateMultiBlankRe = regexp.MustCompile(`\n{3,}`)
+)
+
+func updateGitHubToken() string {
+	for _, k := range []string{"GITHUB_TOKEN", "GH_TOKEN"} {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func stripUpdateHTML(raw string) string {
+	s := strings.ReplaceAll(raw, "<br>", "\n")
+	s = strings.ReplaceAll(s, "<br/>", "\n")
+	s = strings.ReplaceAll(s, "</p>", "\n")
+	s = strings.ReplaceAll(s, "</li>", "\n")
+	s = updateHTMLTagRe.ReplaceAllString(s, "")
+	s = html.UnescapeString(s)
+	lines := strings.Split(s, "\n")
+	for i := range lines {
+		lines[i] = strings.TrimSpace(lines[i])
+	}
+	out := strings.TrimSpace(updateMultiBlankRe.ReplaceAllString(strings.Join(lines, "\n"), "\n\n"))
+	if len(out) > 4096 {
+		out = out[:4096]
+	}
+	return out
+}
+
+func extractUpdateAtomTag(e atomEntry) string {
+	for _, l := range e.Links {
+		if idx := strings.Index(l.Href, "/releases/tag/"); idx >= 0 {
+			tag := l.Href[idx+len("/releases/tag/"):]
+			if q := strings.IndexAny(tag, "?#"); q >= 0 {
+				tag = tag[:q]
+			}
+			if dec, err := url.PathUnescape(tag); err == nil && strings.TrimSpace(dec) != "" {
+				return strings.TrimSpace(dec)
+			}
+			if strings.TrimSpace(tag) != "" {
+				return strings.TrimSpace(tag)
+			}
+		}
+	}
+	if idx := strings.LastIndex(e.ID, "/"); idx >= 0 && idx+1 < len(e.ID) {
+		return strings.TrimSpace(e.ID[idx+1:])
+	}
+	return ""
+}
+
+func fetchWebResource(ctx context.Context, cli *http.Client, rawURL, accept, mirror string) ([]byte, string, error) {
+	urls := []string{rawURL}
+	if m := strings.TrimSpace(mirror); m != "" {
+		urls = append(urls, applyMirrorPrefix(rawURL, m))
+	}
+	var lastErr error
+	for _, target := range urls {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if accept != "" {
+			req.Header.Set("Accept", accept)
+		}
+		req.Header.Set("User-Agent", "kot/"+resolvedVersion())
+		resp, err := cli.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		data, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		finalURL := ""
+		if resp.Request != nil && resp.Request.URL != nil {
+			finalURL = resp.Request.URL.String()
+		}
+		status := resp.StatusCode
+		_ = resp.Body.Close()
+		if rerr != nil {
+			lastErr = rerr
+			continue
+		}
+		if status < 200 || status >= 300 {
+			lastErr = fmt.Errorf("HTTP %d", status)
+			continue
+		}
+		return data, finalURL, nil
+	}
+	return nil, "", lastErr
+}
+
+func fetchLatestReleaseViaWeb(ctx context.Context, cli *http.Client, webBase, repo string, includePrerelease bool, mirror string) (*ghRelease, error) {
+	webBase = strings.TrimRight(strings.TrimSpace(webBase), "/")
+	if webBase == "" {
+		return nil, errors.New("web fallback disabled")
+	}
+	var entries []atomEntry
+	if atomBytes, _, err := fetchWebResource(ctx, cli, fmt.Sprintf("%s/%s/releases.atom", webBase, repo), "application/atom+xml, application/xml, text/xml", mirror); err == nil {
+		var feed atomFeed
+		if xml.Unmarshal(atomBytes, &feed) == nil {
+			entries = feed.Entries
+		}
+	}
+
+	var chosen *ghRelease
+	if !includePrerelease {
+		if body, finalURL, err := fetchWebResource(ctx, cli, fmt.Sprintf("%s/%s/releases/latest", webBase, repo), "application/json", mirror); err == nil {
+			var meta struct {
+				TagName string `json:"tag_name"`
+			}
+			tag := ""
+			if json.Unmarshal(body, &meta) == nil && strings.TrimSpace(meta.TagName) != "" {
+				tag = strings.TrimSpace(meta.TagName)
+			} else if idx := strings.Index(finalURL, "/releases/tag/"); idx >= 0 {
+				t := finalURL[idx+len("/releases/tag/"):]
+				if q := strings.IndexAny(t, "?#"); q >= 0 {
+					t = t[:q]
+				}
+				if dec, err := url.PathUnescape(t); err == nil {
+					tag = strings.TrimSpace(dec)
+				} else {
+					tag = strings.TrimSpace(t)
+				}
+			}
+			if tag != "" {
+				chosen = &ghRelease{
+					TagName: tag,
+					Name:    tag,
+					HTMLURL: fmt.Sprintf("%s/%s/releases/tag/%s", webBase, repo, url.PathEscape(tag)),
+				}
+				for _, e := range entries {
+					if strings.EqualFold(extractUpdateAtomTag(e), tag) {
+						chosen.PublishedAt = strings.TrimSpace(e.Updated)
+						chosen.Body = stripUpdateHTML(e.Content)
+						break
+					}
+				}
+			}
+		}
+	}
+	if chosen == nil {
+		for _, e := range entries {
+			tag := extractUpdateAtomTag(e)
+			if tag == "" {
+				continue
+			}
+			isPre := len(parseSemverTag(tag).pre) > 0 ||
+				strings.Contains(strings.ToLower(e.Title), "pre-release") ||
+				strings.Contains(strings.ToLower(e.Title), "prerelease")
+			if isPre && !includePrerelease {
+				continue
+			}
+			cand := &ghRelease{
+				TagName:     tag,
+				Name:        strings.TrimSpace(e.Title),
+				Body:        stripUpdateHTML(e.Content),
+				Prerelease:  isPre,
+				HTMLURL:     fmt.Sprintf("%s/%s/releases/tag/%s", webBase, repo, url.PathEscape(tag)),
+				PublishedAt: strings.TrimSpace(e.Updated),
+			}
+			if chosen == nil || compareSemver(cand.TagName, chosen.TagName) > 0 {
+				chosen = cand
+			}
+		}
+	}
+	if chosen == nil {
+		return nil, fmt.Errorf("no matching release found in %s (prerelease=%v)", repo, includePrerelease)
+	}
+
+	escRepo := regexp.QuoteMeta(repo)
+	escTag := regexp.QuoteMeta(url.PathEscape(chosen.TagName))
+	re := regexp.MustCompile(`(?i)href="(/[^"]*` + escRepo + `/releases/download/(?:` + escTag + `|` + regexp.QuoteMeta(chosen.TagName) + `)/([^"?#]+))"`)
+	if expBytes, _, err := fetchWebResource(ctx, cli, fmt.Sprintf("%s/%s/releases/expanded_assets/%s", webBase, repo, url.PathEscape(chosen.TagName)), "text/html", mirror); err == nil {
+		seen := make(map[string]struct{})
+		for _, m := range re.FindAllStringSubmatch(string(expBytes), -1) {
+			if len(m) < 3 {
+				continue
+			}
+			name, err := url.PathUnescape(m[2])
+			if err != nil || strings.TrimSpace(name) == "" {
+				name = m[2]
+			}
+			if _, ok := seen[name]; ok {
+				continue
+			}
+			seen[name] = struct{}{}
+			chosen.Assets = append(chosen.Assets, ghReleaseAsset{
+				Name:               name,
+				BrowserDownloadURL: fmt.Sprintf("%s/%s/releases/download/%s/%s", webBase, repo, url.PathEscape(chosen.TagName), url.PathEscape(name)),
+			})
+		}
+	}
+	if len(chosen.Assets) == 0 {
+		sumsURL := fmt.Sprintf("%s/%s/releases/download/%s/SHA256SUMS.txt", webBase, repo, url.PathEscape(chosen.TagName))
+		if sumsBytes, _, err := fetchWebResource(ctx, cli, sumsURL, "text/plain", mirror); err == nil {
+			seen := make(map[string]struct{})
+			for _, raw := range strings.Split(string(sumsBytes), "\n") {
+				fields := strings.Fields(strings.TrimSpace(raw))
+				if len(fields) < 2 || len(fields[0]) != 64 {
+					continue
+				}
+				name := filepath.Base(strings.TrimPrefix(fields[1], "*"))
+				if name == "" || name == "." || name == "/" {
+					continue
+				}
+				if _, ok := seen[name]; ok {
+					continue
+				}
+				seen[name] = struct{}{}
+				chosen.Assets = append(chosen.Assets, ghReleaseAsset{
+					Name:               name,
+					BrowserDownloadURL: fmt.Sprintf("%s/%s/releases/download/%s/%s", webBase, repo, url.PathEscape(chosen.TagName), url.PathEscape(name)),
+				})
+			}
+			if len(chosen.Assets) > 0 {
+				if _, ok := seen["SHA256SUMS.txt"]; !ok {
+					chosen.Assets = append(chosen.Assets, ghReleaseAsset{
+						Name:               "SHA256SUMS.txt",
+						BrowserDownloadURL: sumsURL,
+					})
+				}
+			}
+		}
+	}
+	return chosen, nil
+}
+
 func fetchLatestRelease(ctx context.Context, cli *http.Client, apiBase, repo string, includePrerelease bool) (*ghRelease, error) {
+	return fetchLatestReleaseWithFallback(ctx, cli, apiBase, "", repo, includePrerelease, "")
+}
+
+func fetchLatestReleaseWithFallback(ctx context.Context, cli *http.Client, apiBase, webBase, repo string, includePrerelease bool, mirror string) (*ghRelease, error) {
 	apiBase = strings.TrimRight(strings.TrimSpace(apiBase), "/")
 	if apiBase == "" {
 		apiBase = defaultGitHubAPI
+	}
+	if strings.TrimSpace(webBase) == "" && apiBase == defaultGitHubAPI {
+		webBase = defaultGitHubWeb
 	}
 	endpoint := fmt.Sprintf("%s/repos/%s/releases?per_page=15", apiBase, repo)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
@@ -298,15 +556,29 @@ func fetchLatestRelease(ctx context.Context, cli *http.Client, apiBase, repo str
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "kot/"+resolvedVersion())
+	if tok := updateGitHubToken(); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
 
 	resp, err := cli.Do(req)
 	if err != nil {
+		if webBase != "" {
+			if rel, webErr := fetchLatestReleaseViaWeb(ctx, cli, webBase, repo, includePrerelease, mirror); webErr == nil {
+				return rel, nil
+			}
+		}
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, fmt.Errorf("GitHub API returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		apiErr := fmt.Errorf("GitHub API returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		if webBase != "" {
+			if rel, webErr := fetchLatestReleaseViaWeb(ctx, cli, webBase, repo, includePrerelease, mirror); webErr == nil {
+				return rel, nil
+			}
+		}
+		return nil, apiErr
 	}
 	var releases []ghRelease
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&releases); err != nil {
@@ -549,7 +821,7 @@ func runUpdate(args []string, stdout, stderr io.Writer) int {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	rel, err := fetchLatestRelease(ctx, apiCli, *apiBase, strings.TrimSpace(*repo), *prerelease)
+	rel, err := fetchLatestReleaseWithFallback(ctx, apiCli, *apiBase, "", strings.TrimSpace(*repo), *prerelease, *mirrorURL)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: check updates failed: %v\n", err)
 		return 1
@@ -594,7 +866,11 @@ func runUpdate(args []string, stdout, stderr io.Writer) int {
 		}
 		fmt.Fprintln(stdout)
 		if asset != nil {
-			fmt.Fprintf(stdout, "Platform asset  : %s (%.2f MiB)\n", asset.Name, float64(asset.Size)/(1024*1024))
+			if asset.Size > 0 {
+				fmt.Fprintf(stdout, "Platform asset  : %s (%.2f MiB)\n", asset.Name, float64(asset.Size)/(1024*1024))
+			} else {
+				fmt.Fprintf(stdout, "Platform asset  : %s\n", asset.Name)
+			}
 		}
 		if hasUpdate {
 			fmt.Fprintf(stdout, "Status          : update available! Run `kot update` to install.\n")

@@ -187,3 +187,58 @@ func TestRunUpdateCheckJSON(t *testing.T) {
 		t.Fatalf("downloadWithSHA256 failed: sum=%s n=%d err=%v (want %s)", gotSum, n, err, fmt.Sprintf("%x", wantSum))
 	}
 }
+
+func TestFetchLatestReleaseFallbackOnRateLimit(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/repos/filefox/kot/releases", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"message":"API rate limit exceeded"}`))
+	})
+	mux.HandleFunc("/filefox/kot/releases.atom", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v3.2.0-demo</id>
+    <updated>2026-12-31T06:00:00Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/filefox/kot/releases/tag/v3.2.0-demo"/>
+    <title>kot v3.2.0-demo</title>
+    <content type="html">&lt;p&gt;Demo notes&lt;/p&gt;</content>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v2.1.5</id>
+    <updated>2026-12-30T06:00:00Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/filefox/kot/releases/tag/v2.1.5"/>
+    <title>v2.1.5</title>
+  </entry>
+</feed>`))
+	})
+	mux.HandleFunc("/filefox/kot/releases/latest", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"tag_name":"v2.1.5"}`))
+	})
+	mux.HandleFunc("/filefox/kot/releases/expanded_assets/v3.2.0-demo", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`<a href="/filefox/kot/releases/download/v3.2.0-demo/kot-linux-amd64.tar.gz">bin</a><a href="/filefox/kot/releases/download/v3.2.0-demo/SHA256SUMS.txt">sums</a>`))
+	})
+	mux.HandleFunc("/filefox/kot/releases/expanded_assets/v2.1.5", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`<a href="/filefox/kot/releases/download/v2.1.5/kot-linux-amd64.tar.gz">bin</a>`))
+	})
+
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	cli, _ := newUpdateHTTPClient("", 0)
+	relPre, err := fetchLatestReleaseWithFallback(t.Context(), cli, ts.URL, ts.URL, "filefox/kot", true, "")
+	if err != nil {
+		t.Fatalf("prerelease web fallback failed: %v", err)
+	}
+	if relPre.TagName != "v3.2.0-demo" || !relPre.Prerelease || len(relPre.Assets) != 2 {
+		t.Fatalf("unexpected prerelease fallback: %+v", relPre)
+	}
+
+	relStable, err := fetchLatestReleaseWithFallback(t.Context(), cli, ts.URL, ts.URL, "filefox/kot", false, "")
+	if err != nil {
+		t.Fatalf("stable web fallback failed: %v", err)
+	}
+	if relStable.TagName != "v2.1.5" || relStable.Prerelease || len(relStable.Assets) != 1 {
+		t.Fatalf("unexpected stable fallback: %+v", relStable)
+	}
+}
