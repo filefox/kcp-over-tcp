@@ -139,7 +139,7 @@
 - **零分配发包池、256-bit `VAES+VPCLMULQDQ` AES-GCM、严格 FIFO `rxInFlight` 与 Linux `sendmmsg`/GRO**：预留 54 字节 L2/L3/L4 头部空间的 `[1600]byte` 对象池配合 256-bit `VAES+VPCLMULQDQ` AES-GCM 与 8 块批量 `VAES` HP 掩码（带初始化自检回退）、AVX2 `TCPChecksum`（`sumBytesAVX2`）、32768-bit `segmentHeap` 零分配位图；`ServerConn` 与 `ClientMux` 均在收包小包内联快路径上通过 `rxInFlight` 保证严格 FIFO 顺序，并复用粗粒度 RX 时间戳（`coarseNowNs`，每 32 包刷新）消除高频 `time.Now()` 开销；Linux TX 默认采用 `SYS_SENDMMSG` 批量发送（64 帧/次）以保障逐包 Brutal/BBR 节奏控制及虚拟网卡兼容性，也可通过 `KCP_ENABLE_GSO=1` 按需开启 `PACKET_VNET_HDR` TCP GSO；RX 环形缓冲扩容至完整 `64 KiB` 并由 `SplitCoalescedFrames` 按流保序拆帧（零队头阻塞）。
 - **纯 Go 零 CGO Linux 后端（`CGO_ENABLED=0`）**：原生 `AF_PACKET` + 内核 cBPF，兼容低版本 glibc（`<2.32`）/ Alpine 与 `linux/arm64`。
 - **Windows Npcap 后端**：编译期零 CGO，运行时通过 `syscall.NewLazyDLL` 动态加载 `wpcap.dll`，自动跳过 TUN/Wintun 虚拟网卡。
-- **macOS `bpf(4)` + `pf` 后端（Demo — 未经真机实测）**：零 CGO 交叉编译，使用 `/dev/bpfN` 与 `com.apple/kot` `pf` anchor（仅客户端，需 `sudo`）。
+- **macOS `bpf(4)` + `pf` 后端（已在 Apple Silicon 真机验证）**：零 CGO 交叉编译，使用 `/dev/bpfN` 与 `com.apple/kot` `pf` anchor（客户端模式，需 root/`sudo`）。
 
 ### 7. 多传输层无特权栈、自治入站、原生数据报、包长整形与平滑端口跳跃（`v3.0.0`）
 - **三层传输与 Happy Eyeballs v3**：`pkg/transport` 统一抽象 `PacketSession` / `ServerPacketConn` / `StreamSession`。`transport: auto` 先执行非侵入 `ProbeRawPrivilege()`：有特权优先走 Tier-1 Fake-TCP（支持 Linux L2 `AF_PACKET`、L3 `ppp0`/`tun0`/`wg0`、Windows 动态 `WinDivert.dll` / Npcap、macOS `/dev/bpf`）；无特权时自动跳过防火墙与 `rawlink`，直接错峰竞速 Tier-2 `udp-h3masq` 与 Tier-3 `xhttp`（`180ms` 错峰、5 分钟粘性缓存、失败秒级切换）。

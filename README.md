@@ -69,7 +69,7 @@ Send `kill -HUP $(pidof kot)` after editing YAML for zero-downtime hot-reload.
 .\install-windows.ps1 -Status   # or -Uninstall
 ```
 
-**macOS** (non-root installs as a user `LaunchAgent`; `/dev/bpf` Fake-TCP is an untested Demo):
+**macOS** (validated on Apple Silicon hardware; non-root installs as a user `LaunchAgent`, root/sudo unlocks `/dev/bpf` Tier-1 Fake-TCP + `pf` RST suppression & `utun` TUN):
 
 ```bash
 ./install-macos.sh --hosts "jp=node.example.com" --server-ports "40443" --psk "<SERVER_PSK>" --open-clash

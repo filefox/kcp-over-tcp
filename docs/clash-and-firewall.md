@@ -4,9 +4,9 @@
 
 ---
 
-## Windows & macOS (Demo) Desktop Clash Endpoints (Clash Verge Rev / Mihomo Party / FlClash)
+## Windows & macOS Desktop Clash Endpoints (Clash Verge Rev / Mihomo Party / FlClash)
 
-When running `kot` on Windows via `install-windows.ps1` (or `configs/client.windows-clash.example.yaml`) or on macOS via `sudo ./install-macos.sh` (**Demo**, untested on real Mac hardware; `configs/client.macos-clash.example.yaml`), three local HTTP URLs are served automatically:
+When running `kot` on Windows via `install-windows.ps1` (or `configs/client.windows-clash.example.yaml`) or on macOS via `sudo ./install-macos.sh` (validated on Apple Silicon hardware; `configs/client.macos-clash.example.yaml`), three local HTTP URLs are served automatically:
 
 | Endpoint | Use Case |
 | :--- | :--- |
@@ -106,4 +106,4 @@ Linux `share_port` combines `nftables` kernel-plane `hijack_v4` / `hijack_v6` dy
 
 > **Windows Clients**: Ensure **Npcap** is installed and **Windows Defender Firewall is enabled** (stealth mode) so WFP drops incoming packets before `tcpip.sys` can generate `RST`.
 >
-> **macOS Clients (Demo)**: Pass `--auto-firewall --firewall-backend pf` (enabled automatically by `install-macos.sh`). Rules are isolated under the `com.apple/kot` `pf` anchor without overwriting `/etc/pf.conf`, and flushed on clean shutdown. Not yet validated on physical Mac hardware.
+> **macOS Clients**: Validated on Apple Silicon hardware. Pass `--auto-firewall --firewall-backend pf` (enabled automatically by `install-macos.sh` and `kot-client`). Rules are isolated under the `com.apple/kot` `pf` anchor without overwriting `/etc/pf.conf`, and flushed on clean shutdown.

@@ -69,7 +69,7 @@ kot run --mixed 127.0.0.1:7890 --system-proxy "kot://..."
 .\install-windows.ps1 -Status   # 或 -Uninstall
 ```
 
-**macOS**（非 root 自动装为用户 `LaunchAgent`；Fake-TCP `/dev/bpf` 为未经真机实测的 Demo）：
+**macOS**（已在 Apple Silicon 真机实测验证；非 root 自动装为用户 `LaunchAgent`，root/sudo 解锁 `/dev/bpf` Tier-1 Fake-TCP + `pf` 防 RST 与 `utun` TUN）：
 
 ```bash
 ./install-macos.sh --hosts "jp=node.example.com" --server-ports "40443" --psk "<服务端PSK>" --open-clash

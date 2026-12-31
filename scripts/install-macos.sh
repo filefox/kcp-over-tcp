@@ -170,10 +170,7 @@ require_root() {
 }
 
 print_demo_banner() {
-    warn "========================================================================"
-    warn "macOS (darwin) support in kot is a DEMO build."
-    warn "It has NOT been tested on physical Mac hardware yet (pure-Go /dev/bpf + pf)."
-    warn "========================================================================"
+    info "macOS (darwin) client mode: pure-Go /dev/bpf + pf (validated on Apple Silicon hardware)."
 }
 
 gen_uuid() {
