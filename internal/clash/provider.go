@@ -9,9 +9,11 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -359,8 +361,24 @@ type renderedClashDocs struct {
 	merge    string
 }
 
-// ProviderServer serves dynamically updatable Clash/OpenClash YAML endpoints
-// and an optional read-only JSON status snapshot (/status.json).
+// DelayProbeResult holds the result of a real Clash-Verge/Mihomo-style HTTP
+// URLTest executed through a specific kot endpoint's proxy tunnel.
+type DelayProbeResult struct {
+	OK         bool   `json:"ok"`
+	Name       string `json:"name"`
+	Delay      int64  `json:"delay"` // Clash/Mihomo-compatible alias (ms)
+	LatencyMs  int64  `json:"latency_ms"`
+	StatusCode int    `json:"status_code,omitempty"`
+	Transport  string `json:"transport,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+// DelayProbeFunc executes an end-to-end HTTP GET URLTest through endpointName.
+type DelayProbeFunc func(ctx context.Context, endpointName, targetURL string) DelayProbeResult
+
+// ProviderServer serves dynamically updatable Clash/OpenClash YAML endpoints,
+// a read-only JSON status snapshot (/status.json), and Clash-compatible
+// real-HTTP delay testing (/delay and /proxies/{name}/delay).
 type ProviderServer struct {
 	srv         *http.Server
 	addr        net.Addr
@@ -368,6 +386,7 @@ type ProviderServer struct {
 	providerURL string
 	docs        atomic.Pointer[renderedClashDocs]
 	statusFn    atomic.Pointer[func() any]
+	delayFn     atomic.Pointer[DelayProbeFunc]
 }
 
 // Addr returns the listening TCP address.
@@ -382,6 +401,15 @@ func (p *ProviderServer) SetStatusProvider(fn func() any) {
 		return
 	}
 	p.statusFn.Store(&fn)
+}
+
+// SetDelayProber registers a callback invoked on GET /delay and GET /proxies/{name}/delay.
+func (p *ProviderServer) SetDelayProber(fn DelayProbeFunc) {
+	if fn == nil {
+		p.delayFn.Store(nil)
+		return
+	}
+	p.delayFn.Store(&fn)
 }
 
 // UpdateConfig re-renders /proxies.yaml, /clash.yaml, and /merge.yaml atomically.
@@ -422,6 +450,49 @@ func (p *ProviderServer) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode((*fnPtr)())
+}
+
+func (p *ProviderServer) handleDelay(w http.ResponseWriter, r *http.Request) {
+	fnPtr := p.delayFn.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		http.Error(w, "delay prober not configured", http.StatusNotFound)
+		return
+	}
+	q := r.URL.Query()
+	name := strings.TrimSpace(q.Get("name"))
+	if name == "" && strings.HasPrefix(r.URL.Path, "/proxies/") && strings.HasSuffix(r.URL.Path, "/delay") {
+		raw := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/proxies/"), "/delay")
+		if dec, err := url.PathUnescape(raw); err == nil {
+			name = strings.TrimSpace(dec)
+		} else {
+			name = strings.TrimSpace(raw)
+		}
+	}
+	if name == "" {
+		http.Error(w, "missing endpoint name", http.StatusBadRequest)
+		return
+	}
+	targetURL := strings.TrimSpace(q.Get("url"))
+	if targetURL == "" {
+		targetURL = "http://cp.cloudflare.com/generate_204"
+	}
+	timeoutMs := 8000
+	if rawT := strings.TrimSpace(q.Get("timeout")); rawT != "" {
+		if n, err := strconv.Atoi(rawT); err == nil && n >= 1000 && n <= 25000 {
+			timeoutMs = n
+		}
+	}
+	pctx, cancel := context.WithTimeout(r.Context(), time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+
+	res := (*fnPtr)(pctx, name, targetURL)
+	if res.Delay == 0 && res.LatencyMs > 0 {
+		res.Delay = res.LatencyMs
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(res)
 }
 
 func (p *ProviderServer) handleProvider(w http.ResponseWriter, _ *http.Request) {
@@ -480,6 +551,8 @@ func StartProviderHTTP(ctx context.Context, listenAddr string, cfg *config.Confi
 	mux.HandleFunc("/profile.yaml", ps.handleProfile)
 	mux.HandleFunc("/merge.yaml", ps.handleMerge)
 	mux.HandleFunc("/status.json", ps.handleStatus)
+	mux.HandleFunc("/delay", ps.handleDelay)
+	mux.HandleFunc("/proxies/", ps.handleDelay)
 
 	srv := &http.Server{Handler: mux}
 	ps.srv = srv

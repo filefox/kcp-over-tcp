@@ -24,7 +24,7 @@ func main() {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "Usage: kot <init|run|share|url|cf-import|client|server|firewall-rules|clash-provider|update|version> [flags]")
+	fmt.Fprintln(w, "Usage: kot <init|run|share|url|cf-import|client|server|probe|firewall-rules|clash-provider|update|version> [flags]")
 	fmt.Fprintln(w, "Subcommands:")
 	fmt.Fprintln(w, "  init            Generate minimal v3.0.0 server config, kot:// share URI, and QR code (supports --transport auto|faketcp|udp|xhttp)")
 	fmt.Fprintln(w, "  run             Start client directly from a kot:// share URI (supports --cf, --mixed, --tun, --system-proxy, --routing-mode)")
@@ -33,6 +33,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  cf-import       Import kot-cf:// quick-override URL(s) into client YAML (xhttp.cf_dynamic)")
 	fmt.Fprintln(w, "  client          Run autonomous client (Mixed/TUN/TProxy/DNS/Routing or VLESS/SOCKS5/HTTP/Forward)")
 	fmt.Fprintln(w, "  server          Run multi-transport proxy server (Fake-TCP + zero-privilege UDP-H3Masq + XHTTP)")
+	fmt.Fprintln(w, "  probe           Run Clash-style real HTTP URLTest delay probes through configured endpoint tunnels")
 	fmt.Fprintln(w, "  firewall-rules  Print exact OS firewall rules to suppress kernel RST packets")
 	fmt.Fprintln(w, "  clash-provider  Print OpenClash/Mihomo proxy-providers YAML for configured endpoints")
 	fmt.Fprintln(w, "  update          Check for new kot releases and self-update with SHA256 verification (use --check to inspect only)")
@@ -60,6 +61,8 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return runProxy("client", args[1:], stdout, stderr)
 	case "server":
 		return runProxy("server", args[1:], stdout, stderr)
+	case "probe":
+		return runProbe(args[1:], stdout, stderr)
 	case "firewall-rules":
 		return runFirewallRules(args[1:], stdout, stderr)
 	case "clash-provider":

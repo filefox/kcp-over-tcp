@@ -1042,6 +1042,7 @@ func runClient(ctx context.Context, cfg *config.Config, cfgPath string, autoFW b
 			logger.Printf("WARNING: update clash_provider resolved IPs failed: %v", err)
 		}
 		ps.SetStatusProvider(rt.buildStatusSnapshot)
+		ps.SetDelayProber(rt.probeEndpointByName)
 		rt.clashSrv = ps
 		rt.clashCancel = ccancel
 		rt.clashListen = cfg.ClashProvider.Listen
