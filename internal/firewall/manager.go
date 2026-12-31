@@ -12,6 +12,7 @@ type Manager struct {
 	backend          string
 	bestEffortV4     bool // dual-stack iptables: tolerate IPv4-only or IPv6-only hosts
 	dynamicHijackSet bool // true only when nftables dynamic @hijack_v4/@hijack_v6 sets are active
+	batchNetsh       bool // true when using default Windows netsh execution (single-process stdin batch)
 	applySplit       int  // number of IPv4 rules in applyRules when bestEffortV4 is true
 	cleanSplit       int  // number of IPv4 rules in cleanupRules when bestEffortV4 is true
 	applyRules       []string
@@ -88,6 +89,7 @@ func NewManager(osName, mode, serverIP string, serverPort uint16, backend string
 	if backend == "" {
 		backend = DefaultBackend(osName)
 	}
+	useBatchNetsh := execFn == nil && strings.EqualFold(backend, "netsh")
 	if execFn == nil {
 		execFn = defaultExec(osName)
 	}
@@ -96,6 +98,7 @@ func NewManager(osName, mode, serverIP string, serverPort uint16, backend string
 		osName:       strings.ToLower(osName),
 		backend:      backendLower,
 		bestEffortV4: mode == "server" && isDualStackIPT(backendLower, serverIP),
+		batchNetsh:   useBatchNetsh,
 		applyRules:   applyRules,
 		cleanupRules: cleanupRules,
 		execFn:       execFn,
@@ -280,12 +283,22 @@ func NewMultiClientManager(osName string, targets []Target, backend string, exec
 	if backendLower == "" {
 		backendLower = DefaultBackend(osNameLower)
 	}
+	useBatchNetsh := execFn == nil && backendLower == "netsh"
 	if execFn == nil {
 		execFn = defaultExec(osNameLower)
 	}
 
 	var applyRules, cleanupRules []string
 	switch backendLower {
+	case "netsh":
+		if osNameLower != "windows" {
+			return nil, fmt.Errorf("netsh backend is only supported on windows, got %q", osNameLower)
+		}
+		var err error
+		applyRules, cleanupRules, err = buildGroupedNetshClientRules(targets)
+		if err != nil {
+			return nil, err
+		}
 	case "pf":
 		if osNameLower != "darwin" {
 			return nil, fmt.Errorf("pf backend is only supported on darwin, got %q", osNameLower)
@@ -387,10 +400,89 @@ func NewMultiClientManager(osName string, targets []Target, backend string, exec
 	return &Manager{
 		osName:       osNameLower,
 		backend:      backendLower,
+		batchNetsh:   useBatchNetsh,
 		applyRules:   applyRules,
 		cleanupRules: cleanupRules,
 		execFn:       execFn,
 	}, nil
+}
+
+// buildGroupedNetshClientRules coalesces targets by remote IP into comma-separated
+// remoteport expressions (e.g. remoteport=443,2083,2087,2096,8443), reducing dozens
+// of per-port rules down to 2 rules per server IP.
+func buildGroupedNetshClientRules(targets []Target) (applyRules, cleanupRules []string, err error) {
+	type ipGroup struct {
+		ip     string
+		ranges []PortRange
+	}
+	idxByIP := make(map[string]int, len(targets))
+	groups := make([]ipGroup, 0, len(targets))
+	for _, t := range targets {
+		ip, perr := parseFirewallIP(t.IP)
+		if perr != nil {
+			return nil, nil, fmt.Errorf("client mode requires valid IPv4 or IPv6 serverIP, got %q", t.IP)
+		}
+		pr := t.portRange()
+		if pr.Start == 0 {
+			return nil, nil, errors.New("serverPort must be > 0")
+		}
+		ipStr := ip.String()
+		if idx, ok := idxByIP[ipStr]; ok {
+			groups[idx].ranges = append(groups[idx].ranges, pr)
+		} else {
+			idxByIP[ipStr] = len(groups)
+			groups = append(groups, ipGroup{ip: ipStr, ranges: []PortRange{pr}})
+		}
+	}
+	for i, g := range groups {
+		norm, nerr := normalizePortRanges(g.ranges)
+		if nerr != nil {
+			return nil, nil, nerr
+		}
+		parts := make([]string, len(norm))
+		for j, r := range norm {
+			if r.End > r.Start {
+				parts[j] = fmt.Sprintf("%d-%d", r.Start, r.End)
+			} else {
+				parts[j] = fmt.Sprintf("%d", r.Start)
+			}
+		}
+		portExpr := strings.Join(parts, ",")
+		inName := fmt.Sprintf("%s-%d", winRuleInName, i+1)
+		outName := fmt.Sprintf("%s-%d", winRuleOutName, i+1)
+		applyRules = append(applyRules,
+			fmt.Sprintf(`netsh advfirewall firewall add rule name="%s" dir=in action=block protocol=TCP remoteip=%s remoteport=%s`, inName, g.ip, portExpr),
+			fmt.Sprintf(`netsh advfirewall firewall add rule name="%s" dir=out action=block protocol=TCP remoteip=%s remoteport=%s`, outName, g.ip, portExpr),
+		)
+		cleanupRules = append(cleanupRules,
+			fmt.Sprintf(`netsh advfirewall firewall delete rule name="%s"`, inName),
+			fmt.Sprintf(`netsh advfirewall firewall delete rule name="%s"`, outName),
+		)
+	}
+	return applyRules, cleanupRules, nil
+}
+
+func buildNetshBatchScript(cmds []string) string {
+	var b strings.Builder
+	for _, raw := range cmds {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		if len(line) >= 6 && strings.EqualFold(line[:6], "netsh ") {
+			line = strings.TrimSpace(line[6:])
+		}
+		if line == "" {
+			continue
+		}
+		b.WriteString(line)
+		b.WriteString("\r\n")
+	}
+	if b.Len() == 0 {
+		return ""
+	}
+	b.WriteString("bye\r\n")
+	return b.String()
 }
 
 func (m *Manager) applyOnce() error {
@@ -439,7 +531,13 @@ func (m *Manager) applyOnce() error {
 	}
 
 	// Pre-clean stale rules on Windows/nftables for idempotency.
-	if m.backend == "netsh" || m.backend == "nftables" {
+	if m.batchNetsh {
+		_ = runNetshBatch(m.cleanupRules)
+		if err := runNetshBatch(m.applyRules); err == nil {
+			return nil
+		}
+		// Fall back to rule-by-rule execution to report the exact failing rule.
+	} else if m.backend == "netsh" || m.backend == "nftables" {
 		for _, cmd := range m.cleanupRules {
 			_ = m.execFn(cmd)
 		}
@@ -486,6 +584,11 @@ func (m *Manager) Cleanup() error {
 	if m.bestEffortV4 && len(m.appliedClean) > 0 {
 		rules = m.appliedClean
 	}
+	if m.batchNetsh {
+		if err := runNetshBatch(rules); err == nil {
+			return nil
+		}
+	}
 	var errs []string
 	for _, cmd := range rules {
 		if err := m.execFn(cmd); err != nil {
@@ -498,19 +601,18 @@ func (m *Manager) Cleanup() error {
 	return nil
 }
 
+func execUnixCmd(cmdStr string) error {
+	wrapped := iptablesIdempotentCmd(cmdStr)
+	c := exec.Command("sh", "-c", `export PATH="/usr/sbin:/sbin:$PATH"; `+wrapped)
+	out, err := c.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
 func defaultExec(osName string) func(string) error {
 	return func(cmdStr string) error {
-		var c *exec.Cmd
-		if strings.EqualFold(osName, "windows") {
-			c = exec.Command("cmd", "/C", cmdStr)
-		} else {
-			wrapped := iptablesIdempotentCmd(cmdStr)
-			c = exec.Command("sh", "-c", `export PATH="/usr/sbin:/sbin:$PATH"; `+wrapped)
-		}
-		out, err := c.CombinedOutput()
-		if err != nil {
-			return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
-		}
-		return nil
+		return execPlatformCmd(osName, cmdStr)
 	}
 }

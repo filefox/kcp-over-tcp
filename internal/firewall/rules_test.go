@@ -111,6 +111,40 @@ func TestManagerApplyAndCleanup(t *testing.T) {
 	if len(executed) != 4 {
 		t.Fatalf("Windows Apply should pre-clean 2 + add 2 = 4 cmds, got %d: %v", len(executed), executed)
 	}
+
+	// Windows multi-client netsh groups ports by IP into comma-separated remoteport expressions
+	// (4 endpoints x 5 ports = 20 targets -> 4 IPs = 8 rules instead of 40 rules).
+	multiTargets := []Target{
+		{IP: "203.0.113.10", Port: 443},
+		{IP: "203.0.113.10", Port: 2083},
+		{IP: "203.0.113.10", Port: 2087},
+		{IP: "203.0.113.10", Port: 2096},
+		{IP: "203.0.113.10", Port: 8443},
+		{IP: "203.0.113.11", Port: 443},
+		{IP: "203.0.113.11", Port: 40000, PortEnd: 45000},
+	}
+	executed = nil
+	multiWinMgr, err := NewMultiClientManager("windows", multiTargets, "netsh", func(cmd string) error {
+		executed = append(executed, cmd)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("NewMultiClientManager windows failed: %v", err)
+	}
+	if len(multiWinMgr.applyRules) != 4 || len(multiWinMgr.cleanupRules) != 4 {
+		t.Fatalf("expected 4 grouped netsh rules (2 IPs x in/out), got apply=%d cleanup=%d: %v",
+			len(multiWinMgr.applyRules), len(multiWinMgr.cleanupRules), multiWinMgr.applyRules)
+	}
+	if !strings.Contains(multiWinMgr.applyRules[0], "remoteip=203.0.113.10 remoteport=443,2083,2087,2096,8443") {
+		t.Fatalf("unexpected grouped netsh rule[0]: %q", multiWinMgr.applyRules[0])
+	}
+	if !strings.Contains(multiWinMgr.applyRules[2], "remoteip=203.0.113.11 remoteport=443,40000-45000") {
+		t.Fatalf("unexpected grouped netsh rule[2]: %q", multiWinMgr.applyRules[2])
+	}
+	script := buildNetshBatchScript(multiWinMgr.applyRules)
+	if !strings.HasPrefix(script, "advfirewall firewall add rule ") || !strings.HasSuffix(script, "\r\nbye\r\n") {
+		t.Fatalf("unexpected netsh batch script:\n%q", script)
+	}
 }
 
 func TestRenderRulesAndMultiClientDarwinPF(t *testing.T) {
