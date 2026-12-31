@@ -10,6 +10,8 @@ import (
 	"kot/pkg/transport"
 )
 
+const maxDrainingSessions = 16
+
 type drainingSlotSession struct {
 	pktSess    transport.PacketSession
 	streamSess transport.StreamSession
@@ -17,6 +19,27 @@ type drainingSlotSession struct {
 	kcpSess    *kcp.UDPSession
 	smuxSess   *smux.Session
 	since      time.Time
+}
+
+func (d *drainingSlotSession) isTransportDead() bool {
+	if d.pktSess != nil {
+		select {
+		case <-d.pktSess.Done():
+			return true
+		default:
+		}
+	}
+	if d.streamSess != nil {
+		select {
+		case <-d.streamSess.Done():
+			return true
+		default:
+		}
+	}
+	if d.kcpSess != nil && d.kcpSess.GetTelemetry().DeadLink {
+		return true
+	}
+	return false
 }
 
 func (d *drainingSlotSession) close() {
@@ -77,6 +100,13 @@ func (p *ClientPool) enqueueDrainingSession(ds drainingSlotSession) {
 	p.drainingMu.Unlock()
 }
 
+func (p *ClientPool) drainingCount() int {
+	p.drainingMu.Lock()
+	n := len(p.drainingList)
+	p.drainingMu.Unlock()
+	return n
+}
+
 func (p *ClientPool) reapDrainingSessions(now time.Time) {
 	p.drainingMu.Lock()
 	if len(p.drainingList) == 0 {
@@ -86,11 +116,31 @@ func (p *ClientPool) reapDrainingSessions(now time.Time) {
 	keep := p.drainingList[:0]
 	var toClose []drainingSlotSession
 	for _, ds := range p.drainingList {
-		if ds.smuxSess == nil || ds.smuxSess.IsClosed() || ds.smuxSess.NumStreams() == 0 || now.Sub(ds.since) >= slotDrainAbortAfter {
+		// Never force-kill a healthy draining session while it still carries
+		// active long-lived streams (e.g. WebSocket/SSE/SSH). smux's own
+		// keepalive timeout (45s) and watchSlotSessionClose close dead peers.
+		if ds.smuxSess == nil || ds.smuxSess.IsClosed() || ds.smuxSess.NumStreams() == 0 || ds.isTransportDead() {
 			toClose = append(toClose, ds)
 			continue
 		}
 		keep = append(keep, ds)
+	}
+	// Hard safety cap against unbounded draining backlog (e.g. repeated network
+	// rebinds): only if we exceed 2*maxDrainingSessions, evict oldest entries
+	// that have already outlived slotDrainAbortAfter.
+	hardCap := maxDrainingSessions * 2
+	if len(keep) > hardCap {
+		trimmed := keep[:0]
+		excess := len(keep) - hardCap
+		for _, ds := range keep {
+			if excess > 0 && now.Sub(ds.since) >= slotDrainAbortAfter {
+				toClose = append(toClose, ds)
+				excess--
+				continue
+			}
+			trimmed = append(trimmed, ds)
+		}
+		keep = trimmed
 	}
 	p.drainingList = keep
 	p.drainingMu.Unlock()
@@ -161,6 +211,14 @@ func (p *ClientPool) maybeHopSingleSlot(ctx context.Context, target *poolTarget,
 	}
 	curTier := transport.TierForName(slot.caps.Name)
 	canInPlace := slot.caps.SupportsPortHop
+	// For make-before-break transports (Fake-TCP), defer proactive hopping when
+	// draining sessions already hold long-lived streams at the cap so we never
+	// accumulate unbounded sockets or force-cut active WebSocket/SSH streams.
+	if !canInPlace && p.drainingCount() >= maxDrainingSessions {
+		slot.hopAt, slot.hopByteLimit = p.scheduleSlotHop(now)
+		slot.mu.Unlock()
+		return
+	}
 	slot.hopping.Store(true)
 	slot.mu.Unlock()
 
