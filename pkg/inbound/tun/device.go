@@ -20,17 +20,19 @@ type PacketDevice interface {
 
 // DeviceConfig configures OS TUN interface creation and policy routing.
 type DeviceConfig struct {
-	Name          string
-	Address       string
-	Address6      string
-	MTU           int
-	AutoRoute     bool
-	FWMark        uint32
-	RouteTable    int
-	HijackDNS     bool
-	StrictRoute   bool
-	ExcludedCIDRs []string
-	ServerIPs     []netip.Addr
+	Name            string
+	Address         string
+	Address6        string
+	MTU             int
+	AutoRoute       bool
+	FWMark          uint32
+	RouteTable      int
+	HijackDNS       bool
+	StrictRoute     bool
+	ExcludedCIDRs   []string
+	ServerIPs       []netip.Addr
+	BypassInterface string
+	BypassGateway   netip.Addr
 }
 
 // StackConfig connects the TUN stack to the unified Dispatcher.

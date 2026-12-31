@@ -243,6 +243,7 @@ func bindWindowsInterfaceAndNpcap(env *NetEnv, ifaces []net.Interface, iface *ne
 		}
 	}
 	if iface != nil {
+		env.OSInterface = iface.Name
 		if env.InterfaceName == "" {
 			env.InterfaceName = iface.Name
 		}

@@ -227,3 +227,56 @@ func TestTUNStackTCPFakeIPAndDNSHijack(t *testing.T) {
 		t.Fatalf("unexpected TUN TCP response: %q (fakeIP=%s)", got, netip.AddrFrom4(fakeIP))
 	}
 }
+
+func TestWindowsTUNHelpers(t *testing.T) {
+	if got := maskStringV4(30); got != "255.255.255.252" {
+		t.Fatalf("maskStringV4(30) = %q", got)
+	}
+	if got := maskStringV4(24); got != "255.255.255.0" {
+		t.Fatalf("maskStringV4(24) = %q", got)
+	}
+	if got := tunPeerDNSAddress(netip.MustParsePrefix("198.18.0.1/30")); got != "198.18.0.2" {
+		t.Fatalf("tunPeerDNSAddress = %q", got)
+	}
+	if got := tunPeerDNSAddress(netip.MustParsePrefix("172.19.0.1/30")); got != "172.19.0.2" {
+		t.Fatalf("tunPeerDNSAddress custom = %q", got)
+	}
+
+	bypass := collectWindowsBypassPrefixes(
+		[]netip.Addr{
+			netip.MustParseAddr("198.51.100.10"),
+			netip.MustParseAddr("127.0.0.1"),
+			netip.MustParseAddr("2001:db8::1"),
+		},
+		[]string{"192.168.1.5/24", "198.51.100.10/32", "0.0.0.0/0", "10.0.0.1"},
+	)
+	want := []string{"198.51.100.10/32", "192.168.1.0/24", "10.0.0.1/32"}
+	if len(bypass) != len(want) {
+		t.Fatalf("bypass mismatch: got=%v want=%v", bypass, want)
+	}
+	for i := range want {
+		if bypass[i] != want[i] {
+			t.Fatalf("bypass[%d]=%q want %q", i, bypass[i], want[i])
+		}
+	}
+
+	cands := wintunSearchCandidates("/custom/wintun.dll", "/opt/kot/kot.exe", "/tmp/wd")
+	if len(cands) != 4 || cands[0] != "/custom/wintun.dll" || cands[3] != "wintun.dll" {
+		t.Fatalf("unexpected search candidates: %v", cands)
+	}
+}
+
+func TestDarwinTUNHelpers(t *testing.T) {
+	svcs := parseDarwinNetworkServices("An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n*Bluetooth PAN\nUSB 10/100/1000 LAN\n")
+	if len(svcs) != 2 || svcs[0] != "Wi-Fi" || svcs[1] != "USB 10/100/1000 LAN" {
+		t.Fatalf("unexpected darwin services: %v", svcs)
+	}
+	empty := parseDarwinDNSServers("There aren't any DNS Servers set on Wi-Fi.\n")
+	if len(empty) != 1 || empty[0] != "Empty" {
+		t.Fatalf("expected Empty DNS slice, got %v", empty)
+	}
+	dnsList := parseDarwinDNSServers("192.168.1.1\n223.5.5.5\n")
+	if len(dnsList) != 2 || dnsList[0] != "192.168.1.1" || dnsList[1] != "223.5.5.5" {
+		t.Fatalf("unexpected darwin DNS list: %v", dnsList)
+	}
+}

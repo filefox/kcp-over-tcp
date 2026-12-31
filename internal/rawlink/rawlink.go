@@ -65,8 +65,11 @@ type GSOBatchWriter interface {
 
 // NetEnv holds resolved local interface, IP (IPv4 or IPv6), MAC, and next-hop gateway addresses.
 // When IsLayer3 is true (e.g. PPPoE ppp0, tun0, wg0), MAC fields are unused.
+// OSInterface stores the OS-native interface name (e.g. "Ethernet" on Windows where
+// InterfaceName may hold the Npcap device path \Device\NPF_{GUID}).
 type NetEnv struct {
 	InterfaceName string
+	OSInterface   string
 	LocalIP       netip.Addr
 	LocalMAC      [6]byte
 	GatewayIP     netip.Addr

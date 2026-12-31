@@ -17,7 +17,7 @@ func TestFakeIPDualStackAndLRU(t *testing.T) {
 		t.Fatal(err)
 	}
 	a1, ok := pool.Allocate("one.example", TypeA)
-	if !ok || !a1.Is4() || a1.String() != "198.18.0.3" {
+	if !ok || !a1.Is4() || a1.String() != "198.18.0.4" {
 		t.Fatalf("unexpected a1: %v ok=%v", a1, ok)
 	}
 	// Idempotent lookup/allocate

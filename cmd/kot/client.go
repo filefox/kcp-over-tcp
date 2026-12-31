@@ -134,6 +134,8 @@ type clientRuntime struct {
 	tunActive      atomic.Bool
 	tproxyActive   atomic.Bool
 	sysProxyActive atomic.Bool
+	bypassIface    string
+	bypassGateway  netip.Addr
 
 	// Injectable hooks for deterministic unit/integration testing.
 	probeFakeTCPFn   func() error

@@ -46,21 +46,21 @@ func newFakePoolFamily(prefix netip.Prefix, maxItems int) (*fakePoolFamily, erro
 	} else {
 		total = uint64(1) << bits
 	}
-	// Reserve first 3 addresses (.0, .1, .2) for network/TUN gateway/DNS.
-	if total <= 4 {
+	// Reserve first 4 addresses (.0 network, .1 TUN gateway, .2 TUN DNS, .3 /30 broadcast).
+	if total <= 5 {
 		return nil, errors.New("dns: fake-ip prefix has insufficient usable addresses")
 	}
 	if maxItems <= 0 {
 		maxItems = defaultFakeIPMax
 	}
-	if uint64(maxItems) > total-4 {
-		maxItems = int(total - 4)
+	if uint64(maxItems) > total-5 {
+		maxItems = int(total - 5)
 	}
 	return &fakePoolFamily{
 		prefix:   prefix,
 		base:     prefix.Addr(),
 		total:    total,
-		cursor:   3, // skip .0, .1, .2
+		cursor:   4, // skip .0, .1, .2, .3
 		maxItems: maxItems,
 		byDomain: make(map[string]*list.Element, 256),
 		byAddr:   make(map[netip.Addr]*list.Element, 256),
@@ -106,7 +106,7 @@ func (f *fakePoolFamily) allocate(domain string) netip.Addr {
 		off := f.cursor
 		f.cursor++
 		if f.cursor >= f.total-1 {
-			f.cursor = 3
+			f.cursor = 4
 		}
 		cand := f.addrAt(off)
 		if _, used := f.byAddr[cand]; !used {
@@ -115,7 +115,7 @@ func (f *fakePoolFamily) allocate(domain string) netip.Addr {
 		}
 	}
 	if !addr.IsValid() {
-		addr = f.addrAt(3)
+		addr = f.addrAt(4)
 	}
 	ent := &fakeEntry{domain: domain, addr: addr}
 	elem := f.lru.PushFront(ent)

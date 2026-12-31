@@ -118,7 +118,15 @@ func (r *clientRuntime) configureGlobalBypass() {
 		r.stateMu.RUnlock()
 		if firstIP.IsValid() {
 			if env, err := r.discoverNetEnv(firstIP, r.cfg.Interface, r.cfg.LocalIP, r.cfg.GatewayMAC); err == nil && env != nil {
-				bcfg.Interface = env.InterfaceName
+				osIface := strings.TrimSpace(env.OSInterface)
+				if osIface == "" && !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(env.InterfaceName)), `\DEVICE\NPF_`) {
+					osIface = env.InterfaceName
+				}
+				bcfg.Interface = osIface
+				r.stateMu.Lock()
+				r.bypassIface = osIface
+				r.bypassGateway = env.GatewayIP
+				r.stateMu.Unlock()
 			} else if err != nil {
 				r.logger.Printf("[bypass] physical interface discovery failed: %v", err)
 			}
@@ -343,18 +351,24 @@ func (r *clientRuntime) startAutonomousServices(ctx context.Context) error {
 		if tunName == "" {
 			tunName = config.DefaultTUNName()
 		}
+		r.stateMu.RLock()
+		bypassIface := r.bypassIface
+		bypassGW := r.bypassGateway
+		r.stateMu.RUnlock()
 		st, terr := tun.Start(ctx, tun.DeviceConfig{
-			Name:          tunName,
-			Address:       cfg.TUN.Address,
-			Address6:      cfg.TUN.Address6,
-			MTU:           cfg.TUN.MTU,
-			AutoRoute:     cfg.TUN.AutoRouteEnabled(),
-			FWMark:        cfg.TUN.FWMark,
-			RouteTable:    cfg.TUN.RouteTable,
-			HijackDNS:     cfg.TUN.HijackDNSEnabled(),
-			StrictRoute:   cfg.TUN.StrictRoute,
-			ExcludedCIDRs: cfg.TUN.ExcludedCIDRs,
-			ServerIPs:     serverIPs,
+			Name:            tunName,
+			Address:         cfg.TUN.Address,
+			Address6:        cfg.TUN.Address6,
+			MTU:             cfg.TUN.MTU,
+			AutoRoute:       cfg.TUN.AutoRouteEnabled(),
+			FWMark:          cfg.TUN.FWMark,
+			RouteTable:      cfg.TUN.RouteTable,
+			HijackDNS:       cfg.TUN.HijackDNSEnabled(),
+			StrictRoute:     cfg.TUN.StrictRoute,
+			ExcludedCIDRs:   cfg.TUN.ExcludedCIDRs,
+			ServerIPs:       serverIPs,
+			BypassInterface: bypassIface,
+			BypassGateway:   bypassGW,
 		}, tun.StackConfig{
 			Dispatcher: disp,
 			Logger:     r.logger.Printf,
