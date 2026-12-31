@@ -16,9 +16,9 @@ import (
 
 	kcp "github.com/xtaci/kcp-go/v5"
 
-	"kcp-over-tcp/internal/config"
-	"kcp-over-tcp/internal/faketcp"
-	"kcp-over-tcp/internal/rawlink"
+	"kot/internal/config"
+	"kot/internal/faketcp"
+	"kot/internal/rawlink"
 )
 
 type stubPacketConn struct {

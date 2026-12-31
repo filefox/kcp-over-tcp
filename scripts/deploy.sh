@@ -1,19 +1,29 @@
 #!/usr/bin/env bash
-# KCP-over-FakeTCP One-Click Deployment Script (Linux systemd)
-# License: GNU AGPLv3
+# KCP-over-TCP One-Click Deployment Script (Linux, root-agnostic)
+# License: MPL-2.0
 set -euo pipefail
+
+ORIG_ARGS=("$@")
 
 export PATH="/usr/local/go/bin:/usr/local/bin:/usr/sbin:/sbin:/usr/bin:/bin:$PATH"
 
-INSTALL_BIN="${KCP_INSTALL_BIN:-/usr/local/bin/kcp-over-tcp}"
-CONFIG_DIR="${KCP_CONFIG_DIR:-/etc/kcp-over-tcp}"
-SERVER_UNIT="${KCP_SERVER_UNIT:-/etc/systemd/system/kcp-over-tcp-server.service}"
-CLIENT_UNIT="${KCP_CLIENT_UNIT:-/etc/systemd/system/kcp-over-tcp-client.service}"
+INSTALL_BIN_FROM_ENV="${KCP_INSTALL_BIN:+true}"
+CONFIG_DIR_FROM_ENV="${KCP_CONFIG_DIR:+true}"
+SERVER_UNIT_FROM_ENV="${KCP_SERVER_UNIT:+true}"
+CLIENT_UNIT_FROM_ENV="${KCP_CLIENT_UNIT:+true}"
+
+INSTALL_BIN="${KOT_INSTALL_BIN:-${KCP_INSTALL_BIN:-/usr/local/bin/kot}}"
+CONFIG_DIR="${KOT_CONFIG_DIR:-${KCP_CONFIG_DIR:-/etc/kot}}"
+SERVER_UNIT="${KOT_SERVER_UNIT:-${KCP_SERVER_UNIT:-/etc/systemd/system/kot-server.service}}"
+CLIENT_UNIT="${KOT_CLIENT_UNIT:-${KCP_CLIENT_UNIT:-/etc/systemd/system/kot-client.service}}"
+USER_STATE_DIR="${KCP_STATE_DIR:-}"
 
 # Defaults
 ACTION=""
 PORT="443"
+PORT_SET="false"
 LISTEN_PORTS=""
+LISTEN_PORTS_SET="false"
 SHARE_PORT="true"
 SHARE_QUEUE_NUM="4430"
 LISTEN_IP=""
@@ -24,6 +34,11 @@ PSK=""
 PSK_SET="false"
 CIPHER="auto"
 CIPHER_SET="false"
+TRANSPORT="auto"
+TRANSPORT_SET="false"
+REQUEST_FAKETCP="false"
+UNPRIVILEGED="false"
+DEPLOY_UNPRIVILEGED="false"
 TLS_ENABLED="true"
 NO_TLS_SET="false"
 SNI="www.microsoft.com"
@@ -62,7 +77,7 @@ OUTBOUND_INTERFACE=""
 OUTBOUND_INTERFACE_SET="false"
 FW_BACKEND="auto"
 BINARY_PATH=""
-NO_CGO="false"
+NO_CGO="true"
 NON_INTERACTIVE="false"
 APPEND_MODE="false"
 NODE_NAME="kcp-faketcp-vless"
@@ -81,88 +96,207 @@ fatal() { echo -e "${RED}[ERROR]${NC} $*" >&2; exit 1; }
 
 usage() {
     cat <<'EOF'
-KCP-over-FakeTCP One-Click Deployment Script (Linux)
+KCP-over-TCP One-Click Deployment Script (Linux)
 
 Usage:
-  sudo ./scripts/deploy.sh <server|client|bench|status|uninstall> [options]
+  ./scripts/deploy.sh <server|client|bench|status|uninstall> [options]
+
+Both server and client auto-adapt to your privilege level:
+  - As root: installs system-wide systemd service with full 3-tier fallback (Fake-TCP -> UDP -> XHTTP)
+  - Without root: installs under ~/.local/bin & ~/.config/kot (no firewall changes; UDP -> XHTTP)
+  - Pass --require-faketcp to require Fake-TCP (auto-elevates via sudo if needed)
 
 Commands:
-  server      Install & start KCP-over-FakeTCP systemd server
-  client      Install & start KCP-over-FakeTCP systemd client (VLESS/SOCKS5 + OpenClash provider)
-  bench       Run integrated bandwidth sizing & single-thread speed test (delegates to bench-bandwidth.sh)
-  status      Show running services, firewall table, and OpenClash provider preview
-  uninstall   Stop services, clean firewall rules, and remove binaries/configs
+  server      Install & start server (default port 443 as root, 8443 without root)
+  client      Install & start client (VLESS/SOCKS5/HTTP + OpenClash provider)
+  bench       Run integrated bandwidth sizing & speed test (bench-bandwidth.sh)
+  status      Show running service(s), firewall rules, and OpenClash provider preview
+  uninstall   Stop service(s), clean firewall rules, and remove binaries/configs
 
 Common Options:
   --psk <secret>             Pre-shared key (server auto-generates if omitted)
   --cipher <name>            auto (default) | aes-128-gcm | aes-256-gcm | chacha20-poly1305
+  --transport <mode>         auto (default) | faketcp | udp | xhttp
+  --require-faketcp          Require Fake-TCP (auto-elevates via sudo if needed)
+  --unprivileged             Force zero-privilege user-mode deploy (no sudo/firewall; ~/.local/bin)
   --sni <domain>             Spoofed TLS 1.3 SNI (default: www.microsoft.com)
   --fingerprint <fp>         chrome (default) | firefox | safari
-  --no-tls                   Disable TLS 1.3 camouflage (use compact native framing)
+  --no-tls                   Disable TLS 1.3 camouflage
   --kcp-mode <mode>          brutal (default) | fast3 | fast2 | fast | normal
   --mtu <bytes>              KCP MTU (default: 1350)
   --wnd <packets>            KCP SndWnd/RcvWnd (default: 4096)
-  --fec <data/parity>        Optional override (default: auto multi-tier 0%..60% [10/3->20/8->20/12]; 0/0 disables)
+  --fec <data/parity>        FEC override (default: auto 10/3; 0/0 disables)
   --bandwidth-mbps <mbps>    Brutal target bandwidth Mbps (alias: --bandwidth; default: 250, auto=test, 0=off)
-  --auto-bandwidth           Run lightweight upload test during server deploy to auto-size bandwidth_mbps
-  --bench-detailed           With --auto-bandwidth, run extended sustained/speedtest verification
-  --no-bench                 Skip interactive bandwidth test prompt (use default 250 Mbps, 0 test traffic)
-  --stripe-conns <auto|N>    Client single-stream multi-pipe count (alias: --stripe; default: auto [1..3 by loss/cap], 1=off, 2..8=fixed)
+  --auto-bandwidth           Run upload bandwidth test during server deploy
+  --bench-detailed           With --auto-bandwidth, run extended verification
+  --no-bench                 Skip interactive bandwidth test prompt
+  --stripe-conns <auto|N>    Client multi-pipe count (alias: --stripe; default: auto, 1=off, 2..8=fixed)
   --fw-backend <backend>     auto (default) | nftables | iptables
-  --interface <ifname>       Explicit L2 Ethernet NIC for Fake-TCP capture/injection (alias: --iface; auto if omitted)
-  --binary <path>            Use a pre-built kcp-over-tcp binary instead of building from source
-  --no-cgo                   Build pure-Go zero-CGO AF_PACKET binary instead of fastcgo+libpcap
+  --interface <ifname>       Explicit L2 NIC for Fake-TCP (alias: --iface; auto if omitted)
+  --binary <path>            Use a pre-built kot binary
+  --no-cgo                   Build pure-Go zero-CGO static binary (default)
+  --no-cgo                   Deprecated no-op (pure-Go zero-CGO static AF_PACKET is now the only build)
   --non-interactive          Fail instead of prompting for missing required options
 
 Server Options:
-  --listen-ip <ip>           Bind IP (default: "::" dual-stack IPv4+IPv6; or specific IPv4/IPv6)
-  --port <port>              Fake-TCP listen port (default: 443)
-  --listen-ports <ports>     Optional extra listen ports/ranges (comma-separated, e.g. 40443 or 40443-40445)
-  --outbound-interface <if>  Bind server outbound TCP/UDP, fallback, TLS probe & DNS to NIC (alias: --outbound-iface;
-                             supports Ethernet & L3 wg0/tun0; "none" forces OS routing; auto-selected if only one works)
-  --share-port               Enable kernel-native port sharing via NFQUEUE bypass (default: on)
-  --no-share-port            Disable share_port (use standalone raw-table RST suppression)
+  --listen-ip <ip>           Bind IP (default: "::" dual-stack)
+  --port <port>              Listen port (default: 443 as root, 8443 without root)
+  --listen-ports <ports>     Extra listen ports/ranges (default: 8443,2087,2083,2096 alongside :443)
+  --outbound-interface <if>  Bind server outbound dials to NIC (alias: --outbound-iface; "none" disables)
+  --share-port               Enable NFQUEUE port sharing (default: on when privileged)
+  --no-share-port            Disable share_port
   --queue-num <num>          NFQUEUE number for share_port (default: 4430)
 
 Client Options:
-  --server <ip:port>         Remote Fake-TCP server IPv4:Port or [IPv6]:Port (required for client)
-  --server-ports <ports>     Optional extra server ports/ranges for multi-port ECMP hunting (comma-separated, e.g. 40443 or 40443-40445)
-  --append                   Incrementally append a new server endpoint to existing client.yaml (alias: --add)
-  --name <node-name>         OpenClash proxy node name (default: kcp-faketcp-vless; auto-suffixed on --append)
-  --vless-port <port>        VLESS inbound listen port (default: 10811, auto-incremented on --append; "" disables)
+  --server <ip:port>         Remote server IPv4:Port or [IPv6]:Port (required)
+  --server-ports <ports>     Extra server ports/ranges (e.g. 40443 or 40000-45000)
+  --append                   Append a new endpoint to existing client.yaml (alias: --add)
+  --name <node-name>         OpenClash proxy node name (default: kcp-faketcp-vless)
+  --vless-port <port>        VLESS inbound port (default: 10811; "" disables)
   --uuid <uuid>              VLESS UUID (auto-generated if omitted)
-  --socks5-port <port>       Optional SOCKS5 inbound listen port (e.g. 1080)
-  --http-port <port>         Optional local HTTP/HTTPS proxy inbound listen port (e.g. 10821)
-  --clash-port <port>        OpenClash proxy-provider HTTP port (default: 18080; "" to disable)
-  --public-host <ipv4>       LAN/host IP advertised in OpenClash YAML (auto-detected if omitted)
+  --socks5-port <port>       Optional SOCKS5 inbound port (e.g. 1080)
+  --http-port <port>         Optional local HTTP proxy port (e.g. 10821)
+  --clash-port <port>        OpenClash provider HTTP port (default: 18080; "" disables)
+  --public-host <host>       Advertised public IP/domain (server kot:// URI & OpenClash YAML; alias: --host)
 
 Examples:
-  # 1. Deploy server on :443 (share_port) + extra :40443 for multi-port ECMP hunting
-  sudo ./scripts/deploy.sh server --port 443 --listen-ports 40443 --sni www.microsoft.com --auto-bandwidth
-
-  # 2. Deploy server using safe 250 Mbps default (zero test traffic; FEC auto-negotiated & memorized)
-  sudo ./scripts/deploy.sh server --port 443 --listen-ports 40443 --sni www.microsoft.com --no-bench
-
-  # 2b. Deploy server on a multi-NIC host (inbound Fake-TCP on eth0, sole WAN egress on eth1)
-  sudo ./scripts/deploy.sh server --port 443 --interface eth0 --outbound-interface eth1 --no-bench
-
-  # 3. Run standalone bandwidth test (server / probe / sweep)
-  ./scripts/deploy.sh bench server
-
-  # 4. Deploy client / OpenClash gateway (first server, hunting across :443 and :40443)
-  sudo ./scripts/deploy.sh client --server 203.0.113.10:443 --server-ports 40443 --psk "<YOUR_PSK>" --name jp --vless-port 10811 --clash-port 18080
-
-  # 5. Incrementally add another server to existing client (auto-assigns next free VLESS port)
-  sudo ./scripts/deploy.sh client --append --server '[2001:db8::20]:443' --server-ports 40443 --psk "<SECOND_PSK>" --name hk
-
-  # 6. Uninstall cleanly
-  sudo ./scripts/deploy.sh uninstall
+  ./scripts/deploy.sh server --listen-ports 40443 --no-bench
+  ./scripts/deploy.sh server --require-faketcp --port 443 --listen-ports 40443 --no-bench
+  ./scripts/deploy.sh client --server 203.0.113.10:443 --psk "<YOUR_PSK>" --name jp
+  ./scripts/deploy.sh client --append --server '[2001:db8::20]:443' --psk "<SECOND_PSK>" --name hk
+  ./scripts/deploy.sh status
+  ./scripts/deploy.sh uninstall
 EOF
 }
 
 require_root() {
     if [ "$(id -u)" -ne 0 ]; then
         fatal "This script must be run as root (use sudo)."
+    fi
+}
+
+apply_user_paths() {
+    [ -n "${INSTALL_BIN_FROM_ENV:-}" ] || INSTALL_BIN="${HOME}/.local/bin/kot"
+    [ -n "${CONFIG_DIR_FROM_ENV:-}" ]  || CONFIG_DIR="${HOME}/.config/kot"
+    [ -n "${SERVER_UNIT_FROM_ENV:-}" ] || SERVER_UNIT="${HOME}/.config/systemd/user/kot-server.service"
+    [ -n "${CLIENT_UNIT_FROM_ENV:-}" ] || CLIENT_UNIT="${HOME}/.config/systemd/user/kot-client.service"
+    [ -n "$USER_STATE_DIR" ]           || USER_STATE_DIR="${HOME}/.local/state/kot"
+}
+
+has_user_systemd() {
+    command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1
+}
+
+try_elevate_for_faketcp() {
+    if [ "$(id -u)" -eq 0 ]; then
+        return 0
+    fi
+    if command -v sudo >/dev/null 2>&1 && { [ -t 0 ] || sudo -n true 2>/dev/null; }; then
+        info "Fake-TCP requested; elevating via sudo..."
+        exec sudo "$0" "${ORIG_ARGS[@]}"
+    fi
+    fatal "--require-faketcp / --transport faketcp requires root/sudo (CAP_NET_RAW + host firewall). Re-run with sudo, or omit it for zero-privilege auto-deploy (UDP/XHTTP)."
+}
+
+configure_deploy_mode() {
+    case "$TRANSPORT" in
+        auto|faketcp|udp|xhttp) ;;
+        *) fatal "Invalid --transport '$TRANSPORT' (must be auto, faketcp, udp, or xhttp)" ;;
+    esac
+    if [ "$REQUEST_FAKETCP" = "true" ]; then
+        if [ "$UNPRIVILEGED" = "true" ]; then
+            fatal "--require-faketcp / --transport faketcp cannot be combined with --unprivileged."
+        fi
+        try_elevate_for_faketcp
+    fi
+    if [ "$(id -u)" -ne 0 ] || [ "$UNPRIVILEGED" = "true" ]; then
+        DEPLOY_UNPRIVILEGED="true"
+        apply_user_paths
+        NO_CGO="true"
+    fi
+}
+
+start_user_service() {
+    local svc_name="$1" unit_path="$2" pid_name="$3" desc="$4"
+    shift 4
+    if has_user_systemd; then
+        local exec_start="" arg
+        for arg in "$@"; do
+            if [ -n "$exec_start" ]; then
+                exec_start="${exec_start} ${arg}"
+            else
+                exec_start="${arg}"
+            fi
+        done
+        mkdir -p "$(dirname "$unit_path")"
+        cat > "$unit_path" <<EOF
+[Unit]
+Description=${desc}
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${exec_start}
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+EOF
+        systemctl --user daemon-reload
+        systemctl --user enable "$svc_name"
+        systemctl --user restart "$svc_name"
+        sleep 1
+        systemctl --user is-active --quiet "$svc_name" || {
+            journalctl --user -u "$svc_name" -n 20 --no-pager >&2 || true
+            fatal "user service ${svc_name} failed to start."
+        }
+        loginctl enable-linger "$(id -un)" >/dev/null 2>&1 || true
+        info "Managed via systemd user service: ${unit_path}"
+    else
+        mkdir -p "$USER_STATE_DIR"
+        local pid_file="${USER_STATE_DIR}/${pid_name}.pid"
+        local log_file="${USER_STATE_DIR}/${pid_name}.log"
+        if [ -f "$pid_file" ]; then
+            local old_pid
+            old_pid="$(cat "$pid_file" 2>/dev/null || true)"
+            if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+                kill "$old_pid" 2>/dev/null || true
+                sleep 0.5
+                kill -9 "$old_pid" 2>/dev/null || true
+            fi
+        fi
+        nohup "$@" >> "$log_file" 2>&1 < /dev/null &
+        local new_pid=$!
+        echo "$new_pid" > "$pid_file"
+        sleep 1
+        if ! kill -0 "$new_pid" 2>/dev/null; then
+            tail -n 20 "$log_file" >&2 || true
+            fatal "kot user ${pid_name} exited immediately; see ${log_file}."
+        fi
+        info "Started background user ${pid_name} (systemd --user unavailable): PID=${new_pid}, log=${log_file}"
+    fi
+}
+
+stop_user_service() {
+    local svc_name="$1" unit_path="$2" pid_name="$3"
+    if [ -f "$unit_path" ] && has_user_systemd; then
+        systemctl --user disable --now "$svc_name" 2>/dev/null || true
+    fi
+    rm -f "$unit_path"
+    if has_user_systemd; then
+        systemctl --user daemon-reload 2>/dev/null || true
+    fi
+    local pid_file="${USER_STATE_DIR}/${pid_name}.pid"
+    if [ -f "$pid_file" ]; then
+        local pid
+        pid="$(cat "$pid_file" 2>/dev/null || true)"
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" 2>/dev/null || true
+            sleep 0.5
+            kill -9 "$pid" 2>/dev/null || true
+        fi
+        rm -f "$pid_file"
     fi
 }
 
@@ -186,6 +320,31 @@ gen_uuid() {
 
 detect_local_ipv4() {
     ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}' || true
+}
+
+is_private_ipv4() {
+    local ip="$1" a b
+    [[ "$ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+    a="${BASH_REMATCH[1]}"
+    b="${BASH_REMATCH[2]}"
+    [ "$a" -eq 10 ] || [ "$a" -eq 127 ] || [ "$a" -eq 0 ] \
+        || ([ "$a" -eq 172 ] && [ "$b" -ge 16 ] && [ "$b" -le 31 ]) \
+        || ([ "$a" -eq 192 ] && [ "$b" -eq 168 ]) \
+        || ([ "$a" -eq 100 ] && [ "$b" -ge 64 ] && [ "$b" -le 127 ]) \
+        || ([ "$a" -eq 169 ] && [ "$b" -eq 254 ])
+}
+
+detect_public_ipv4() {
+    local url ip
+    command -v curl >/dev/null 2>&1 || return 1
+    for url in "https://api.ipify.org" "https://checkip.amazonaws.com" "https://ifconfig.me/ip"; do
+        ip="$(curl -4fsS --max-time 3 "$url" 2>/dev/null | tr -d '[:space:]' || true)"
+        if [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && ! is_private_ipv4 "$ip"; then
+            printf '%s' "$ip"
+            return 0
+        fi
+    done
+    return 1
 }
 
 detect_local_ipv6() {
@@ -507,64 +666,54 @@ resolve_client_interface() {
     fi
 }
 
-detect_fw_backend() {
+detect_fw_backend_optional() {
     if [ "$FW_BACKEND" != "auto" ]; then
         echo "$FW_BACKEND"
-        return
+        return 0
     fi
     if command -v nft >/dev/null 2>&1; then
         echo "nftables"
     elif command -v iptables >/dev/null 2>&1 || command -v ip6tables >/dev/null 2>&1; then
         echo "iptables"
     else
-        fatal "Neither nftables nor iptables/ip6tables found. Install nftables or iptables first."
+        echo ""
     fi
+    return 0
+}
+
+detect_fw_backend() {
+    local fw
+    fw="$(detect_fw_backend_optional)"
+    if [ -n "$fw" ]; then
+        echo "$fw"
+        return 0
+    fi
+    fatal "Neither nftables nor iptables/ip6tables found. Install nftables or iptables first."
 }
 
 install_pkg_deps() {
     local need_dev="$1"
+    if [ "$(id -u)" -ne 0 ] || [ "$DEPLOY_UNPRIVILEGED" = "true" ]; then
+        return 0
+    fi
     local has_fw="false"
     if command -v nft >/dev/null 2>&1 || command -v iptables >/dev/null 2>&1 || command -v ip6tables >/dev/null 2>&1; then
         has_fw="true"
     fi
     if [ "$has_fw" = "true" ]; then
-        if [ "$NO_CGO" = "true" ]; then
-            return 0
-        fi
-        if [ "$need_dev" = "false" ] && ldconfig -p 2>/dev/null | grep -q 'libpcap\.so'; then
-            return 0
-        fi
-        if [ "$need_dev" = "true" ] && command -v gcc >/dev/null 2>&1 && { [ -f /usr/include/pcap.h ] || [ -f /usr/include/pcap/pcap.h ]; }; then
-            return 0
-        fi
+        return 0
     fi
 
     if command -v apt-get >/dev/null 2>&1; then
         info "Installing runtime dependencies via apt-get..."
         DEBIAN_FRONTEND=noninteractive apt-get update -qq
-        local pkgs=("nftables")
-        if [ "$NO_CGO" = "false" ]; then
-            if [ "$need_dev" = "true" ]; then
-                pkgs+=("libpcap-dev" "gcc")
-            else
-                if apt-cache show libpcap0.8t64 >/dev/null 2>&1; then
-                    pkgs+=("libpcap0.8t64")
-                else
-                    pkgs+=("libpcap0.8")
-                fi
-            fi
-        fi
-        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${pkgs[@]}"
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nftables
     elif command -v dnf >/dev/null 2>&1; then
-        local pkgs=("nftables")
-        [ "$NO_CGO" = "false" ] && { [ "$need_dev" = "true" ] && pkgs+=("libpcap-devel" "gcc") || pkgs+=("libpcap"); }
-        dnf install -y -q "${pkgs[@]}"
+        dnf install -y -q nftables
     elif command -v yum >/dev/null 2>&1; then
-        local pkgs=("iptables")
-        [ "$NO_CGO" = "false" ] && { [ "$need_dev" = "true" ] && pkgs+=("libpcap-devel" "gcc") || pkgs+=("libpcap"); }
-        yum install -y -q "${pkgs[@]}"
+        yum install -y -q iptables
     else
-        warn "Unknown package manager; ensure libpcap and nftables/iptables are installed."
+        warn "Unknown package manager; ensure nftables or iptables is installed."
     fi
 }
 
@@ -572,6 +721,7 @@ install_binary() {
     local script_dir repo_dir
     script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     repo_dir="$(cd "$script_dir/.." && pwd)"
+    mkdir -p "$(dirname "$INSTALL_BIN")"
 
     if [ -n "$BINARY_PATH" ]; then
         [ -f "$BINARY_PATH" ] || fatal "Binary not found: $BINARY_PATH"
@@ -581,36 +731,23 @@ install_binary() {
         return
     fi
 
-    # Auto-detect pre-built binaries inside an extracted GitHub Release archive.
-    if [ "$NO_CGO" = "true" ] && [ -f "$repo_dir/kcp-over-tcp-static" ]; then
+    # Auto-detect pre-built static pure-Go binary inside an extracted GitHub Release archive.
+    if [ ! -f "$repo_dir/go.mod" ] && [ -f "$repo_dir/kot" ]; then
         install_pkg_deps "false"
-        install -m 0755 "$repo_dir/kcp-over-tcp-static" "$INSTALL_BIN"
-        ok "Installed bundled pure-Go static binary ($repo_dir/kcp-over-tcp-static) to $INSTALL_BIN"
+        install -m 0755 "$repo_dir/kot" "$INSTALL_BIN"
+        ok "Installed bundled pure-Go static binary ($repo_dir/kot) to $INSTALL_BIN"
         return
     fi
-    if [ "$NO_CGO" = "false" ] && [ -f "$repo_dir/kcp-over-tcp-fastcgo" ]; then
+    if [ -f "$repo_dir/kot-static" ]; then
         install_pkg_deps "false"
-        install -m 0755 "$repo_dir/kcp-over-tcp-fastcgo" "$INSTALL_BIN"
-        ok "Installed bundled fastcgo binary ($repo_dir/kcp-over-tcp-fastcgo) to $INSTALL_BIN"
-        return
-    fi
-    if [ "$NO_CGO" = "false" ] && [ ! -f "$repo_dir/go.mod" ] && [ -f "$repo_dir/kcp-over-tcp" ]; then
-        install_pkg_deps "false"
-        install -m 0755 "$repo_dir/kcp-over-tcp" "$INSTALL_BIN"
-        ok "Installed bundled fastcgo binary ($repo_dir/kcp-over-tcp) to $INSTALL_BIN"
-        return
-    fi
-    if [ -f "$repo_dir/kcp-over-tcp-static" ]; then
-        NO_CGO="true"
-        install_pkg_deps "false"
-        install -m 0755 "$repo_dir/kcp-over-tcp-static" "$INSTALL_BIN"
-        ok "Installed bundled pure-Go static binary ($repo_dir/kcp-over-tcp-static) to $INSTALL_BIN"
+        install -m 0755 "$repo_dir/kot-static" "$INSTALL_BIN"
+        ok "Installed bundled pure-Go static binary ($repo_dir/kot-static) to $INSTALL_BIN"
         return
     fi
 
     if [ -f "$repo_dir/go.mod" ] && command -v go >/dev/null 2>&1; then
-        install_pkg_deps "true"
-        info "Building kcp-over-tcp from source ($repo_dir)..."
+        install_pkg_deps "false"
+        info "Building kot from source ($repo_dir)..."
         local ldflags="-s -w"
         local build_ver build_commit build_date
         build_ver="$(git -C "$repo_dir" describe --tags --exact-match 2>/dev/null || true)"
@@ -619,13 +756,8 @@ install_binary() {
         [ -n "$build_commit" ] && ldflags+=" -X main.commit=${build_commit}"
         build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
         ldflags+=" -X main.buildDate=${build_date}"
-        if [ "$NO_CGO" = "true" ]; then
-            (cd "$repo_dir" && CGO_ENABLED=0 go build -trimpath -ldflags="${ldflags}" -o "$INSTALL_BIN" ./cmd/kcp-over-tcp)
-            ok "Built pure-Go AF_PACKET binary at $INSTALL_BIN"
-        else
-            (cd "$repo_dir" && CGO_ENABLED=1 go build -tags pcap -trimpath -ldflags="${ldflags}" -o "$INSTALL_BIN" ./cmd/kcp-over-tcp)
-            ok "Built fastcgo + libpcap binary at $INSTALL_BIN"
-        fi
+        (cd "$repo_dir" && CGO_ENABLED=0 go build -trimpath -ldflags="${ldflags}" -o "$INSTALL_BIN" ./cmd/kot)
+        ok "Built pure-Go static binary at $INSTALL_BIN"
         chmod 0755 "$INSTALL_BIN"
         return
     fi
@@ -636,7 +768,7 @@ install_binary() {
         return
     fi
 
-    fatal "No binary found and Go source/toolchain unavailable. Pass --binary <path-to-kcp-over-tcp> or run inside the repository with Go installed."
+    fatal "No binary found and Go source/toolchain unavailable. Pass --binary <path-to-kot> or run inside the repository with Go installed."
 }
 
 parse_fec() {
@@ -726,14 +858,50 @@ maybe_bench_server_bandwidth() {
 }
 
 deploy_server() {
-    require_root
+    configure_deploy_mode
     parse_fec
-    validate_explicit_interfaces server
-    resolve_server_interfaces
+
+    local need_fw="true"
+    if [ "$DEPLOY_UNPRIVILEGED" = "true" ] || [ "$TRANSPORT" = "udp" ] || [ "$TRANSPORT" = "xhttp" ]; then
+        need_fw="false"
+    fi
+
+    if [ "$DEPLOY_UNPRIVILEGED" = "true" ]; then
+        if [ "$PORT_SET" != "true" ] && [ "$PORT" = "443" ]; then
+            PORT="8443"
+            info "Non-root/unprivileged mode: defaulting server port to ${PORT} (override with --port)."
+        fi
+        SHARE_PORT="false"
+        info "Server mode: zero-privilege user deployment (transports=[${TRANSPORT}], no root/firewall changes; bin=${INSTALL_BIN}, cfg=${CONFIG_DIR})"
+    elif [ "$need_fw" = "false" ]; then
+        SHARE_PORT="false"
+        info "Server mode: privileged system service with zero-privilege transport=${TRANSPORT} (skipping firewall rules)"
+    else
+        info "Server mode: privileged system service (transports=[${TRANSPORT}]: Fake-TCP preferred with auto fallback)"
+    fi
+
+    if [ "$need_fw" = "true" ]; then
+        validate_explicit_interfaces server
+        resolve_server_interfaces
+    fi
     maybe_bench_server_bandwidth
     install_binary
-    local fw
-    fw="$(detect_fw_backend)"
+    local fw=""
+    if [ "$need_fw" = "true" ]; then
+        fw="$(detect_fw_backend_optional)"
+        if [ -z "$fw" ]; then
+            if [ "$REQUEST_FAKETCP" = "true" ]; then
+                fatal "Neither nftables nor iptables/ip6tables found. Install nftables or iptables first."
+            fi
+            warn "Neither nftables nor iptables/ip6tables found; skipping Fake-TCP firewall setup (server will auto-serve UDP/XHTTP)."
+            need_fw="false"
+            SHARE_PORT="false"
+        fi
+    fi
+
+    if [ "$LISTEN_PORTS_SET" != "true" ] && [ "$PORT" = "443" ]; then
+        LISTEN_PORTS="8443,2087,2083,2096"
+    fi
 
     local listen_addr advertise_ip advertise_ip6
     advertise_ip=""
@@ -762,6 +930,21 @@ deploy_server() {
         listen_addr="${LISTEN_IP}:${PORT}"
         advertise_ip="${LISTEN_IP}"
     fi
+    if [ -n "$PUBLIC_HOST" ]; then
+        if [[ "$PUBLIC_HOST" == *:* && "$PUBLIC_HOST" != \[*\] ]]; then
+            advertise_ip="[${PUBLIC_HOST}]"
+        else
+            advertise_ip="$PUBLIC_HOST"
+        fi
+    elif [ "$advertise_ip" = "[::]" ] || is_private_ipv4 "$advertise_ip"; then
+        local pub4
+        pub4="$(detect_public_ipv4 || true)"
+        if [ -n "$pub4" ]; then
+            advertise_ip="$pub4"
+        elif is_private_ipv4 "$advertise_ip"; then
+            warn "Detected private IPv4 (${advertise_ip}); pass --public-host <PUBLIC_IP> if clients connect over WAN."
+        fi
+    fi
     if [ -z "$PSK" ]; then
         PSK="$(gen_psk)"
         info "Auto-generated PSK."
@@ -777,6 +960,7 @@ deploy_server() {
 mode: server
 psk: "${PSK}"
 cipher: ${CIPHER}
+transports: ["${TRANSPORT}"]
 listen_addr: "${listen_addr}"
 EOF
         local lp_yaml
@@ -818,7 +1002,7 @@ EOF
     } > "$tmp_cfg"
 
     local val_err
-    if ! val_err="$("$INSTALL_BIN" firewall-rules -c "$tmp_cfg" --mode server --os linux --backend "$fw" 2>&1 >/dev/null)"; then
+    if ! val_err="$("$INSTALL_BIN" firewall-rules -c "$tmp_cfg" --mode server --os linux --backend "${fw:-nftables}" 2>&1 >/dev/null)"; then
         fatal "Generated server config failed validation (existing config untouched): ${val_err}"
     fi
 
@@ -829,15 +1013,24 @@ EOF
     chmod 0600 "$CONFIG_DIR/server.yaml"
 
     local fw_args=""
-    local fw_label="auto (built-in, prefer ${fw})"
-    if [ "$FW_BACKEND" != "auto" ]; then
-        fw_args=" --firewall-backend ${FW_BACKEND}"
-        fw_label="${FW_BACKEND} (built-in)"
+    local fw_label="skipped (zero-privilege / auto-fallback)"
+    if [ "$need_fw" = "true" ]; then
+        fw_label="auto (built-in, prefer ${fw})"
+        if [ "$FW_BACKEND" != "auto" ]; then
+            fw_args=" --firewall-backend ${FW_BACKEND}"
+            fw_label="${FW_BACKEND} (built-in)"
+        fi
+    else
+        fw_args=" --auto-firewall=false"
     fi
 
-    cat > "$SERVER_UNIT" <<EOF
+    if [ "$DEPLOY_UNPRIVILEGED" = "true" ]; then
+        start_user_service "kot-server" "$SERVER_UNIT" "server" "KCP-over-TCP Zero-Privilege User Server" \
+            "$INSTALL_BIN" server -c "${CONFIG_DIR}/server.yaml" --auto-firewall=false --stats-interval 60s
+    else
+        cat > "$SERVER_UNIT" <<EOF
 [Unit]
-Description=KCP-over-FakeTCP TLS Proxy Server
+Description=KCP-over-TCP Proxy Server
 After=network-online.target
 Wants=network-online.target
 
@@ -852,19 +1045,21 @@ LimitNOFILE=65536
 WantedBy=multi-user.target
 EOF
 
-    systemctl daemon-reload
-    systemctl enable kcp-over-tcp-server
-    systemctl restart kcp-over-tcp-server
-    sleep 1
-    systemctl is-active --quiet kcp-over-tcp-server || {
-        journalctl -u kcp-over-tcp-server -n 20 --no-pager >&2
-        fatal "kcp-over-tcp-server failed to start."
-    }
+        systemctl daemon-reload
+        systemctl enable kot-server
+        systemctl restart kot-server
+        sleep 1
+        systemctl is-active --quiet kot-server || {
+            journalctl -u kot-server -n 20 --no-pager >&2
+            fatal "kot-server failed to start."
+        }
+    fi
 
     echo ""
-    ok "KCP-over-FakeTCP Server deployed and running!"
+    ok "KCP-over-TCP Server deployed and running!"
     echo "------------------------------------------------------------------"
     echo "  Listen Addr : ${listen_addr}"
+    echo "  Transports  : ${TRANSPORT}"
     [ -n "$LISTEN_PORTS" ] && echo "  Extra Ports : ${LISTEN_PORTS}"
     echo "  Inbound NIC : ${INTERFACE:-auto}"
     echo "  Outbound NIC: ${OUTBOUND_INTERFACE:-auto (OS routing)}"
@@ -887,11 +1082,45 @@ EOF
     echo "  Firewall    : ${fw_label}"
     echo "  Config      : ${CONFIG_DIR}/server.yaml"
     echo "------------------------------------------------------------------"
+    local share_host="${advertise_ip#[}"
+    share_host="${share_host%]}"
+    local share_name="$NODE_NAME"
+    if [ "${NODE_NAME_SET:-false}" != "true" ]; then
+        share_name="$(hostname -s 2>/dev/null || echo kot-node)"
+    fi
+    local kot_uri="" kot_uri6="" share_err=""
+    if [ -n "$share_host" ] && [ "$share_host" != "::" ]; then
+        if ! kot_uri="$("$INSTALL_BIN" share -c "${CONFIG_DIR}/server.yaml" --host "$share_host" --name "$share_name" --no-qr 2>&1)"; then
+            share_err="$kot_uri"
+            kot_uri=""
+        fi
+    else
+        if ! kot_uri="$("$INSTALL_BIN" share -c "${CONFIG_DIR}/server.yaml" --name "$share_name" --no-qr 2>&1)"; then
+            share_err="$kot_uri"
+            kot_uri=""
+        fi
+    fi
+    if [ -n "$advertise_ip6" ]; then
+        kot_uri6="$("$INSTALL_BIN" share -c "${CONFIG_DIR}/server.yaml" --host "$advertise_ip6" --name "${share_name}-v6" --no-qr 2>/dev/null || true)"
+    fi
+    if [ -n "$kot_uri" ]; then
+        echo "kot:// 导入链接 (Import URI):"
+        echo "  ${kot_uri}"
+        [ -n "$kot_uri6" ] && echo "  ${kot_uri6}"
+        echo "快速启动 (One-line client):"
+        echo "  kot run '${kot_uri}'"
+        echo "随时重新导出 (Re-export):"
+        echo "  ${INSTALL_BIN} url -c ${CONFIG_DIR}/server.yaml"
+        echo "------------------------------------------------------------------"
+    elif [ -n "$share_err" ]; then
+        warn "Failed to generate kot:// import URI: ${share_err}"
+        echo "------------------------------------------------------------------"
+    fi
     echo "Client deploy command:"
-    echo "  sudo ./scripts/deploy.sh client --server ${advertise_ip}:${PORT}${cli_ports_arg} --psk '${PSK}' --sni ${SNI}${cli_fec_arg} --bandwidth ${BANDWIDTH_MBPS}"
+    echo "  ./scripts/deploy.sh client --server ${advertise_ip}:${PORT}${cli_ports_arg} --psk '${PSK}' --sni ${SNI}${cli_fec_arg} --bandwidth ${BANDWIDTH_MBPS}"
     if [ -n "$advertise_ip6" ]; then
         echo "  # Or via IPv6:"
-        echo "  sudo ./scripts/deploy.sh client --server '[${advertise_ip6}]:${PORT}'${cli_ports_arg} --psk '${PSK}' --sni ${SNI}${cli_fec_arg} --bandwidth ${BANDWIDTH_MBPS}"
+        echo "  ./scripts/deploy.sh client --server '[${advertise_ip6}]:${PORT}'${cli_ports_arg} --psk '${PSK}' --sni ${SNI}${cli_fec_arg} --bandwidth ${BANDWIDTH_MBPS}"
     fi
 }
 
@@ -1106,6 +1335,9 @@ EOF
         if [ "$CIPHER_SET" = "true" ]; then
             echo "    cipher: ${CIPHER}"
         fi
+        if [ "$TRANSPORT_SET" = "true" ]; then
+            echo "    transport: ${TRANSPORT}"
+        fi
         if [ "$STRIPE_SET" = "true" ]; then
             if [ "$STRIPE_CONNS" != "auto" ] && [ "$STRIPE_CONNS" != "0" ]; then
                 echo "    conn_num: ${eff_conn_num}"
@@ -1160,9 +1392,25 @@ EOF
 }
 
 deploy_client() {
-    require_root
+    configure_deploy_mode
     parse_fec
-    validate_explicit_interfaces client
+
+    local need_fw="true"
+    if [ "$DEPLOY_UNPRIVILEGED" = "true" ] || [ "$TRANSPORT" = "udp" ] || [ "$TRANSPORT" = "xhttp" ]; then
+        need_fw="false"
+    fi
+
+    if [ "$DEPLOY_UNPRIVILEGED" = "true" ]; then
+        info "Client mode: zero-privilege user deployment (transport=${TRANSPORT}, no root/firewall changes; bin=${INSTALL_BIN}, cfg=${CONFIG_DIR})"
+    elif [ "$need_fw" = "false" ]; then
+        info "Client mode: privileged system service with zero-privilege transport=${TRANSPORT} (skipping firewall rules)"
+    else
+        info "Client mode: privileged system service (transport=${TRANSPORT}: Fake-TCP preferred with auto fallback)"
+    fi
+
+    if [ "$need_fw" = "true" ]; then
+        validate_explicit_interfaces client
+    fi
 
     local cfg_file="$CONFIG_DIR/client.yaml"
     if [ "$APPEND_MODE" = "false" ] && [ -f "$cfg_file" ] && [ "$NON_INTERACTIVE" != "true" ] && [ -t 0 ]; then
@@ -1179,15 +1427,26 @@ deploy_client() {
     if [ "$APPEND_MODE" = "true" ] && [ "$INTERFACE_SET" = "true" ]; then
         warn "--interface is a top-level setting in client.yaml and is not modified during --append; edit top-level 'interface:' directly if needed."
     fi
-    resolve_client_interface
+    if [ "$need_fw" = "true" ]; then
+        resolve_client_interface
+    fi
 
-    if [ "$APPEND_MODE" = "true" ] && [ -z "$BINARY_PATH" ] && [ "$NO_CGO" = "false" ] && [ -x "$INSTALL_BIN" ]; then
+    if [ "$APPEND_MODE" = "true" ] && [ -z "$BINARY_PATH" ] && [ -x "$INSTALL_BIN" ]; then
         ok "Using existing binary at $INSTALL_BIN"
     else
         install_binary
     fi
-    local fw
-    fw="$(detect_fw_backend)"
+    local fw=""
+    if [ "$need_fw" = "true" ]; then
+        fw="$(detect_fw_backend_optional)"
+        if [ -z "$fw" ]; then
+            if [ "$REQUEST_FAKETCP" = "true" ]; then
+                fatal "Neither nftables nor iptables/ip6tables found. Install nftables or iptables first."
+            fi
+            warn "Neither nftables nor iptables/ip6tables found; skipping Fake-TCP firewall setup (client will auto-fallback to udp-h3masq/xhttp)."
+            need_fw="false"
+        fi
+    fi
 
     local interactive_wizard="false"
     if [ -z "$SERVER_ADDR" ]; then
@@ -1349,6 +1608,7 @@ deploy_client() {
 mode: client
 psk: "${esc_psk}"
 cipher: ${CIPHER}
+transport: ${TRANSPORT}
 EOF
             local top_sp_yaml
             top_sp_yaml="$(format_port_list_yaml "$SERVER_PORTS")"
@@ -1409,7 +1669,7 @@ EOF
     fi
 
     # Pre-flight validate the resulting config before touching the live client.yaml
-    if ! val_err="$("$INSTALL_BIN" firewall-rules -c "$tmp_cfg" --mode client --os linux --backend "$fw" 2>&1 >/dev/null)"; then
+    if ! val_err="$("$INSTALL_BIN" firewall-rules -c "$tmp_cfg" --mode client --os linux --backend "${fw:-nftables}" 2>&1 >/dev/null)"; then
         fatal "Generated client config failed validation (existing config untouched): ${val_err}"
     fi
 
@@ -1419,12 +1679,18 @@ EOF
     mv "$tmp_cfg" "$cfg_file"
     chmod 0600 "$cfg_file"
 
-    if [ "$APPEND_MODE" != "true" ] || [ ! -f "$CLIENT_UNIT" ]; then
-        local fw_args=""
-        if [ "$FW_BACKEND" != "auto" ]; then
-            fw_args=" --firewall-backend ${FW_BACKEND}"
-        fi
-        cat > "$CLIENT_UNIT" <<EOF
+    if [ "$DEPLOY_UNPRIVILEGED" = "true" ]; then
+        start_user_service "kot-client" "$CLIENT_UNIT" "client" "KCP-over-TCP Zero-Privilege User Client" \
+            "$INSTALL_BIN" client -c "$cfg_file" --auto-firewall=false --stats-interval 60s
+    else
+        if [ "$APPEND_MODE" != "true" ] || [ ! -f "$CLIENT_UNIT" ]; then
+            local fw_args=""
+            if [ "$need_fw" = "false" ]; then
+                fw_args=" --auto-firewall=false"
+            elif [ "$FW_BACKEND" != "auto" ]; then
+                fw_args=" --firewall-backend ${FW_BACKEND}"
+            fi
+            cat > "$CLIENT_UNIT" <<EOF
 [Unit]
 Description=KCP-over-FakeTCP VLESS/SOCKS5 & OpenClash Gateway Client
 After=network-online.target
@@ -1440,20 +1706,21 @@ LimitNOFILE=65536
 [Install]
 WantedBy=multi-user.target
 EOF
-        systemctl daemon-reload
-    fi
+            systemctl daemon-reload
+        fi
 
-    systemctl enable kcp-over-tcp-client
-    systemctl restart kcp-over-tcp-client
-    sleep 1
-    systemctl is-active --quiet kcp-over-tcp-client || {
-        journalctl -u kcp-over-tcp-client -n 20 --no-pager >&2
-        fatal "kcp-over-tcp-client failed to start."
-    }
+        systemctl enable kot-client
+        systemctl restart kot-client
+        sleep 1
+        systemctl is-active --quiet kot-client || {
+            journalctl -u kot-client -n 20 --no-pager >&2
+            fatal "kot-client failed to start."
+        }
+    fi
 
     echo ""
     if [ "$APPEND_MODE" = "true" ]; then
-        ok "Appended endpoint '${NODE_NAME}' and restarted kcp-over-tcp-client!"
+        ok "Appended endpoint '${NODE_NAME}' and restarted kot-client!"
     else
         ok "KCP-over-FakeTCP Client deployed and running!"
     fi
@@ -1475,11 +1742,50 @@ EOF
 }
 
 show_status() {
+    if [ "$(id -u)" -ne 0 ] || [ "$UNPRIVILEGED" = "true" ]; then
+        apply_user_paths
+        if [ -x "$INSTALL_BIN" ]; then
+            echo "=== Binary Version (user mode) ==="
+            "$INSTALL_BIN" --version 2>/dev/null || true
+        fi
+        local found_any="false"
+        local entry svc_name unit_path pid_name pid
+        for entry in "kot-server:${SERVER_UNIT}:server" "kot-client:${CLIENT_UNIT}:client"; do
+            IFS=':' read -r svc_name unit_path pid_name <<< "$entry"
+            if [ -f "$unit_path" ] && has_user_systemd; then
+                found_any="true"
+                echo "=== ${svc_name} (systemd --user) ==="
+                systemctl --user status "$svc_name" --no-pager -l | head -n 12 || true
+                journalctl --user -u "$svc_name" -n 8 --no-pager || true
+            elif [ -f "${USER_STATE_DIR}/${pid_name}.pid" ]; then
+                found_any="true"
+                pid="$(cat "${USER_STATE_DIR}/${pid_name}.pid" 2>/dev/null || true)"
+                echo "=== ${svc_name} (background user process) ==="
+                if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+                    ok "Running (PID=${pid})"
+                else
+                    warn "Not running (stale pidfile: ${USER_STATE_DIR}/${pid_name}.pid)"
+                fi
+                if [ -f "${USER_STATE_DIR}/${pid_name}.log" ]; then
+                    tail -n 15 "${USER_STATE_DIR}/${pid_name}.log" || true
+                fi
+            fi
+        done
+        if [ "$found_any" != "true" ]; then
+            warn "No user-mode kot instance found under ${CONFIG_DIR} / ${USER_STATE_DIR}."
+        fi
+        if [ -f "$CONFIG_DIR/client.yaml" ] && [ -x "$INSTALL_BIN" ]; then
+            echo "=== OpenClash Provider YAML ==="
+            "$INSTALL_BIN" clash-provider -c "$CONFIG_DIR/client.yaml" || true
+        fi
+        return 0
+    fi
+
     if [ -x "$INSTALL_BIN" ]; then
         echo "=== Binary Version ==="
         "$INSTALL_BIN" --version 2>/dev/null || true
     fi
-    for svc in kcp-over-tcp-server kcp-over-tcp-client; do
+    for svc in kot-server kot-client; do
         if systemctl list-unit-files | grep -q "^${svc}.service"; then
             echo "=== ${svc} ==="
             systemctl status "$svc" --no-pager -l | head -n 12 || true
@@ -1487,9 +1793,9 @@ show_status() {
         fi
     done
     if command -v nft >/dev/null 2>&1; then
-        echo "=== nftables (inet kcp_over_tcp_share / kcp_over_tcp) ==="
-        nft list table inet kcp_over_tcp_share 2>/dev/null || true
-        nft list table inet kcp_over_tcp 2>/dev/null || echo "(kcp_over_tcp not present)"
+        echo "=== nftables (inet kot_share / kot) ==="
+        nft list table inet kot_share 2>/dev/null || true
+        nft list table inet kot 2>/dev/null || echo "(kot not present)"
     fi
     if [ -f "$CONFIG_DIR/client.yaml" ] && [ -x "$INSTALL_BIN" ]; then
         echo "=== OpenClash Provider YAML ==="
@@ -1498,20 +1804,35 @@ show_status() {
 }
 
 do_uninstall() {
+    if [ "$(id -u)" -ne 0 ] || [ "$UNPRIVILEGED" = "true" ]; then
+        apply_user_paths
+        info "Stopping and removing user-mode kot server/client..."
+        stop_user_service "kot-server" "$SERVER_UNIT" "server"
+        stop_user_service "kot-client" "$CLIENT_UNIT" "client"
+        rm -rf "$CONFIG_DIR" "$USER_STATE_DIR"
+        rm -f "$INSTALL_BIN"
+        ok "Uninstalled user-mode kot cleanly."
+        return 0
+    fi
+
     require_root
-    info "Stopping and removing kcp-over-tcp systemd services..."
-    for svc in kcp-over-tcp-server kcp-over-tcp-client; do
+    info "Stopping and removing kot systemd services..."
+    for svc in kot-server kot-client; do
         systemctl disable --now "$svc" 2>/dev/null || true
     done
     rm -f "$SERVER_UNIT" "$CLIENT_UNIT"
     systemctl daemon-reload
     if command -v nft >/dev/null 2>&1; then
+        nft delete table inet kot_share 2>/dev/null || true
+        nft delete table inet kot 2>/dev/null || true
+        nft delete table inet kot_tproxy 2>/dev/null || true
         nft delete table inet kcp_over_tcp_share 2>/dev/null || true
         nft delete table inet kcp_over_tcp 2>/dev/null || true
+        nft delete table inet kcp_over_tcp_tproxy 2>/dev/null || true
     fi
     rm -rf "$CONFIG_DIR"
     rm -f "$INSTALL_BIN"
-    ok "Uninstalled kcp-over-tcp cleanly."
+    ok "Uninstalled kot cleanly."
 }
 
 # Parse CLI arguments
@@ -1530,8 +1851,8 @@ fi
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --port)           PORT="$2"; shift 2 ;;
-        --listen-ports)   LISTEN_PORTS="$2"; shift 2 ;;
+        --port)           PORT="$2"; PORT_SET="true"; shift 2 ;;
+        --listen-ports)   LISTEN_PORTS="$2"; LISTEN_PORTS_SET="true"; shift 2 ;;
         --share-port)     SHARE_PORT="true"; shift ;;
         --no-share-port)  SHARE_PORT="false"; shift ;;
         --queue-num)      SHARE_QUEUE_NUM="$2"; shift 2 ;;
@@ -1540,6 +1861,13 @@ while [ $# -gt 0 ]; do
         --server-ports)   SERVER_PORTS="$2"; SERVER_PORTS_SET="true"; shift 2 ;;
         --psk)            PSK="$2"; PSK_SET="true"; shift 2 ;;
         --cipher)         CIPHER="$2"; CIPHER_SET="true"; shift 2 ;;
+        --transport)
+            TRANSPORT="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')"
+            TRANSPORT_SET="true"
+            [ "$TRANSPORT" = "faketcp" ] && REQUEST_FAKETCP="true"
+            shift 2 ;;
+        --require-faketcp) REQUEST_FAKETCP="true"; TRANSPORT="faketcp"; TRANSPORT_SET="true"; shift ;;
+        --unprivileged)   UNPRIVILEGED="true"; shift ;;
         --sni)            SNI="$2"; SNI_SET="true"; shift 2 ;;
         --fingerprint)    FINGERPRINT="$2"; FINGERPRINT_SET="true"; shift 2 ;;
         --no-tls)         TLS_ENABLED="false"; NO_TLS_SET="true"; shift ;;
@@ -1565,12 +1893,13 @@ while [ $# -gt 0 ]; do
         --socks5-port)    SOCKS5_PORT="$2"; shift 2 ;;
         --http-port)      HTTP_PORT="$2"; shift 2 ;;
         --clash-port)     CLASH_PORT="$2"; CLASH_PORT_SET="true"; shift 2 ;;
-        --public-host)    PUBLIC_HOST="$2"; shift 2 ;;
+        --public-host|--host) PUBLIC_HOST="$2"; shift 2 ;;
         --interface|--iface) INTERFACE="$2"; INTERFACE_SET="true"; shift 2 ;;
         --outbound-interface|--outbound-iface) OUTBOUND_INTERFACE="$2"; OUTBOUND_INTERFACE_SET="true"; shift 2 ;;
         --fw-backend)     FW_BACKEND="$2"; shift 2 ;;
         --binary)         BINARY_PATH="$2"; shift 2 ;;
-        --no-cgo)         NO_CGO="true"; shift ;;
+        --no-cgo)           NO_CGO="true"; shift ;;
+        --experimental-cgo|--fastcgo) warn "CGO/fastcgo pcap backend has been removed; using pure-Go zero-CGO static AF_PACKET."; NO_CGO="true"; shift ;;
         --non-interactive) NON_INTERACTIVE="true"; shift ;;
         --append|--add)   APPEND_MODE="true"; shift ;;
         -h|--help)        usage; exit 0 ;;

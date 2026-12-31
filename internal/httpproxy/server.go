@@ -15,8 +15,8 @@ import (
 	"sync"
 	"time"
 
-	"kcp-over-tcp/internal/proxyutil"
-	"kcp-over-tcp/internal/tunnelproto"
+	"kot/internal/proxyutil"
+	"kot/internal/tunnelproto"
 )
 
 // Callbacks exposes stream lifecycle and error hooks matching socks5/vless inbounds.
@@ -58,9 +58,9 @@ func NewServer(listenAddr, username, password string, openStream func(ctx contex
 		DialContext:           s.dialTunnel,
 		DisableCompression:    true,
 		ForceAttemptHTTP2:     false,
-		MaxIdleConns:          128,
-		MaxIdleConnsPerHost:   16,
-		IdleConnTimeout:       60 * time.Second,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       15 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 	return s
@@ -132,7 +132,7 @@ func (s *Server) Close() error {
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !s.checkAuth(r) {
-		w.Header().Set("Proxy-Authenticate", `Basic realm="kcp-over-tcp"`)
+		w.Header().Set("Proxy-Authenticate", `Basic realm="kot"`)
 		http.Error(w, "Proxy Authentication Required", http.StatusProxyAuthRequired)
 		return
 	}

@@ -7,11 +7,11 @@ import (
 	"testing"
 	"time"
 
-	"kcp-over-tcp/internal/crypto"
-	"kcp-over-tcp/internal/firewall"
-	"kcp-over-tcp/internal/nfqueue"
-	"kcp-over-tcp/internal/packet"
-	"kcp-over-tcp/internal/rawlink"
+	"kot/internal/crypto"
+	"kot/internal/firewall"
+	"kot/internal/nfqueue"
+	"kot/internal/packet"
+	"kot/internal/rawlink"
 )
 
 type shareVerdictRec struct {
@@ -91,7 +91,7 @@ func TestSharePortKernelPassthroughAndHijack(t *testing.T) {
 		t.Fatalf("unauthenticated flow must not create active peer, got %d", srv.ActiveCount())
 	}
 
-	// 2. Authenticated multi-segment kcp-over-tcp ClientHello -> held until complete, then MarkShareHijack.
+	// 2. Authenticated multi-segment kot ClientHello -> held until complete, then MarkShareHijack.
 	cliTpl2, _ := doKernel3WHS(51002, 3000, 4000, true)
 	cliHS, chBytes, err := crypto.NewTLSClientHandshake(psk, 3000, 4000, crypto.TLSOptions{
 		Enabled:     true,

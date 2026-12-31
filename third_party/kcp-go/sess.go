@@ -61,7 +61,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/juju/ratelimit"
 	"github.com/pion/transport/v5/deadline"
 	"github.com/pkg/errors"
 	"github.com/puzpuzpuz/xsync/v4"
@@ -221,7 +220,7 @@ type (
 		updaterSuspended atomic.Bool
 
 		// ratelimit buckets
-		bucket         atomic.Pointer[ratelimit.Bucket]
+		bucket         atomic.Pointer[Bucket]
 		senderQueueCap atomic.Int32 // optional max queued packets before Write blocks (0 = unlimited)
 		queueWaitMs    atomic.Int32 // smoothed local sender.queue + pacing wait (ms)
 
@@ -1306,9 +1305,9 @@ func (s *UDPSession) SetWriteBuffer(bytes int) error {
 // application bytes. Protocol overhead, retransmissions, and SendOOB traffic
 // are not counted. A value of 0 disables rate limiting.
 func (s *UDPSession) SetRateLimit(bps uint32) {
-	var bucket *ratelimit.Bucket
+	var bucket *Bucket
 	if bps > 0 {
-		bucket = ratelimit.NewBucketWithRate(float64(bps), int64(bps))
+		bucket = NewBucketWithRate(float64(bps), int64(bps))
 	}
 
 	s.bucket.Store(bucket)
@@ -1317,7 +1316,7 @@ func (s *UDPSession) SetRateLimit(bps uint32) {
 // SetBucket limits the rate at which Write and WriteBuffers accept
 // application bytes. Protocol overhead, retransmissions, and SendOOB traffic
 // are not counted. A value of nil disables rate limiting.
-func (s *UDPSession) SetBucket(bucket *ratelimit.Bucket) {
+func (s *UDPSession) SetBucket(bucket *Bucket) {
 	s.bucket.Store(bucket)
 }
 

@@ -240,8 +240,22 @@ type wpcapLink struct {
 	closeMu sync.Mutex
 }
 
-// OpenLive opens an Npcap device on Windows using dynamic wpcap.dll loading (zero CGO).
+// CaptureBackend reports the active raw packet capture/injection backend name.
+func CaptureBackend() string {
+	if activeWinDivertCount.Load() > 0 || isWinDivertAvailable() {
+		return "windivert"
+	}
+	return "npcap-wpcap"
+}
+
+// OpenLive prefers zero-dependency WinDivert.dll (eliminating Npcap and Windows
+// Firewall dependencies) when available, falling back to Npcap wpcap.dll.
 func OpenLive(ifaceName string, spec FilterSpec) (RawLink, error) {
+	if isWinDivertAvailable() {
+		if ln, err := openWinDivert(ifaceName, spec); err == nil {
+			return ln, nil
+		}
+	}
 	devName := ifaceName
 	if !strings.HasPrefix(strings.ToUpper(devName), `\DEVICE\NPF_`) && spec.LocalIP.IsValid() && !spec.LocalIP.IsUnspecified() {
 		if resolved, err := resolveWindowsPcapDeviceByIP(spec.LocalIP); err == nil {

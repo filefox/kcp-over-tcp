@@ -8,20 +8,25 @@ import (
 	"sync/atomic"
 	"time"
 
-	"kcp-over-tcp/internal/crypto"
-	"kcp-over-tcp/internal/firewall"
-	"kcp-over-tcp/internal/packet"
-	"kcp-over-tcp/internal/rawlink"
+	"kot/internal/crypto"
+	"kot/internal/firewall"
+	"kot/internal/packet"
+	"kot/internal/rawlink"
+	"kot/pkg/transport"
 )
+
+var _ transport.ServerPacketConn = (*ServerConn)(nil)
 
 type ServerConfig struct {
 	Env                rawlink.NetEnv
 	ListenPort         uint16
-	ListenPorts        []uint16 // optional multi-port list (overrides ListenPort when non-empty)
-	DualStack          bool     // accept both IPv4 and IPv6 clients on listen port(s) and reply from pkt.DstIP
-	SharePort          bool     // share listen port(s) natively with an existing kernel TCP service (e.g. Caddy) via NFQUEUE
-	SharePorts         []uint16 // optional subset of ListenPorts in share_port mode; nil/empty means all ListenPorts
-	ShareDestroyOrphan bool     // tear down hijacked orphan kernel sockets via NETLINK_SOCK_DIAG SOCK_DESTROY
+	ListenPorts        []uint16            // optional multi-port list (overrides ListenPort when non-empty)
+	ListenPortRanges   []rawlink.PortRange // optional O(1) port intervals (combined with ListenPorts/ListenPort)
+	DualStack          bool                // accept both IPv4 and IPv6 clients on listen port(s) and reply from pkt.DstIP
+	SharePort          bool                // share listen port(s) natively with an existing kernel TCP service (e.g. Caddy) via NFQUEUE
+	SharePorts         []uint16            // optional subset of ListenPorts in share_port mode; nil/empty means all ListenPorts
+	SharePortRanges    []rawlink.PortRange // optional O(1) share_port intervals; nil/empty means all ListenPortRanges
+	ShareDestroyOrphan bool                // tear down hijacked orphan kernel sockets via NETLINK_SOCK_DIAG SOCK_DESTROY
 	ShareVerdict       func(packetID uint32, verdict uint32, mark uint32)
 	PSK                []byte
 	Cipher             string
@@ -99,18 +104,38 @@ type rxDecryptJob struct {
 	nowNs int64
 }
 
+type serverLinkBundle struct {
+	link  rawlink.RawLink
+	batch rawlink.BatchWriter
+	gso   rawlink.GSOBatchWriter
+}
+
+type serverPortConfig struct {
+	singlePort         bool
+	singleListenPort   uint16
+	listenRanges       []rawlink.PortRange
+	sharePort          bool
+	shareRanges        []rawlink.PortRange
+	shareDestroyOrphan bool
+	shareVerdict       func(uint32, uint32, uint32)
+}
+
+type serverRuntimeConfig struct {
+	psk               []byte
+	cipher            string
+	tls               crypto.TLSOptions
+	fallbackAddr      string
+	outboundInterface string
+}
+
 type ServerConn struct {
-	cfg              ServerConfig
-	singlePort       bool
-	singleListenPort uint16
-	listenPortSet    map[uint16]struct{}
-	sharePortSet     map[uint16]struct{}
-	link             rawlink.RawLink
-	linkBatch        rawlink.BatchWriter
-	linkGSO          rawlink.GSOBatchWriter
-	localAddr        *PeerAddr
-	localMTU         int
-	pool             *packet.FramePool
+	cfg       ServerConfig
+	portCfg   atomic.Pointer[serverPortConfig]
+	rtCfg     atomic.Pointer[serverRuntimeConfig]
+	linkSnap  atomic.Pointer[serverLinkBundle]
+	localAddr *PeerAddr
+	localMTU  int
+	pool      *packet.FramePool
 
 	mu            sync.RWMutex
 	pending       map[PeerKey]*pendingEntry
@@ -120,17 +145,171 @@ type ServerConn struct {
 	fallbackCount atomic.Int32
 	coarseNowNs   atomic.Int64
 
-	rxWorkers   []chan rxDecryptJob
-	rxInFlight  []atomic.Int32
-	rxCh        chan rxItem
-	readDL      *deadlineSignal
-	peerCloseFn atomic.Pointer[func(net.Addr)]
-	closeMu      sync.Mutex
-	closed       bool
-	closedAtomic atomic.Bool
-	readErr      error
-	onDead       atomic.Pointer[func(error)]
-	doneCh       chan struct{}
+	rxWorkers       []chan rxDecryptJob
+	rxInFlight      []atomic.Int32
+	rxCh            chan rxItem
+	readDL          *deadlineSignal
+	peerCloseFn     atomic.Pointer[func(net.Addr)]
+	datagramHandler atomic.Pointer[transport.DatagramHandler]
+	closeMu         sync.Mutex
+	closed          bool
+	closedAtomic    atomic.Bool
+	readErr         error
+	onDead          atomic.Pointer[func(error)]
+	doneCh          chan struct{}
+}
+
+func buildServerPortConfig(listenPort uint16, listenPorts []uint16, listenRanges []rawlink.PortRange, sharePorts []uint16, shareRanges []rawlink.PortRange, sharePort, shareDestroyOrphan bool, shareVerdict func(uint32, uint32, uint32)) (*serverPortConfig, uint16) {
+	var rawListen []rawlink.PortRange
+	rawListen = append(rawListen, listenRanges...)
+	for _, p := range listenPorts {
+		if p != 0 {
+			rawListen = append(rawListen, rawlink.PortRange{Start: p, End: p})
+		}
+	}
+	if len(rawListen) == 0 && listenPort != 0 {
+		rawListen = append(rawListen, rawlink.PortRange{Start: listenPort, End: listenPort})
+	}
+	normListen := rawlink.CoalescePortRanges(rawListen)
+	singlePort := len(normListen) == 1 && normListen[0].Start == normListen[0].End
+	var primaryPort uint16
+	if len(normListen) > 0 {
+		primaryPort = normListen[0].Start
+	}
+	var normShare []rawlink.PortRange
+	if sharePort && (len(sharePorts) > 0 || len(shareRanges) > 0) {
+		var rawShare []rawlink.PortRange
+		rawShare = append(rawShare, shareRanges...)
+		for _, p := range sharePorts {
+			if p != 0 {
+				rawShare = append(rawShare, rawlink.PortRange{Start: p, End: p})
+			}
+		}
+		normShare = rawlink.CoalescePortRanges(rawShare)
+	}
+	return &serverPortConfig{
+		singlePort:         singlePort,
+		singleListenPort:   primaryPort,
+		listenRanges:       normListen,
+		sharePort:          sharePort,
+		shareRanges:        normShare,
+		shareDestroyOrphan: shareDestroyOrphan,
+		shareVerdict:       shareVerdict,
+	}, primaryPort
+}
+
+func portInRanges(ranges []rawlink.PortRange, port uint16) bool {
+	for _, r := range ranges {
+		if port < r.Start {
+			return false
+		}
+		if port <= r.End {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *ServerConn) currentLink() *serverLinkBundle {
+	return s.linkSnap.Load()
+}
+
+func (s *ServerConn) writeLinkPacket(data []byte) error {
+	lb := s.linkSnap.Load()
+	if lb == nil || lb.link == nil {
+		return ErrConnClosed
+	}
+	return lb.link.WritePacketData(data)
+}
+
+func (s *ServerConn) currentPortCfg() *serverPortConfig {
+	return s.portCfg.Load()
+}
+
+func (s *ServerConn) currentRuntimeCfg() *serverRuntimeConfig {
+	return s.rtCfg.Load()
+}
+
+// UpdateRuntimeConfig atomically updates PSK, cipher, TLS options, fallback address,
+// and outbound interface for subsequent handshakes without disrupting active sessions.
+func (s *ServerConn) UpdateRuntimeConfig(psk []byte, cipher string, tlsOpts crypto.TLSOptions, fallbackAddr, outboundIface string) {
+	prev := s.rtCfg.Load()
+	if cipher == "" {
+		cipher = crypto.CipherAuto
+	}
+	if tlsOpts.Cipher == "" {
+		tlsOpts.Cipher = cipher
+	}
+	if tlsOpts.Flights == nil {
+		if prev != nil && prev.tls.Flights != nil {
+			tlsOpts.Flights = prev.tls.Flights
+		} else {
+			tlsOpts.Flights = crypto.NewTLSFlightStore()
+		}
+	}
+	pskCopy := append([]byte(nil), psk...)
+	next := &serverRuntimeConfig{
+		psk:               pskCopy,
+		cipher:            cipher,
+		tls:               tlsOpts,
+		fallbackAddr:      fallbackAddr,
+		outboundInterface: outboundIface,
+	}
+	s.rtCfg.Store(next)
+}
+
+// SwapListenConfig performs a Make-Before-Break replacement of the raw packet link
+// and listen/share port sets while keeping existing active sessions alive.
+func (s *ServerConn) SwapListenConfig(
+	newLink rawlink.RawLink,
+	listenPorts, sharedPorts []uint16,
+	sharePort, shareDestroyOrphan bool,
+	shareVerdict func(uint32, uint32, uint32),
+) {
+	s.SwapListenRangesConfig(newLink, listenPorts, nil, sharedPorts, nil, sharePort, shareDestroyOrphan, shareVerdict)
+}
+
+// SwapListenRangesConfig performs a Make-Before-Break replacement of the raw packet
+// link and O(1) listen/share port intervals while keeping active sessions alive.
+func (s *ServerConn) SwapListenRangesConfig(
+	newLink rawlink.RawLink,
+	listenPorts []uint16, listenRanges []rawlink.PortRange,
+	sharedPorts []uint16, sharedRanges []rawlink.PortRange,
+	sharePort, shareDestroyOrphan bool,
+	shareVerdict func(uint32, uint32, uint32),
+) {
+	s.closeMu.Lock()
+	if s.closed {
+		s.closeMu.Unlock()
+		if newLink != nil {
+			_ = newLink.Close()
+		}
+		return
+	}
+	pc, primaryPort := buildServerPortConfig(0, listenPorts, listenRanges, sharedPorts, sharedRanges, sharePort, shareDestroyOrphan, shareVerdict)
+	if primaryPort == 0 {
+		if prev := s.portCfg.Load(); prev != nil {
+			primaryPort = prev.singleListenPort
+		}
+	}
+	if newLink == nil {
+		s.portCfg.Store(pc)
+		s.closeMu.Unlock()
+		return
+	}
+	bw, _ := newLink.(rawlink.BatchWriter)
+	gso, _ := newLink.(rawlink.GSOBatchWriter)
+	newLB := &serverLinkBundle{link: newLink, batch: bw, gso: gso}
+	oldLB := s.linkSnap.Swap(newLB)
+	s.portCfg.Store(pc)
+	s.closeMu.Unlock()
+
+	if oldLB == nil || oldLB.link != newLink {
+		go s.readLoop(newLB)
+	}
+	if oldLB != nil && oldLB.link != nil && oldLB.link != newLink {
+		_ = oldLB.link.Close()
+	}
 }
 
 func ListenServer(link rawlink.RawLink, cfg ServerConfig) (*ServerConn, error) {
@@ -167,65 +346,44 @@ func ListenServer(link rawlink.RawLink, cfg ServerConfig) (*ServerConn, error) {
 		}
 	}
 
-	portSet := make(map[uint16]struct{})
-	for _, p := range cfg.ListenPorts {
-		if p != 0 {
-			portSet[p] = struct{}{}
-		}
-	}
-	if len(portSet) == 0 && cfg.ListenPort != 0 {
-		portSet[cfg.ListenPort] = struct{}{}
-	}
-	singlePort := len(portSet) == 1
-	var primaryPort uint16
-	for p := range portSet {
-		if primaryPort == 0 || p < primaryPort {
-			primaryPort = p
-		}
-	}
+	pc, primaryPort := buildServerPortConfig(cfg.ListenPort, cfg.ListenPorts, cfg.ListenPortRanges, cfg.SharePorts, cfg.SharePortRanges, cfg.SharePort, cfg.ShareDestroyOrphan, cfg.ShareVerdict)
 	if cfg.ListenPort == 0 {
 		cfg.ListenPort = primaryPort
-	}
-	var shareSet map[uint16]struct{}
-	if cfg.SharePort && len(cfg.SharePorts) > 0 {
-		shareSet = make(map[uint16]struct{}, len(cfg.SharePorts))
-		for _, p := range cfg.SharePorts {
-			if p != 0 {
-				shareSet[p] = struct{}{}
-			}
-		}
 	}
 
 	bw, _ := link.(rawlink.BatchWriter)
 	gso, _ := link.(rawlink.GSOBatchWriter)
+	initLB := &serverLinkBundle{link: link, batch: bw, gso: gso}
 	initActive := make(map[PeerKey]*activePeer)
 	s := &ServerConn{
-		cfg:              cfg,
-		singlePort:       singlePort,
-		singleListenPort: primaryPort,
-		listenPortSet:    portSet,
-		sharePortSet:     shareSet,
-		link:             link,
-		linkBatch:        bw,
-		linkGSO:          gso,
-		localAddr:        NewPeerAddr(cfg.Env.LocalIP, primaryPort),
-		localMTU:         detectLocalInterfaceMTU(cfg.Env.InterfaceName),
-		pool:             packet.NewFramePool(),
-		pending:          make(map[PeerKey]*pendingEntry),
-		active:           make(map[PeerKey]*activePeer),
-		fallbacks:        make(map[PeerKey]*fallbackPeer),
-		rxWorkers:        workers,
-		rxInFlight:       inFlight,
-		rxCh:             make(chan rxItem, 8192),
-		readDL:           newDeadlineSignal(),
-		doneCh:           make(chan struct{}),
+		cfg:       cfg,
+		localAddr: NewPeerAddr(cfg.Env.LocalIP, primaryPort),
+		localMTU:  detectLocalInterfaceMTU(cfg.Env.InterfaceName),
+		pool:      packet.NewFramePool(),
+		pending:   make(map[PeerKey]*pendingEntry),
+		active:    make(map[PeerKey]*activePeer),
+		fallbacks: make(map[PeerKey]*fallbackPeer),
+		rxWorkers: workers,
+		rxInFlight: inFlight,
+		rxCh:      make(chan rxItem, 8192),
+		readDL:    newDeadlineSignal(),
+		doneCh:    make(chan struct{}),
 	}
+	s.portCfg.Store(pc)
+	s.rtCfg.Store(&serverRuntimeConfig{
+		psk:               append([]byte(nil), cfg.PSK...),
+		cipher:            cfg.Cipher,
+		tls:               cfg.TLS,
+		fallbackAddr:      cfg.FallbackAddr,
+		outboundInterface: cfg.OutboundInterface,
+	})
+	s.linkSnap.Store(initLB)
 	s.activeSnap.Store(&initActive)
 	s.coarseNowNs.Store(time.Now().UnixNano())
 	for i, ch := range s.rxWorkers {
 		go s.rxWorkerLoop(i, ch)
 	}
-	go s.readLoop()
+	go s.readLoop(initLB)
 	go s.gcLoop()
 	return s, nil
 }
@@ -247,17 +405,17 @@ func (s *ServerConn) ActiveCount() int {
 // SetTLSFlights atomically updates the sampled real-site TLS 1.3 ServerHello flight
 // shapes used when answering authenticated TLS-camouflaged clients.
 func (s *ServerConn) SetTLSFlights(profiles []crypto.TLSFlightProfile) {
-	if s.cfg.TLS.Flights != nil {
-		s.cfg.TLS.Flights.Set(profiles)
+	if rc := s.currentRuntimeCfg(); rc != nil && rc.tls.Flights != nil {
+		rc.tls.Flights.Set(profiles)
 	}
 }
 
 // TLSFlightCount returns the number of active sampled ServerHello flight profiles.
 func (s *ServerConn) TLSFlightCount() int {
-	if s.cfg.TLS.Flights == nil {
-		return 0
+	if rc := s.currentRuntimeCfg(); rc != nil && rc.tls.Flights != nil {
+		return rc.tls.Flights.Count()
 	}
-	return s.cfg.TLS.Flights.Count()
+	return 0
 }
 
 func (s *ServerConn) PeerMAC(key PeerKey) ([6]byte, bool) {
@@ -280,15 +438,35 @@ func (s *ServerConn) publishActiveLocked() {
 
 func (s *ServerConn) lookupActive(key PeerKey) *activePeer {
 	snap := s.activeSnap.Load()
-	return (*snap)[key]
+	if ap := (*snap)[key]; ap != nil {
+		return ap
+	}
+	if key.LocalPort != 0 {
+		return (*snap)[PeerKey{IP: key.IP, Port: key.Port}]
+	}
+	return nil
+}
+
+func (s *ServerConn) lookupActiveWithLocal(key PeerKey, localPort uint16) *activePeer {
+	snap := s.activeSnap.Load()
+	if ap := (*snap)[key]; ap != nil {
+		return ap
+	}
+	if key.LocalPort != 0 {
+		return (*snap)[PeerKey{IP: key.IP, Port: key.Port}]
+	}
+	if localPort != 0 {
+		return (*snap)[PeerKey{IP: key.IP, Port: key.Port, LocalPort: localPort}]
+	}
+	return nil
 }
 
 func (s *ServerConn) matchesListenPort(port uint16) bool {
-	if s.singlePort {
-		return port == s.singleListenPort
+	pc := s.currentPortCfg()
+	if pc.singlePort {
+		return port == pc.singleListenPort
 	}
-	_, ok := s.listenPortSet[port]
-	return ok
+	return portInRanges(pc.listenRanges, port)
 }
 
 func (s *ServerConn) matchesLocalIP(ip netip.Addr) bool {
@@ -302,25 +480,25 @@ func (s *ServerConn) matchesLocalIP(ip netip.Addr) bool {
 }
 
 func (s *ServerConn) isSharePort(port uint16) bool {
-	if !s.cfg.SharePort {
+	pc := s.currentPortCfg()
+	if !pc.sharePort {
 		return false
 	}
-	if len(s.sharePortSet) == 0 {
+	if len(pc.shareRanges) == 0 {
 		return true
 	}
-	_, ok := s.sharePortSet[port]
-	return ok
+	return portInRanges(pc.shareRanges, port)
 }
 
 func (s *ServerConn) peerKey(ip netip.Addr, port, localPort uint16) PeerKey {
-	if s.singlePort {
+	if s.currentPortCfg().singlePort {
 		return PeerKey{IP: ip, Port: port}
 	}
 	return PeerKey{IP: ip, Port: port, LocalPort: localPort}
 }
 
 func (s *ServerConn) peerAddr(ip netip.Addr, port, localPort uint16) *PeerAddr {
-	if s.singlePort {
+	if s.currentPortCfg().singlePort {
 		return NewPeerAddr(ip, port)
 	}
 	return NewPeerAddrWithLocal(ip, port, localPort)
@@ -334,14 +512,14 @@ func (s *ServerConn) effectiveLocalMSS(isV6 bool, kernelMSS uint16) uint16 {
 	return m
 }
 
-func (s *ServerConn) readLoop() {
+func (s *ServerConn) readLoop(lb *serverLinkBundle) {
 	var parsed packet.ParsedFrame
 	var pktCount uint32
 	nowNs := time.Now().UnixNano()
 	s.coarseNowNs.Store(nowNs)
-	exitErr := readPacketLoopErr(s.link, func(raw []byte) {
+	exitErr := readPacketLoopErr(lb.link, func(raw []byte) {
 		err := packet.ParseFrameDataFast(raw, s.cfg.VerifyChecksum, &parsed)
-		if err != nil && !(s.cfg.SharePort && errors.Is(err, packet.ErrBadTCPChecksum)) {
+		if err != nil && !(s.currentPortCfg().sharePort && errors.Is(err, packet.ErrBadTCPChecksum)) {
 			return
 		}
 		isShareSYNACK := s.isSharePort(parsed.SrcPort) &&
@@ -370,20 +548,24 @@ func (s *ServerConn) readLoop() {
 		}
 		s.handleFrame(&parsed, nowNs)
 	})
-	unexpected := false
-	s.closeMu.Lock()
-	if !s.closed {
-		unexpected = true
-		if exitErr == nil {
-			exitErr = ErrConnClosed
+	// Only shut down the ServerConn when the currently active link exits;
+	// closing a replaced link after SwapListenConfig must leave ServerConn running.
+	if s.linkSnap.Load() == lb {
+		unexpected := false
+		s.closeMu.Lock()
+		if !s.closed {
+			unexpected = true
+			if exitErr == nil {
+				exitErr = ErrConnClosed
+			}
+			s.readErr = exitErr
 		}
-		s.readErr = exitErr
-	}
-	s.closeMu.Unlock()
-	_ = s.Close()
-	if unexpected {
-		if fnPtr := s.onDead.Load(); fnPtr != nil && *fnPtr != nil {
-			go (*fnPtr)(exitErr)
+		s.closeMu.Unlock()
+		_ = s.Close()
+		if unexpected {
+			if fnPtr := s.onDead.Load(); fnPtr != nil && *fnPtr != nil {
+				go (*fnPtr)(exitErr)
+			}
 		}
 	}
 }
@@ -421,7 +603,7 @@ func (s *ServerConn) handleFrame(pkt *packet.ParsedFrame, nowNs int64) {
 
 	if len(pkt.Payload) == 0 {
 		// Pure ACK: refresh active peer lastSeen if known.
-		if ap := s.lookupActive(key); ap != nil {
+		if ap := s.lookupActiveWithLocal(key, pkt.DstPort); ap != nil {
 			ap.lastSeen.Store(nowNs)
 		}
 		return
@@ -429,7 +611,7 @@ func (s *ServerConn) handleFrame(pkt *packet.ParsedFrame, nowNs int64) {
 
 	// Dual-mode active peer dispatch: inspect the authenticated peer's negotiated
 	// framing mode rather than requiring strict server-side TLS config parity.
-	if ap := s.lookupActive(key); ap != nil {
+	if ap := s.lookupActiveWithLocal(key, pkt.DstPort); ap != nil {
 		if ap.tsEnabled.Load() {
 			updatePeerTS(&ap.peerTSVal, pkt.Options)
 		}
@@ -516,7 +698,7 @@ func (s *ServerConn) notifyPeerClose(addr net.Addr) {
 
 func (s *ServerConn) gcLoop() {
 	interval := s.cfg.PendingTimeout / 2
-	if s.cfg.SharePort && interval > 100*time.Millisecond {
+	if s.currentPortCfg().sharePort && interval > 100*time.Millisecond {
 		interval = 100 * time.Millisecond
 	}
 	if interval < 20*time.Millisecond {
@@ -592,9 +774,9 @@ func (s *ServerConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if peer == nil {
 		return 0, ErrUnknownPeer
 	}
-	n, err := peer.writeSinglePacket(s.pool, peer.cipher, s.link.WritePacketData, p, len(s.rxCh), cap(s.rxCh), func(error) {
+	n, err := peer.writeSinglePacket(s.pool, peer.cipher, s.writeLinkPacket, p, len(s.rxCh), cap(s.rxCh), func(error) {
 		s.mu.Lock()
-		delete(s.active, key)
+		delete(s.active, peer.key)
 		s.publishActiveLocked()
 		s.mu.Unlock()
 	})
@@ -633,13 +815,15 @@ func (s *ServerConn) SetOnDead(fn func(error)) {
 
 func (s *ServerConn) Close() error {
 	var flushPass []nfqHeldPkt
-	var closeLink bool
+	var activeLink rawlink.RawLink
 	s.closeMu.Lock()
 	if !s.closed {
 		s.closed = true
 		s.closedAtomic.Store(true)
-		closeLink = s.link != nil
 		close(s.doneCh)
+		if lb := s.linkSnap.Load(); lb != nil && lb.link != nil {
+			activeLink = lb.link
+		}
 		s.mu.Lock()
 		for _, fp := range s.fallbacks {
 			fp.close()
@@ -656,8 +840,8 @@ func (s *ServerConn) Close() error {
 		s.mu.Unlock()
 	}
 	s.closeMu.Unlock()
-	if closeLink {
-		_ = s.link.Close()
+	if activeLink != nil {
+		_ = activeLink.Close()
 	}
 	if len(flushPass) > 0 {
 		s.releaseHeldNFQ(flushPass, firewall.MarkSharePass)
@@ -684,7 +868,13 @@ func (s *ServerConn) activePeerByAddr(addr net.Addr) *activePeer {
 		return nil
 	}
 	key := PeerKey{IP: pa.IP.Unmap(), Port: pa.Port, LocalPort: pa.LocalPort}
-	return (*snap)[key]
+	if ap := (*snap)[key]; ap != nil {
+		return ap
+	}
+	if key.LocalPort != 0 {
+		return (*snap)[PeerKey{IP: key.IP, Port: key.Port}]
+	}
+	return nil
 }
 
 // PeerMSS returns the TCP MSS observed in addr's SYN packet (0 if unavailable).
@@ -703,7 +893,7 @@ func (s *ServerConn) SafeKCPMTU(addr net.Addr, fecEnabled bool) int {
 	if peer == nil {
 		return 0
 	}
-	tlsMode := s.cfg.TLS.Enabled
+	tlsMode := s.currentRuntimeCfg().tls.Enabled
 	if peer.cipher != nil {
 		tlsMode = peer.cipher.IsTLSMode()
 	}
@@ -761,4 +951,61 @@ func (s *ServerConn) SetReadDeadline(t time.Time) error {
 
 func (s *ServerConn) SetWriteDeadline(t time.Time) error {
 	return nil
+}
+
+// Capabilities reports Fake-TCP server transport capabilities.
+func (s *ServerConn) Capabilities() transport.Capabilities {
+	name := "faketcp-l2"
+	if s.cfg.Env.IsLayer3 {
+		name = "faketcp-l3"
+	}
+	return transport.Capabilities{
+		Name:              name,
+		Reliable:          false,
+		SupportsPortHop:   false,
+		SupportsDatagram:  true,
+		RequiresPrivilege: true,
+		MaxPayloadMTU:     packet.MaxTLSPlaintextLen - 1,
+	}
+}
+
+// SetDatagramHandler registers the callback receiving decrypted native datagrams.
+func (s *ServerConn) SetDatagramHandler(fn transport.DatagramHandler) {
+	if fn == nil {
+		s.datagramHandler.Store(nil)
+		return
+	}
+	s.datagramHandler.Store(&fn)
+}
+
+// WriteDatagram encrypts and transmits a typed native datagram to peer addr bypassing KCP/smux.
+func (s *ServerConn) WriteDatagram(addr net.Addr, frameKind byte, payload []byte) (int, error) {
+	pa, ok := addr.(*PeerAddr)
+	if !ok {
+		return 0, ErrUnknownPeer
+	}
+	key := pa.Key()
+	peer := s.lookupActive(key)
+	if peer == nil {
+		return 0, ErrUnknownPeer
+	}
+	n, err := peer.writeSingleTypedPacket(s.pool, peer.cipher, s.writeLinkPacket, frameKind, payload, len(s.rxCh), cap(s.rxCh), func(error) {
+		s.mu.Lock()
+		delete(s.active, key)
+		s.publishActiveLocked()
+		s.mu.Unlock()
+	})
+	if err == nil && s.cfg.Hooks.OnTx != nil {
+		s.cfg.Hooks.OnTx(n)
+	}
+	return n, err
+}
+
+// SetPeerWirePayloadCap updates the adaptive wire-length cap used by small-TLS coalescing for peer addr.
+func (s *ServerConn) SetPeerWirePayloadCap(addr net.Addr, maxWire int) {
+	peer := s.activePeerByAddr(addr)
+	if peer == nil {
+		return
+	}
+	peer.SetWirePayloadCap(maxWire)
 }

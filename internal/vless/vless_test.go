@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"kcp-over-tcp/internal/config"
-	"kcp-over-tcp/internal/socks5"
+	"kot/internal/config"
+	"kot/internal/socks5"
 )
 
 func buildVLESSHeader(t *testing.T, uuidStr string, cmd byte, host string, port uint16) []byte {

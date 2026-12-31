@@ -1,8 +1,20 @@
-//go:build !linux && !windows && !darwin && (!pcap || !cgo)
+//go:build !linux && !windows && !(darwin && !ios)
 
 package rawlink
 
-// OpenLive delegates to OpenPcap on non-Linux platforms (or returns stub error when built without pcap).
-func OpenLive(ifaceName string, spec FilterSpec) (RawLink, error) {
-	return OpenPcap(ifaceName, spec.BPFString())
+import (
+	"fmt"
+	"runtime"
+
+	"kot/pkg/transport"
+)
+
+// OpenLive returns ErrPrivilegeUnavailable on platforms without a pure-Go raw packet backend (such as iOS).
+func OpenLive(_ string, _ FilterSpec) (RawLink, error) {
+	return nil, fmt.Errorf("%w: rawlink capture unsupported on %s", transport.ErrPrivilegeUnavailable, runtime.GOOS)
+}
+
+// CaptureBackend reports the active raw packet capture/injection backend name.
+func CaptureBackend() string {
+	return "unsupported"
 }

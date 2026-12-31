@@ -88,6 +88,18 @@ func evalBPF(prog []bpfInsn, pkt []byte) bool {
 			} else {
 				pc += int(ins.Jf)
 			}
+		case bpfJMP | bpfJGT | bpfK:
+			if a > ins.K {
+				pc += int(ins.Jt)
+			} else {
+				pc += int(ins.Jf)
+			}
+		case bpfJMP | bpfJGE | bpfK:
+			if a >= ins.K {
+				pc += int(ins.Jt)
+			} else {
+				pc += int(ins.Jf)
+			}
 		case bpfJMP | bpfJSET | bpfK:
 			if (a & ins.K) != 0 {
 				pc += int(ins.Jt)
@@ -420,5 +432,68 @@ func TestBuildFlowBPFMultiPortServer(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestBuildFlowBPFO1PortRanges(t *testing.T) {
+	cliV4 := netip.MustParseAddr("1.2.3.4")
+	srvV4 := netip.MustParseAddr("10.0.0.1")
+	cliV6 := netip.MustParseAddr("2001:db8::1")
+	srvV6 := netip.MustParseAddr("2001:db8::2")
+	ranges := []PortRange{{Start: 443, End: 443}, {Start: 40000, End: 45000}}
+
+	for _, tc := range []struct {
+		name string
+		spec FilterSpec
+	}{
+		{"dual-stack", FilterSpec{IsServer: true, DualStack: true, LocalIP: netip.IPv6Unspecified(), PortRanges: ranges}},
+		{"share-port", FilterSpec{IsServer: true, DualStack: true, SharePort: true, LocalIP: netip.IPv6Unspecified(), PortRanges: ranges}},
+		{"v4-server", FilterSpec{IsServer: true, LocalIP: srvV4, PortRanges: ranges}},
+		{"v6-server", FilterSpec{IsServer: true, LocalIP: srvV6, PortRanges: ranges}},
+	} {
+		prog := buildFlowBPF(tc.spec)
+		if len(prog) > 40 {
+			t.Fatalf("%s: expected O(1) BPF program (<40 insns), got %d", tc.name, len(prog))
+		}
+		for i, insn := range prog {
+			if insn.Code&(0x07) == bpfJMP {
+				if i+1+int(insn.Jt) >= len(prog) || i+1+int(insn.Jf) >= len(prog) {
+					t.Fatalf("%s: jump out of bounds at %d", tc.name, i)
+				}
+			}
+		}
+		isV4 := tc.name != "v6-server"
+		isV6 := tc.name != "v4-server"
+		for _, acceptPort := range []uint16{443, 40000, 42500, 45000} {
+			if isV4 && !evalBPF(prog, makeFakeEthTCP(cliV4, srvV4, 51234, acceptPort)) {
+				t.Fatalf("%s: rejected v4 port %d", tc.name, acceptPort)
+			}
+			if isV6 && !evalBPF(prog, makeFakeEthTCP(cliV6, srvV6, 51234, acceptPort)) {
+				t.Fatalf("%s: rejected v6 port %d", tc.name, acceptPort)
+			}
+		}
+		for _, rejectPort := range []uint16{444, 39999, 45001} {
+			if isV4 && evalBPF(prog, makeFakeEthTCP(cliV4, srvV4, 51234, rejectPort)) {
+				t.Fatalf("%s: accepted v4 port %d", tc.name, rejectPort)
+			}
+			if isV6 && evalBPF(prog, makeFakeEthTCP(cliV6, srvV6, 51234, rejectPort)) {
+				t.Fatalf("%s: accepted v6 port %d", tc.name, rejectPort)
+			}
+		}
+		if !strings.Contains(tc.spec.BPFString(), "portrange 40000-45000") {
+			t.Fatalf("%s: BPFString missing portrange: %s", tc.name, tc.spec.BPFString())
+		}
+	}
+
+	// Client peer range matching (IPv4 + IPv6)
+	cliSpecV4 := FilterSpec{LocalIP: cliV4, Peers: []RemotePeer{{RemoteIP: srvV4, Port: 40000, PortEnd: 45000}}}
+	cliProgV4 := buildFlowBPF(cliSpecV4)
+	if !evalBPF(cliProgV4, makeFakeEthTCP(srvV4, cliV4, 42500, 51234)) || evalBPF(cliProgV4, makeFakeEthTCP(srvV4, cliV4, 39999, 51234)) {
+		t.Fatalf("client v4 range filter mismatch")
+	}
+	cliSpecV6 := FilterSpec{LocalIP: cliV6, Peers: []RemotePeer{{RemoteIP: srvV6, Port: 40000, PortEnd: 45000}}}
+	cliProgV6 := buildFlowBPF(cliSpecV6)
+	if !evalBPF(cliProgV6, makeFakeEthTCP(srvV6, cliV6, 42500, 51234)) || evalBPF(cliProgV6, makeFakeEthTCP(srvV6, cliV6, 45001, 51234)) {
+		t.Fatalf("client v6 range filter mismatch")
 	}
 }

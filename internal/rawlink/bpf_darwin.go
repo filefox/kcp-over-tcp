@@ -1,4 +1,4 @@
-//go:build darwin
+//go:build darwin && !ios
 
 package rawlink
 
@@ -16,7 +16,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// macOS raw link (DEMO): pure-Go bpf(4) capture + injection via /dev/bpfN.
+// macOS raw link: pure-Go bpf(4) capture + injection via /dev/bpfN (validated on Apple Silicon).
 // No libpcap / CGO required, so the binary cross-compiles with CGO_ENABLED=0.
 
 // Compile-time guard: the record parser offsets must match the kernel struct bpf_hdr.
@@ -39,6 +39,11 @@ type bpfLink struct {
 	readMu  sync.Mutex
 	closeMu sync.RWMutex
 	closed  atomic.Bool
+}
+
+// CaptureBackend reports the active raw packet capture/injection backend name.
+func CaptureBackend() string {
+	return "darwin-bpf"
 }
 
 // OpenLive opens a /dev/bpfN device bound to ifaceName with an in-kernel

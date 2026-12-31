@@ -1,56 +1,99 @@
-# KCP-over-FakeTCP Client Configuration Example
+# kot v3.0.0 Client Configuration Example
+# Tip: Only psk + server_addr are required; all optimal defaults below apply automatically.
 mode: client
 psk: "change-this-to-a-strong-random-pre-shared-key"
 
 # AEAD cipher: "auto" (recommended), "aes-128-gcm", "aes-256-gcm", or "chacha20-poly1305"
 cipher: auto
 
-# Server IPv4 or bracketed IPv6 address and Fake-TCP port (e.g. "203.0.113.10:443" or "[2001:db8::10]:443")
-server_addr: "203.0.113.10:443"
-# Optional extra server ports/ranges for multi-port ECMP quality hunting (e.g. ["40443"] or ["40443-40450"])
-# server_ports: ["40443"]
+# Client transport selection (default "auto"):
+#   "auto"    - Happy Eyeballs v3: uses Fake-TCP when privileged, falls back seamlessly to
+#               zero-privilege udp-h3masq -> xhttp with zero errors and no firewall changes
+#   "faketcp" - strict Tier-1 Fake-TCP (requires root/CAP_NET_RAW on Linux, WinDivert/Npcap on Windows, sudo on macOS)
+#   "udp"     - zero-privilege Tier-2 UDP/HTTP3-Masquerade (ML-KEM-768 PQ + in-place HopPort)
+#   "xhttp"   - zero-privilege Tier-3 XHTTP split-stream (bypasses KCP/FEC)
+transport: auto
 
-# Optional manual overrides (leave empty for automatic route/ARP discovery)
+# Server IPv4, bracketed IPv6, or domain (default port :443 if omitted)
+server_addr: "203.0.113.10:443"
+# Optional extra server ports or O(1) large ranges for multi-port quality hunting & smooth port hopping
+# server_ports: ["40443", "40000-45000"]
+
+# Optional smooth port hopping across server_ports (enabled by default when multiple ports are configured)
+# port_hop:
+#   enabled: true
+#   min_interval: 20s
+#   max_interval: 45s
+#   max_bytes_mb: 128
+
+# Optional native zero-HoL UDP datagram channel (enabled by default; auto-falls back to CmdUDP if unnegotiated)
+# datagram:
+#   enabled: true
+#   fec: auto                  # "auto" (default), "on", or "off"
+
+# Optional runtime packet-size drop-window & split-route shaping (enabled by default)
+# drop_window:
+#   enabled: true
+
+# Optional Tier-2 zero-privilege UDP/HTTP3-Masquerade settings
+# udp:
+#   obfuscate: ""              # optional XOR seed; "auto" derives from psk
+
+# Optional Tier-3 zero-privilege XHTTP split-stream settings
+# xhttp:
+#   path: "/api/v2/stream"
+#   host: ""                   # optional Host/SNI override (defaults to tls.sni)
+#   proxy: ""                  # optional HTTP/HTTPS/SOCKS5 proxy URL (falls back to HTTP(S)_PROXY env)
+#   insecure_skip_verify: true # inner X25519+PSK AEAD authenticates both peers
+#   plain_http: false
+#   # Optional Cloudflare wildcard Worker dynamic origin routing (Tier-3 XHTTP only; see docs/cloudflare-xhttp.md)
+#   cf_dynamic:
+#     enabled: false           # true routes Tier-3 XHTTP via Cloudflare wildcard Worker
+#     domain: ""               # wildcard base domain managed on Cloudflare (e.g. "example.com")
+#     auth_token: ""           # required shared HMAC secret (separate from psk; prevents open-proxy abuse)
+#     auth_header: "X-Client-Signature" # optional custom neutral header name
+#     host_format: "masked"    # "masked" (default, keyed 8-hex opaque label) or "dashed" (a-b-c-d)
+#     # Optional Cloudflare preferred edge IP(s) / domain(s) (accepts IPv4, IPv6, or domain, optional :port)
+#     preferred_ips: []        # e.g. ["104.16.132.229", "172.64.155.209", "cf.example.com:443"]
+#     auto_select_ip: true     # race parallel TCP+TLS handshake across preferred_ips and cache fastest for 5m
+#     # Optional multi-domain pool across multiple Cloudflare accounts for daily Worker quota (429) failover.
+#     # Entries may be bare domain strings (inheriting fields above) or objects with per-domain overrides:
+#     # domains:
+#     #   - domain: "acct1.example.com"
+#     #     auth_token: "token-1"
+#     #   - domain: "acct2.example.com"
+#     #     auth_token: "token-2"
+
+# Optional manual overrides (leave empty for automatic route/ARP discovery; Fake-TCP only)
 interface: ""
 local_ip: ""
 gateway_mac: ""
-
-# Verify incoming IPv4/IPv6/TCP checksums (set false only when testing NIC checksum offload quirks)
 verify_checksum: true
 
 # NAT keepalive interval, tunnel pool size, and adaptive single-stream multi-pipe striping
 keepalive_interval: 20s
 conn_num: 1
-# stripe_conns defaults to "auto" (1..8 parallel KCP pipes selected automatically from live packet loss,
-# RTT, and bandwidth utilization, with bidirectional Express lane isolation; pin 1 to disable or 2-8 for a fixed count).
 stripe_conns: auto
 
-# Post-quantum hybrid TLS 1.3 (X25519MLKEM768) camouflage (requires v2.0.0+ server; v1.x servers are not supported)
+# Post-quantum hybrid TLS 1.3 (X25519MLKEM768) camouflage (defaults to true in v3.0.0)
 tls:
   enabled: true
   sni: "www.microsoft.com"
   alpn: ["h2", "http/1.1"]
-  # Browser fingerprint preset: chrome (Chrome 155, default), firefox (Firefox 148), safari (Safari 26.3)
-  fingerprint: chrome
+  fingerprint: chrome          # chrome (Chrome 155 / QUICChrome_146), firefox (Firefox 148), safari (Safari 26.3)
 
 kcp:
-  # Preset: brutal (recommended), fast3, fast2 (default), fast, normal
+  # Preset: brutal (default in v3.0.0), fast3, fast2, fast, normal
   mode: brutal
-  # Must fit Ethernet 1500B MTU minus IP+TCP+AEAD (IPv4 <=1435B / <=1423B with TLS+FEC; IPv6 <=1415B / <=1403B with TLS+FEC)
   mtu: 1350
-  sndwnd: 4096
-  rcvwnd: 4096
-  # Reed-Solomon FEC (0/0 disables FEC; auto_fec defaults to true and prunes unused parity shards under low loss)
+  sndwnd: 8192
+  rcvwnd: 8192
   data_shards: 10
   parity_shards: 3
   auto_fec: true
-  # Brutal Ethernet wire-rate budget in Mbps (shared per remote IP across striped pipes; 0 disables wire pacing)
   bandwidth_mbps: 250
-  # Hybrid BBR/Brutal auto-tuning (default true in brutal mode): probes upward from bandwidth_mbps up to max_bandwidth_mbps
-  # on clean high-BDP routes and backs off monotonically at policer knees; set false to pin bandwidth_mbps
   auto_tune: true
-  # max_bandwidth_mbps: 1000   # optional auto_tune probe ceiling (negotiated with the peer as min(server, client))
-  # Optional asymmetric RX/TX probe ceilings (each clamped by max_bandwidth_mbps and negotiated per direction)
+  # max_bandwidth_mbps: 1000
   # max_down_bandwidth_mbps: 1000
   # max_up_bandwidth_mbps: 100
   brutal_max_loss: 0.50
@@ -58,7 +101,6 @@ kcp:
 
 socks5:
   listen: "127.0.0.1:1080"
-  # Optional RFC 1929 authentication (leave both empty for no-auth)
   username: ""
   password: ""
 

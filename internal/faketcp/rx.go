@@ -8,9 +8,9 @@ import (
 
 	"golang.org/x/net/ipv4"
 
-	"kcp-over-tcp/internal/crypto"
-	"kcp-over-tcp/internal/packet"
-	"kcp-over-tcp/internal/rawlink"
+	"kot/internal/crypto"
+	"kot/internal/packet"
+	"kot/internal/rawlink"
 )
 
 // readPacketLoop consumes frames from link until an error/EOF occurs, preferring
@@ -208,7 +208,7 @@ func readBatchFromCh(
 }
 
 // decryptCoalescedFrames splits a NIC-GRO or small-batch-coalesced payload into
-// individual frames and decrypts each one using cipher.OpenInto.
+// individual frames and decrypts each one using cipher.OpenTypedInto.
 // Returns (splitOK, deliveredAny).
 func decryptCoalescedFrames(
 	pool *packet.FramePool,
@@ -216,7 +216,7 @@ func decryptCoalescedFrames(
 	payload []byte,
 	seq uint32,
 	tlsMode bool,
-	onPlain func(endSeq uint32, buf *[packet.MaxFrameSize]byte, n int),
+	onPlain func(endSeq uint32, buf *[packet.MaxFrameSize]byte, n int, frameKind byte),
 	onKeepalive func(isPing bool),
 ) (splitOK, delivered bool) {
 	var subBuf [64][]byte
@@ -230,7 +230,7 @@ func decryptCoalescedFrames(
 			break
 		}
 		sb := pool.Get()
-		pl, serr := cipher.OpenInto(sb[:], sub)
+		pl, kind, serr := cipher.OpenTypedInto(sb[:], sub)
 		if serr != nil {
 			pool.Put(sb)
 			if errors.Is(serr, crypto.ErrV2KeepalivePing) || errors.Is(serr, crypto.ErrV2KeepalivePong) {
@@ -243,7 +243,7 @@ func decryptCoalescedFrames(
 		}
 		delivered = true
 		subSeq += uint32(len(sub))
-		onPlain(subSeq, sb, len(pl))
+		onPlain(subSeq, sb, len(pl), kind)
 	}
 	return true, delivered
 }

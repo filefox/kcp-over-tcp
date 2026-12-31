@@ -1,7 +1,11 @@
 # Binaries
+/kot
+/kot.exe
+/kot-lite
 /kcp-over-tcp
 /kcp-over-tcp.exe
 /bin/
+/dist/
 
 # IDE & OS
 .DS_Store

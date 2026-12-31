@@ -10,10 +10,13 @@ import (
 	"sync/atomic"
 	"time"
 
-	"kcp-over-tcp/internal/crypto"
-	"kcp-over-tcp/internal/packet"
-	"kcp-over-tcp/internal/rawlink"
+	"kot/internal/crypto"
+	"kot/internal/packet"
+	"kot/internal/rawlink"
+	"kot/pkg/transport"
 )
+
+var _ transport.PacketSession = (*ClientConn)(nil)
 
 type ClientConfig struct {
 	Env               rawlink.NetEnv
@@ -75,7 +78,9 @@ type ClientConn struct {
 	localMTU           int
 	stackProfile       tcpStackProfile
 
-	rxCh            chan rxItem
+	curGatewayMAC      atomic.Uint64
+	datagramHandler    atomic.Pointer[transport.DatagramHandler]
+	rxCh               chan rxItem
 	readDL          *deadlineSignal
 	closeMu         sync.Mutex
 	closeNoticeSent atomic.Bool
@@ -138,7 +143,57 @@ func normalizeClientConfig(cfg ClientConfig) ClientConfig {
 	return cfg
 }
 
+type dstMACWriter struct {
+	sess   *tcpSession
+	write  func([]byte) error
+	strict func([]byte) error
+	batch  rawlink.BatchWriter
+	gso    rawlink.GSOBatchWriter
+}
+
+func (w *dstMACWriter) writePacket(data []byte) error {
+	w.sess.applyDstMAC(data)
+	return w.write(data)
+}
+
+func (w *dstMACWriter) writePacketStrict(data []byte) error {
+	w.sess.applyDstMAC(data)
+	if w.strict != nil {
+		return w.strict(data)
+	}
+	return w.write(data)
+}
+
+func (w *dstMACWriter) WritePacketBatch(frames [][]byte) (int, error) {
+	for _, f := range frames {
+		w.sess.applyDstMAC(f)
+	}
+	return w.batch.WritePacketBatch(frames)
+}
+
+func (w *dstMACWriter) GSOEnabled() bool {
+	return w.gso != nil && w.gso.GSOEnabled()
+}
+
+func (w *dstMACWriter) WriteGSOBatch(items []rawlink.GSOBatchItem) (int, error) {
+	for i := range items {
+		w.sess.applyDstMAC(items[i].Hdr)
+	}
+	return w.gso.WriteGSOBatch(items)
+}
+
+func packMAC(mac [6]byte) uint64 {
+	return (uint64(1) << 48) |
+		(uint64(mac[0]) << 40) |
+		(uint64(mac[1]) << 32) |
+		(uint64(mac[2]) << 24) |
+		(uint64(mac[3]) << 16) |
+		(uint64(mac[4]) << 8) |
+		uint64(mac[5])
+}
+
 func (c *ClientConn) bindTransport(link rawlink.RawLink, mux *ClientMux) error {
+	c.curGatewayMAC.Store(packMAC(c.cfg.Env.GatewayMAC))
 	if mux != nil {
 		port, err := mux.allocatePortHandlers(muxPortHandler{
 			onFrame:       c.handleFrame,
@@ -147,33 +202,67 @@ func (c *ClientConn) bindTransport(link rawlink.RawLink, mux *ClientMux) error {
 			onOversized:   c.handleOversizedUnSplitFrame,
 			onAuthDrop:    c.cfg.Hooks.OnAuthDrop,
 			onRxQueueDrop: c.cfg.Hooks.OnRxQueueDrop,
+			onGatewayMAC:  c.SetGatewayMAC,
 		})
 		if err != nil {
 			return err
 		}
 		c.localPort = port
-		c.writer = mux.WritePacketData
-		c.strictWriter = mux.WritePacketDataStrict
-		c.batchWriter = mux
+		dw := &dstMACWriter{
+			sess:   &c.tcpSession,
+			write:  mux.WritePacketData,
+			strict: mux.WritePacketDataStrict,
+			batch:  mux,
+		}
 		if mux.linkGSO != nil {
-			c.gsoWriter = mux
+			dw.gso = mux
+		}
+		c.writer = dw.writePacket
+		c.strictWriter = dw.writePacketStrict
+		c.batchWriter = dw
+		if dw.gso != nil {
+			c.gsoWriter = dw
 		}
 		return nil
 	}
 	c.localPort = randomEphemeralPort()
-	c.writer = link.WritePacketData
+	dw := &dstMACWriter{
+		sess:  &c.tcpSession,
+		write: link.WritePacketData,
+	}
 	if sw, ok := link.(rawlink.StrictPacketWriter); ok {
-		c.strictWriter = sw.WritePacketDataStrict
-	} else {
-		c.strictWriter = c.writer
+		dw.strict = sw.WritePacketDataStrict
 	}
 	if bw, ok := link.(rawlink.BatchWriter); ok {
-		c.batchWriter = bw
+		dw.batch = bw
+		c.batchWriter = dw
 	}
 	if gw, ok := link.(rawlink.GSOBatchWriter); ok {
-		c.gsoWriter = gw
+		dw.gso = gw
+		c.gsoWriter = dw
 	}
+	c.writer = dw.writePacket
+	c.strictWriter = dw.writePacketStrict
 	return nil
+}
+
+// SetGatewayMAC patches the outgoing Ethernet destination MAC in-place when
+// oldMAC matches the connection's current gateway MAC (or oldMAC is zero),
+// letting active Fake-TCP sessions survive AP roaming / gateway MAC changes.
+func (c *ClientConn) SetGatewayMAC(oldMAC, newMAC [6]byte) {
+	if newMAC == ([6]byte{}) {
+		return
+	}
+	next := packMAC(newMAC)
+	if oldMAC == ([6]byte{}) {
+		c.curGatewayMAC.Store(next)
+		c.tcpSession.SetDstMAC(newMAC)
+		return
+	}
+	want := packMAC(oldMAC)
+	if c.curGatewayMAC.CompareAndSwap(want, next) {
+		c.tcpSession.SetDstMAC(newMAC)
+	}
 }
 
 func dialClientInternal(ctx context.Context, link rawlink.RawLink, mux *ClientMux, cfg ClientConfig) (*ClientConn, error) {
@@ -199,7 +288,7 @@ func dialClientInternal(ctx context.Context, link rawlink.RawLink, mux *ClientMu
 		authDoneCh:     make(chan struct{}),
 		shFlightDoneCh: make(chan struct{}),
 		peerFinCh:      make(chan struct{}),
-		rxCh:           make(chan rxItem, 4096),
+		rxCh:           make(chan rxItem, 2048),
 		readDL:         newDeadlineSignal(),
 		doneCh:         make(chan struct{}),
 	}
@@ -347,38 +436,51 @@ func (c *ClientConn) directReadLoop() {
 	}
 }
 
-func (c *ClientConn) waitHandshakeSYNACK(ctx context.Context) (uint32, error) {
-	backoff := 200 * time.Millisecond
+func (c *ClientConn) waitHandshakeSYNACK(ctx context.Context) (uint32, time.Duration, error) {
+	// RFC 6298 / RFC 9002 initial handshake PTO: start at 280ms so 200-270ms
+	// transoceanic paths complete in 1 RTT without firing premature duplicate SYNs.
+	backoff := 280 * time.Millisecond
 	txSent := 0
 	txDrops := 0
 	var lastTXErr error
+	var firstSYNSentAt time.Time
 	for {
+		now := time.Now()
 		if err := c.sendSYN(); err != nil {
 			if errors.Is(err, rawlink.ErrTXCongested) {
 				txDrops++
 				lastTXErr = err
 			} else {
-				return 0, fmt.Errorf("%w: send SYN: %v", ErrHandshakeFail, err)
+				return 0, 0, fmt.Errorf("%w: send SYN: %v", ErrHandshakeFail, err)
 			}
 		} else {
 			txSent++
+			if txSent == 1 {
+				firstSYNSentAt = now
+			}
 		}
 		timer := time.NewTimer(backoff)
 		select {
 		case isnS := <-c.synAckCh:
 			timer.Stop()
-			return isnS, nil
+			// Karn's algorithm (RFC 6298 §3): only sample handshake RTT from an
+			// unambiguous non-retransmitted SYN.
+			var synRTT time.Duration
+			if txSent == 1 && !firstSYNSentAt.IsZero() {
+				synRTT = time.Since(firstSYNSentAt)
+			}
+			return isnS, synRTT, nil
 		case <-c.doneCh:
 			timer.Stop()
-			return 0, c.getClosedErr()
+			return 0, 0, c.getClosedErr()
 		case <-ctx.Done():
 			timer.Stop()
 			if txDrops > 0 {
-				return 0, fmt.Errorf("%w: %w (tx_sent=%d tx_drops=%d last_tx_err=%v): %v", ErrHandshakeFail, ErrSYNACKTimeout, txSent, txDrops, lastTXErr, ctx.Err())
+				return 0, 0, fmt.Errorf("%w: %w (tx_sent=%d tx_drops=%d last_tx_err=%v): %w", ErrHandshakeFail, ErrSYNACKTimeout, txSent, txDrops, lastTXErr, ctx.Err())
 			}
-			return 0, fmt.Errorf("%w: %w (tx_sent=%d tx_drops=0): %v", ErrHandshakeFail, ErrSYNACKTimeout, txSent, ctx.Err())
+			return 0, 0, fmt.Errorf("%w: %w (tx_sent=%d tx_drops=0): %w", ErrHandshakeFail, ErrSYNACKTimeout, txSent, ctx.Err())
 		case <-timer.C:
-			backoff = min(backoff+100*time.Millisecond, 400*time.Millisecond)
+			backoff = min((backoff*3)/2, 1000*time.Millisecond)
 		}
 	}
 }
@@ -407,7 +509,7 @@ func (c *ClientConn) completeServerAuthFlight() error {
 }
 
 func (c *ClientConn) performHandshake(ctx context.Context) error {
-	isnS, err := c.waitHandshakeSYNACK(ctx)
+	isnS, synRTT, err := c.waitHandshakeSYNACK(ctx)
 	if err != nil {
 		return err
 	}
@@ -444,9 +546,16 @@ func (c *ClientConn) performHandshake(ctx context.Context) error {
 		return fmt.Errorf("%w: send ACK: %v", ErrHandshakeFail, err)
 	}
 
-	// Send 1-RTT ClientAuth with fixed authSeq on retry, stepping down MSS on timeout
-	// to tolerate un-clamped low-MTU tunnel blackholes.
-	backoff := 200 * time.Millisecond
+	// Send 1-RTT ClientAuth with fixed authSeq on retry, sizing the initial RTO
+	// from the measured SYN-ACK RTT (RFC 6298 / RFC 9002 PTO) so high-RTT links
+	// avoid false duplicate ClientHello flights and spurious MSS step-downs.
+	backoff := 280 * time.Millisecond
+	if synRTT > 0 {
+		pto := synRTT*2 + 80*time.Millisecond
+		if pto > backoff {
+			backoff = min(pto, 1200*time.Millisecond)
+		}
+	}
 	attempt := 0
 	for {
 		localMSS := localMTUtoMSS(c.localMTU, c.tpl.IsIPv6())
@@ -472,10 +581,10 @@ func (c *ClientConn) performHandshake(ctx context.Context) error {
 			return c.getClosedErr()
 		case <-ctx.Done():
 			timer.Stop()
-			return fmt.Errorf("%w: ServerAuth timeout: %v", ErrHandshakeFail, ctx.Err())
+			return fmt.Errorf("%w: ServerAuth timeout: %w", ErrHandshakeFail, ctx.Err())
 		case <-timer.C:
 			attempt++
-			backoff = min(backoff+100*time.Millisecond, 400*time.Millisecond)
+			backoff = min((backoff*3)/2, 1200*time.Millisecond)
 		}
 	}
 }
@@ -666,7 +775,7 @@ func (c *ClientConn) handleDecryptError(
 	pkt *packet.ParsedFrame,
 	ownedBuf, outBuf *[packet.MaxFrameSize]byte,
 	err error,
-	onPlain func(uint32, *[packet.MaxFrameSize]byte, int),
+	onPlain func(uint32, *[packet.MaxFrameSize]byte, int, byte),
 	onKeepalive func(bool),
 ) {
 	defer c.pool.Put(outBuf)
@@ -738,7 +847,7 @@ func (c *ClientConn) handleEstablishedData(pkt *packet.ParsedFrame, ownedBuf *[p
 			}
 			return
 		}
-	} else if pkt.Payload[0] != crypto.FrameData {
+	} else if pkt.Payload[0] != crypto.FrameData && pkt.Payload[0] != crypto.FrameDatagram && pkt.Payload[0] != crypto.FrameDatagramFEC {
 		if ownedBuf != nil {
 			c.pool.Put(ownedBuf)
 		}
@@ -748,8 +857,18 @@ func (c *ClientConn) handleEstablishedData(pkt *packet.ParsedFrame, ownedBuf *[p
 		return
 	}
 
-	onPlain := func(_ uint32, sb *[packet.MaxFrameSize]byte, n int) {
-		c.enqueuePlaintext(sb, 0, n)
+	dispatchPlain := func(sb *[packet.MaxFrameSize]byte, off, n int, kind byte) {
+		if kind == crypto.FrameKindDatagram || kind == crypto.FrameKindDatagramFEC {
+			if fnPtr := c.datagramHandler.Load(); fnPtr != nil && *fnPtr != nil {
+				(*fnPtr)(c.remoteAddr, kind, sb[off:off+n])
+			}
+			c.pool.Put(sb)
+			return
+		}
+		c.enqueuePlaintext(sb, off, n)
+	}
+	onPlain := func(_ uint32, sb *[packet.MaxFrameSize]byte, n int, kind byte) {
+		dispatchPlain(sb, 0, n, kind)
 	}
 	onKeepalive := func(isPing bool) {
 		if isPing {
@@ -785,15 +904,16 @@ func (c *ClientConn) handleEstablishedData(pkt *packet.ParsedFrame, ownedBuf *[p
 	var (
 		outBuf         *[packet.MaxFrameSize]byte
 		outOff, outLen int
+		frameKind      byte
 		err            error
 	)
 	if ownedBuf != nil {
-		outOff, outLen, err = cipher.OpenInPlace(pkt.Payload)
+		outOff, outLen, frameKind, err = cipher.OpenTypedInPlace(pkt.Payload)
 		outBuf = ownedBuf
 	} else {
 		outBuf = c.pool.Get()
 		var plain []byte
-		plain, err = cipher.OpenInto(outBuf[:], pkt.Payload)
+		plain, frameKind, err = cipher.OpenTypedInto(outBuf[:], pkt.Payload)
 		outLen = len(plain)
 	}
 	if err != nil {
@@ -804,7 +924,7 @@ func (c *ClientConn) handleEstablishedData(pkt *packet.ParsedFrame, ownedBuf *[p
 	nowNs := c.rxNowNs()
 	c.recordRxData(pkt.Seq, uint32(len(pkt.Payload)), nowNs)
 	c.lastRxNano.Store(nowNs)
-	c.enqueuePlaintext(outBuf, outOff, outLen)
+	dispatchPlain(outBuf, outOff, outLen, frameKind)
 }
 
 func (c *ClientConn) handleFrameInternal(pkt *packet.ParsedFrame, ownedBuf *[packet.MaxFrameSize]byte) {
@@ -1072,15 +1192,19 @@ func (c *ClientConn) Close() error {
 	c.sendCloseNotice()
 	c.sendFIN()
 	if wasEstablished {
-		// Briefly wait (<=120ms) for server's close_notify + FIN|ACK so we reply
-		// with the final TCP ACK and complete a standard 4-way teardown.
-		t := time.NewTimer(120 * time.Millisecond)
-		select {
-		case <-c.peerFinCh:
-			t.Stop()
-		case <-c.doneCh:
-			t.Stop()
-		case <-t.C:
+		// Only wait briefly (<=120ms) for server's close_notify + FIN|ACK when the
+		// peer was recently reachable; skip the wait on dead/blackholed slots so
+		// shutdown, roaming, and hibernation teardown never stall 120ms per slot.
+		lastRx := c.lastRxNano.Load()
+		if lastRx > 0 && time.Now().UnixNano()-lastRx < int64(5*time.Second) {
+			t := time.NewTimer(120 * time.Millisecond)
+			select {
+			case <-c.peerFinCh:
+				t.Stop()
+			case <-c.doneCh:
+				t.Stop()
+			case <-t.C:
+			}
 		}
 	}
 	c.fail(ErrConnClosed)
@@ -1129,6 +1253,70 @@ func (c *ClientConn) PeerMSS() int {
 func (c *ClientConn) SafeKCPMTU(fecEnabled bool) int {
 	localMSS := localMTUtoMSS(c.localMTU, c.tpl.IsIPv6())
 	return c.tcpSession.calcSafeKCPMTU(uint16(c.peerMSS.Load()), localMSS, c.cfg.TLS.Enabled, fecEnabled)
+}
+
+// Capabilities reports Fake-TCP transport capabilities.
+func (c *ClientConn) Capabilities() transport.Capabilities {
+	name := "faketcp-l2"
+	if c.cfg.Env.IsLayer3 {
+		name = "faketcp-l3"
+	}
+	maxMTU := c.SafeKCPMTU(false)
+	if maxMTU <= 0 {
+		maxMTU = packet.MaxPlaintextLen
+		if c.cfg.TLS.Enabled {
+			maxMTU = packet.MaxTLSPlaintextLen - 1
+		}
+	}
+	return transport.Capabilities{
+		Name:              name,
+		Reliable:          false,
+		SupportsPortHop:   false,
+		SupportsDatagram:  true,
+		RequiresPrivilege: true,
+		MaxPayloadMTU:     maxMTU,
+	}
+}
+
+// PeerKey returns the stable peer key string for this connection.
+func (c *ClientConn) PeerKey() string { return c.remoteAddr.String() }
+
+// SafePayloadMTU satisfies transport.PacketSession.
+func (c *ClientConn) SafePayloadMTU(fecEnabled bool) int { return c.SafeKCPMTU(fecEnabled) }
+
+// LastAuthRxUnixNano satisfies transport.PacketSession.
+func (c *ClientConn) LastAuthRxUnixNano() int64 { return c.lastRxNano.Load() }
+
+// SetDatagramHandler registers the callback receiving decrypted native datagrams.
+func (c *ClientConn) SetDatagramHandler(fn transport.DatagramHandler) {
+	if fn == nil {
+		c.datagramHandler.Store(nil)
+		return
+	}
+	c.datagramHandler.Store(&fn)
+}
+
+// WriteDatagram encrypts and transmits a typed native datagram bypassing KCP/smux.
+func (c *ClientConn) WriteDatagram(frameKind byte, payload []byte) (int, error) {
+	select {
+	case <-c.doneCh:
+		return 0, c.getClosedErr()
+	default:
+	}
+	cipher := c.cipherAtomic.Load()
+	if cipher == nil {
+		return 0, ErrConnClosed
+	}
+	n, err := c.tcpSession.writeSingleTypedPacket(c.pool, cipher, c.writer, frameKind, payload, len(c.rxCh), cap(c.rxCh), c.fail)
+	if err == nil && c.cfg.Hooks.OnTx != nil {
+		c.cfg.Hooks.OnTx(n)
+	}
+	return n, err
+}
+
+// HopPort returns transport.ErrUnsupported on Fake-TCP; pool uses make-before-break port hopping.
+func (c *ClientConn) HopPort(context.Context, uint16) error {
+	return transport.ErrUnsupported
 }
 
 func (c *ClientConn) SetDeadline(t time.Time) error {

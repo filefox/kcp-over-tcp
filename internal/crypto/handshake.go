@@ -14,9 +14,11 @@ import (
 )
 
 const (
-	FrameClientAuth byte = 0x01
-	FrameServerAuth byte = 0x02
-	FrameData       byte = 0x03
+	FrameClientAuth  byte = 0x01
+	FrameServerAuth  byte = 0x02
+	FrameData        byte = 0x03
+	FrameDatagram    byte = 0x04
+	FrameDatagramFEC byte = 0x05
 
 	PubKeyLen    = 32
 	NonceLen     = 16

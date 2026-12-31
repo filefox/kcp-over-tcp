@@ -250,6 +250,44 @@ func parsePortSpecs(specs []string, portSet map[uint16]struct{}, maxPorts int, f
 	return nil
 }
 
+// ResolvedServerPortRanges returns coalesced server port intervals for a client
+// endpoint without enumerating large ranges (such as "40000-45000").
+func (c *Config) ResolvedServerPortRanges(primaryPort uint16) ([]PortRange, error) {
+	if primaryPort == 0 {
+		return nil, errors.New("primary server port must be > 0")
+	}
+	if len(c.ServerPorts) == 0 {
+		return []PortRange{{Start: primaryPort, End: primaryPort}}, nil
+	}
+	return ParsePortRangeSpecs(c.ServerPorts, primaryPort, MaxPortRanges, "server_ports")
+}
+
+// ResolvedListenAddrPortRanges parses server listen_addr and optional listen_ports
+// into a normalized bind IP and coalesced PortRange intervals without enumerating
+// large ranges. If only listen_ports is set, the bind IP defaults to "::".
+func (c *Config) ResolvedListenAddrPortRanges() (netip.Addr, []PortRange, error) {
+	if c.ListenAddr == "" && len(c.ListenPorts) == 0 {
+		return netip.Addr{}, nil, errors.New("listen_addr or listen_ports is required")
+	}
+	var ip netip.Addr
+	var basePort uint16
+	if c.ListenAddr != "" {
+		parsedIP, bp, err := ParseIPHostPort(c.ListenAddr)
+		if err != nil {
+			return netip.Addr{}, nil, fmt.Errorf("invalid listen_addr: %w", err)
+		}
+		ip = parsedIP
+		basePort = bp
+	} else {
+		ip = netip.IPv6Unspecified()
+	}
+	ranges, err := ParsePortRangeSpecs(c.ListenPorts, basePort, MaxPortRanges, "listen_ports")
+	if err != nil {
+		return netip.Addr{}, nil, err
+	}
+	return ip, ranges, nil
+}
+
 // ResolvedServerPorts returns the deduplicated list of server ports for a client endpoint,
 // always preserving primaryPort (from server_addr) as index 0, followed by sorted additional
 // ports parsed from server_ports (supporting single ports, commas, and ranges like "40443-40450").

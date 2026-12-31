@@ -9,13 +9,14 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
 	"sync"
 	"time"
 
-	"kcp-over-tcp/internal/config"
-	"kcp-over-tcp/internal/proxyutil"
-	"kcp-over-tcp/internal/tunnelproto"
+	"kot/internal/config"
+	"kot/internal/proxyutil"
+	"kot/internal/tunnelproto"
 )
 
 const (
@@ -122,12 +123,20 @@ func ReadRequest(r io.Reader, expectedUUID [16]byte) (*Request, error) {
 // Server accepts standard VLESS v0 TCP & UDP connections (compatible with OpenClash/Mihomo/Xray)
 // and forwards them over the multiplexed Fake-TCP KCP tunnel.
 type Server struct {
-	listenAddr string
-	uuid       [16]byte
-	openStream func(ctx context.Context) (net.Conn, error)
-	cb         Callbacks
+	listenAddr   string
+	uuid         [16]byte
+	openStream   func(ctx context.Context) (net.Conn, error)
+	openDatagram func(ctx context.Context) (tunnelproto.DatagramSession, error)
+	cb           Callbacks
 
 	tcp proxyutil.TCPListener
+}
+
+// SetOpenDatagram registers an optional native zero-HoL datagram opener.
+// When set and supported by the server, CmdUDP uses native datagrams and falls
+// back transparently to CmdUDP smux streams on tunnelproto.ErrDatagramUnsupported.
+func (s *Server) SetOpenDatagram(fn func(ctx context.Context) (tunnelproto.DatagramSession, error)) {
+	s.openDatagram = fn
 }
 
 func NewServer(listenAddr, uuidStr string, openStream func(ctx context.Context) (net.Conn, error), cb ...Callbacks) (*Server, error) {
@@ -163,6 +172,30 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	req, err := ReadRequest(br, s.uuid)
 	if err != nil {
 		return
+	}
+
+	if req.Cmd == CmdUDP && s.openDatagram != nil {
+		if dgram, derr := s.openDatagram(ctx); derr == nil {
+			if s.cb.OnStreamOpen != nil {
+				s.cb.OnStreamOpen()
+			}
+			defer func() {
+				_ = dgram.Close()
+				if s.cb.OnStreamClose != nil {
+					s.cb.OnStreamClose()
+				}
+			}()
+			if _, err := conn.Write([]byte{Version0, 0x00}); err != nil {
+				return
+			}
+			s.relayUDPDatagram(br, conn, dgram, req.Target)
+			return
+		} else if !errors.Is(derr, tunnelproto.ErrDatagramUnsupported) {
+			if s.cb.OnError != nil {
+				s.cb.OnError("vless-datagram", derr)
+			}
+			return
+		}
 	}
 
 	stream, err := s.openStream(ctx)
@@ -267,5 +300,56 @@ func (s *Server) relayUDP(br *bufio.Reader, conn net.Conn, stream net.Conn, targ
 	wg.Add(2)
 	go relayVLESSUDPToTunnel(br, conn, stream, target, &wg)
 	go relayTunnelUDPToVLESS(stream, conn, &wg)
+	wg.Wait()
+}
+
+func (s *Server) relayUDPDatagram(br *bufio.Reader, conn net.Conn, dgram tunnelproto.DatagramSession, target string) {
+	var targetAP netip.AddrPort
+	targetDom := target
+	if ap, err := netip.ParseAddrPort(target); err == nil {
+		targetAP = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+		targetDom = ""
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		defer dgram.Close()
+		var lenBuf [2]byte
+		buf := make([]byte, tunnelproto.MaxUDPPayload)
+		for {
+			_ = conn.SetReadDeadline(time.Now().Add(vlessUDPIdleTimeout))
+			if _, err := io.ReadFull(br, lenBuf[:]); err != nil {
+				return
+			}
+			n := int(binary.BigEndian.Uint16(lenBuf[:]))
+			if n > tunnelproto.MaxUDPPayload {
+				return
+			}
+			if _, err := io.ReadFull(br, buf[:n]); err != nil {
+				return
+			}
+			if err := dgram.Send(targetAP, targetDom, buf[:n]); err != nil {
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		defer conn.Close()
+		buf := make([]byte, tunnelproto.MaxUDPPayload)
+		out := make([]byte, 2+tunnelproto.MaxUDPPayload)
+		for {
+			_, _, payload, err := dgram.Receive(buf)
+			if err != nil {
+				return
+			}
+			binary.BigEndian.PutUint16(out[0:2], uint16(len(payload)))
+			copy(out[2:], payload)
+			if _, err := conn.Write(out[:2+len(payload)]); err != nil {
+				return
+			}
+		}
+	}()
 	wg.Wait()
 }

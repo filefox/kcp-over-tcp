@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"kcp-over-tcp/internal/packet"
-	"kcp-over-tcp/internal/rawlink"
+	"kot/internal/packet"
+	"kot/internal/rawlink"
 )
 
 type failingReadLink struct {

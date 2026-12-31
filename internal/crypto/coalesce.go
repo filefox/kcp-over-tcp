@@ -3,7 +3,7 @@ package crypto
 import (
 	"encoding/binary"
 
-	"kcp-over-tcp/internal/packet"
+	"kot/internal/packet"
 )
 
 func isValidTLSAppDataAt(b []byte) (int, bool) {
@@ -68,13 +68,17 @@ func SplitCoalescedFrames(payload []byte, tlsMode bool, hintSegLen int, dst [][]
 	return splitCoalescedTLSFrames(payload, hintSegLen, dst)
 }
 
+func isNativeWireFrameByte(b byte) bool {
+	return b == FrameData || b == FrameDatagram || b == FrameDatagramFEC
+}
+
 func splitCoalescedNativeFrames(payload []byte, hintSegLen int, dst [][]byte) ([][]byte, bool) {
 	const maxSeg = packet.MaxTCPPayload
 	out := dst[:0]
 	n := len(payload)
 	pos := 0
 	for pos < n {
-		if payload[pos] != FrameData || n-pos < 25 {
+		if !isNativeWireFrameByte(payload[pos]) || n-pos < 25 {
 			return nil, false
 		}
 		curCtr := binary.BigEndian.Uint64(payload[pos+1 : pos+9])
@@ -82,7 +86,7 @@ func splitCoalescedNativeFrames(payload []byte, hintSegLen int, dst [][]byte) ([
 			out = append(out, payload[pos:n])
 			return out, len(out) >= 2
 		}
-		if hintSegLen >= 25 && hintSegLen <= maxSeg && pos+hintSegLen < n && payload[pos+hintSegLen] == FrameData {
+		if hintSegLen >= 25 && hintSegLen <= maxSeg && pos+hintSegLen < n && isNativeWireFrameByte(payload[pos+hintSegLen]) {
 			if n-pos-hintSegLen >= 25 {
 				nc := binary.BigEndian.Uint64(payload[pos+hintSegLen+1 : pos+hintSegLen+9])
 				if nc != curCtr && ((nc > curCtr && nc-curCtr <= 64) || (curCtr > nc && curCtr-nc <= 64)) {
@@ -99,7 +103,7 @@ func splitCoalescedNativeFrames(payload []byte, hintSegLen int, dst [][]byte) ([
 		matched := 0
 		for pass := 0; pass < 2 && matched == 0; pass++ {
 			for seg := 25; seg <= limit; seg++ {
-				if payload[pos+seg] != FrameData {
+				if !isNativeWireFrameByte(payload[pos+seg]) {
 					continue
 				}
 				nc := binary.BigEndian.Uint64(payload[pos+seg+1 : pos+seg+9])

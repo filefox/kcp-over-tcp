@@ -374,14 +374,15 @@ func (p *PacedPacketConn) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
 	}
 	var cachedAddr net.Addr
 	var cachedPS *peerSession
+	var pushBuf [maxCoalescedPushSNs]uint32
 	for i := 0; i < count; i++ {
 		n := ms[i].N
 		addr := ms[i].Addr
 		if n <= 0 || addr == nil || len(ms[i].Buffers) == 0 {
 			continue
 		}
-		una, hasUNA, isFECData, isFECParity, isBypass, isPush, pushSN, pushTS := p.inspectIncomingWithTS(ms[i].Buffers[0][:n])
-		if !hasUNA && !p.autoTune && !isFECData && !isFECParity && !isBypass && !isPush {
+		una, hasUNA, isFECData, isFECParity, isBypass, pushCnt, pushTS := p.inspectIncomingMultiWithTS(ms[i].Buffers[0][:n], &pushBuf)
+		if !hasUNA && !p.autoTune && !isFECData && !isFECParity && !isBypass && pushCnt == 0 {
 			continue
 		}
 		if addr != cachedAddr {
@@ -389,7 +390,7 @@ func (p *PacedPacketConn) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
 			cachedAddr = addr
 		}
 		if cachedPS != nil {
-			p.recordIncomingPacketWithTSForPeer(cachedPS, una, n, hasUNA, isFECData, isFECParity, isBypass, isPush, pushSN, pushTS)
+			p.recordIncomingPacketWithSNsForPeer(cachedPS, una, n, hasUNA, isFECData, isFECParity, isBypass, pushBuf[:pushCnt], pushTS)
 		}
 	}
 	return count, err
@@ -399,13 +400,18 @@ func (p *PacedPacketConn) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
 func (p *PacedPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	n, addr, err := p.PacketConn.ReadFrom(b)
 	if err == nil && n > 0 && addr != nil {
-		una, hasUNA, isFECData, isFECParity, isBypass, isPush, pushSN, pushTS := p.inspectIncomingWithTS(b[:n])
-		if hasUNA || p.autoTune || isFECData || isFECParity || isBypass || isPush {
-			p.recordIncomingPacketWithTS(addr, una, n, hasUNA, isFECData, isFECParity, isBypass, isPush, pushSN, pushTS)
+		var pushBuf [maxCoalescedPushSNs]uint32
+		una, hasUNA, isFECData, isFECParity, isBypass, pushCnt, pushTS := p.inspectIncomingMultiWithTS(b[:n], &pushBuf)
+		if hasUNA || p.autoTune || isFECData || isFECParity || isBypass || pushCnt > 0 {
+			if ps := p.getPeerReadOnly(addr); ps != nil {
+				p.recordIncomingPacketWithSNsForPeer(ps, una, n, hasUNA, isFECData, isFECParity, isBypass, pushBuf[:pushCnt], pushTS)
+			}
 		}
 	}
 	return n, addr, err
 }
+
+const maxCoalescedPushSNs = 64
 
 func (p *PacedPacketConn) inspectIncoming(pkt []byte) (una uint32, hasUNA, isFECData, isFECParity, isBypass, isPush bool, pushSN uint32) {
 	una, hasUNA, isFECData, isFECParity, isBypass, isPush, pushSN, _ = p.inspectIncomingWithTS(pkt)
@@ -413,10 +419,20 @@ func (p *PacedPacketConn) inspectIncoming(pkt []byte) (una uint32, hasUNA, isFEC
 }
 
 func (p *PacedPacketConn) inspectIncomingWithTS(pkt []byte) (una uint32, hasUNA, isFECData, isFECParity, isBypass, isPush bool, pushSN, pushTS uint32) {
+	var pushBuf [maxCoalescedPushSNs]uint32
+	var pushCnt int
+	una, hasUNA, isFECData, isFECParity, isBypass, pushCnt, pushTS = p.inspectIncomingMultiWithTS(pkt, &pushBuf)
+	if pushCnt > 0 {
+		return una, hasUNA, isFECData, isFECParity, isBypass, true, pushBuf[0], pushTS
+	}
+	return una, hasUNA, isFECData, isFECParity, isBypass, false, 0, 0
+}
+
+func (p *PacedPacketConn) inspectIncomingMultiWithTS(pkt []byte, outSNs *[maxCoalescedPushSNs]uint32) (una uint32, hasUNA, isFECData, isFECParity, isBypass bool, pushCnt int, pushTS uint32) {
 	off := 0
 	if p.fecEnabled {
 		if len(pkt) < fecHeaderLen {
-			return 0, false, false, false, false, false, 0, 0
+			return 0, false, false, false, false, 0, 0
 		}
 		fecRaw := binary.LittleEndian.Uint16(pkt[4:6])
 		switch {
@@ -424,15 +440,15 @@ func (p *PacedPacketConn) inspectIncomingWithTS(pkt []byte) (una uint32, hasUNA,
 			isBypass = true
 			off = fecHeaderLen + 2
 		case fecRaw == fecTypeStreamHARQ:
-			return 0, false, false, false, false, false, 0, 0
+			return 0, false, false, false, false, 0, 0
 		case fecRaw == fecTypeStreamRepair:
-			return 0, false, false, true, false, false, 0, 0
+			return 0, false, false, true, false, 0, 0
 		default:
 			switch fecRaw & 0x00ff {
 			case fecTypeParity:
-				return 0, false, false, true, false, false, 0, 0
+				return 0, false, false, true, false, 0, 0
 			case fecTypeTailParity, fecTypeHARQParity, fecTypeHARQTailParity:
-				return 0, false, false, false, false, false, 0, 0
+				return 0, false, false, false, false, 0, 0
 			case fecTypeData, fecTypeStreamData:
 				isFECData = true
 				off = fecHeaderLen + 2
@@ -440,14 +456,12 @@ func (p *PacedPacketConn) inspectIncomingWithTS(pkt []byte) (una uint32, hasUNA,
 		}
 	}
 	if len(pkt) < off+kcpMinHeader {
-		return 0, false, isFECData, false, isBypass, false, 0, 0
+		return 0, false, isFECData, false, isBypass, 0, 0
 	}
 	end := trimFECPayloadEnd(pkt, off)
 	una = binary.LittleEndian.Uint32(pkt[off+16 : off+20])
-	if sn, ts, ok := firstKCPPushSNAndTS(pkt[off:end]); ok {
-		return una, true, isFECData, false, isBypass, true, sn, ts
-	}
-	return una, true, isFECData, false, isBypass, false, 0, 0
+	pushCnt, pushTS = scanKCPPushSNs(pkt[off:end], outSNs)
+	return una, true, isFECData, false, isBypass, pushCnt, pushTS
 }
 
 func firstKCPPushSN(kcpBuf []byte) (uint32, bool) {
@@ -456,11 +470,21 @@ func firstKCPPushSN(kcpBuf []byte) (uint32, bool) {
 }
 
 func firstKCPPushSNAndTS(kcpBuf []byte) (uint32, uint32, bool) {
-	if len(kcpBuf) < kcpMinHeader {
+	var sns [maxCoalescedPushSNs]uint32
+	n, ts := scanKCPPushSNs(kcpBuf, &sns)
+	if n == 0 {
 		return 0, 0, false
 	}
-	if kcpBuf[4] == kcpCmdPush {
-		return binary.LittleEndian.Uint32(kcpBuf[12:16]), binary.LittleEndian.Uint32(kcpBuf[8:12]), true
+	return sns[0], ts, true
+}
+
+// scanKCPPushSNs extracts all IKCP_CMD_PUSH sequence numbers packed inside a
+// single KCP datagram (kcp.flush may coalesce multiple small PUSH segments or
+// retransmits + new segments into one MTU-sized packet). Scanning every PUSH
+// prevents subsequent coalesced SNs from being miscounted as lost wire packets.
+func scanKCPPushSNs(kcpBuf []byte, outSNs *[maxCoalescedPushSNs]uint32) (n int, firstTS uint32) {
+	if len(kcpBuf) < kcpMinHeader {
+		return 0, 0
 	}
 	pos := 0
 	for pos+kcpMinHeader <= len(kcpBuf) {
@@ -468,17 +492,22 @@ func firstKCPPushSNAndTS(kcpBuf []byte) (uint32, uint32, bool) {
 		segLen := binary.LittleEndian.Uint32(kcpBuf[pos+20 : pos+24])
 		next := uint64(pos) + uint64(kcpMinHeader) + uint64(segLen)
 		if next > uint64(len(kcpBuf)) {
-			return 0, 0, false
+			break
 		}
 		if cmd == kcpCmdPush {
-			return binary.LittleEndian.Uint32(kcpBuf[pos+12 : pos+16]), binary.LittleEndian.Uint32(kcpBuf[pos+8 : pos+12]), true
-		}
-		if cmd != kcpCmdAck && cmd != kcpCmdWask && cmd != kcpCmdWins {
-			return 0, 0, false
+			if n == 0 {
+				firstTS = binary.LittleEndian.Uint32(kcpBuf[pos+8 : pos+12])
+			}
+			if n < len(outSNs) {
+				outSNs[n] = binary.LittleEndian.Uint32(kcpBuf[pos+12 : pos+16])
+				n++
+			}
+		} else if cmd != kcpCmdAck && cmd != kcpCmdWask && cmd != kcpCmdWins {
+			break
 		}
 		pos = int(next)
 	}
-	return 0, 0, false
+	return n, firstTS
 }
 
 func (p *PacedPacketConn) recordIncomingPacketWithTS(addr net.Addr, una uint32, pktBytes int, hasUNA, isFECData, isFECParity, isBypass, isPush bool, pushSN, pushTS uint32) {
@@ -657,6 +686,14 @@ func settleRxReorderWindowLocked(ps *peerSession, maxAgeNs int64, nowNs *int64) 
 }
 
 func trackIncomingPushSN(ps *peerSession, pushSN, pushTS uint32, nowNs *int64) (rxLossFlush, bool) {
+	sns := [1]uint32{pushSN}
+	return trackIncomingPushSNs(ps, sns[:], pushTS, nowNs)
+}
+
+func trackIncomingPushSNs(ps *peerSession, pushSNs []uint32, pushTS uint32, nowNs *int64) (rxLossFlush, bool) {
+	if len(pushSNs) == 0 {
+		return rxLossFlush{}, false
+	}
 	ps.rxSNMu.Lock()
 	defer ps.rxSNMu.Unlock()
 
@@ -664,22 +701,36 @@ func trackIncomingPushSN(ps *peerSession, pushSN, pushTS uint32, nowNs *int64) (
 	var sawReorder bool
 	maxAgeNs := rxMaxReorderAgeNs(ps.host)
 
-	if !ps.rxHasMaxSN {
-		ps.rxHasMaxSN = true
-		ps.rxMaxSN = pushSN
-		ps.rxSettledSN = pushSN
-		ps.rxMaxSNTimeNs = 0
-		ps.rxSeen.Reset()
-		ps.rxEpochNs = [32]int64{}
-		if pushTS != 0 {
-			ps.rxHasPendingOWD = true
-			ps.rxPendingOWDRxMs = owdNowMs()
-			ps.rxPendingOWDPktTS = pushTS
+	for i, pushSN := range pushSNs {
+		ts := uint32(0)
+		if i == 0 {
+			ts = pushTS
 		}
-		expect = 1
-	} else {
-		reordered, sawReorder = advanceRxPushWindowLocked(ps, pushSN, pushTS, maxAgeNs, nowNs)
-		expect, missing = settleRxReorderWindowLocked(ps, maxAgeNs, nowNs)
+		if !ps.rxHasMaxSN {
+			ps.rxHasMaxSN = true
+			ps.rxMaxSN = pushSN
+			ps.rxSettledSN = pushSN
+			ps.rxMaxSNTimeNs = 0
+			ps.rxSeen.Reset()
+			ps.rxEpochNs = [32]int64{}
+			if ts != 0 {
+				ps.rxHasPendingOWD = true
+				ps.rxPendingOWDRxMs = owdNowMs()
+				ps.rxPendingOWDPktTS = ts
+			}
+			expect++
+		} else {
+			r, saw := advanceRxPushWindowLocked(ps, pushSN, ts, maxAgeNs, nowNs)
+			reordered += r
+			if saw {
+				sawReorder = true
+			}
+		}
+	}
+	if ps.rxHasMaxSN {
+		e, m := settleRxReorderWindowLocked(ps, maxAgeNs, nowNs)
+		expect += e
+		missing += m
 	}
 
 	ps.rxPendingExp += expect
@@ -1008,10 +1059,21 @@ func (p *PacedPacketConn) recordHostRxAutoTune(hp *hostPacer, pktBytes int, nowN
 }
 
 func (p *PacedPacketConn) recordIncomingPacketWithTSForPeer(ps *peerSession, una uint32, pktBytes int, hasUNA, isFECData, isFECParity, isBypass, isPush bool, pushSN, pushTS uint32) {
+	var sns []uint32
+	var one [1]uint32
+	if isPush {
+		one[0] = pushSN
+		sns = one[:]
+	}
+	p.recordIncomingPacketWithSNsForPeer(ps, una, pktBytes, hasUNA, isFECData, isFECParity, isBypass, sns, pushTS)
+}
+
+func (p *PacedPacketConn) recordIncomingPacketWithSNsForPeer(ps *peerSession, una uint32, pktBytes int, hasUNA, isFECData, isFECParity, isBypass bool, pushSNs []uint32, pushTS uint32) {
+	isPush := len(pushSNs) > 0
 	observeIncomingFEC(ps.host, pktBytes, isFECData, isFECParity, isBypass, isPush)
 	var nowNs int64
 	if isPush {
-		if fl, ok := trackIncomingPushSN(ps, pushSN, pushTS, &nowNs); ok {
+		if fl, ok := trackIncomingPushSNs(ps, pushSNs, pushTS, &nowNs); ok {
 			p.applyFlushedRxLoss(ps, fl, nowNs)
 		}
 	}

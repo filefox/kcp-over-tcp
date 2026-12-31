@@ -14,9 +14,9 @@ import (
 
 	"github.com/xtaci/smux"
 
-	"kcp-over-tcp/internal/config"
-	"kcp-over-tcp/internal/faketcp"
-	"kcp-over-tcp/internal/rawlink"
+	"kot/internal/config"
+	"kot/internal/faketcp"
+	"kot/internal/rawlink"
 )
 
 func setupTunnelPair(t *testing.T, dataShards, parityShards int, dropPercent int) (

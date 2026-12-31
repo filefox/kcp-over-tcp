@@ -4,8 +4,8 @@ import (
 	"context"
 	"net"
 
-	"kcp-over-tcp/internal/proxyutil"
-	"kcp-over-tcp/internal/tunnelproto"
+	"kot/internal/proxyutil"
+	"kot/internal/tunnelproto"
 )
 
 // ForwardServer exposes a local TCP port whose connections are transparently

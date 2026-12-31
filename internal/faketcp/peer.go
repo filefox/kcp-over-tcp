@@ -10,8 +10,8 @@ import (
 	"sync"
 	"time"
 
-	"kcp-over-tcp/internal/crypto"
-	"kcp-over-tcp/internal/packet"
+	"kot/internal/crypto"
+	"kot/internal/packet"
 )
 
 var (

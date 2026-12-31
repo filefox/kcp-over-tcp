@@ -32,7 +32,14 @@ const (
 	fecCtrlFlagDynamic  byte = 0x02
 	fecCtrlFlagSeed     byte = 0x04
 	fecCtrlFlagClientID byte = 0x08
+	fecCtrlFlagCapsV2   byte = 0x10
 	fecPctUnknown       byte = 0xFF
+
+	// Extended capability flags carried in Caps2 (backward-compatible padding slot).
+	cap2NativeDatagram uint16 = 1 << 0
+	cap2DatagramFEC    uint16 = 1 << 1
+	cap2DropWindow     uint16 = 1 << 2
+	cap2PortHop        uint16 = 1 << 3
 )
 
 // negotiateBandwidthMbps returns min(local, remote) when both are > 0, or whichever side
@@ -66,6 +73,7 @@ type ctrlInitV2Request struct {
 	ReqMaxDownMbps int
 	ReqMaxUpMbps   int
 	Caps           byte
+	Caps2          uint16
 	WantFEC        bool
 	WantDynamicFEC bool
 	HasFECMem      bool
@@ -82,6 +90,7 @@ type ctrlInitV2Response struct {
 	EffMaxDownMbps int
 	EffMaxUpMbps   int
 	AgreedCaps     byte
+	AgreedCaps2    uint16
 	DynamicFEC     bool
 	EffFECDown     int
 	EffFECUp       int
@@ -145,14 +154,22 @@ func openAndSendClientInitV2(smuxSess *smux.Session, req ctrlInitV2Request) (net
 	if req.ClientID != 0 {
 		fecFlags |= fecCtrlFlagClientID
 	}
+	if req.Caps2 != 0 {
+		fecFlags |= fecCtrlFlagCapsV2
+	}
 	buf[12] = fecFlags
 	buf[13] = clampFECByte(req.FECDownPct, req.WantFEC && req.HasFECMem)
 	buf[14] = clampFECByte(req.FECUpPct, req.WantFEC && req.HasFECMem)
 	binary.BigEndian.PutUint16(buf[15:17], clampUint16Mbps(req.ResumeDownMbps))
 	binary.BigEndian.PutUint16(buf[17:19], clampUint16Mbps(req.ResumeMinRTTMs))
 	_, _ = rand.Read(buf[ctrlInitV2ReqHdr:])
+	padOff := ctrlInitV2ReqHdr
 	if req.ClientID != 0 {
-		binary.BigEndian.PutUint64(buf[ctrlInitV2ReqHdr:ctrlInitV2ReqHdr+8], req.ClientID)
+		binary.BigEndian.PutUint64(buf[padOff:padOff+8], req.ClientID)
+		padOff += 8
+	}
+	if req.Caps2 != 0 {
+		binary.BigEndian.PutUint16(buf[padOff:padOff+2], req.Caps2)
 	}
 
 	if _, err := stream.Write(buf); err != nil {
@@ -162,7 +179,7 @@ func openAndSendClientInitV2(smuxSess *smux.Session, req ctrlInitV2Request) (net
 	return stream, nil
 }
 
-func awaitClientInitV2Resp(stream net.Conn, reqCaps byte, onResp func(ctrlInitV2Response)) {
+func awaitClientInitV2Resp(stream net.Conn, reqCaps byte, reqCaps2 uint16, onResp func(ctrlInitV2Response)) {
 	defer stream.Close()
 	var respHdr [ctrlInitV2RespHdr]byte
 	if _, err := io.ReadFull(stream, respHdr[:]); err != nil {
@@ -171,8 +188,20 @@ func awaitClientInitV2Resp(stream net.Conn, reqCaps byte, onResp func(ctrlInitV2
 	if respHdr[0] != CtrlMagic || respHdr[1] != ctrlOpInitV2 {
 		return
 	}
-	if rPad := int(respHdr[2]); rPad > 0 {
-		_, _ = io.CopyN(io.Discard, stream, int64(rPad))
+	var agreedCaps2 uint16
+	rPad := int(respHdr[2])
+	if rPad > 0 {
+		if (respHdr[12]&fecCtrlFlagCapsV2) != 0 && rPad >= 2 {
+			var c2 [2]byte
+			if _, err := io.ReadFull(stream, c2[:]); err != nil {
+				return
+			}
+			agreedCaps2 = binary.BigEndian.Uint16(c2[:]) & reqCaps2
+			rPad -= 2
+		}
+		if rPad > 0 {
+			_, _ = io.CopyN(io.Discard, stream, int64(rPad))
+		}
 	}
 	if onResp != nil {
 		onResp(ctrlInitV2Response{
@@ -181,6 +210,7 @@ func awaitClientInitV2Resp(stream net.Conn, reqCaps byte, onResp func(ctrlInitV2
 			EffMaxDownMbps: int(binary.BigEndian.Uint16(respHdr[7:9])),
 			EffMaxUpMbps:   int(binary.BigEndian.Uint16(respHdr[9:11])),
 			AgreedCaps:     respHdr[11] & reqCaps,
+			AgreedCaps2:    agreedCaps2,
 			DynamicFEC:     (respHdr[12] & fecCtrlFlagDynamic) != 0,
 			EffFECDown:     int(respHdr[13]),
 			EffFECUp:       int(respHdr[14]),
@@ -197,14 +227,15 @@ func negotiateClientInitV2(smuxSess *smux.Session, req ctrlInitV2Request, onResp
 	if err != nil {
 		return
 	}
-	awaitClientInitV2Resp(stream, req.Caps, onResp)
+	awaitClientInitV2Resp(stream, req.Caps, req.Caps2, onResp)
 }
 
 func (s *Server) negotiateServerInitialFEC(peerAddr net.Addr, kcpSess *kcp.UDPSession, fecFlags, reqFECDown, reqFECUp byte) (respFECFlags byte, effFECDown, effFECUp, maxPct int) {
-	effFECDown = s.cfg.KCP.DefaultBaseFECPct()
+	kcpCfg := s.currentKCPConfig()
+	effFECDown = kcpCfg.DefaultBaseFECPct()
 	effFECUp = effFECDown
 	maxPct = effFECDown
-	if s.paced == nil || peerAddr == nil || !s.cfg.KCP.AutoFECEnabled() {
+	if s.paced == nil || peerAddr == nil || !kcpCfg.AutoFECEnabled() {
 		return 0, effFECDown, effFECUp, maxPct
 	}
 	hasMem := (fecFlags & fecCtrlFlagHasMem) != 0
@@ -220,12 +251,12 @@ func (s *Server) negotiateServerInitialFEC(peerAddr net.Addr, kcpSess *kcp.UDPSe
 			effFECDown = s.paced.SetHostInitialFECPct(peerAddr, int(reqFECDown), true)
 			respFECFlags |= fecCtrlFlagHasMem
 		} else {
-			effFECDown = s.paced.SetHostInitialFECPct(peerAddr, s.cfg.KCP.DefaultBaseFECPct(), false)
+			effFECDown = s.paced.SetHostInitialFECPct(peerAddr, kcpCfg.DefaultBaseFECPct(), false)
 		}
 		if hasMem && reqFECUp != fecPctUnknown {
 			effFECUp = min(int(reqFECUp), maxPct)
 		} else {
-			effFECUp = min(s.cfg.KCP.DefaultBaseFECPct(), maxPct)
+			effFECUp = min(kcpCfg.DefaultBaseFECPct(), maxPct)
 		}
 		return respFECFlags, effFECDown, effFECUp, maxPct
 	}
@@ -242,8 +273,11 @@ func (s *Server) negotiateServerInitialFEC(peerAddr net.Addr, kcpSess *kcp.UDPSe
 	return respFECFlags, min(effFECDown, maxPct), min(effFECUp, maxPct), maxPct
 }
 
-func encodeCtrlInitV2Response(effDown, effUp, effMaxDown, effMaxUp int, agreed, respFECFlags byte, effFECDown, effFECUp, maxPct int) []byte {
+func encodeCtrlInitV2Response(effDown, effUp, effMaxDown, effMaxUp int, agreed byte, agreedCaps2 uint16, respFECFlags byte, effFECDown, effFECUp, maxPct int) []byte {
 	rPad := randomCtrlPadLen(24, 105)
+	if agreedCaps2 != 0 {
+		respFECFlags |= fecCtrlFlagCapsV2
+	}
 	resp := make([]byte, ctrlInitV2RespHdr+rPad)
 	resp[0] = CtrlMagic
 	resp[1] = ctrlOpInitV2
@@ -258,11 +292,15 @@ func encodeCtrlInitV2Response(effDown, effUp, effMaxDown, effMaxUp int, agreed, 
 	resp[14] = byte(effFECUp)
 	resp[15] = byte(maxPct)
 	_, _ = rand.Read(resp[ctrlInitV2RespHdr:])
+	if agreedCaps2 != 0 {
+		binary.BigEndian.PutUint16(resp[ctrlInitV2RespHdr:ctrlInitV2RespHdr+2], agreedCaps2)
+	}
 	return resp
 }
 
 func (s *Server) handleCtrlInitV2(stream net.Conn, hdr [ctrlInitV2ReqHdr]byte, peerAddr net.Addr, kcpSess *kcp.UDPSession) {
 	var clientID uint64
+	var reqCaps2 uint16
 	padLen := int(hdr[2])
 	if padLen > 0 {
 		if (hdr[12]&fecCtrlFlagClientID) != 0 && padLen >= 8 {
@@ -272,6 +310,14 @@ func (s *Server) handleCtrlInitV2(stream net.Conn, hdr [ctrlInitV2ReqHdr]byte, p
 			}
 			clientID = binary.BigEndian.Uint64(idBuf[:])
 			padLen -= 8
+		}
+		if (hdr[12]&fecCtrlFlagCapsV2) != 0 && padLen >= 2 {
+			var c2Buf [2]byte
+			if _, err := io.ReadFull(stream, c2Buf[:]); err != nil {
+				return
+			}
+			reqCaps2 = binary.BigEndian.Uint16(c2Buf[:])
+			padLen -= 2
 		}
 		if padLen > 0 {
 			if _, err := io.CopyN(io.Discard, stream, int64(padLen)); err != nil {
@@ -301,23 +347,38 @@ func (s *Server) handleCtrlInitV2(stream net.Conn, hdr [ctrlInitV2ReqHdr]byte, p
 		}
 	}
 
-	effDown := negotiateBandwidthMbps(s.cfg.KCP.BandwidthMbps, cliDown)
-	effUp := negotiateBandwidthMbps(s.cfg.KCP.BandwidthMbps, cliUp)
+	kcpCfg := s.currentKCPConfig()
+	effDown := negotiateBandwidthMbps(kcpCfg.BandwidthMbps, cliDown)
+	effUp := negotiateBandwidthMbps(kcpCfg.BandwidthMbps, cliUp)
 	if s.paced != nil && effDown > 0 && peerAddr != nil {
 		s.paced.SetHostTargetMbps(peerAddr, effDown)
 	}
 
-	effMaxDown := negotiateBandwidthMbps(s.cfg.KCP.EffectiveMaxUpBandwidthMbps(), cliMaxDown)
-	effMaxUp := negotiateBandwidthMbps(s.cfg.KCP.EffectiveMaxDownBandwidthMbps(), cliMaxUp)
+	effMaxDown := negotiateBandwidthMbps(kcpCfg.EffectiveMaxUpBandwidthMbps(), cliMaxDown)
+	effMaxUp := negotiateBandwidthMbps(kcpCfg.EffectiveMaxDownBandwidthMbps(), cliMaxUp)
 	if s.paced != nil && effMaxDown > 0 && peerAddr != nil {
 		s.paced.SetHostMaxTargetMbps(peerAddr, effMaxDown)
 	}
 
 	supported := capStripeReinject | capWarmStream | capElasticStripe
-	if s.cfg.KCP.AutoFECEnabled() {
+	if kcpCfg.AutoFECEnabled() {
 		supported |= capDynamicFEC | capExtFEC | capTailFEC | capHARQ | capStreamFEC
 	}
 	agreed := reqCaps & supported
+	s.cfgMu.RLock()
+	fullCfg := s.cfg
+	s.cfgMu.RUnlock()
+	var supported2 uint16 = cap2PortHop
+	if fullCfg.Datagram.EnabledOrDefault() && s.conn != nil && s.conn.Capabilities().SupportsDatagram {
+		supported2 |= cap2NativeDatagram
+		if fullCfg.Datagram.FEC != "off" {
+			supported2 |= cap2DatagramFEC
+		}
+	}
+	if fullCfg.DropWindow.EnabledOrDefault() {
+		supported2 |= cap2DropWindow
+	}
+	agreed2 := reqCaps2 & supported2
 	if agreed&capStripeReinject != 0 && peerAddr != nil {
 		s.setHostReinject(peerAddr, true)
 	}
@@ -325,6 +386,9 @@ func (s *Server) handleCtrlInitV2(stream net.Conn, hdr [ctrlInitV2ReqHdr]byte, p
 		s.paced.EnableSessionFECCaps(peerAddr, kcpSess, agreed&capDynamicFEC != 0, agreed&capExtFEC != 0, agreed&capTailFEC != 0)
 		if agreed&capStreamFEC != 0 {
 			s.paced.EnableSessionStreamFEC(peerAddr, kcpSess, true)
+		}
+		if agreed2&cap2DropWindow != 0 {
+			s.paced.EnableDropWindow(peerAddr, true)
 		}
 	}
 	if kcpSess != nil && agreed&capHARQ != 0 {
@@ -335,7 +399,7 @@ func (s *Server) handleCtrlInitV2(stream net.Conn, hdr [ctrlInitV2ReqHdr]byte, p
 	}
 
 	respFECFlags, effFECDown, effFECUp, maxPct := s.negotiateServerInitialFEC(peerAddr, kcpSess, fecFlags, reqFECDown, reqFECUp)
-	resp := encodeCtrlInitV2Response(effDown, effUp, effMaxDown, effMaxUp, agreed, respFECFlags, effFECDown, effFECUp, maxPct)
+	resp := encodeCtrlInitV2Response(effDown, effUp, effMaxDown, effMaxUp, agreed, agreed2, respFECFlags, effFECDown, effFECUp, maxPct)
 	_, _ = stream.Write(resp)
 }
 

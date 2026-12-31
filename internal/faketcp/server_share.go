@@ -5,10 +5,10 @@ import (
 	"sort"
 	"time"
 
-	"kcp-over-tcp/internal/crypto"
-	"kcp-over-tcp/internal/firewall"
-	"kcp-over-tcp/internal/nfqueue"
-	"kcp-over-tcp/internal/packet"
+	"kot/internal/crypto"
+	"kot/internal/firewall"
+	"kot/internal/nfqueue"
+	"kot/internal/packet"
 )
 
 func (s *ServerConn) recordKernelSYNACK(pkt *packet.ParsedFrame) {
@@ -77,8 +77,8 @@ func (s *ServerConn) replayDeferredSharePackets(deferred []nfqHeldPkt) {
 }
 
 func (s *ServerConn) emitShareVerdict(id, verdict, mark uint32) {
-	if s.cfg.ShareVerdict != nil {
-		s.cfg.ShareVerdict(id, verdict, mark)
+	if fn := s.currentPortCfg().shareVerdict; fn != nil {
+		fn(id, verdict, mark)
 	}
 }
 
@@ -169,7 +169,7 @@ func (s *ServerConn) holdShareNFQPacket(key PeerKey, pe *pendingEntry, nfqID uin
 }
 
 func (s *ServerConn) scheduleDestroyOrphanSocket(pkt *packet.ParsedFrame) {
-	if !s.cfg.ShareDestroyOrphan {
+	if !s.currentPortCfg().shareDestroyOrphan {
 		return
 	}
 	srcIP, srcPort := pkt.SrcIP, pkt.SrcPort
@@ -250,12 +250,12 @@ func (s *ServerConn) finalizeShareAuthPromotion(
 	s.releaseHeldNFQ(all, firewall.MarkShareHijack)
 	s.scheduleDestroyOrphanSocket(pkt)
 	segMax := effectiveSegMSSWithLocal(&peer.tpl, peer.peerMSS, peer.localMSS)
-	_ = peer.sendSegmented(s.pool, s.link.WritePacketData, serverAuth, peer.authSeq, rcvNxt, segMax, len(s.rxCh), cap(s.rxCh))
+	_ = peer.sendSegmented(s.pool, s.writeLinkPacket, serverAuth, peer.authSeq, rcvNxt, segMax, len(s.rxCh), cap(s.rxCh))
 }
 
 // HandleSharePacket inspects a packet queued by NFQUEUE in share_port mode.
 // Unauthenticated flows are passed directly to the existing kernel TCP service
-// (e.g. Caddy) via MarkSharePass; authenticated kcp-over-tcp flows are claimed
+// (e.g. Caddy) via MarkSharePass; authenticated kot flows are claimed
 // via MarkShareHijack and promoted into activePeers using the kernel's isnS.
 func (s *ServerConn) HandleSharePacket(nfqID uint32, rawIP []byte) {
 	var pkt packet.ParsedFrame
@@ -299,7 +299,7 @@ func (s *ServerConn) HandleSharePacket(nfqID uint32, rawIP []byte) {
 	isNativeCandidate := !chStarted && heldCount == 0 && !hasOOO && pkt.Seq == isnC+1 && len(pkt.Payload) == crypto.AuthFrameLen && pkt.Payload[0] == crypto.FrameClientAuth
 	tlsTotal, isTLSStart := isTLSClientHelloStart(pkt.Payload)
 	isOOOAfterISN := !chStarted && SeqAfter(pkt.Seq, isnC+1)
-	// Real kcp-over-tcp ClientHellos always segment at >= 1180B. Tiny partial
+	// Real kot ClientHellos always segment at >= 1180B. Tiny partial
 	// ClientHello probes declaring a larger record are passed straight to the
 	// kernel service with zero NFQUEUE hold delay to prevent slow-split timing oracles.
 	isTinySplitTLSProbe := !chStarted && heldCount == 0 && !hasOOO && pkt.Seq == isnC+1 &&
@@ -319,8 +319,9 @@ func (s *ServerConn) HandleSharePacket(nfqID uint32, rawIP []byte) {
 		authPayload  = pkt.Payload
 		authStartSeq = pkt.Seq
 	)
+	rc := s.currentRuntimeCfg()
 	if isNativeCandidate {
-		serverAuth, sessCipher, err = crypto.ServerHandleClientAuth(s.cfg.PSK, isnC, isnS, pkt.Payload, s.cfg.Cipher)
+		serverAuth, sessCipher, err = crypto.ServerHandleClientAuth(rc.psk, isnC, isnS, pkt.Payload, rc.cipher)
 	} else {
 		var needMore bool
 		authPayload, authStartSeq, needMore, _, _ = pe.ingestTLSClientHello(pkt.Seq, pkt.Payload)
@@ -328,7 +329,7 @@ func (s *ServerConn) HandleSharePacket(nfqID uint32, rawIP []byte) {
 			s.holdShareNFQPacket(key, pe, nfqID, pkt.Seq, now)
 			return
 		}
-		serverAuth, sessCipher, err = crypto.ServerHandleTLSClientHello(s.cfg.PSK, isnC, isnS, authPayload, s.cfg.Cipher, s.cfg.TLS)
+		serverAuth, sessCipher, err = crypto.ServerHandleTLSClientHello(rc.psk, isnC, isnS, authPayload, rc.cipher, rc.tls)
 	}
 	s.finalizeShareAuthPromotion(key, pe, &pkt, nfqID, isnC, isnS, authStartSeq, authPayload, serverAuth, sessCipher, err, now)
 }

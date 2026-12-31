@@ -8,11 +8,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/juju/ratelimit"
 	kcp "github.com/xtaci/kcp-go/v5"
 	"golang.org/x/net/ipv4"
 
-	"kcp-over-tcp/internal/config"
+	"kot/internal/config"
+	"kot/pkg/transport"
 )
 
 type packetBatchConn interface {
@@ -233,7 +233,7 @@ type hostRateState struct {
 	wireBps              float64
 	wireBpsAtomic        atomic.Int64
 	congestedAtomic      atomic.Bool
-	kcpBucket            *ratelimit.Bucket
+	kcpBucket            *kcp.Bucket
 	kcpBucketBps         float64
 	lastFlowAt           time.Time
 	lastBulkFlowAt       time.Time
@@ -333,9 +333,46 @@ type hostRTTState struct {
 	mtuBlackholeClamped bool
 }
 
+type burstBucketEstimator struct {
+	episodeActive  bool
+	episodeStartAt time.Time
+	peakDelivBps   float64
+	peakDelivAt    time.Time
+	peakSendBps    float64
+	burstBytes     float64
+	cliffStreak    int
+	cliffDelivSum  float64
+	cliffDelivCnt  int
+	cliffStartAt   time.Time
+
+	detected       bool
+	steadyCapBps   float64
+	estBucketBytes float64
+	detectedAt     time.Time
+	confirmCount   int
+}
+
+func (e *burstBucketEstimator) resetEpisode() {
+	e.episodeActive = false
+	e.episodeStartAt = time.Time{}
+	e.peakDelivBps = 0
+	e.peakDelivAt = time.Time{}
+	e.peakSendBps = 0
+	e.burstBytes = 0
+	e.cliffStreak = 0
+	e.cliffDelivSum = 0
+	e.cliffDelivCnt = 0
+	e.cliffStartAt = time.Time{}
+}
+
+func (e *burstBucketEstimator) reset() {
+	*e = burstBucketEstimator{}
+}
+
 type hostBBRState struct {
 	bbrStarted               bool
 	bbrState                 uint8
+	burstPolicer             burstBucketEstimator
 	startupCapBps            float64
 	startupBestDeliv         float64
 	startupFullRounds        int
@@ -466,6 +503,7 @@ type hostPacer struct {
 	hostBBRState
 	hostPeerOOBState
 	hostSessionState
+	sizeProfile sizeProfileTracker
 }
 
 // PacedPacketConn wraps a net.PacketConn with a Hysteria/Brutal-inspired wire pacer
@@ -728,13 +766,13 @@ func senderQueueCapForWire(wireBps float64) int {
 	return clampInt(int((wireBps*0.008)/1400.0), 8, 512)
 }
 
-func makeKCPBucket(appTargetBps float64, startEmpty bool) *ratelimit.Bucket {
+func makeKCPBucket(appTargetBps float64, startEmpty bool) *kcp.Bucket {
 	appBps := appTargetBps
 	if appBps < 64*1024 {
 		appBps = 64 * 1024
 	}
 	kcpCap := int64(clampFloat64(appBps*0.005, 16*1024, 768*1024))
-	b := ratelimit.NewBucketWithRate(appBps, kcpCap)
+	b := kcp.NewBucketWithRate(appBps, kcpCap)
 	if startEmpty {
 		b.TakeAvailable(kcpCap)
 	}
@@ -801,7 +839,7 @@ func (p *PacedPacketConn) SetLogf(fn func(string, ...any)) {
 
 func (p *PacedPacketConn) newHostPacerLocked(hk string, now time.Time) *hostPacer {
 	initWire := 0.0
-	var kcpBucket *ratelimit.Bucket
+	var kcpBucket *kcp.Bucket
 	var kcpBucketBps float64
 	if p.targetBps > 0 {
 		initWire = p.targetBps
@@ -1013,7 +1051,7 @@ func (p *PacedPacketConn) syncKCPBucketLocked(hp *hostPacer, force bool) {
 }
 
 type initialSessionConfig struct {
-	bucket       *ratelimit.Bucket
+	bucket       *kcp.Bucket
 	wireBps      float64
 	appliedWnd   int
 	initInt      int
@@ -1238,6 +1276,43 @@ func (hp *hostPacer) resetAutoTuneTrackingLocked() {
 	hp.fecPolicerCapPct = 0
 	hp.fecPolicerCapUntil = time.Time{}
 	hp.policerCapActive = false
+	hp.burstPolicer.reset()
+}
+
+// UpdateGlobalLimits hot-updates pacing and auto-tune bandwidth ceilings across
+// all active host pacers on this PacedPacketConn without dropping sessions.
+func (p *PacedPacketConn) UpdateGlobalLimits(cfg config.KCPConfig) {
+	targetBps, probeMaxBps, txMaxMbps := resolveInitialPacingRates(cfg, p.autoTune)
+
+	p.peersMu.Lock()
+	p.targetBps = targetBps
+	p.probeMaxBps = probeMaxBps
+	p.explicitMaxMbps = txMaxMbps
+	hosts := make([]*hostPacer, 0, len(p.hosts))
+	for _, hp := range p.hosts {
+		hosts = append(hosts, hp)
+	}
+	p.peersMu.Unlock()
+
+	explicit := txMaxMbps > 0
+	for _, hp := range hosts {
+		hp.mu.Lock()
+		hp.ceilingTargetBps = targetBps
+		hp.probeMaxBps = probeMaxBps
+		hp.explicitMax = explicit
+		if explicit && probeMaxBps > 0 {
+			for _, field := range []*float64{&hp.effectiveTargetBps, &hp.startupCapBps, &hp.knownWireCapBps} {
+				if *field > probeMaxBps {
+					*field = probeMaxBps
+				}
+			}
+		} else if targetBps > 0 && hp.effectiveTargetBps > targetBps && !p.autoTune {
+			hp.effectiveTargetBps = targetBps
+		}
+		p.updateWireBpsLocked(hp)
+		p.syncKCPBucketLocked(hp, true)
+		hp.mu.Unlock()
+	}
 }
 
 // SetHostTargetMbps updates the negotiated ceiling bandwidth for all sessions belonging
@@ -1346,9 +1421,9 @@ func (p *PacedPacketConn) SetHostDownMaxTargetMbps(addr net.Addr, maxMbps int) {
 	hp.mu.Unlock()
 }
 
-// KCPBucket returns the shared application-layer ratelimit.Bucket for all KCP sessions
+// KCPBucket returns the shared application-layer kcp.Bucket for all KCP sessions
 // belonging to addr's remote IP so striped sessions share the target aggregate rate.
-func (p *PacedPacketConn) KCPBucket(addr net.Addr) *ratelimit.Bucket {
+func (p *PacedPacketConn) KCPBucket(addr net.Addr) *kcp.Bucket {
 	hp := p.findHost(addr)
 	if hp == nil {
 		p.peersMu.Lock()
@@ -1433,6 +1508,80 @@ func (p *PacedPacketConn) hostBurstForLocked(hp *hostPacer, wireBps float64) flo
 		return cleanCap
 	}
 	return base
+}
+
+// SetDatagramHandler forwards decrypted native datagram callbacks to the
+// underlying transport.PacketSession or transport.ServerPacketConn.
+func (p *PacedPacketConn) SetDatagramHandler(fn transport.DatagramHandler) {
+	switch c := p.PacketConn.(type) {
+	case transport.PacketSession:
+		c.SetDatagramHandler(fn)
+	case transport.ServerPacketConn:
+		c.SetDatagramHandler(fn)
+	}
+}
+
+// WriteDatagram paces a native datagram against the shared per-host Brutal/BBR
+// token bucket without polluting KCP winNew/winRetrans counters, then writes it
+// directly via the underlying transport bypassing KCP ARQ.
+func (p *PacedPacketConn) WriteDatagram(frameKind byte, payload []byte, addr net.Addr) (int, error) {
+	if !p.closed.Load() {
+		ps := p.getPeer(addr)
+		hp := ps.host
+		now := time.Now()
+		var waitDur time.Duration
+		hp.mu.Lock()
+		if hp.wireBps > 0 {
+			wireBytes := len(payload) + wireOverheadForHost(hp.hostKey)
+			dt := now.Sub(hp.lastRefill).Seconds()
+			maxBurst := p.hostBurstForLocked(hp, hp.wireBps)
+			if dt > 0 {
+				hp.tokens = min(hp.tokens+dt*hp.wireBps, maxBurst)
+				hp.lastRefill = now
+			}
+			hp.tokens -= float64(wireBytes)
+			if hp.tokens < 0 {
+				isSmall := len(payload) <= 512
+				if !isSmall || !p.trySparseBoostLocked(hp, now, wireBytes, 1) {
+					waitDur = time.Duration((-hp.tokens / hp.wireBps) * float64(time.Second))
+					if waitDur > 50*time.Millisecond {
+						waitDur = 50 * time.Millisecond
+						hp.tokens = -hp.wireBps * 0.050
+					}
+				}
+			}
+		}
+		hp.mu.Unlock()
+		if waitDur > 0 {
+			waitPacingTimer(waitDur, p.doneCh)
+		}
+	}
+	switch c := p.PacketConn.(type) {
+	case transport.PacketSession:
+		return c.WriteDatagram(frameKind, payload)
+	case transport.ServerPacketConn:
+		return c.WriteDatagram(addr, frameKind, payload)
+	default:
+		return 0, transport.ErrUnsupported
+	}
+}
+
+// EffectiveRawLoss returns the best available physical loss estimate for addr.
+func (p *PacedPacketConn) EffectiveRawLoss(addr net.Addr) float64 {
+	hp := p.findHost(addr)
+	if hp == nil {
+		return 0
+	}
+	hp.mu.Lock()
+	loss := hp.lossEWMA
+	if hp.peerRawLossValid && hp.peerRawLoss > loss {
+		loss = hp.peerRawLoss
+	}
+	if hp.rxLossHasSample.Load() && hp.rxRawLossEWMA > loss {
+		loss = hp.rxRawLossEWMA
+	}
+	hp.mu.Unlock()
+	return loss
 }
 
 // stopGC stops the background peer/host garbage-collection goroutine without

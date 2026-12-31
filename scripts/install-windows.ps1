@@ -1,15 +1,13 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    One-click Windows installer & Clash integration helper for kcp-over-tcp (no Linux / soft-router required).
+    One-click Windows installer & Clash integration helper for kot (no Linux / soft-router required).
 
 .DESCRIPTION
-    1. Auto-elevates to Administrator (UAC).
-    2. Checks Windows Defender Firewall (required for kernel RST suppression) and installs Npcap if missing.
-    3. Installs or builds (zero-CGO) kcp-over-tcp.exe into C:\ProgramData\kcp-over-tcp\.
-    4. Generates multi-endpoint client.yaml (VLESS 127.0.0.1:10811+ & Clash HTTP 127.0.0.1:18080).
-    5. Registers a background Windows Scheduled Task (SYSTEM, auto-start on boot, no console popup).
-    6. Exposes ready-to-import Clash URLs (/clash.yaml, /proxies.yaml, /merge.yaml) and optional clash:// one-click import.
+    Auto-adapts to current privilege level (no need to distinguish Admin vs non-Admin):
+    1. Admin (or -RequireFakeTCP / -Elevate): installs to C:\ProgramData\kot\, uses WinDivert/Npcap if available (skips missing Fake-TCP dependencies in auto mode), registers SYSTEM task.
+    2. Non-Admin (default -Transport auto, or -Unprivileged / -Transport udp|xhttp): installs to %LOCALAPPDATA%\kot\, skips UAC/firewall/Npcap, registers user logon task (Tier-2 udp-h3masq -> Tier-3 xhttp).
+    3. Generates multi-endpoint client.yaml (VLESS 127.0.0.1:10811+ & Clash HTTP 127.0.0.1:18080) and exposes /clash.yaml, /proxies.yaml, /merge.yaml.
 
 .EXAMPLE
     .\scripts\install-windows.ps1
@@ -31,6 +29,10 @@ param(
     [string[]]$ServerPorts = @(),
     [string]$PSK = "",
     [string]$Cipher = "auto",
+    [string]$Transport = "auto",
+    [switch]$RequireFakeTCP,
+    [switch]$Unprivileged,
+    [switch]$Elevate,
     [string]$UUID = "",
     [string]$SNI = "www.microsoft.com",
     [string]$Name = "faketcp-vless",
@@ -63,24 +65,67 @@ foreach ($kv in $PSBoundParameters.GetEnumerator()) {
 
 $ErrorActionPreference = "Stop"
 
-$InstallDir = Join-Path $env:ProgramData "kcp-over-tcp"
-$BinDst     = Join-Path $InstallDir "kcp-over-tcp.exe"
-$CfgDst     = Join-Path $InstallDir "client.yaml"
-$LogFile    = Join-Path $InstallDir "client.log"
-$RunnerCmd  = Join-Path $InstallDir "run-client.cmd"
-$TaskName   = "kcp-over-tcp-client"
-$NpcapDll   = Join-Path $env:SystemRoot "System32\Npcap\wpcap.dll"
-
-function Write-Info([string]$msg) { Write-Host "[INFO] $msg" -ForegroundColor Cyan }
-function Write-Ok([string]$msg)   { Write-Host "[ OK ] $msg" -ForegroundColor Green }
-function Write-Warn([string]$msg) { Write-Host "[WARN] $msg" -ForegroundColor Yellow }
-function Write-Err([string]$msg)  { Write-Host "[ERR ] $msg" -ForegroundColor Red }
-
+$Transport = $Transport.Trim().ToLower()
+if ($Transport -eq "") { $Transport = "auto" }
+if ($RequireFakeTCP.IsPresent) { $Transport = "faketcp" }
+if ($Transport -notin @("auto", "faketcp", "udp", "xhttp")) {
+    throw "Invalid -Transport '$Transport' (must be auto, faketcp, udp, or xhttp)."
+}
+$script:SkipHostFirewall = $false
 function Test-IsAdmin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
     $p  = New-Object Security.Principal.WindowsPrincipal($id)
     return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
+
+$AdminInstallDir = Join-Path $env:ProgramData "kot"
+$UserInstallDir  = Join-Path $env:LOCALAPPDATA "kot"
+if ($Transport -eq "faketcp" -or $Elevate.IsPresent) {
+    $UseUnprivilegedMode = $false
+} elseif ($Unprivileged.IsPresent -or ($Transport -in @("udp", "xhttp"))) {
+    $UseUnprivilegedMode = $true
+} else {
+    $UseUnprivilegedMode = -not (Test-IsAdmin)
+}
+
+function Set-InstallPaths([string]$dir) {
+    $script:InstallDir   = $dir
+    $script:BinDst       = Join-Path $dir "kot.exe"
+    $script:CfgDst       = Join-Path $dir "client.yaml"
+    $script:LogFile      = Join-Path $dir "client.log"
+    $script:RunnerCmd    = Join-Path $dir "run-client.cmd"
+    $script:WinDivertDll = Join-Path $dir "WinDivert.dll"
+}
+
+$TaskName = "kot-client"
+$NpcapDll = Join-Path $env:SystemRoot "System32\Npcap\wpcap.dll"
+if ($UseUnprivilegedMode) {
+    Set-InstallPaths $UserInstallDir
+} else {
+    Set-InstallPaths $AdminInstallDir
+}
+
+function Resolve-ExistingInstallPaths {
+    if ((Test-Path $CfgDst) -or (Test-Path $BinDst)) { return }
+    $altDir = if ($InstallDir -eq $UserInstallDir) { $AdminInstallDir } else { $UserInstallDir }
+    if ((Test-Path (Join-Path $altDir "client.yaml")) -or (Test-Path (Join-Path $altDir "kot.exe"))) {
+        Set-InstallPaths $altDir
+        $script:UseUnprivilegedMode = ($altDir -eq $UserInstallDir)
+    }
+}
+
+function Test-WinDivertBundled {
+    $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+    return (Test-Path $WinDivertDll) -or
+        (Test-Path (Join-Path $scriptDir "WinDivert.dll")) -or
+        (Test-Path (Join-Path (Get-Location).Path "WinDivert.dll")) -or
+        ([bool]($BinaryPath -and (Test-Path (Join-Path (Split-Path -Parent $BinaryPath) "WinDivert.dll"))))
+}
+
+function Write-Info([string]$msg) { Write-Host "[INFO] $msg" -ForegroundColor Cyan }
+function Write-Ok([string]$msg)   { Write-Host "[ OK ] $msg" -ForegroundColor Green }
+function Write-Warn([string]$msg) { Write-Host "[WARN] $msg" -ForegroundColor Yellow }
+function Write-Err([string]$msg)  { Write-Host "[ERR ] $msg" -ForegroundColor Red }
 
 function Ensure-Admin {
     if (Test-IsAdmin) { return }
@@ -101,7 +146,8 @@ function Ensure-Admin {
 }
 
 function Show-Status {
-    Write-Host "================ kcp-over-tcp Windows Status ================" -ForegroundColor Cyan
+    Resolve-ExistingInstallPaths
+    Write-Host "================ kot Windows Status ================" -ForegroundColor Cyan
     if (Test-Path $BinDst) {
         $ver = (& $BinDst --version 2>$null | Out-String).Trim()
         if ($ver -ne "") {
@@ -117,7 +163,7 @@ function Show-Status {
     } else {
         Write-Warn "Scheduled Task '$TaskName' is not installed."
     }
-    $proc = Get-Process -Name "kcp-over-tcp" -ErrorAction SilentlyContinue
+    $proc = Get-Process -Name "kot" -ErrorAction SilentlyContinue
     if ($proc) {
         Write-Ok ("Process    : Running (PID={0}, Mem={1:N1} MB)" -f $proc[0].Id, ($proc[0].WorkingSet64 / 1MB))
     } else {
@@ -143,21 +189,26 @@ function Show-Status {
 }
 
 function Do-Uninstall {
-    Ensure-Admin
-    Write-Info "Stopping and removing kcp-over-tcp..."
+    Resolve-ExistingInstallPaths
+    if (-not $UseUnprivilegedMode) {
+        Ensure-Admin
+    }
+    Write-Info "Stopping and removing kot..."
     $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     if ($task) {
         Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
         Write-Ok "Removed Scheduled Task '$TaskName'."
     }
-    Get-Process -Name "kcp-over-tcp" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-Process -Name "kot" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
-    # Clean up any kcp-over-tcp-* Windows Firewall RST-suppression rules
-    Get-NetFirewallRule -DisplayName "kcp-over-tcp*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
-    & netsh advfirewall firewall delete rule name="kcp-over-tcp-in" 2>$null | Out-Null
-    & netsh advfirewall firewall delete rule name="kcp-over-tcp-out" 2>$null | Out-Null
-    Write-Ok "Cleaned up Windows Firewall RST-suppression rules."
+    if (-not $UseUnprivilegedMode) {
+        # Clean up any kot-* Windows Firewall RST-suppression rules
+        Get-NetFirewallRule -DisplayName "kot*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+        & netsh advfirewall firewall delete rule name="kot-in" 2>$null | Out-Null
+        & netsh advfirewall firewall delete rule name="kot-out" 2>$null | Out-Null
+        Write-Ok "Cleaned up Windows Firewall RST-suppression rules."
+    }
 
     if (Test-Path $InstallDir) {
         Remove-Item -Path $InstallDir -Recurse -Force
@@ -168,8 +219,17 @@ function Do-Uninstall {
 }
 
 function Ensure-Firewall {
+    if (Test-WinDivertBundled) {
+        Write-Ok "WinDivert.dll detected; skipping Windows Defender Firewall (mpssvc) check."
+        return
+    }
     $svc = Get-Service -Name "mpssvc" -ErrorAction SilentlyContinue
     if (-not $svc -or $svc.Status -ne "Running") {
+        if ($Transport -ne "faketcp") {
+            Write-Warn "Windows Defender Firewall service (mpssvc) is NOT running; skipping Fake-TCP firewall setup (auto-fallback to udp-h3masq/xhttp). Pass -RequireFakeTCP to require Fake-TCP."
+            $script:SkipHostFirewall = $true
+            return
+        }
         Write-Warn "Windows Defender Firewall service (mpssvc) is NOT running."
         Write-Warn "FakeTCP relies on Windows Firewall to block kernel TCP RST packets."
         $ans = Read-Host "Start Windows Defender Firewall service now? [Y/n]"
@@ -184,8 +244,17 @@ function Ensure-Firewall {
 }
 
 function Ensure-Npcap {
+    if (Test-WinDivertBundled) {
+        Write-Ok "WinDivert.dll detected; skipping Npcap installation."
+        return
+    }
     if (Test-Path $NpcapDll) {
         Write-Ok "Npcap detected ($NpcapDll)."
+        return
+    }
+    if ($Transport -ne "faketcp") {
+        Write-Warn "Neither WinDivert.dll nor Npcap found; skipping Fake-TCP driver setup (auto-fallback to udp-h3masq/xhttp). Pass -RequireFakeTCP to require Fake-TCP."
+        $script:SkipHostFirewall = $true
         return
     }
     Write-Warn "Npcap is not installed (required for raw Ethernet FakeTCP packets on Windows)."
@@ -374,7 +443,7 @@ function Install-Binary {
     # Stop existing process before replacing binary
     $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     if ($task) { Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue }
-    Get-Process -Name "kcp-over-tcp" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-Process -Name "kot" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 500
 
     # 1. Explicit -BinaryPath
@@ -389,10 +458,10 @@ function Install-Binary {
     $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
     $repoRoot  = Split-Path -Parent $scriptDir
     foreach ($cand in @(
-        (Join-Path $scriptDir "kcp-over-tcp.exe"),
-        (Join-Path $scriptDir "kcp-over-tcp-windows-amd64.exe"),
-        (Join-Path $repoRoot  "kcp-over-tcp.exe"),
-        (Join-Path (Get-Location).Path "kcp-over-tcp.exe")
+        (Join-Path $scriptDir "kot.exe"),
+        (Join-Path $scriptDir "kot-windows-amd64.exe"),
+        (Join-Path $repoRoot  "kot.exe"),
+        (Join-Path (Get-Location).Path "kot.exe")
     )) {
         if (Test-Path $cand) {
             Copy-Item -Path $cand -Destination $BinDst -Force
@@ -403,14 +472,14 @@ function Install-Binary {
 
     # 3. Build directly from local Go source (zero CGO required on Windows!)
     $goCmd = Get-Command "go" -ErrorAction SilentlyContinue
-    if ($goCmd -and (Test-Path (Join-Path $repoRoot "go.mod")) -and (Test-Path (Join-Path $repoRoot "cmd\kcp-over-tcp"))) {
-        Write-Info "Building kcp-over-tcp.exe from local Go source (CGO_ENABLED=0, dynamic wpcap.dll)..."
+    if ($goCmd -and (Test-Path (Join-Path $repoRoot "go.mod")) -and (Test-Path (Join-Path $repoRoot "cmd\kot"))) {
+        Write-Info "Building kot.exe from local Go source (CGO_ENABLED=0, dynamic wpcap.dll)..."
         Push-Location $repoRoot
         try {
             $env:CGO_ENABLED = "0"
             $env:GOOS = "windows"
             $env:GOARCH = "amd64"
-            & go build -trimpath -ldflags="-s -w" -o $BinDst ./cmd/kcp-over-tcp
+            & go build -trimpath -ldflags="-s -w" -o $BinDst ./cmd/kot
             if ($LASTEXITCODE -ne 0) { throw "go build failed with exit code $LASTEXITCODE" }
             Write-Ok "Built $BinDst successfully."
             return
@@ -421,17 +490,17 @@ function Install-Binary {
 
     # 4. Download from -DownloadUrl
     if ($DownloadUrl -ne "") {
-        Write-Info "Downloading kcp-over-tcp.exe from $DownloadUrl ..."
+        Write-Info "Downloading kot.exe from $DownloadUrl ..."
         Invoke-WebRequest -UseBasicParsing -Uri $DownloadUrl -OutFile $BinDst
         Write-Ok "Downloaded $BinDst."
         return
     }
 
-    Write-Err "Could not locate kcp-over-tcp.exe."
+    Write-Err "Could not locate kot.exe."
     Write-Host "Provide one of:" -ForegroundColor Yellow
-    Write-Host "  1) Place kcp-over-tcp.exe in the same folder as this script"
-    Write-Host "  2) Pass -BinaryPath C:\path\to\kcp-over-tcp.exe"
-    Write-Host "  3) Pass -DownloadUrl https://.../kcp-over-tcp-windows-amd64.exe"
+    Write-Host "  1) Place kot.exe in the same folder as this script"
+    Write-Host "  2) Pass -BinaryPath C:\path\to\kot.exe"
+    Write-Host "  3) Pass -DownloadUrl https://.../kot-windows-amd64.exe"
     Write-Host "  4) Run inside the cloned repository with Go installed (no mingw/CGO needed)"
     exit 1
 }
@@ -746,6 +815,7 @@ function Write-ClientConfig {
         [void]$sb.AppendLine("mode: client")
         [void]$sb.AppendLine("psk: `"$escPSK`"")
         [void]$sb.AppendLine("cipher: $Cipher")
+        [void]$sb.AppendLine("transport: $Transport")
         if ($serverPortsYaml -ne "") {
             [void]$sb.AppendLine("server_ports: $serverPortsYaml")
         }
@@ -813,7 +883,8 @@ function Write-ClientConfig {
 }
 
 function Register-BackgroundTask {
-    $cmdBody = "@echo off`r`n`"$BinDst`" client -c `"$CfgDst`" --auto-firewall --firewall-backend netsh --stats-interval 60s >> `"$LogFile`" 2>&1`r`n"
+    $fwArgs = if ($UseUnprivilegedMode -or $script:SkipHostFirewall) { "--auto-firewall=false" } else { "--auto-firewall --firewall-backend netsh" }
+    $cmdBody = "@echo off`r`n`"$BinDst`" client -c `"$CfgDst`" $fwArgs --stats-interval 60s >> `"$LogFile`" 2>&1`r`n"
     [System.IO.File]::WriteAllText($RunnerCmd, $cmdBody, [System.Text.Encoding]::ASCII)
 
     $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
@@ -821,13 +892,20 @@ function Register-BackgroundTask {
         Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
     }
-    Get-Process -Name "kcp-over-tcp" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-Process -Name "kot" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 500
-    Get-NetFirewallRule -DisplayName "kcp-over-tcp*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+    if (-not $UseUnprivilegedMode) {
+        Get-NetFirewallRule -DisplayName "kot*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+    }
 
     $action    = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c `"$RunnerCmd`"" -WorkingDirectory $InstallDir
-    $trigger   = New-ScheduledTaskTrigger -AtStartup
-    $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+    if ($UseUnprivilegedMode) {
+        $trigger   = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+        $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
+    } else {
+        $trigger   = New-ScheduledTaskTrigger -AtStartup
+        $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+    }
     $settings  = New-ScheduledTaskSettingsSet `
         -AllowStartIfOnBatteries `
         -DontStopIfGoingOnBatteries `
@@ -841,7 +919,7 @@ function Register-BackgroundTask {
     Write-Ok "Registered auto-start background task '$TaskName' (runs as SYSTEM, no console window)."
 
     Start-ScheduledTask -TaskName $TaskName
-    Write-Info "Starting kcp-over-tcp-client and waiting for local Clash HTTP endpoint..."
+    Write-Info "Starting kot-client and waiting for local Clash HTTP endpoint..."
 
     $ready = $false
     for ($i = 0; $i -lt 20; $i++) {
@@ -856,7 +934,7 @@ function Register-BackgroundTask {
     }
 
     if ($ready) {
-        Write-Ok "kcp-over-tcp-client is running and serving Clash profiles!"
+        Write-Ok "kot-client is running and serving Clash profiles!"
     } else {
         Write-Warn "Clash HTTP endpoint did not respond within 10s. Check $LogFile for details:"
         if (Test-Path $LogFile) { Get-Content $LogFile -Tail 20 }
@@ -867,10 +945,20 @@ function Register-BackgroundTask {
 if ($Status)    { Show-Status; exit 0 }
 if ($Uninstall) { Do-Uninstall }
 
-Ensure-Admin
+if ($UseUnprivilegedMode) {
+    if (-not $Unprivileged.IsPresent -and $Transport -eq "auto") {
+        Write-Info "Non-Admin detected: auto-adapting to zero-privilege user mode (transport=auto -> udp-h3masq/xhttp, %LOCALAPPDATA%). Pass -Elevate or run as Admin to unlock Fake-TCP."
+    } else {
+        Write-Info "Running in zero-privilege mode (transport=$Transport): skipping UAC, Windows Firewall, and Npcap."
+    }
+} else {
+    Ensure-Admin
+}
 Resolve-AppendMode
-Ensure-Firewall
-Ensure-Npcap
+if (-not $UseUnprivilegedMode) {
+    Ensure-Firewall
+    Ensure-Npcap
+}
 Install-Binary
 Write-ClientConfig
 Register-BackgroundTask
@@ -878,11 +966,11 @@ Register-BackgroundTask
 $profileUrl  = "http://127.0.0.1:$ClashPort/clash.yaml"
 $providerUrl = "http://127.0.0.1:$ClashPort/proxies.yaml"
 $mergeUrl    = "http://127.0.0.1:$ClashPort/merge.yaml"
-$deepLink    = "clash://install-config?url=$([uri]::EscapeDataString($profileUrl))&name=kcp-over-tcp"
+$deepLink    = "clash://install-config?url=$([uri]::EscapeDataString($profileUrl))&name=kot"
 
 Write-Host ""
 Write-Host "=================================================================" -ForegroundColor Green
-Write-Host "  kcp-over-tcp Windows Client Ready! (Clash Verge / Mihomo Party)" -ForegroundColor Green
+Write-Host "  kot Windows Client Ready! (Clash Verge / Mihomo Party)" -ForegroundColor Green
 Write-Host "=================================================================" -ForegroundColor Green
 Write-Host "  1) Full Clash Profile (Direct Import, with anti-loop DIRECT rules):"
 Write-Host "     $profileUrl" -ForegroundColor Yellow

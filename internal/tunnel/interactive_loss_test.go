@@ -12,7 +12,7 @@ import (
 
 	kcp "github.com/xtaci/kcp-go/v5"
 
-	"kcp-over-tcp/internal/config"
+	"kot/internal/config"
 )
 
 func TestAsymmetricHighLossInteractiveFECAndAckDup(t *testing.T) {

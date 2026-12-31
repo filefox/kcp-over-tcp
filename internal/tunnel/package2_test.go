@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"kcp-over-tcp/internal/config"
+	"kot/internal/config"
 )
 
 func TestBrutalRTOHeadroomStaysConservative(t *testing.T) {

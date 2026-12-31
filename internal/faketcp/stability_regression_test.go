@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"kcp-over-tcp/internal/packet"
-	"kcp-over-tcp/internal/rawlink"
+	"kot/internal/packet"
+	"kot/internal/rawlink"
 )
 
 type srvControllableLink struct {
@@ -68,6 +68,14 @@ func TestServerConnCloseClosesLinkAndOnDeadFiresOnlyOnUnexpectedError(t *testing
 	}
 	var deadCalled atomic.Bool
 	srv1.SetOnDead(func(error) { deadCalled.Store(true) })
+
+	// Guard nil / same-link swap does not break or duplicate readLoop.
+	srv1.SwapListenRangesConfig(nil, []uint16{443}, nil, nil, nil, false, false, nil)
+	srv1.SwapListenRangesConfig(link1, []uint16{443}, nil, nil, nil, false, false, nil)
+	time.Sleep(30 * time.Millisecond)
+	if link1.reads.Load() != 1 {
+		t.Fatalf("expected exactly 1 readLoop on same link, got %d", link1.reads.Load())
+	}
 
 	_ = srv1.Close()
 	if !srv1.IsClosed() || !link1.closed.Load() {
@@ -147,6 +155,8 @@ func TestServerConnSharePortReleasesHeldPacketsOnEvictAndClose(t *testing.T) {
 
 	srv.evictPending(k1, pe1)
 	_ = srv.Close()
+
+	// Appending to already-evicted pe1 must immediately issue verdict instead of leaking.
 	srv.holdShareNFQPacket(k1, pe1, 103, 103, time.Now())
 
 	mu.Lock()

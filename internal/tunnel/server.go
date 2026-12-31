@@ -11,8 +11,8 @@ import (
 	kcp "github.com/xtaci/kcp-go/v5"
 	"github.com/xtaci/smux"
 
-	"kcp-over-tcp/internal/config"
-	"kcp-over-tcp/internal/faketcp"
+	"kot/internal/config"
+	"kot/pkg/transport"
 )
 
 var (
@@ -21,12 +21,15 @@ var (
 )
 
 type Server struct {
-	conn     *faketcp.ServerConn
+	conn     transport.ServerPacketConn
+	cfgMu    sync.RWMutex
 	cfg      *config.Config
 	handler  func(stream net.Conn)
-	listener *kcp.Listener
-	paced    *PacedPacketConn
-	stripes  *stripeHub
+	listener      *kcp.Listener
+	paced         *PacedPacketConn
+	streamMetrics *StreamMetricsTracker
+	stripes       *stripeHub
+	natTable      *datagramNATTable
 
 	capsMu         sync.RWMutex
 	hostReinject   map[string]bool
@@ -35,34 +38,168 @@ type Server struct {
 	sessMu   sync.Mutex
 	sessions map[string]*kcp.UDPSession
 
+	outboundIfaceFn func() string
+
 	closeMu sync.Mutex
 	closed  bool
 }
 
-func NewServer(conn *faketcp.ServerConn, cfg *config.Config, handler func(stream net.Conn)) (*Server, error) {
-	if conn == nil || cfg == nil || handler == nil {
-		return nil, errors.New("conn, cfg, and handler are required")
-	}
-	// Built-in kcp-go BlockCrypt is explicitly disabled (nil); AEAD runs inside faketcp.
-	pktConn := WrapBrutalPacketConn(conn, cfg.KCP)
-	paced, _ := pktConn.(*PacedPacketConn)
-	lis, err := kcp.ServeConn(nil, cfg.KCP.DataShards, cfg.KCP.ParityShards, pktConn)
-	if err != nil {
-		return nil, err
+func NewServer(conn transport.ServerPacketConn, cfg *config.Config, handler func(stream net.Conn)) (*Server, error) {
+	if cfg == nil || handler == nil {
+		return nil, errors.New("cfg and handler are required")
 	}
 	srv := &Server{
 		conn:           conn,
 		cfg:            cfg,
 		handler:        handler,
-		listener:       lis,
-		paced:          paced,
+		streamMetrics:  NewStreamMetricsTracker(),
 		stripes:        newStripeHub(),
 		hostReinject:   make(map[string]bool),
 		peerClientKeys: make(map[string]string),
 		sessions:       make(map[string]*kcp.UDPSession),
 	}
-	conn.SetPeerCloseHandler(srv.closePeerSession)
+	if conn != nil {
+		// Built-in kcp-go BlockCrypt is explicitly disabled (nil); AEAD runs inside the transport.
+		pktConn := WrapBrutalPacketConn(conn, cfg.KCP)
+		paced, _ := pktConn.(*PacedPacketConn)
+		lis, err := kcp.ServeConn(nil, cfg.KCP.DataShards, cfg.KCP.ParityShards, pktConn)
+		if err != nil {
+			return nil, err
+		}
+		srv.listener = lis
+		srv.paced = paced
+		conn.SetPeerCloseHandler(srv.closePeerSession)
+	}
 	return srv, nil
+}
+
+// SetOutboundInterfaceProvider registers a dynamic lookup for the egress interface
+// used by Full-Cone NAT UDP sockets (enabling zero-downtime hot reload).
+func (s *Server) SetOutboundInterfaceProvider(fn func() string) {
+	s.capsMu.Lock()
+	s.outboundIfaceFn = fn
+	s.capsMu.Unlock()
+}
+
+func (s *Server) currentOutboundIface() string {
+	s.capsMu.RLock()
+	fn := s.outboundIfaceFn
+	s.capsMu.RUnlock()
+	if fn != nil {
+		return fn()
+	}
+	s.cfgMu.RLock()
+	iface := s.cfg.OutboundInterface
+	s.cfgMu.RUnlock()
+	return iface
+}
+
+// AttachDatagramHandler binds native zero-HoL datagram relay (Full-Cone NAT) and
+// size-probe echo handling to conn (useful when a single Server handles multiple
+// packet transports such as Fake-TCP and UDP/H3-Masquerade simultaneously).
+func (s *Server) AttachPacketTransport(ctx context.Context, conn transport.ServerPacketConn) {
+	if conn == nil {
+		return
+	}
+	s.cfgMu.RLock()
+	dgCfg := s.cfg.Datagram
+	s.cfgMu.RUnlock()
+	s.capsMu.Lock()
+	if s.natTable == nil {
+		s.natTable = newDatagramNATTable(
+			ctx,
+			s.currentOutboundIface,
+			dgCfg.NATTimeout,
+			dgCfg.FEC,
+			func(addr net.Addr) float64 {
+				if s.paced == nil {
+					return 0
+				}
+				return s.paced.EffectiveRawLoss(addr)
+			},
+			handleServerSizeProbe,
+		)
+	}
+	nt := s.natTable
+	s.capsMu.Unlock()
+	conn.SetDatagramHandler(func(addr net.Addr, frameKind byte, payload []byte) {
+		ck := s.clientKeyForAddr(addr)
+		nt.HandleIncoming(ck, conn, addr, frameKind, payload)
+	})
+}
+
+func (s *Server) clientKeyForAddr(addr net.Addr) string {
+	if addr == nil {
+		return ""
+	}
+	s.capsMu.RLock()
+	ck := s.peerClientKeys[addr.String()]
+	s.capsMu.RUnlock()
+	if ck != "" {
+		return ck
+	}
+	return hostKey(addr)
+}
+
+// ServeStreamListener accepts authenticated reliable ordered streams (such as
+// Tier-3 XHTTP), bypassing KCP and FEC completely and multiplexing smux directly.
+func (s *Server) ServeStreamListener(ctx context.Context, ln net.Listener) error {
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+	}()
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			s.closeMu.Lock()
+			closed := s.closed
+			s.closeMu.Unlock()
+			if closed || ctx.Err() != nil {
+				return nil
+			}
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				time.Sleep(10 * time.Millisecond)
+				continue
+			}
+			return err
+		}
+		go s.serveReliableStream(ctx, c)
+	}
+}
+
+func (s *Server) serveReliableStream(ctx context.Context, c net.Conn) {
+	var (
+		wrappedConn net.Conn = c
+		streamSess  transport.StreamSession
+	)
+	if s.streamMetrics != nil {
+		wrappedConn, streamSess = s.streamMetrics.WrapConn(hostKey(c.RemoteAddr()), c, 50*time.Millisecond)
+	}
+	defer wrappedConn.Close()
+	smuxSess, err := smux.Server(wrappedConn, NewStreamSmuxConfig())
+	if err != nil {
+		return
+	}
+	defer smuxSess.Close()
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = smuxSess.Close()
+		case <-smuxSess.CloseChan():
+		}
+	}()
+	var loadFn func() int
+	var metricFn func() PipeMetrics
+	if s.streamMetrics != nil && streamSess != nil {
+		loadFn, metricFn = s.streamMetrics.PipeCallbacks(streamSess, smuxSess)
+	}
+	for {
+		stream, err := smuxSess.AcceptStream()
+		if err != nil {
+			return
+		}
+		go s.dispatchStream(stream, c.RemoteAddr(), nil, loadFn, metricFn)
+	}
 }
 
 func (s *Server) closePeerSession(addr net.Addr) {
@@ -121,6 +258,29 @@ func (s *Server) hostReinjectEnabled(addr net.Addr) bool {
 	return ok
 }
 
+func (s *Server) currentKCPConfig() config.KCPConfig {
+	s.cfgMu.RLock()
+	k := s.cfg.KCP
+	s.cfgMu.RUnlock()
+	return k
+}
+
+// UpdateBandwidthConfig hot-updates bandwidth ceilings for existing and future
+// KCP sessions without tearing down active tunnels.
+func (s *Server) UpdateBandwidthConfig(kcpCfg config.KCPConfig) {
+	s.cfgMu.Lock()
+	cp := *s.cfg
+	cp.KCP.BandwidthMbps = kcpCfg.BandwidthMbps
+	cp.KCP.MaxBandwidthMbps = kcpCfg.MaxBandwidthMbps
+	cp.KCP.MaxDownBandwidthMbps = kcpCfg.MaxDownBandwidthMbps
+	cp.KCP.MaxUpBandwidthMbps = kcpCfg.MaxUpBandwidthMbps
+	s.cfg = &cp
+	s.cfgMu.Unlock()
+	if s.paced != nil {
+		s.paced.UpdateGlobalLimits(cp.KCP)
+	}
+}
+
 // SetFECLogger attaches an optional logger for adaptive FEC state transitions.
 func (s *Server) SetFECLogger(fn func(string, ...any)) {
 	if s.paced != nil {
@@ -134,7 +294,14 @@ func (s *Server) closeOnContextDone(ctx context.Context) {
 }
 
 // Serve accepts incoming KCP sessions until ctx is canceled or the server is closed.
+// For stream-only servers (created with conn == nil), Serve waits until ctx is canceled.
 func (s *Server) Serve(ctx context.Context) error {
+	if s.conn == nil || s.listener == nil {
+		<-ctx.Done()
+		_ = s.Close()
+		return nil
+	}
+	s.AttachPacketTransport(ctx, s.conn)
 	go s.closeOnContextDone(ctx)
 
 	for {
@@ -152,9 +319,10 @@ func (s *Server) Serve(ctx context.Context) error {
 			}
 			return err
 		}
-		ApplyKCPConfig(kcpSess, s.cfg.KCP)
-		fecOn := s.cfg.KCP.DataShards > 0 && s.cfg.KCP.ParityShards > 0
-		if safeMTU := s.conn.SafeKCPMTU(kcpSess.RemoteAddr(), fecOn); safeMTU > 0 && (s.cfg.KCP.MTU == 0 || safeMTU < s.cfg.KCP.MTU) {
+		kcpCfg := s.currentKCPConfig()
+		ApplyKCPConfig(kcpSess, kcpCfg)
+		fecOn := kcpCfg.DataShards > 0 && kcpCfg.ParityShards > 0
+		if safeMTU := s.conn.SafeKCPMTU(kcpSess.RemoteAddr(), fecOn); safeMTU > 0 && (kcpCfg.MTU == 0 || safeMTU < kcpCfg.MTU) {
 			kcpSess.SetMtu(safeMTU)
 		}
 		go s.serveSession(ctx, kcpSess)
@@ -288,7 +456,7 @@ func (s *Server) dispatchStream(stream net.Conn, peerAddr net.Addr, kcpSess *kcp
 		}
 		if bonded := s.stripes.addPipe(flowID, count, idx, stream, loadFn, metricFn); bonded != nil {
 			if s.hostReinjectEnabled(peerAddr) {
-				if s.paced != nil && peerAddr != nil {
+				if kcpSess != nil && s.paced != nil && peerAddr != nil {
 					pa := peerAddr
 					paced := s.paced
 					bonded.SetReinjectPolicy(func() (bool, time.Duration) {
@@ -315,11 +483,23 @@ func (s *Server) Close() error {
 	}
 	s.closed = true
 	s.closeMu.Unlock()
+	s.capsMu.Lock()
+	nt := s.natTable
+	s.natTable = nil
+	s.capsMu.Unlock()
+	if nt != nil {
+		nt.Close()
+	}
 	if s.stripes != nil {
 		s.stripes.close()
 	}
-	err1 := s.listener.Close()
-	err2 := s.conn.Close()
+	var err1, err2 error
+	if s.listener != nil {
+		err1 = s.listener.Close()
+	}
+	if s.conn != nil {
+		err2 = s.conn.Close()
+	}
 	if s.paced != nil {
 		s.paced.stopGC()
 	}

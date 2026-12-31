@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"kcp-over-tcp/internal/config"
+	"kot/internal/config"
 )
 
 func TestDomainDirectRulesPreservedWithResolvedIPsAndStatusJSON(t *testing.T) {

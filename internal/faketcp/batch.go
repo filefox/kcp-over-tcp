@@ -10,9 +10,9 @@ import (
 
 	"golang.org/x/net/ipv4"
 
-	"kcp-over-tcp/internal/crypto"
-	"kcp-over-tcp/internal/packet"
-	"kcp-over-tcp/internal/rawlink"
+	"kot/internal/crypto"
+	"kot/internal/packet"
+	"kot/internal/rawlink"
 )
 
 const (
@@ -454,6 +454,43 @@ func sealAndFlushBatchRun(
 		plainBytes += len(p)
 	}
 
+	// RFC 3449 ACK prioritization + unbroken TCP GSO super-frames:
+	// when a batch mixes tiny control/ACK frames (<=128B, non-FEC) with larger
+	// data segments, stably partition tiny frames to the front of the run before
+	// sealing so KCP ACKs cut ahead of bulk queues AND data segments remain
+	// contiguous for maximum GSO coalescing.
+	if runLen >= 3 {
+		hasCtrl, hasData := false, false
+		for i := runStart; i < runEnd; i++ {
+			pl := st.plainSlice[i]
+			if len(pl) <= 128 && !isFECRepairPlain(pl) {
+				hasCtrl = true
+			} else {
+				hasData = true
+			}
+			if hasCtrl && hasData {
+				break
+			}
+		}
+		if hasCtrl && hasData {
+			var ctrlPlains [maxFakeTCPBatch][]byte
+			var dataPlains [maxFakeTCPBatch][]byte
+			nc, nd := 0, 0
+			for i := runStart; i < runEnd; i++ {
+				pl := st.plainSlice[i]
+				if len(pl) <= 128 && !isFECRepairPlain(pl) {
+					ctrlPlains[nc] = pl
+					nc++
+				} else {
+					dataPlains[nd] = pl
+					nd++
+				}
+			}
+			copy(st.plainSlice[runStart:runStart+nc], ctrlPlains[:nc])
+			copy(st.plainSlice[runStart+nc:runEnd], dataPlains[:nd])
+		}
+	}
+
 	if _, serr := cipher.SealBatchInto(
 		st.dstSlices[runStart:runEnd],
 		st.plainSlice[runStart:runEnd],
@@ -472,7 +509,18 @@ func sealAndFlushBatchRun(
 		if tsOn && capBytes > 12 {
 			capBytes -= 12
 		}
-		outEnd = coalesceSmallTLSBatch(st, pool, hdrLen, runStart, runEnd, capBytes)
+		if wCap := int(sess.wirePayloadCap.Load()); wCap > 0 {
+			l34 := sess.tpl.HeaderLen() - packet.EthHeaderLen
+			if tsOn {
+				l34 += 12
+			}
+			if avail := wCap - l34; avail < capBytes {
+				capBytes = max(avail, 0)
+			}
+		}
+		if capBytes > 0 {
+			outEnd = coalesceSmallTLSBatch(st, pool, hdrLen, runStart, runEnd, capBytes)
+		}
 	}
 	outLen := outEnd - runStart
 
@@ -589,8 +637,12 @@ func (s *ServerConn) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 	maxUsed := 0
 	defer func() { putBatchState(st, maxUsed) }()
 
+	lb := s.currentLink()
+	if lb == nil || lb.link == nil {
+		return 0, ErrConnClosed
+	}
 	snap := s.activeSnap.Load()
-	sink := packetSink{gso: s.linkGSO, batch: s.linkBatch, write: s.link.WritePacketData}
+	sink := packetSink{gso: lb.gso, batch: lb.batch, write: lb.link.WritePacketData}
 	sentTotal := 0
 	for off := 0; off < len(ms); {
 		end := off + maxFakeTCPBatch

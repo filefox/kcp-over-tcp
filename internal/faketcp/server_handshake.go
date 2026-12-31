@@ -4,9 +4,9 @@ import (
 	"net"
 	"time"
 
-	"kcp-over-tcp/internal/crypto"
-	"kcp-over-tcp/internal/firewall"
-	"kcp-over-tcp/internal/packet"
+	"kot/internal/crypto"
+	"kot/internal/firewall"
+	"kot/internal/packet"
 )
 
 type peerPromoteParams struct {
@@ -177,7 +177,7 @@ func (s *ServerConn) handleSYN(key PeerKey, pkt *packet.ParsedFrame, now time.Ti
 	synWin := serverProfileLinux.synWindow(tpl.IsIPv6())
 	// Authentic Linux server SYN-ACKs emit IPv4 Identification = 0 (DF=1).
 	n := tpl.BuildSYNACKWithOpts(buf[:], isnS, ackNum, synWin, synOpts, 0)
-	_ = s.link.WritePacketData(buf[:n])
+	_ = s.writeLinkPacket(buf[:n])
 	s.pool.Put(buf)
 }
 
@@ -202,7 +202,7 @@ func (s *ServerConn) replyCachedServerAuth(ap *activePeer, now time.Time) {
 	if segMax > 1200 {
 		segMax = 1200
 	}
-	_ = ap.sendSegmented(s.pool, s.link.WritePacketData, cached, authSeq, ap.rcvNxtAtomic.Load(), segMax, len(s.rxCh), cap(s.rxCh))
+	_ = ap.sendSegmented(s.pool, s.writeLinkPacket, cached, authSeq, ap.rcvNxtAtomic.Load(), segMax, len(s.rxCh), cap(s.rxCh))
 }
 
 func (s *ServerConn) sendPendingACK(pe *pendingEntry, pkt *packet.ParsedFrame, ackNum uint32) {
@@ -228,7 +228,7 @@ func (s *ServerConn) sendPendingACK(pe *pendingEntry, pkt *packet.ParsedFrame, a
 	} else {
 		n = pe.tpl.BuildACKWithWindow(buf[:], pe.isnS+1, ackNum, win, uint16(pe.ipID.Add(1)))
 	}
-	_ = s.link.WritePacketData(buf[:n])
+	_ = s.writeLinkPacket(buf[:n])
 	s.pool.Put(buf)
 }
 
@@ -257,7 +257,7 @@ func (s *ServerConn) recordAuthDrop() {
 }
 
 func (s *ServerConn) fallbackFailedTLSClientHello(key PeerKey, pe *pendingEntry, pkt *packet.ParsedFrame, authStartSeq uint32, authPayload []byte, extraOOO map[uint32][]byte) {
-	if s.cfg.FallbackAddr == "" {
+	if s.currentRuntimeCfg().fallbackAddr == "" {
 		// Evict failed pending entry so client retransmissions of seg2 cannot
 		// re-enter ingestTLSClientHello and emit backward ACKs (ack=isnC+1).
 		s.evictPending(key, pe)
@@ -296,8 +296,9 @@ func (s *ServerConn) authenticatePendingClient(key PeerKey, pe *pendingEntry, pk
 	// Tiny partial TLS ClientHello probes (<1180B declaring a larger record) in
 	// standalone mode are handed straight to FallbackAddr so active probes never
 	// hit a 5-second pending-table hang oracle.
+	rc := s.currentRuntimeCfg()
 	isTinySplitTLSProbe := !chStarted && !hasOOO && pkt.Seq == pe.isnC+1 &&
-		isTLSStart && len(pkt.Payload) < tlsTotal && len(pkt.Payload) < minShareTLSSeg1Bytes && s.cfg.FallbackAddr != ""
+		isTLSStart && len(pkt.Payload) < tlsTotal && len(pkt.Payload) < minShareTLSSeg1Bytes && rc.fallbackAddr != ""
 
 	switch {
 	case isTinySplitTLSProbe:
@@ -307,7 +308,7 @@ func (s *ServerConn) authenticatePendingClient(key PeerKey, pe *pendingEntry, pk
 
 	case isNativeCand:
 		var err error
-		serverAuth, sessCipher, err = crypto.ServerHandleClientAuth(s.cfg.PSK, pe.isnC, pe.isnS, pkt.Payload, s.cfg.Cipher)
+		serverAuth, sessCipher, err = crypto.ServerHandleClientAuth(rc.psk, pe.isnC, pe.isnS, pkt.Payload, rc.cipher)
 		if err != nil {
 			s.recordAuthDrop()
 			return nil, nil, 0, 0, false
@@ -324,7 +325,7 @@ func (s *ServerConn) authenticatePendingClient(key PeerKey, pe *pendingEntry, pk
 			return nil, nil, 0, 0, false
 		}
 		var err error
-		serverAuth, sessCipher, err = crypto.ServerHandleTLSClientHello(s.cfg.PSK, pe.isnC, pe.isnS, authPayload, s.cfg.Cipher, s.cfg.TLS)
+		serverAuth, sessCipher, err = crypto.ServerHandleTLSClientHello(rc.psk, pe.isnC, pe.isnS, authPayload, rc.cipher, rc.tls)
 		if err != nil {
 			s.recordAuthDrop()
 			s.fallbackFailedTLSClientHello(key, pe, pkt, startSeq, authPayload, extraOOO)
@@ -334,7 +335,7 @@ func (s *ServerConn) authenticatePendingClient(key PeerKey, pe *pendingEntry, pk
 
 	default:
 		s.recordAuthDrop()
-		if s.cfg.TLS.Enabled && s.cfg.FallbackAddr != "" {
+		if rc.tls.Enabled && rc.fallbackAddr != "" {
 			s.startFallback(key, pe, pkt)
 		} else {
 			s.evictPending(key, pe)
@@ -396,7 +397,7 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 	})
 
 	segMax := effectiveSegMSSWithLocal(&peer.tpl, peer.peerMSS, peer.localMSS)
-	_ = peer.sendSegmented(s.pool, s.link.WritePacketData, serverAuth, peer.authSeq, rcvNxt, segMax, len(s.rxCh), cap(s.rxCh))
+	_ = peer.sendSegmented(s.pool, s.writeLinkPacket, serverAuth, peer.authSeq, rcvNxt, segMax, len(s.rxCh), cap(s.rxCh))
 }
 
 func (pe *pendingEntry) ingestTLSClientHello(seq uint32, payload []byte) (out []byte, startSeq uint32, needMore bool, ackNum uint32, extraOOO map[uint32][]byte) {

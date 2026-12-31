@@ -6,23 +6,28 @@ import (
 	"strings"
 )
 
-// renderPFRules returns commands that (re)load the kcp-over-tcp pf anchor with
+// renderPFRules returns commands that (re)load the kot pf anchor with
 // RST-suppression rules for all targets and make sure pf is enabled.
 // BPF taps frames before pf, and BPF-injected frames bypass pf, so blocking the
 // flow at pf only hides it from the macOS TCP stack (no kernel RSTs).
 func renderPFRules(targets []Target) []string {
 	var lines []string
 	for _, t := range targets {
+		pr := t.portRange()
+		pfPort := fmt.Sprintf("%d", pr.Start)
+		if pr.End > pr.Start {
+			pfPort = fmt.Sprintf("%d:%d", pr.Start, pr.End)
+		}
 		ip, err := parseFirewallIP(t.IP)
 		if err == nil && ip.Is6() {
 			lines = append(lines,
-				fmt.Sprintf("'block drop in quick inet6 proto tcp from %s port %d to any'", ip.String(), t.Port),
-				fmt.Sprintf("'block drop out quick inet6 proto tcp from any to %s port %d'", ip.String(), t.Port),
+				fmt.Sprintf("'block drop in quick inet6 proto tcp from %s port %s to any'", ip.String(), pfPort),
+				fmt.Sprintf("'block drop out quick inet6 proto tcp from any to %s port %s'", ip.String(), pfPort),
 			)
 		} else {
 			lines = append(lines,
-				fmt.Sprintf("'block drop in quick proto tcp from %s port %d to any'", t.IP, t.Port),
-				fmt.Sprintf("'block drop out quick proto tcp from any to %s port %d'", t.IP, t.Port),
+				fmt.Sprintf("'block drop in quick proto tcp from %s port %s to any'", t.IP, pfPort),
+				fmt.Sprintf("'block drop out quick proto tcp from any to %s port %s'", t.IP, pfPort),
 			)
 		}
 	}
@@ -96,12 +101,22 @@ func RenderRules(osName, mode, serverIP string, serverPort uint16, backend strin
 // RenderServerMultiPortRules returns standalone RST-suppression firewall commands
 // for one or more server listen ports sharing a single table/chain.
 func RenderServerMultiPortRules(osName, listenIP string, ports []uint16, backend string) ([]string, error) {
-	normPorts, err := normalizePorts(ports)
+	ranges, err := coalescePortsToRanges(ports)
 	if err != nil {
 		return nil, err
 	}
-	if len(normPorts) == 1 {
-		return RenderRules(osName, "server", listenIP, normPorts[0], backend)
+	return RenderServerPortRangeRules(osName, listenIP, ranges, backend)
+}
+
+// RenderServerPortRangeRules returns standalone RST-suppression firewall commands
+// covering coalesced port intervals with O(1) rules per interval.
+func RenderServerPortRangeRules(osName, listenIP string, ranges []PortRange, backend string) ([]string, error) {
+	normRanges, err := normalizePortRanges(ranges)
+	if err != nil {
+		return nil, err
+	}
+	if len(normRanges) == 1 && normRanges[0].Start == normRanges[0].End {
+		return RenderRules(osName, "server", listenIP, normRanges[0].Start, backend)
 	}
 	if !strings.EqualFold(osName, "linux") {
 		return nil, fmt.Errorf("multi-port server firewall rules are only supported on linux, got %q", osName)
@@ -110,7 +125,7 @@ func RenderServerMultiPortRules(osName, listenIP string, ports []uint16, backend
 	if err != nil {
 		return nil, err
 	}
-	return renderLinuxServerRules(listenIP, normPorts, resolved)
+	return renderLinuxServerRangeRules(listenIP, normRanges, resolved)
 }
 
 // RenderCleanupRules returns shell commands to remove previously installed rules.

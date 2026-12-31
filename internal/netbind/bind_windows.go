@@ -5,11 +5,13 @@ package netbind
 import (
 	"encoding/binary"
 	"net"
+	"strings"
 	"syscall"
 )
 
 const (
-	ipUnicastIF   = 25
+	// Ws2ipdef.h: IP_UNICAST_IF = 31 (network byte order), IPV6_UNICAST_IF = 31 (host byte order).
+	ipUnicastIF   = 31
 	ipv6UnicastIF = 31
 )
 
@@ -21,6 +23,9 @@ func indexToBEInt(idx int) int {
 
 func bindIfaceWindows(ifaceName, network, address string, c syscall.RawConn) error {
 	if isLoopbackAddress(address) {
+		return nil
+	}
+	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(ifaceName)), `\DEVICE\NPF_`) {
 		return nil
 	}
 	iface, err := net.InterfaceByName(ifaceName)

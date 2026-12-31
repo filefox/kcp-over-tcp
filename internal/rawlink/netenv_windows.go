@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -19,9 +20,43 @@ import (
 var (
 	modIphlpapi = syscall.NewLazyDLL("iphlpapi.dll")
 	procSendARP = modIphlpapi.NewProc("SendARP")
+
+	winNetEnvCacheMu sync.Mutex
+	winRoutesV4Cache []winDefaultRoute
+	winRoutesV4At    time.Time
+	winPcapDevCache  = map[netip.Addr]winCachedPcapDev{}
+	winARPCache      = map[[8]byte]winCachedARP{}
 )
 
+type winCachedPcapDev struct {
+	dev string
+	at  time.Time
+}
+
+type winCachedARP struct {
+	mac [6]byte
+	at  time.Time
+}
+
+const winDiscoveryCacheTTL = 5 * time.Second
+
+func hiddenExecOutput(name string, args ...string) ([]byte, error) {
+	cmd := exec.Command(name, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	return cmd.CombinedOutput()
+}
+
 func sendARP(dstIP, srcIP [4]byte) ([6]byte, error) {
+	var cacheKey [8]byte
+	copy(cacheKey[0:4], dstIP[:])
+	copy(cacheKey[4:8], srcIP[:])
+	winNetEnvCacheMu.Lock()
+	if ent, ok := winARPCache[cacheKey]; ok && time.Since(ent.at) < winDiscoveryCacheTTL {
+		winNetEnvCacheMu.Unlock()
+		return ent.mac, nil
+	}
+	winNetEnvCacheMu.Unlock()
+
 	var mac [6]byte
 	// SendARP expects IPv4 in network byte order (little-endian uint32 representing network bytes).
 	dst := binary.LittleEndian.Uint32(dstIP[:])
@@ -36,11 +71,22 @@ func sendARP(dstIP, srcIP [4]byte) ([6]byte, error) {
 	if r1 != 0 || macLen != 6 {
 		return mac, fmt.Errorf("SendARP(%s) failed with code %d", netip.AddrFrom4(dstIP), r1)
 	}
+	winNetEnvCacheMu.Lock()
+	winARPCache[cacheKey] = winCachedARP{mac: mac, at: time.Now()}
+	winNetEnvCacheMu.Unlock()
 	return mac, nil
 }
 
 func discoverWindowsRoutes() ([]winDefaultRoute, error) {
-	out, err := exec.Command("route", "print", "-4", "0.0.0.0").CombinedOutput()
+	winNetEnvCacheMu.Lock()
+	if len(winRoutesV4Cache) > 0 && time.Since(winRoutesV4At) < winDiscoveryCacheTTL {
+		cached := append([]winDefaultRoute(nil), winRoutesV4Cache...)
+		winNetEnvCacheMu.Unlock()
+		return cached, nil
+	}
+	winNetEnvCacheMu.Unlock()
+
+	out, err := hiddenExecOutput("route", "print", "-4", "0.0.0.0")
 	if err != nil {
 		return nil, err
 	}
@@ -48,11 +94,15 @@ func discoverWindowsRoutes() ([]winDefaultRoute, error) {
 	if len(routes) == 0 {
 		return nil, errors.New("default physical IPv4 gateway not found in route print")
 	}
+	winNetEnvCacheMu.Lock()
+	winRoutesV4Cache = append([]winDefaultRoute(nil), routes...)
+	winRoutesV4At = time.Now()
+	winNetEnvCacheMu.Unlock()
 	return routes, nil
 }
 
 func discoverWindowsRoutesV6() ([]winDefaultRouteV6, error) {
-	out, err := exec.Command("route", "print", "-6", "::/0").CombinedOutput()
+	out, err := hiddenExecOutput("route", "print", "-6", "::/0")
 	if err != nil {
 		return nil, err
 	}
@@ -65,18 +115,46 @@ func discoverWindowsRoutesV6() ([]winDefaultRouteV6, error) {
 
 func lookupWindowsNDP(ip netip.Addr, ifIndex int) ([6]byte, bool) {
 	if ifIndex > 0 {
-		out, err := exec.Command("netsh", "interface", "ipv6", "show", "neighbors", "interface="+strconv.Itoa(ifIndex)).CombinedOutput()
+		out, err := hiddenExecOutput("netsh", "interface", "ipv6", "show", "neighbors", "interface="+strconv.Itoa(ifIndex))
 		if err == nil {
 			if mac, ok := parseWindowsIPv6Neighbors(string(out), ip); ok {
 				return mac, true
 			}
 		}
 	}
-	out, err := exec.Command("netsh", "interface", "ipv6", "show", "neighbors").CombinedOutput()
+	out, err := hiddenExecOutput("netsh", "interface", "ipv6", "show", "neighbors")
 	if err != nil {
 		return [6]byte{}, false
 	}
 	return parseWindowsIPv6Neighbors(string(out), ip)
+}
+
+// isOnLinkIPv4 reports whether target falls within any IPv4 subnet configured on iface.
+// Avoiding SendARP on off-subnet public IPs eliminates ~3s per-endpoint Windows ARP timeouts.
+func isOnLinkIPv4(iface *net.Interface, target netip.Addr) bool {
+	if iface == nil || !target.IsValid() || !target.Is4() {
+		return false
+	}
+	addrs, err := iface.Addrs()
+	if err != nil {
+		return false
+	}
+	t4 := target.As4()
+	tip := net.IP(t4[:])
+	for _, a := range addrs {
+		ipNet, ok := a.(*net.IPNet)
+		if !ok || ipNet.IP == nil || ipNet.IP.To4() == nil {
+			continue
+		}
+		ones, bits := ipNet.Mask.Size()
+		if bits != 32 || ones == 0 {
+			continue
+		}
+		if ipNet.Contains(tip) {
+			return true
+		}
+	}
+	return false
 }
 
 func warmWindowsNDP(ip netip.Addr, ifIndex int, ifName string) {
@@ -165,6 +243,7 @@ func bindWindowsInterfaceAndNpcap(env *NetEnv, ifaces []net.Interface, iface *ne
 		}
 	}
 	if iface != nil {
+		env.OSInterface = iface.Name
 		if env.InterfaceName == "" {
 			env.InterfaceName = iface.Name
 		}
@@ -173,8 +252,16 @@ func bindWindowsInterfaceAndNpcap(env *NetEnv, ifaces []net.Interface, iface *ne
 		}
 	}
 	if !strings.HasPrefix(strings.ToUpper(env.InterfaceName), `\DEVICE\NPF_`) && env.LocalIP.IsValid() {
-		if npcapDev, err := resolveWindowsPcapDeviceByIP(env.LocalIP); err == nil {
+		winNetEnvCacheMu.Lock()
+		ent, ok := winPcapDevCache[env.LocalIP]
+		winNetEnvCacheMu.Unlock()
+		if ok && time.Since(ent.at) < winDiscoveryCacheTTL && ent.dev != "" {
+			env.InterfaceName = ent.dev
+		} else if npcapDev, err := resolveWindowsPcapDeviceByIP(env.LocalIP); err == nil {
 			env.InterfaceName = npcapDev
+			winNetEnvCacheMu.Lock()
+			winPcapDevCache[env.LocalIP] = winCachedPcapDev{dev: npcapDev, at: time.Now()}
+			winNetEnvCacheMu.Unlock()
 		}
 	}
 	if env.InterfaceName == "" {
@@ -224,7 +311,8 @@ func discoverNetEnvWindowsV4(env *NetEnv, ifaces []net.Interface, q netEnvQuery,
 		return nil, err
 	}
 	env.LocalIP = netip.AddrFrom4(localIP)
-	if _, err := bindWindowsInterfaceAndNpcap(env, ifaces, nil, ifaceOverride); err != nil {
+	iface, err := bindWindowsInterfaceAndNpcap(env, ifaces, nil, ifaceOverride)
+	if err != nil {
 		return nil, err
 	}
 	if gatewayMACOverride != "" {
@@ -239,11 +327,15 @@ func discoverNetEnvWindowsV4(env *NetEnv, ifaces []net.Interface, q netEnvQuery,
 		return env, nil
 	}
 
+	// Only ARP the target IP directly when it is on-link in the interface's local
+	// subnet; calling SendARP on off-subnet public VPS IPs blocks for ~3s per host.
 	t4 := q.targetIP.As4()
-	if mac, err := sendARP(t4, localIP); err == nil {
-		env.GatewayIP = q.targetIP
-		env.GatewayMAC = mac
-		return env, nil
+	if isOnLinkIPv4(iface, q.targetIP) {
+		if mac, err := sendARP(t4, localIP); err == nil {
+			env.GatewayIP = q.targetIP
+			env.GatewayMAC = mac
+			return env, nil
+		}
 	}
 	gw := discoveredGW
 	if gw == ([4]byte{}) {

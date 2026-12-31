@@ -310,6 +310,10 @@ func (p *PacedPacketConn) evaluateWindowRTTLocked(hp *hostPacer, w *windowState,
 	}
 	if w.netSRTT > 0 {
 		hp.rttTrend.Observe(w.now, w.netSRTT)
+		if w.total > 0 {
+			avgWire := int(w.snap.winWireBytes / w.total)
+			hp.sizeProfile.observePassive(avgWire, w.netSRTT, w.now)
+		}
 	}
 	w.rttSlope, w.hasTrend = hp.rttTrend.SlopeMsPerSec(w.now)
 	w.varPad = hp.computeRTTVariancePadLocked(prevMinSRTT, w.maxRTTVar)

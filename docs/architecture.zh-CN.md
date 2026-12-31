@@ -32,7 +32,7 @@
   双栈有状态 Fake-TCP（IPv4/IPv6、2-block SACK、四次挥手 FIN、ClientMux / 多端口分流）
         │ (Eth + IPv4/IPv6 + TCP 二层帧)                           ▲
         ▼                                                          │
-  fastcgo libpcap / Npcap / AF_PACKET / bpf(4) ◄═ 公网 ═► fastcgo libpcap / AF_PACKET
+  AF_PACKET / bpf(4) / WinDivert / Npcap ◄═ 公网 ═► AF_PACKET / bpf(4)
   (+ nftables / iptables / netsh / pf 防 RST)      (+ NFQUEUE share_port + 安全 SOCK_DESTROY
                                                     + listen_ports 自动分流 + nftables/iptables)
 ```
@@ -43,21 +43,30 @@
 
 | 路径 | 职责 |
 | :--- | :--- |
-| `cmd/kcp-over-tcp` | CLI 入口、多端口监听器自动分流（`listen_ports`）、DNS 热切换调度、防火墙管理与版本信息 |
-| `internal/config` | YAML 配置解析、默认值、域名/IPv4/IPv6 `server_addr` 解析、`listen_ports` 与参数校验 |
-| `internal/rawlink` | 多平台二层收发后端（`fastcgo` libpcap、`AF_PACKET`、`wpcap.dll`、`/dev/bpf`）、cBPF 过滤、`SYS_SENDMMSG` 与路由/MAC 发现 |
+| `pkg/dns` | 内置 RFC 1035 分流 DNS 引擎（DoH/TCP/UDP 上游、TTL LRU 缓存、双栈 FakeIP 池与反查） |
+| `pkg/routing` | TLS SNI / HTTP Host / QUIC v1 Initial SNI 嗅探、域名 Trie 与 CIDR 集合、`.srs`/文本规则集、内置分流规则、信道感知 `Balancer` 与统一 TCP/UDP `Dispatcher` |
+| `pkg/inbound/mixed` | 单端口自适应入站，按首字节复用 SOCKS5（TCP+UDP）、SOCKS4/4a、HTTP/CONNECT 与可选 VLESS v0 |
+| `pkg/inbound/tun` | 跨平台 TUN 虚拟网卡（Linux `/dev/net/tun`、macOS `utun`、Windows Wintun）+ gVisor 用户态协议栈（`-tags lite` 裁剪为存根） |
+| `pkg/inbound/tproxy` | Linux 原生透明代理（`IP_TRANSPARENT`、`SO_MARK` 回包旁路、独立 `inet kot_tproxy` nftables 表） |
+| `pkg/inbound/sysproxy` | OS 系统代理自动托管（Windows 注册表 / macOS `networksetup` / Linux GNOME `gsettings`）及快照恢复 |
+| `pkg/transport` | 统一多传输层抽象（`Capabilities`、`PacketSession`、`ServerPacketConn`、`StreamSession`、`Dialer`）与 Happy Eyeballs v3 错峰竞速 |
+| `pkg/transport/udpmasq` | Tier-2 零特权 UDP/HTTP3-Masquerade：真实 RFC 9000/9001 QUIC v1 Initial（`QUICChrome_146` / `Firefox 148` / `Safari 26.3`、`X25519MLKEM768` + `AES-128-ECB` HP）、Handshake 航班、1-RTT Short Header HP（`0x40..0x7F`）、伪装反代、自动跳过占用端口与原地 `HopPort` |
+| `pkg/transport/xhttp` | Tier-3 零特权标准 TCP/XHTTP 分离 `GET`/`POST` 流（HTTP/2+TLS 或明文 HTTP、时间窗 HMAC 鉴权、内层 X25519+PSK AEAD 与回落代理） |
+| `pkg/uri` | `kot://` 分享链接编解码与终端二维码（UTF-8 半块 / 纯 ASCII）渲染 |
+| `cmd/kot` | CLI 入口、`init`/`run`/`share` 子命令、无特权/特权多传输分发、本地网络漫游监听、`SIGHUP` 全传输层热重载与防火墙管理 |
+| `internal/config` | YAML 解析、`v3.0.0` 零配置最优默认（含 `mixed`、`tun`、`tproxy`、`dns`、`routing`、`sysproxy`）、O(1) `PortRange` 合并与确定性采样、多传输参数校验 |
+| `internal/rawlink` | 多平台收发与探测后端（Linux 默认零 CGO `AF_PACKET`、L3 原始 TCP、`wpcap.dll`、Windows 动态 `WinDivert.dll`、`/dev/bpf`、权限预检与 `NetWatcher` 漫游监听） |
 | `internal/nfqueue` | Linux 纯 Go 零 CGO `NFQUEUE`（`fail-open bypass`）与 `conntrack mark` 端口复用收发 |
-| `internal/firewall` | `nftables` / `iptables` / `netsh` / `pf` 防 `RST`、`share_port` 内核态 `hijack_v4`/`hijack_v6` 动态超时集合与低版本 Linux（`< 5.3`）三级回退链（`nftables` 动态集合 → 旧版纯 `ct mark` `nftables` → `iptables`） |
-| `internal/netbind` | 跨平台服务端 `outbound_interface` 出口绑定（覆盖 TCP/UDP、探测回落、TLS 指纹采样与 DNS 查询；Linux `SO_BINDTODEVICE` + 源 IP 绑定，macOS `IP_BOUND_IF`，Windows `IP_UNICAST_IF`） |
-| `internal/packet` | 以太网/IPv4/IPv6/TCP 帧编解码、RFC 1071 增量校验和与 AVX2 `TCPChecksum`（`sumBytesAVX2`） |
-| `internal/faketcp` | 双栈有状态 Fake-TCP、`ClientMux`（`rxInFlight` 严格 FIFO + 粗粒度时间戳）、多端口服务端分流、共享端口 `SYN-ACK` 劫持 + cookie 校验 `SOCK_DESTROY`、RFC 2018 2-block SACK 与按需 RFC 7323 Timestamps、主动探测回落及双向 `close_notify` + 四次挥手 `FIN` |
-| `internal/crypto` | AEAD 会话加解密（`v2` 封装：小/中包随机填充、变长保活 Ping/Pong、`24B` `close_notify`）、后量子混合 **X25519MLKEM768** TLS 1.3 握手（`crypto/mlkem`）、`cipher: auto` 协商、256-bit `VAES+VPCLMULQDQ` AES-GCM 与 8 块批量 `VAES` HP、8128 包防重放及真站 `ServerHello` 采样 |
-| `internal/tunnel` | KCP 会话管理、混合 `auto_tune`（含非对称硬限速器防死循环保护）、动态 `StreamFEC` / Type-II RS-HARQ、双向 `auto-stripe` + Express 快车道、单流 `ctrlOpInitV2 (0x06)` 与昼夜 `fec-memory.json` |
-| `internal/vless` | VLESS 入站服务端与 TCP 端口转发（`forward`） |
+| `internal/firewall` | `nftables` / `iptables` / `netsh` / `pf` 防 `RST`、O(1) 端口区间规则、`share_port` 动态超时集合与低版本 Linux（`< 5.3`）三级回退 |
+| `internal/netbind` | 跨平台服务端 `outbound_interface` 出口绑定（覆盖 TCP/UDP、Full-Cone NAT、探测回落、TLS 指纹采样与 DNS 查询） |
+| `internal/packet` | 以太网/IPv4/IPv6/TCP 帧编解码、RFC 1071 增量校验和与 AVX2 `TCPChecksum` |
+| `internal/faketcp` | 双栈有状态 Fake-TCP、`ClientMux`（`rxInFlight` FIFO）、O(R) 端口区间匹配、`share_port` 劫持 + cookie 校验 `SOCK_DESTROY`、2-block SACK、按需 Timestamps 与双向 `close_notify` + 四次挥手 `FIN` |
+| `internal/crypto` | AEAD 会话加解密（`v2` 类型复用信封：流 / 数据报 / 数据报 FEC）、PQ **X25519MLKEM768** TLS 1.3 握手、`cipher: auto`、8128 防重放及真站 `ServerHello` 采样 |
+| `internal/tunnel` | KCP/可靠流双模式、`auto_tune` + 突发令牌桶深度估计、动态 `StreamFEC`、原生零队头阻塞数据报 + Full-Cone NAT、4 档包长丢包窗整形、平滑端口跳跃与 `auto-stripe` |
+| `internal/vless` | VLESS 入站服务端（TCP + 原生 UDP）与 TCP 端口转发（`forward`） |
 | `internal/httpproxy` | HTTP/HTTPS（`CONNECT`）代理入站 |
-| `internal/socks5` | SOCKS5 代理入站（TCP/UDP） |
-| `internal/clash` | Clash `/clash.yaml`、`/merge.yaml`、`/proxies.yaml` 订阅与防环路规则生成 |
-| `internal/fastcgo` | `linux/amd64` 汇编 Trampoline（零 `//go:linkname`） |
+| `internal/socks5` | SOCKS5 代理入站（TCP + 原生 UDP） |
+| `internal/clash` | Clash `/clash.yaml`、`/merge.yaml`、`/proxies.yaml` 与实时 `/status.json` 遥测 |
 | `internal/stats` | 运行期吞吐、重传、FEC 与连接统计 |
 
 ---
@@ -75,7 +84,7 @@
   - **加密变长保活与双向 `close_notify` + 四次挥手 `FIN`**：空闲连接按随机 `[12s, 22s)` 间隔发送变长（`46..110B` 线长）加密 `v2` Keepalive Ping/Pong 记录；优雅关闭时发送精确 **`24B` `close_notify`**（`V2CloseNotifyLen = 24`，由单向 HP 密钥与 TCP `seq` 做 HMAC-SHA256 认证）并执行真实四次挥手 TCP `FIN`/`FIN-ACK`/`ACK`（取代旧版 `KFIN`），未认证明文 `FIN`/`RST` 仍保持静默丢弃。
 
 ### 2. 内核原生端口复用（`share_port`）、安全 `SOCK_DESTROY` 与单进程多端口（`listen_ports`）
-- **端口复用（Linux `:443` 默认开启）**：通过 `internal/nfqueue` 纯 Go 零 CGO `NFQUEUE`（`fail-open bypass`）与 `conntrack mark`，使 `kcp-over-tcp` 可与同端口 Caddy / Nginx / Xray 原生共存。未认证流量直接走内核协议栈到达宿主机服务；已认证握手由 `readLoop()` 捕获内核出站 `SYN-ACK`（兼容 `CHECKSUM_PARTIAL` 校验和卸载，并将 `synAckSeen` 竞态等待收敛至 `10ms`）学习 `isnS` 与 L2/L3 元组后透明接管。监听器重启期间主端口保持挂载于 `NFQUEUE`，慢速分片探测快通收紧至 `1180B / 150ms`。
+- **端口复用（Linux `:443` 默认开启）**：通过 `internal/nfqueue` 纯 Go 零 CGO `NFQUEUE`（`fail-open bypass`）与 `conntrack mark`，使 `kot` 可与同端口 Caddy / Nginx / Xray 原生共存。未认证流量直接走内核协议栈到达宿主机服务；已认证握手由 `readLoop()` 捕获内核出站 `SYN-ACK`（兼容 `CHECKSUM_PARTIAL` 校验和卸载，并将 `synAckSeen` 竞态等待收敛至 `10ms`）学习 `isnS` 与 L2/L3 元组后透明接管。监听器重启期间主端口保持挂载于 `NFQUEUE`，慢速分片探测快通收紧至 `1180B / 150ms`。
   - **两阶段 Cookie 校验安全 `SOCK_DESTROY`（`v2.0.0`）**：`share_port` 劫持成功后，`internal/faketcp/sockdestroy_linux.go` 通过两阶段 Netlink 流程清理宿主机孤儿内核套接字：（1）先调用 `SOCK_DIAG_BY_FAMILY` 精确查询四元组、地址族并校验套接字处于可销毁的非 `TCP_LISTEN` 状态（`ESTABLISHED|SYN_RECV|FIN_WAIT1|FIN_WAIT2|CLOSE_WAIT`）；（2）携带精确 64-bit `idiag_cookie` 发起 `SOCK_DESTROY`。由于 Linux 精确 `SOCK_DESTROY` 在无 cookie 时会回退匹配 `listening_hash`，严格绑定 cookie 从机制上彻底杜绝误杀同端口共存的 Caddy / Nginx / Xray 监听套接字。
   - **内核态 `nftables` 劫持集合**：`nftables` 模式下，`RenderSharePortMultiRules` 创建按监听地址收窄的动态超时集合 `hijack_v4` / `hijack_v6`（`size 65535; flags dynamic,timeout; timeout 5m;`），并在 `MarkShareHijack` 时同步写入集合与 `ct mark`。独立的 `SYN` `delete @hijack_*` 规则置于 `SYN ct mark set 0 accept` 之前（避免删除不存在条目触发 `NFT_BREAK` 跳过后续规则，使客户端临时端口复用无缝生效）。命中 `@hijack_*` 的入站包在 `ct mark` / `fin|rst` / `queue` 前直接内核丢弃并刷新 `5m` TTL（消除 `conntrack` 过期引发的 `NFQUEUE` 风暴与内核 `FIN`/`RST` 泄漏），`filter_output` 亦同步丢弃命中 `@hijack_*` 的内核出站包。
   - **低版本内核自动回退（Linux `< 5.3`）**：当内核不支持动态超时集合时，`Manager.Apply()` 自动逐级回退：显式 `nftables` 从动态集合回退至旧版纯 `ct mark` `nftables`（Linux 3.13+）；`auto` 按 `nftables` 动态集合 → 旧版纯 `ct mark` `nftables` → `iptables`/`ip6tables` 依次降级。
@@ -128,10 +137,15 @@
 
 ### 6. 零分配管线与多平台后端
 - **零分配发包池、256-bit `VAES+VPCLMULQDQ` AES-GCM、严格 FIFO `rxInFlight` 与 Linux `sendmmsg`/GRO**：预留 54 字节 L2/L3/L4 头部空间的 `[1600]byte` 对象池配合 256-bit `VAES+VPCLMULQDQ` AES-GCM 与 8 块批量 `VAES` HP 掩码（带初始化自检回退）、AVX2 `TCPChecksum`（`sumBytesAVX2`）、32768-bit `segmentHeap` 零分配位图；`ServerConn` 与 `ClientMux` 均在收包小包内联快路径上通过 `rxInFlight` 保证严格 FIFO 顺序，并复用粗粒度 RX 时间戳（`coarseNowNs`，每 32 包刷新）消除高频 `time.Now()` 开销；Linux TX 默认采用 `SYS_SENDMMSG` 批量发送（64 帧/次）以保障逐包 Brutal/BBR 节奏控制及虚拟网卡兼容性，也可通过 `KCP_ENABLE_GSO=1` 按需开启 `PACKET_VNET_HDR` TCP GSO；RX 环形缓冲扩容至完整 `64 KiB` 并由 `SplitCoalescedFrames` 按流保序拆帧（零队头阻塞）。
-- **`fastcgo` 汇编 Trampoline（`linux/amd64`，零 `//go:linkname`）**：将 `libpcap` CGO 调用耗时从 `23.64 ns/op` 降至 `3.14 ns/op`，空闲自动 `unix.Poll` 休眠。
 - **纯 Go 零 CGO Linux 后端（`CGO_ENABLED=0`）**：原生 `AF_PACKET` + 内核 cBPF，兼容低版本 glibc（`<2.32`）/ Alpine 与 `linux/arm64`。
 - **Windows Npcap 后端**：编译期零 CGO，运行时通过 `syscall.NewLazyDLL` 动态加载 `wpcap.dll`，自动跳过 TUN/Wintun 虚拟网卡。
-- **macOS `bpf(4)` + `pf` 后端（Demo — 未经真机实测）**：零 CGO 交叉编译，使用 `/dev/bpfN` 与 `com.apple/kcp-over-tcp` `pf` anchor（仅客户端，需 `sudo`）。
+- **macOS `bpf(4)` + `pf` 后端（已在 Apple Silicon 真机验证）**：零 CGO 交叉编译，使用 `/dev/bpfN` 与 `com.apple/kot` `pf` anchor（客户端模式，需 root/`sudo`）。
+
+### 7. 多传输层无特权栈、自治入站、原生数据报、包长整形与平滑端口跳跃（`v3.0.0`）
+- **三层传输与 Happy Eyeballs v3**：`pkg/transport` 统一抽象 `PacketSession` / `ServerPacketConn` / `StreamSession`。`transport: auto` 先执行非侵入 `ProbeRawPrivilege()`：有特权优先走 Tier-1 Fake-TCP（支持 Linux L2 `AF_PACKET`、L3 `ppp0`/`tun0`/`wg0`、Windows 动态 `WinDivert.dll` / Npcap、macOS `/dev/bpf`）；无特权时自动跳过防火墙与 `rawlink`，直接错峰竞速 Tier-2 `udp-h3masq` 与 Tier-3 `xhttp`（`180ms` 错峰、5 分钟粘性缓存、失败秒级切换）。
+- **真实 RFC 9000/9001 QUIC v1 `udpmasq` 与 `xhttp`**：`udpmasq`（`kot-udp-v3-*`）输出完全符合 RFC 9001 的 QUIC v1 Initial 报文（Wireshark/`tshark 4.4.19` 可自动解密），携带 `QUICChrome_146` / `Firefox 148` / `Safari 26.3` TLS 1.3 `ClientHello`、`X25519MLKEM768 (0x11ec)`、`ALPN=h3` 及 Chrome 146 QTP（`0x3127`、`0x3128="10AF"`、`0x0011`、`0x0020=65536`、GREASE），配合 Server Initial `ACK` + `ServerHello`、Handshake 报文及 AES-128-ECB HP 保护的 1-RTT Short Header（首字节均匀分布在 `0x40..0x7F` 且保留未掩码 DCID 支持零断流 `HopPort`）。未认证数据包透传至 `udp.masquerade_addr`，且当 `listen_ports` 含被占用端口（如 Caddy HTTP/3 占用 UDP `:443`）时自动跳过并正常绑定其余端口（如 `:40443`）。`xhttp`（`kot-xhttp-v1-*`、`X-Request-Token`）使用分离 `GET`/`POST` HTTP/2+TLS（`h2` ALPN）流并自动跳过 KCP/FEC 直跑 `smux`；开启 `xhttp.cf_dynamic` 后自动切换为 `packet-up` 模式（`GET ?m=p` + 带 `Content-Length` 的流水线 `POST ?seq=<n>`），支持密钥混淆 8 位十六进制子域、紧凑 base64url HMAC 边缘认证、优选 IP TCP+TLS 竞速锁定及多域名 `429` 额度故障转移（详见 [Cloudflare 泛域名动态解析](cloudflare-xhttp.zh-CN.md)）。
+- **原生零队头阻塞 UDP 与 RTT 感知包长整形**：`FrameKindDatagram` / `FrameKindDatagramFEC` 绕过 KCP ARQ 与 `smux` 直接共享 Brutal/BBR 令牌桶，配合 6B 分片重组（2s TTL / 256 槽）、`<= 8ms` 微窗不阻塞前向 XOR FEC 与会话级 RFC 4787 Full-Cone NAT；4 档线长桶（`[64..384]`..`[1101..1460]`）采用交错探测、RTT 动态超时及拥塞护栏（`linkRawLoss < 0.25`、`max(45ms, baseRTT/2)`），避免高拥塞公网误钳制 `kcp.mtu`。
+- **O(1) 端口区间与平滑端口跳跃**：区间合并后直接编译为 cBPF `JGE`/`JGT` 与防火墙区间规则（`udpmasq` 确定性采样绑定最多 64 端口），客户端支持时间/流量双触发原地 `HopPort`（UDP）与先建后拆排空（Fake-TCP）。
 
 ---
 
@@ -160,25 +174,27 @@
 
 ## 从源码编译
 
-> 仓库内置 `third_party/kcp-go`（已在 `go.mod` 中通过 `replace` 指向），无需额外拉取补丁依赖。可用 `-X main.version=v2.0.0 -X main.commit=<sha> -X main.buildDate=<rfc3339>` 注入版本信息。
+> 仓库内置 `third_party/kcp-go`（已在 `go.mod` 中通过 `replace` 指向），无需额外拉取补丁依赖。Linux、Windows 与 macOS 构建均为**纯 Go 零 CGO 静态二进制**（`Makefile` 默认目标），并提供面向软路由的 `-tags lite` 精简版（裁剪内置 gVisor TUN，保留零拷贝 Linux TProxy）；旧版 CGO `fastcgo`/`libpcap`（`-tags pcap`）已彻底移除。
 
 ```bash
-git clone https://github.com/filefox/kcp-over-tcp.git && cd kcp-over-tcp
+git clone https://github.com/filefox/kot.git && cd kot
 
-# 1. Linux amd64 高性能 fastcgo + libpcap 版（推荐，需 libpcap-dev 与 gcc）
-CGO_ENABLED=1 go build -tags pcap -trimpath -ldflags="-s -w" -o kcp-over-tcp ./cmd/kcp-over-tcp
+# 1. 默认构建 / 全平台零 CGO 静态交叉编译（推荐）
+make build          # 当前平台完整静态版（linux/amd64 约 15.6 MiB）
+make build-all      # linux/{amd64,arm64,armv7,mipsle} + windows/amd64 + darwin/arm64
 
-# 2. Linux amd64 / arm64 零 CGO 纯 Go 静态版（原生 AF_PACKET + 内核 cBPF）
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o kcp-over-tcp-static ./cmd/kcp-over-tcp
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o kcp-over-tcp-linux-arm64 ./cmd/kcp-over-tcp
+# 2. 嵌入式/软路由 lite 构建（裁剪 gVisor TUN，保留 TProxy + Mixed + DNS + 规则路由）
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags lite -trimpath -ldflags="-s -w" -o kot-lite ./cmd/kot     # 约 13.3 MiB
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -tags lite -trimpath -ldflags="-s -w" -o kot-arm64-lite ./cmd/kot # 约 11.4 MiB
+CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -tags lite -trimpath -ldflags="-s -w" -o kot-armv7-lite ./cmd/kot # 约 11.8 MiB
+CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat go build -tags lite -trimpath -ldflags="-s -w" -o kot-mipsle-lite ./cmd/kot # 约 13.5 MiB
 
-# 3. Windows amd64 单文件版（零 CGO 交叉编译，运行时加载 Npcap wpcap.dll）
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o kcp-over-tcp.exe ./cmd/kcp-over-tcp
+# 2. 手动零 CGO 静态编译示例
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o kot ./cmd/kot
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o kot-linux-arm64 ./cmd/kot
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o kot.exe ./cmd/kot
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o kot-darwin-arm64 ./cmd/kot
 
-# 4. macOS Apple Silicon 与 Intel 客户端（Demo 版，零 CGO；/dev/bpf + pf）
-CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o kcp-over-tcp-darwin-arm64 ./cmd/kcp-over-tcp
-CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o kcp-over-tcp-darwin-amd64 ./cmd/kcp-over-tcp
-
-# 运行全量测试、竞争检测与 Fuzz 回归语料
-go test -tags pcap ./... -race
+# 运行全量测试与竞争检测
+go test -race ./...
 ```

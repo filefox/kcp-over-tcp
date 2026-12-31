@@ -1,0 +1,108 @@
+# kot v3.0.0 Standalone Autonomous Client Example
+# Replaces external Clash/Mihomo with built-in Mixed inbound, TUN / TProxy,
+# anti-pollution split DNS (FakeIP), protocol sniffing, rule routing, and
+# channel-aware multi-endpoint load balancing.
+mode: client
+psk: "change-this-to-a-strong-random-pre-shared-key"
+cipher: auto
+transport: auto
+stripe_conns: auto
+
+tls:
+  enabled: true
+  sni: "www.microsoft.com"
+  alpn: ["h2", "http/1.1"]
+  fingerprint: chrome          # chrome (Chrome 155 / QUICChrome_146), firefox (Firefox 148), safari (Safari 26.3)
+
+kcp:
+  mode: brutal
+  mtu: 1350
+  data_shards: 10
+  parity_shards: 3
+  auto_fec: true
+  auto_tune: true
+  bandwidth_mbps: 250
+  # max_bandwidth_mbps: 1000
+  # max_down_bandwidth_mbps: 1000
+  # max_up_bandwidth_mbps: 60
+
+# Single-port adaptive inbound: SOCKS5 (TCP+UDP) + SOCKS4/4a + HTTP/CONNECT (+ optional VLESS v0 via uuid)
+mixed:
+  listen: "127.0.0.1:7890"
+  # username: ""
+  # password: ""
+  # uuid: ""
+
+# Optional OS system proxy automation (automatically restored on graceful exit)
+sysproxy:
+  enabled: false
+  # bypass: ["localhost", "127.*", "10.*", "172.16.*", "192.168.*", "<local>"]
+
+# Optional built-in cross-platform TUN virtual NIC (backed by gVisor netstack; excluded in -tags lite)
+tun:
+  enabled: false
+  name: "kot0"
+  address: "198.18.0.1/30"
+  # address6: "fdfe:dcba:9876::1/126"
+  mtu: 1500
+  auto_route: true
+  fwmark: 0x16a8
+  route_table: 2022
+  hijack_dns: true
+  strict_route: false
+  # excluded_cidrs: []
+
+# Optional Linux transparent proxy (recommended for -tags lite router builds)
+tproxy:
+  enabled: false
+  listen: "0.0.0.0:12345"
+  # listen6: "[::]:12345"
+  auto_rules: true
+  lan_only: true
+  tproxy_mark: 0x1
+  bypass_mark: 0x16a8
+  route_table: 100
+
+# Built-in anti-pollution split DNS + FakeIP engine (auto-enabled when tun.enabled=true or dns.listen is set)
+dns:
+  listen: "127.0.0.1:1053"
+  fake_ip: false
+  fake_ip_range: "198.18.0.0/15"
+  # fake_ip_range6: "fc00::/18"
+  direct:
+    - "223.5.5.5:53"
+    - "119.29.29.29:53"
+  proxy:
+    - "https://1.1.1.1/dns-query"
+    - "8.8.8.8:53"
+  cache_size: 4096
+
+# Protocol sniffing (TLS SNI / HTTP Host / QUIC Initial SNI), rule routing & channel-aware balancer
+routing:
+  mode: rule                   # rule | global | direct
+  sniff: true
+  balancer: auto               # auto (SRTT + loss + effective Mbps) | fallback | round-robin
+  builtin_rules: true
+  direct_domains:
+    - "cn"
+  block_domains: []
+  proxy_domains: []
+  # rule_sets:
+  #   - tag: "geo-direct"
+  #     path: "/etc/kot/rules/direct.srs"
+  #     action: "DIRECT"
+  # rules:
+  #   - "DOMAIN-SUFFIX,example.com,PROXY:jp-primary"
+
+# Optional telemetry endpoint exposing /status.json (including routing & balancer scores)
+clash_provider:
+  listen: "127.0.0.1:18080"
+  public_host: "127.0.0.1"
+
+endpoints:
+  - name: "jp-primary"
+    server_addr: "203.0.113.10:40443"
+    stripe_conns: auto
+  - name: "hk-backup"
+    server_addr: "203.0.113.20:40443"
+    stripe_conns: auto

@@ -41,7 +41,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/juju/ratelimit"
 	"github.com/pion/transport/v5/deadline"
 	"github.com/pkg/errors"
 	"github.com/puzpuzpuz/xsync/v4"
@@ -499,7 +498,7 @@ func TestWriteWithDeadlineDoesNotAllocate(t *testing.T) {
 }
 
 func TestWriteRateLimitWaitsAndAcceptsLargeWrites(t *testing.T) {
-	bucket := ratelimit.NewBucketWithRate(100, 2)
+	bucket := NewBucketWithRate(100, 2)
 	if n := bucket.Available(); n != 2 {
 		t.Fatalf("bucket started with %d tokens, want 2", n)
 	}
@@ -774,7 +773,7 @@ func TestCloseStopsListenerDeadlineTimer(t *testing.T) {
 	}
 }
 
-func newRateLimitTestSession(bucket *ratelimit.Bucket) *UDPSession {
+func newRateLimitTestSession(bucket *Bucket) *UDPSession {
 	s := &UDPSession{
 		readDeadline:  deadline.New(),
 		writeDeadline: deadline.New(),

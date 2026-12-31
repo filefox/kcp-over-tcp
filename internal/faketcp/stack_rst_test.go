@@ -12,9 +12,9 @@ import (
 
 	"golang.org/x/net/ipv4"
 
-	"kcp-over-tcp/internal/crypto"
-	"kcp-over-tcp/internal/packet"
-	"kcp-over-tcp/internal/rawlink"
+	"kot/internal/crypto"
+	"kot/internal/packet"
+	"kot/internal/rawlink"
 )
 
 func TestRFC5961RSTChallengeACKAndExactReset(t *testing.T) {

@@ -23,14 +23,23 @@ server_addr: "203.0.113.10:443"
 	if cfg.Cipher != "auto" {
 		t.Errorf("Cipher = %q, want auto", cfg.Cipher)
 	}
-	if cfg.KCP.Mode != "fast2" {
-		t.Errorf("KCP.Mode = %q, want fast2", cfg.KCP.Mode)
+	if !cfg.TLS.Enabled {
+		t.Errorf("TLS.Enabled = false, want true by default (v2.2 optimal baseline)")
+	}
+	if cfg.KCP.Mode != "brutal" {
+		t.Errorf("KCP.Mode = %q, want brutal", cfg.KCP.Mode)
 	}
 	if cfg.KCP.MTU != 1350 {
 		t.Errorf("KCP.MTU = %d, want 1350", cfg.KCP.MTU)
 	}
-	if cfg.KCP.DataShards != 0 || cfg.KCP.ParityShards != 0 {
-		t.Errorf("FEC shards = %d/%d, want 0/0", cfg.KCP.DataShards, cfg.KCP.ParityShards)
+	if cfg.KCP.DataShards != 10 || cfg.KCP.ParityShards != 3 {
+		t.Errorf("FEC shards = %d/%d, want 10/3", cfg.KCP.DataShards, cfg.KCP.ParityShards)
+	}
+	if !cfg.KCP.AutoFECEnabled() {
+		t.Errorf("AutoFECEnabled = false, want true by default")
+	}
+	if cfg.KCP.SndWnd != 8192 || cfg.KCP.RcvWnd != 8192 {
+		t.Errorf("KCP windows = %d/%d, want 8192/8192", cfg.KCP.SndWnd, cfg.KCP.RcvWnd)
 	}
 	if cfg.ConnNum != 1 {
 		t.Errorf("ConnNum = %d, want 1", cfg.ConnNum)
@@ -56,8 +65,11 @@ server_addr: "203.0.113.10:443"
 	if !cfg.VerifyChecksumEnabled() {
 		t.Errorf("VerifyChecksumEnabled = false, want true")
 	}
-	if cfg.KCP.AutoTuneEnabled() {
-		t.Errorf("AutoTuneEnabled = true, want false for fast2 mode")
+	if !cfg.KCP.AutoTuneEnabled() {
+		t.Errorf("AutoTuneEnabled = false, want true for default brutal mode")
+	}
+	if !cfg.AutoStripeEnabled() {
+		t.Errorf("AutoStripeEnabled = false, want true by default")
 	}
 }
 
@@ -527,17 +539,47 @@ kcp:
 		t.Fatalf("Validate IPv6 client failed: %v", err)
 	}
 
-	srv, err := Parse([]byte(`
+	srvPlain, err := Parse([]byte(`
+psk: secret
+listen_addr: "[::]:443"
+tls:
+  enabled: false
+kcp:
+  mtu: 1415
+  data_shards: 0
+  parity_shards: 0
+`))
+	if err != nil {
+		t.Fatalf("Parse plaintext IPv6 server: %v", err)
+	}
+	if err := srvPlain.Validate("server"); err != nil {
+		t.Fatalf("Validate plaintext IPv6 server failed: %v", err)
+	}
+
+	srvDefaultOK, err := Parse([]byte(`
 psk: secret
 listen_addr: "[::]:443"
 kcp:
-  mtu: 1415
+  mtu: 1403
 `))
 	if err != nil {
-		t.Fatalf("Parse IPv6 server: %v", err)
+		t.Fatalf("Parse default v2.2 IPv6 server (1403): %v", err)
 	}
-	if err := srv.Validate("server"); err != nil {
-		t.Fatalf("Validate IPv6 server failed: %v", err)
+	if err := srvDefaultOK.Validate("server"); err != nil {
+		t.Fatalf("Validate default v2.2 IPv6 server (1403) failed: %v", err)
+	}
+
+	srvDefaultBad, err := Parse([]byte(`
+psk: secret
+listen_addr: "[::]:443"
+kcp:
+  mtu: 1404
+`))
+	if err != nil {
+		t.Fatalf("Parse default v2.2 IPv6 server (1404): %v", err)
+	}
+	if err := srvDefaultBad.Validate("server"); err == nil {
+		t.Fatalf("expected Validate default v2.2 IPv6 server (mtu=1404 with TLS+FEC defaults) to fail")
 	}
 }
 
@@ -798,8 +840,8 @@ func TestParseAndResolveServerAddr(t *testing.T) {
 		t.Fatalf("prefer mismatched family got (%v, %d, %v), want 203.0.113.10:443", ip, port, err)
 	}
 
-	// ValidateResolvedMTU rejects MTU exceeding IPv6 limit.
-	cfgMTU, err := Parse([]byte("psk: s\nserver_addr: v6only.example.com\nkcp:\n  mtu: 1430\n"))
+	// ValidateResolvedMTU rejects MTU exceeding IPv6 limit (explicit plaintext to test 1430 vs 1415 boundary).
+	cfgMTU, err := Parse([]byte("psk: s\nserver_addr: v6only.example.com\ntls:\n  enabled: false\nkcp:\n  mtu: 1430\n  data_shards: 0\n  parity_shards: 0\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -894,7 +936,7 @@ listen_ports: [443, 9443]
 		{"port too high", "mode: server\npsk: s\nlisten_ports: [70000]\n"},
 		{"reversed range", "mode: server\npsk: s\nlisten_ports: [\"9000-8000\"]\n"},
 		{"non-numeric", "mode: server\npsk: s\nlisten_ports: [\"https\"]\n"},
-		{"too many ports", "mode: server\npsk: s\nlisten_ports: [\"40000-40060\"]\n"},
+		{"too many intervals", "mode: server\npsk: s\nlisten_ports: [\"1000,1002,1004,1006,1008,1010,1012,1014,1016,1018,1020,1022,1024,1026,1028,1030,1032,1034,1036,1038,1040,1042,1044,1046,1048,1050,1052,1054,1056,1058,1060,1062,1064,1066,1068,1070,1072,1074,1076,1078,1080,1082,1084,1086,1088,1090,1092,1094,1096,1098,1100,1102,1104,1106,1108,1110,1112,1114,1116,1118,1120,1122,1124,1126,1128\"]\n"},
 	} {
 		cfg, err := Parse([]byte(tc.yaml))
 		if err != nil {
@@ -1005,5 +1047,106 @@ endpoints:
 	}
 	if err := cfgBad.Validate("client"); err == nil {
 		t.Fatal("expected Validate(client) to reject inverted server_ports range")
+	}
+}
+
+func TestExplicitOptOutsOverrideOptimalDefaults(t *testing.T) {
+	raw := []byte(`
+mode: client
+psk: secret
+server_addr: 203.0.113.10:443
+stripe_conns: 1
+tls:
+  enabled: false
+kcp:
+  mode: fast2
+  data_shards: 0
+  parity_shards: 0
+  auto_fec: false
+  auto_tune: false
+`)
+	cfg, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse opt-out: %v", err)
+	}
+	if err := cfg.Validate("client"); err != nil {
+		t.Fatalf("Validate opt-out: %v", err)
+	}
+	if cfg.TLS.Enabled {
+		t.Errorf("TLS.Enabled = true, want false")
+	}
+	if cfg.KCP.Mode != "fast2" {
+		t.Errorf("KCP.Mode = %q, want fast2", cfg.KCP.Mode)
+	}
+	if cfg.KCP.DataShards != 0 || cfg.KCP.ParityShards != 0 {
+		t.Errorf("FEC shards = %d/%d, want 0/0", cfg.KCP.DataShards, cfg.KCP.ParityShards)
+	}
+	if cfg.KCP.AutoFECEnabled() {
+		t.Errorf("AutoFECEnabled = true, want false")
+	}
+	if cfg.KCP.AutoTuneEnabled() {
+		t.Errorf("AutoTuneEnabled = true, want false")
+	}
+	if cfg.AutoStripeEnabled() || cfg.StripeConns != 1 {
+		t.Errorf("StripeConns = %d (auto=%v), want pinned 1", cfg.StripeConns, cfg.AutoStripeEnabled())
+	}
+
+	// Explicit auto_fec: false without shards also keeps shards 0/0.
+	noAutoFEC, err := Parse([]byte("psk: s\nserver_addr: 203.0.113.10:443\nkcp:\n  auto_fec: false\n"))
+	if err != nil {
+		t.Fatalf("Parse noAutoFEC: %v", err)
+	}
+	if noAutoFEC.KCP.DataShards != 0 || noAutoFEC.KCP.ParityShards != 0 || noAutoFEC.KCP.AutoFECEnabled() {
+		t.Errorf("auto_fec=false got shards %d/%d auto=%v, want 0/0 false",
+			noAutoFEC.KCP.DataShards, noAutoFEC.KCP.ParityShards, noAutoFEC.KCP.AutoFECEnabled())
+	}
+
+	// Multi-endpoint inheritance and per-endpoint opt-out from optimal defaults.
+	multi, err := Parse([]byte(`
+psk: shared
+endpoints:
+  - name: default-optimal
+    server_addr: 203.0.113.10:443
+    socks5: { listen: "127.0.0.1:1081" }
+  - name: opt-out-ep
+    server_addr: 203.0.113.11:443
+    socks5: { listen: "127.0.0.1:1082" }
+    stripe_conns: 1
+    tls:
+      enabled: false
+    kcp:
+      mode: fast2
+      data_shards: 0
+      parity_shards: 0
+      auto_tune: false
+`))
+	if err != nil {
+		t.Fatalf("Parse multi: %v", err)
+	}
+	if err := multi.Validate("client"); err != nil {
+		t.Fatalf("Validate multi: %v", err)
+	}
+	eps := multi.ResolvedEndpoints()
+	if !eps[0].TLS.Enabled || eps[0].KCP.Mode != "brutal" || eps[0].KCP.DataShards != 10 || eps[0].KCP.ParityShards != 3 || !eps[0].KCP.AutoFECEnabled() || !eps[0].KCP.AutoTuneEnabled() {
+		t.Errorf("default-optimal endpoint mismatch: tls=%v kcp=%+v", eps[0].TLS.Enabled, eps[0].KCP)
+	}
+	if eps[1].TLS.Enabled || eps[1].KCP.Mode != "fast2" || eps[1].KCP.DataShards != 0 || eps[1].KCP.ParityShards != 0 || eps[1].KCP.AutoFECEnabled() || eps[1].KCP.AutoTuneEnabled() || eps[1].AutoStripeEnabled() {
+		t.Errorf("opt-out-ep endpoint mismatch: tls=%v stripe=%d kcp=%+v", eps[1].TLS.Enabled, eps[1].StripeConns, eps[1].KCP)
+	}
+
+	var defaultHop PortHopConfig
+	if defaultHop.EffectiveEnabled(2) {
+		t.Errorf("default PortHopConfig.EffectiveEnabled(2) = true, want false")
+	}
+	if !defaultHop.EffectiveEnabled(4) {
+		t.Errorf("default PortHopConfig.EffectiveEnabled(4) = false, want true")
+	}
+	on := true
+	if !(PortHopConfig{Enabled: &on}).EffectiveEnabled(2) {
+		t.Errorf("explicit enabled=true PortHopConfig.EffectiveEnabled(2) = false, want true")
+	}
+	off := false
+	if (PortHopConfig{Enabled: &off}).EffectiveEnabled(10) {
+		t.Errorf("explicit enabled=false PortHopConfig.EffectiveEnabled(10) = true, want false")
 	}
 }

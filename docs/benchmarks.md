@@ -1,142 +1,71 @@
-# Benchmarks
+# Benchmarks (`v3.0.0` vs `v2.1.2` & Direct TCP+TLS)
 
 **English** | [简体中文](benchmarks.zh-CN.md) | [← Back to README](../README.md)
 
 ---
 
-All results below are **single-thread (`1-stream`)** HTTP/HTTPS transfers (`x86_64` Debian 13, `Intel Core i7-1280P`, `performance` governor with Turbo Boost enabled, `aes-128-gcm`, post-quantum hybrid **X25519MLKEM768** TLS 1.3 camouflage + `v2` record envelope, `mtu=1350`, `mode: brutal`, `auto_fec: true`, `StreamFEC` enabled, elastic subflow striping `elastic_stripe`, and per-client NAT `ClientInstanceID` isolation, `stripe_conns: auto` unless noted). Live WAN benchmarks (Section 4) and zero-allocation micro-benchmarks (Section 5) are updated for **`v2.1.0`**. Controlled `netns` tests (Sections 1–3) use a 3-hop `client ↔ router ↔ server` topology with `tc netem` on both router egress interfaces.
-
-- **Wire cost (`×N`)**: server `veth` `tx_bytes` ÷ delivered HTTP payload bytes.
-- **`64 KiB` latency**: mean / median of 10 sequential `64 KiB` HTTP responses (`max` shown where measured).
-- **CPU / RSS**: process CPU (`100%` = 1 core) and `VmRSS` (`MiB`) during bulk transfer.
+All results below are **single-thread (`1-stream`)** HTTP/HTTPS transfers (`x86_64` Debian 13, `Intel Core i7-1280P`, `performance` governor with Turbo Boost enabled `no_turbo=0`, `CGO_ENABLED=0` static binaries, `cipher: auto` negotiating `aes-128-gcm`, post-quantum hybrid **`X25519MLKEM768`** camouflage, `mtu=1350`, `mode: brutal`, `auto_tune: true`, `auto_fec: true`). Controlled `netns` tests use a 3-hop `client ↔ router ↔ server` topology with `tc netem` on both router egress interfaces (so `AF_PACKET` `PACKET_QDISC_BYPASS` cannot skip shaping).
 
 ---
 
-## 1. Constrained `100 Mbit/s` Loss Sweep (`120 ms` RTT, `15 s`)
+## 1. Controlled 3-Hop `netns`: `v3.0.0` vs `v2.1.2`
 
-| Loss (each way) | Throughput (`bw=100`) | Wire Cost | `64 KiB` (Avg / Med / Max) | CPU (`srv / cli`) | RSS (`srv / cli`) |
-| :---: | :---: | :---: | :---: | :---: | :---: |
-| **0%** | **`83.2 Mbit/s`** | `×1.17` | `169.4 / 147.8 / 259.6 ms` | `7.7 / 4.6%` | `40.6 / 44.1 MiB` |
-| **1%** | **`76.4 Mbit/s`** | `×1.27` | `140.8 / 140.9 / 148.4 ms` | `7.3 / 5.1%` | `41.3 / 41.3 MiB` |
-| **5%** | **`72.0 Mbit/s`** | `×1.34` | `165.7 / 141.0 / 393.0 ms` | `7.2 / 5.2%` | `40.5 / 44.5 MiB` |
-| **10%** | **`67.2 Mbit/s`** | `×1.44` | `145.3 / 145.1 / 152.8 ms` | `7.2 / 4.6%` | `41.8 / 42.5 MiB` |
-| **20%** | **`59.5 Mbit/s`** | `×1.62` | `151.3 / 149.2 / 169.2 ms` | `6.7 / 5.1%` | `40.4 / 47.0 MiB` |
-| **30%** | **`47.6 Mbit/s`** | `×1.99` | `152.0 / 151.0 / 181.2 ms` | `6.4 / 4.3%` | `39.3 / 45.6 MiB` |
-| **40%** | **`42.7 Mbit/s`** | `×2.23` | `204.4 / 156.9 / 425.0 ms` | `6.2 / 4.6%` | `42.1 / 48.1 MiB` |
-
----
-
-## 2. Unlimited Peak Throughput (No Rate Cap, `12 s` / `15 s`)
-
-| Scenario | Config | Throughput | Wire Cost | `64 KiB` (Avg / Med) | CPU (`srv / cli`) | RSS (`srv / cli`) |
-| :--- | :--- | ---: | :---: | :---: | :---: | :---: |
-| **`0 ms`, `0%`** | `stripe=3` unpaced (`static`) | **`3,763.6 Mbit/s`** | `×1.88` | `18.7 / 12.5 ms` | `328.5 / 210.7%` | `143.9 / 188.4 MiB` |
-| **`0 ms`, `0%`** | `stripe=3` unpaced (`fastcgo`) | **`3,740.1 Mbit/s`** | `×1.94` | `19.1 / 12.8 ms` | `330.4 / 212.4%` | `147.5 / 191.7 MiB` |
-| **`0 ms`, `0%`** | `auto` (`fastcgo`, `auto_tune`) | **`2,055.0 Mbit/s`** | `×1.15` | `9.9 / 9.2 ms` | `98.7 / 62.6%` | `62.2 / 65.0 MiB` |
-| **`40 ms`, `0%`** | `auto` (`fastcgo`, `auto_tune`) | **`1,610.0 Mbit/s`** | `×1.17` | `50.2 / 49.6 ms` | `89.4 / 52.7%` | `82.4 / 85.6 MiB` |
-| **`40 ms`, `10%`** | `auto` (`bw=600`) | **`1,552.3 Mbit/s`** | `×1.43` | `52.2 / 50.0 ms` | `104.9 / 58.4%` | `80.4 / 74.9 MiB` |
-| **`120 ms`, `0%`** | `auto` (`fastcgo`, `auto_tune`) | **`553.2 Mbit/s`** | `×1.46` | `129.8 / 129.2 ms` | `32.7 / 21.0%` | `92.0 / 76.1 MiB` |
-| **`120 ms`, `10%`** | `auto` (`bw=600`, `15 s`) | **`603.2 Mbit/s`** | `×1.53` | `131.8 / 132.3 ms` | `38.6 / 24.5%` | `102.9 / 88.9 MiB` |
-| **`120 ms`, `20%`** | `auto` (`bw=500`) | **`562.0 Mbit/s`** | `×1.80` | `157.3 / 130.4 ms` | `40.1 / 24.6%` | `97.9 / 89.4 MiB` |
-| **`200 ms`, `0%`** | `auto` (`fastcgo`, `auto_tune`, `15 s`) | **`382.1 Mbit/s`** | `×1.17` | `211.2 / 210.8 ms` | `19.9 / 13.4%` | `89.6 / 90.9 MiB` |
-| **`200 ms`, `10%`** | `auto` (`bw=600`, `15 s`) | **`293.7 Mbit/s`** | `×1.79` | `214.9 / 212.9 ms` | `20.2 / 13.1%` | `86.7 / 94.4 MiB` |
-| **`200 ms`, `20%`** | `auto` (`bw=500`, `15 s`) | **`280.4 Mbit/s`** | `×1.92` | `213.6 / 213.6 ms` | `20.3 / 12.8%` | `89.6 / 92.2 MiB` |
+| Scenario (`1-stream`, `bw=100`, `CGO_ENABLED=0`) | `v3.0.0` | `v2.1.2` | Delta / Notes |
+| :--- | :---: | :---: | :--- |
+| **`0 ms`, `0%` unpaced peak** (`64 MiB`, direct veth) | `770.6 Mbit/s` (`48.7 MiB` RSS) | `774.0 Mbit/s` (`43.5 MiB` RSS) | Parity (~0.4%) |
+| **`100M / 60 ms`, `0%`** (`TUN` vs `SOCKS5`, `16 MiB`) | `54.1 Mbit/s` (`51.6 MiB` RSS) | `65.1 Mbit/s` (`43.5 MiB` RSS) | Built-in gVisor TUN eliminates separate Clash process |
+| **`100M / 120 ms`, `0%` loss** (`16 MiB`) | **`61.5 Mbit/s`** (`61.0 MiB` RSS) | `55.3 Mbit/s` (`53.9 MiB` RSS) | **`+11.2%`** |
+| **`100M / 120 ms`, `10%` loss** (`16 MiB`) | **`49.8 Mbit/s`** (`67.1 MiB` RSS) | `39.5 Mbit/s` (`59.9 MiB` RSS) | **`+26.1%`** |
+| **`100M / 120 ms`, `20%` loss** (`16 MiB`) | **`47.5 Mbit/s`** (`63.1 MiB` RSS) | `39.4 Mbit/s` (`55.7 MiB` RSS) | **`+20.6%`** |
+| **UDP 50 pps jitter** (`120 ms / 10%` loss, 250 pkts) | **`p50=122.0 ms`, `p99=126.9 ms`** (`234/250`) | `p50=163.6 ms`, `p99=506.8 ms` (`250/250`) | **`4.0×` lower P99 tail jitter** (native zero-HoL Datagram vs `CmdUDP`) |
+| **Size-split route** (`≤800B 30ms/0%`, `>800B 160ms/12%`, `16 MiB` cold start) | `18.4 Mbit/s` (`46.8 MiB` RSS) | `38.9 Mbit/s` (`53.6 MiB` RSS) | Short cold-start window triggers initial bucket adaptation |
 
 ---
 
-## 3. Bandwidth Scaling & Lifecycle (`120 ms` RTT)
+## 2. Live WAN (`v3.0.0` Fake-TCP & `udp-h3masq` vs `v2.1.2` vs Direct TCP+TLS)
 
-### Scaling Sweep (`20M–500M`, `12 s`)
+Both canary nodes run **`v3.0.0` static (`CGO_ENABLED=0`)** on `:443` (`share_port: true` with Caddy) and `:40443` (Fake-TCP + UDP/H3-Masquerade; UDP cleanly skips Caddy's occupied `:443` and binds `:40443`). Existing **`v2.1.2`** gateway clients (`:20814` and `:20818`) interoperate transparently (`HTTP 204`). All benchmarks run single-stream (`1-stream`) from direct WAN (`no_turbo=0`) against `CF 50 MiB` (`52,428,800 B`) and `10× 64 KiB`.
 
-| Rate / Loss | `bw=rate` (`max_bandwidth_mbps=rate`) | Default `bw=250` (unset ceiling) |
-| :---: | :---: | :---: |
-| **20M / 0%** | **`16.6 Mbit/s`** (`×1.18`) | `11.5 Mbit/s` (`×1.53`) |
-| **50M / 0%** | **`41.6 Mbit/s`** (`×1.18`) | `35.8 Mbit/s` (`×1.40`) |
-| **100M / 0%** | **`81.9 Mbit/s`** (`×1.17`) | `64.8 Mbit/s` (`×1.28`) |
-| **200M / 0%** | **`161.6 Mbit/s`** (`×1.17`) | `151.2 Mbit/s` (`×1.19`) |
-| **500M / 0%** | **`384.4 Mbit/s`** (`×1.18`) | `254.6 Mbit/s` (`×1.56`) |
-| **20M / 10%** | **`13.7 Mbit/s`** (`×1.44`) | `12.2 Mbit/s` (`×2.76`) |
-| **50M / 10%** | **`34.0 Mbit/s`** (`×1.44`) | `32.6 Mbit/s` (`×1.72`) |
-| **100M / 10%** | **`67.0 Mbit/s`** (`×1.44`) | `69.4 Mbit/s` (`×1.67`) |
-| **200M / 10%** | **`131.2 Mbit/s`** (`×1.44`) | `123.6 Mbit/s` (`×1.45`) |
-| **500M / 10%** | **`320.6 Mbit/s`** (`×1.44`) | `274.0 Mbit/s` (`×1.62`) |
+- **Direct TCP+TLS baseline (no proxy)**: `CF 50 MiB` **`3.96 s` (`13.24 MB/s` / `105.9 Mbit/s`)**, `10× 64 KiB` **`p50=832 ms` / `avg=776 ms`**
 
-### Cold / Warm / Wait `30 s` Lifecycle (`1 GiB / 30 s` Avg, `10× 64 KiB`, `200 Mbit/s` Cap, `120 ms` RTT)
-
-| Loss | Phase | `1 GiB (30 s)` Avg | Wire Cost | `64 KiB` (Avg / Med) | CPU (`srv / cli`) | RSS (`srv / cli`) |
-| :---: | :--- | :---: | :---: | :---: | :---: | :---: |
-| **0%** | Cold | **`169.8 Mbit/s`** (`20.24 MiB/s`) | `×1.15` | `146.7 / 130.2 ms` | `11.0 / 7.1%` | `48.1 / 50.4 MiB` |
-| **0%** | Warm | **`174.8 Mbit/s`** (`20.84 MiB/s`) | `×1.14` | `159.0 / 144.9 ms` | `12.2 / 8.5%` | `58.3 / 63.7 MiB` |
-| **0%** | Wait `30 s` | **`173.3 Mbit/s`** (`20.66 MiB/s`) | `×1.15` | `129.7 / 129.5 ms` | `11.0 / 7.2%` | `64.4 / 67.2 MiB` |
-| **10%** | Cold | **`135.7 Mbit/s`** (`16.17 MiB/s`) | `×1.43` | `137.0 / 137.0 ms` | `10.7 / 7.0%` | `49.6 / 50.8 MiB` |
-| **10%** | Warm | **`138.9 Mbit/s`** (`16.55 MiB/s`) | `×1.44` | `152.5 / 153.1 ms` | `11.9 / 8.0%` | `52.1 / 58.8 MiB` |
-| **10%** | Wait `30 s` | **`139.3 Mbit/s`** (`16.60 MiB/s`) | `×1.43` | `153.0 / 153.1 ms` | `12.1 / 8.5%` | `61.6 / 62.9 MiB` |
-
-### Multipath Skewed-Port Hunting & Abrupt-Cancel Wire Efficiency (`v2.0.5`, `netns`)
-
-| Controlled Scenario (`1-stream`) | Configuration | Sustained Throughput | Wire Cost / Leak | `64 KiB` Median |
+| Anonymized Node | Transport / Version | `CF 50 MiB` (Time / Speed) | `10× 64 KiB` (`p50 / avg`) | Client CPU (`ticks`) / RSS |
 | :--- | :--- | :---: | :---: | :---: |
-| **Symmetric `100M`, `120 ms`, `0%` loss** | `stripe_conns: auto` | **`86.0 Mbit/s`** | `×1.15` | `148.3 ms` |
-| **Symmetric `100M`, `120 ms`, `10%` loss** | `stripe_conns: auto` | **`67.9 Mbit/s`** (T1) / `61.3 Mbit/s` (T2) | `×1.63` | **`133.1 ms`** |
-| **Skewed Multi-Port** (`:443` `320 ms/12%/20M` vs `:40443` `100 ms/2%/100M`) | `stripe_conns: 4`, `server_ports: ["40443"]` | **`76.8 Mbit/s`** (auto-converged onto `:40443`) | **`×1.29`** | **`120.6 ms`** |
-| **Abrupt Download Cancel** (`100M`, `120 ms`, `0%`, `curl --max-time 3`) | `stripe_conns: 4` (post-abort `3 s` server `tx_bytes`) | `25.63 MiB` delivered in `3 s` | **`0.76 MiB` post-abort** (~1 RTT in-flight) | — |
+| **JP VPS C** (`1000M`, congested window) | `v2.1.2` Fake-TCP | `24.77 s` (`2.12 MB/s`) | `811 / 1004 ms` | `79` / `57.2 MiB` |
+| **JP VPS C** (`1000M`, congested window) | **`v3.0.0` Fake-TCP** (`pq=true`) | **`22.64 s` (`2.32 MB/s`)** | `893 / 1099 ms` | **`72`** / `51.6 MiB` |
+| **JP VPS C** (`1000M`, congested window) | **`v3.0.0` `udp-h3masq`** (Tier-2, `pq=true`) | `22.91 s` (`2.29 MB/s`) | **`627 / 618 ms`** | `85` / **`39.9 MiB`** |
+| **HK VPS A** (`1000M`, size-split route\*) | `v2.1.2` Fake-TCP | **`1.66 s` (`31.52 MB/s` / `2.4×` Direct)** | `470 / 475 ms` | `28` / `56.5 MiB` |
+| **HK VPS A** (`1000M`, size-split route\*) | **`v3.0.0` Fake-TCP** (`pq=true`) | **`2.66 s` (`19.68 MB/s` / `1.5×` Direct)** | `473 / 473 ms` | `33` / `65.7 MiB` |
+| **HK VPS A** (`1000M`, size-split route\*) | **`v3.0.0` `udp-h3masq`** (Tier-2, `pq=true`) | `3.94 s` (`13.32 MB/s` / `1.0×` Direct) | **`435 / 437 ms` (`1.9×` faster)** | `42` / `65.6 MiB` |
 
-> Tip: Set `kcp.max_bandwidth_mbps` (and `max_down_bandwidth_mbps` / `max_up_bandwidth_mbps` on asymmetric home lines) to your real port ceiling; see [bandwidth-tuning.md](bandwidth-tuning.md).
+*\* `HK VPS A` runs on a size-split route (ICMP/SYN ~28–38 ms CN2 return vs bulk TCP data ~140–184 ms NTT with raw packet loss).*
 
----
-
-## 4. Live WAN (`v2.1.0`, `1-stream` HTTPS vs Direct TCP+TLS)
-
-All 8 VPS nodes and the 8-endpoint Linux gateway run **`v2.1.0`** on `:443` (`share_port: true` with Caddy) and `:40443` (`listen_ports: [443, 40443]`, PQ `X25519MLKEM768` + `v2` envelope, `cipher: auto` negotiating `aes-128-gcm`, `StreamFEC` enabled, elastic subflow striping `elastic_stripe`, per-client NAT `ClientInstanceID` isolation, 0-RTT `ctrlOpInitV2` pipeline ordering, ECF/BLEST path-aware multipath scheduling, and live `/status.json` telemetry). The gateway sets top-level `server_ports: ["40443"]`, `kcp.max_bandwidth_mbps: 1000`, and `kcp.max_up_bandwidth_mbps: 60` (matching the local ~50 Mbps asymmetric ISP uplink while preserving full 1000 Mbps downlink).
-
-### All 8 IPv4 Nodes Panorama (`v2.1.0`, Live Route Ping + `CF 50 MiB` + `10× 64 KiB` + Server/Gateway CPU & RSS vs Direct TCP+TLS)
-
-**Direct TCP+TLS baseline (no proxy, `1-stream`, PVE direct WAN)**:
-- `CF 50 MiB` (Anycast): **`8.21 MiB/s`**
-- `10× 64 KiB` CF (`n=10/10`): **`945.5 ms` avg / `826.2 ms` med / `2,142.8 ms` max**
-- `20 MiB` HTTPS upload: **`5.80 MB/s`**
-
-| Anonymized Node | Live Ping (RTT / Loss) | `CF 50 MiB` T1 / T2 (vs Direct `8.21`) | `64 KiB` Avg / Med / Max (vs Direct `826.2`) | CPU (`srv / gw`) | RSS (`srv / gw`) |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **JP VPS B** (`5000M`, `fastcgo`) | `142.5 ms / 0%` | `39.34 /` **`41.42 MiB/s`** (**`5.0×`**) | `334.6 /` **`320.5`** `/ 468.2 ms` (**`2.6×`** faster) | `43.7 / 17.7%` | `71.7 / 102.7 MiB` |
-| **JP VPS A** (`1000M`, `fastcgo`) | `106.6 ms / 10%` | `23.53 /` **`33.72 MiB/s`** (**`4.1×`**) | `228.3 /` **`218.8`** `/ 333.9 ms` (**`3.8×`** faster) | `17.9 / 14.1%` | `68.2 / 96.8 MiB` |
-| **JP VPS C** (`1000M`, `fastcgo`) | `110.2 ms / 0%` | `19.44 /` **`29.69 MiB/s`** (**`3.6×`**) | `245.8 /` **`244.9`** `/ 303.5 ms` (**`3.4×`** faster) | `16.9 / 10.8%` | `62.3 / 155.9 MiB` |
-| **HK VPS A** (`1000M`, `fastcgo`) | `26.9 ms / 0%`\* | `21.21 /` **`22.58 MiB/s`** (**`2.8×`**) | `465.6 /` **`448.6`** `/ 580.3 ms` (**`1.8×`** faster) | `31.0 / 12.4%` | `66.0 / 119.2 MiB` |
-| **HK VPS C** (`200M`, `fastcgo`) | `37.3 ms / 0%` | `13.87 /` **`17.06 MiB/s`** (**`2.1×`**, ~full 200M) | `153.9 /` **`138.9`** `/ 255.7 ms` (**`5.9×`** faster) | `38.8 / 8.5%` | `40.8 / 113.3 MiB` |
-| **US VPS A** (`1000M`, `fastcgo`) | `167.8 ms / 0%` | `0.05 /` **`10.96 MiB/s`** (**`1.3×`**)\*\* | `425.4 /` **`417.4`** `/ 464.7 ms` (**`2.0×`** faster) | `11.6 / 1.7%` | `127.8 / 128.2 MiB` |
-| **HK VPS B** (`300M`, `fastcgo`) | `32.4 ms / 0%` | `3.64 /` **`4.09 MiB/s`** | `506.3 /` **`486.2`** `/ 698.2 ms` (**`1.7×`** faster) | `15.5 / 4.9%` | `45.8 / 124.4 MiB` |
-| **US VPS B** (`200M`, `static`) | `170.8 ms / 10%`\*\* | `0.01 /` **`3.90 MiB/s`** | `424.2 /` **`427.0`** `/ 463.6 ms` (**`1.9×`** faster) | `7.2 / 2.2%` | `48.2 / 147.4 MiB` |
-
-*\* `HK VPS A` runs on a size-split route: ICMP/SYN takes a `26.9 ms` CN2 path while bulk TCP data takes a `~140–184 ms` NTT path with raw packet loss.*
-*\*\* `US VPS A` and `US VPS B` hit transient cold-start/cross-border dips on run 1 and recovered to `10.96 MiB/s` and `3.90 MiB/s` on run 2. Peak gateway RSS after the full 8-node sweep was **`155.9 MiB`**, VPS server RSS ranged **`40.8–127.8 MiB`** (CPU `7.2%–43.7%`), and **all 8/8 nodes** beat Direct TCP+TLS on `64 KiB` median latency (`138.9–486.2 ms` vs Direct `826.2 ms`, **`1.7×–5.9×`** faster).*
-
-### Asymmetric Home-Fiber Upload (`v2.1.0`, `JP VPS B`, ~50M ISP Uplink)
-
-| Metric | Direct TCP+TLS (No Proxy) | `v2.1.0` (`max_up: 60`) |
-| :--- | :---: | :---: |
-| **`20 MiB` Single-Stream HTTPS Upload** | `5.80 MB/s` | **`1.71 MB/s`** (transient uplink congestion during snapshot) |
-
-### Native IPv6 Tunnels (reference baseline, 25 MB HTTPS, `stripe: 3`, `FEC 10/3`)
-
-| Route | RTT | Throughput |
-| :--- | :---: | :---: |
-| **Home IPv6 → JP VPS B** | `~351 ms` | **`5.83 MB/s`** (`4.29 s`) |
-| **JP VPS B IPv6 → HK VPS B IPv6** | `~46 ms` | **`13.06 MB/s`** (`1.91 s`) |
+**Multi-Endpoint Channel-Aware Balancer (`/status.json`, live WAN)**: `routing.balancer: "auto"` scored both nodes lock-free (`JP VPS C`: `transport=udp-h3masq`, `tier=2`, `healthy_slots=4`, `srtt_ms=209`, `loss_pct=3.75%`, `adaptive_mtu=1350`, **`score=243.2`** selected; `HK VPS A`: cold-start `healthy_slots=0`, `score=1000000`; `auth_drops=0`).
 
 ---
 
-## 5. Zero-Allocation Micro-Benchmarks (`v2.1.0`, `1350B`, `x86_64`)
+## 3. Packet-Capture Camouflage Audit (`tshark 4.4.19`)
 
-| Operation | Latency | Allocs |
-| :--- | :---: | :---: |
-| `BenchmarkBuildDataFrame` (Eth+IP+TCP + AVX2 Checksum) | **`44.85 ns/op`** | `0 B/op`, `0 allocs/op` |
-| `BenchmarkParseFrame` (Zero-copy parser + VLAN) | **`45.33 ns/op`** | `0 B/op`, `0 allocs/op` |
-| `BenchmarkTCPChecksum64` (`1460B`, AVX2) | **`29.56 ns/op`** | `0 B/op`, `0 allocs/op` |
-| `BenchmarkTLSSessionAES256vsAES128` (`aes-128-gcm` / `aes-256-gcm`, `v2` envelope + VAES+VPCLMULQDQ) | **`457.2 / 502.2 ns/op`** | `0 B/op`, `0 allocs/op` |
-| `BenchmarkFastCGO` (vs std CGO `23.90 ns/op`) | **`3.108 ns/op`** | `0 B/op`, `0 allocs/op` |
-| `BenchmarkGF256Kernels/MulAdd_GFNI` (`1350B`) | **`27.92 ns/op`** | `0 B/op`, `0 allocs/op` |
-| `BenchmarkGF256Kernels/MulAdd1to2_Native` (dual-output) | **`38.77 ns/op`** | `0 B/op`, `0 allocs/op` |
-| `BenchmarkGF256Cauchy28` (`Cauchy4_GFNI` / `Cauchy4_AVX2`, 1-to-4 fused Cauchy) | **`1,561 / 2,765 ns/op`** | `0 B/op`, `0 allocs/op` |
-| `BenchmarkStreamFECDecodeZeroLossRepair` (metadata fast-path) | **`23.16 ns/op`** | `0 B/op`, `0 allocs/op` |
-| `BenchmarkFECCompare/Encode_Stream_70pct_AVX2` (fused Cauchy) | **`414.6 ns/op`** | `0 B/op`, `0 allocs/op` |
-| `BenchmarkFECCompare/Encode_Stream_95pct_AVX2` (fused Cauchy) | **`513.5 ns/op`** | `0 B/op`, `0 allocs/op` |
+| Transport / Scope | Fingerprints Audited | Verified Wire Observations (`tshark 4.4.19`) | Malformed |
+| :--- | :--- | :--- | :---: |
+| **Tier-1 Fake-TCP** (`netns`) | `chrome` (`Chrome 155`), `firefox` (`Firefox 148`), `safari` (`Safari 26.3`) | Valid TLS 1.3 `ClientHello` (`X25519MLKEM768` `0x11ec` + `x25519` `0x001d`, GREASE, `ECH` `0xfe0d`, `ALPS` `0x44cd`, `trust_anchors` `0xca34`, `ALPN=h2,http/1.1`, `SNI=www.microsoft.com`), `ServerHello` `0x11ec`, `rst_count=0` | **`0`** |
+| **Tier-2 `udp-h3masq`** (`netns`) | `chrome` (`QUICChrome_146`), `firefox` (`Firefox 148`), `safari` (`Safari 26.3`) | Auto-decrypted RFC 9001 Client Initial (`PING`+`CRYPTO`+`PADDING`, `ALPN=h3`, `X25519MLKEM768`, QTPs `0x3127`/`0x3128="10AF"`/`0x0011` GREASE/`0x0020=65536`/GREASE) & Server Initial (`ACK`+`CRYPTO` `ServerHello 0x11ec`) + 2 Handshake pkts; AES-128-ECB HP 1-RTT Short Header spans all **64/64** byte-0 values (`0x40..0x7F`); unauth probe relayed to `masquerade_addr` (`MASQ:` echo OK) | **`0`** |
+| **Tier-3 `xhttp`** (`netns`) | Go TLS 1.3 / `h2` | `139` pkts, `ClientHello` `SNI=www.microsoft.com`, `ALPN=h2,http/1.1`, `X25519MLKEM768` (`4588`) + `secp384r1` (`24`), `ServerHello` `4588` | **`0`** |
+| **Live WAN** (`JP VPS C`, `:40443`) | `Fake-TCP` (`24,948` pkts) & `udp-h3masq` (`35,180` pkts) | Real WAN `udp-h3masq` Initials (`4/4`) auto-decrypted as `QUIC v1 0x00000001`, `www.microsoft.com`, `h3`, `4588,29` | **`0`** |
+
+---
+
+## 4. Compatibility, Autonomous E2E & Cross-Platform Build Sizes (`v3.0.0`)
+
+- **Backward Compatibility Gate**: `v3.0.0` server ↔ `v2.1.2` client passed `TCP 4 MiB`, `HTTP`, and `SOCKS5 UDP ASSOCIATE` in `netns`, plus live WAN CT 102 `:20814` & `:20818` (`HTTP 204`).
+- **Autonomous Linux E2E (`netns`)**: Real `/dev/net/tun` (`tun_tcp`, `tun_udp`, FakeIP `198.18.0.3`, clean route/device teardown) and real Linux `TProxy` (`tproxy_tcp`, `tproxy_udp`, clean `inet kot_tproxy` & `ip rule` teardown) both passed.
+- **Windows 10 VM Validation (`Npcap`)**: `v3.0.0` binary verified `--version`, `mixed`, `--system-proxy` (`ProxyEnable` `0 → 1`), `udp-h3masq` & Fake-TCP `2 MiB` transfers, and `install-windows.ps1` parse check (`0` errors).
+- **Binary Sizes (`CGO_ENABLED=0`, stripped `-s -w`)**:
+
+| Target | Build Profile | Size |
+| :--- | :--- | :---: |
+| `linux/amd64` | Full (incl. gVisor TUN) | `15.6 MiB` (`16.37 MB`) |
+| `linux/amd64` | `lite` (`-tags lite`, TProxy only) | `13.3 MiB` (`13.98 MB`) |
+| `linux/arm64` | Full / `lite` | `13.7 / 11.4 MiB` |
+| `linux/armv7` / `mipsle` | `lite` (`softfloat` on `mipsle`) | `11.8 / 13.5 MiB` |
+| `windows/amd64` | Full | `15.8 MiB` (`16.57 MB`) |
+| `darwin/amd64` / `arm64` | Full | `15.7 / 13.8 MiB` |

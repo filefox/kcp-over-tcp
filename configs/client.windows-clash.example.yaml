@@ -1,20 +1,23 @@
-# Windows Desktop (No Soft Router) + Clash Verge Rev / Mihomo Party Example Config
-# Copy to C:\ProgramData\kcp-over-tcp\client.yaml or run .\scripts\install-windows.ps1
+# Windows Desktop (kot v3.0.0) + Clash Verge Rev / Mihomo Party Example Config
+# - Zero-privilege mode (no Administrator, no Npcap, no firewall): set transport: udp / xhttp (or leave auto without driver)
+# - Fake-TCP mode: uses dynamic WinDivert.dll (L3 + automatic RST drop, no netsh) or Npcap + Windows Defender Firewall
 #
-# Local Clash URLs served automatically by kcp-over-tcp.exe:
-#   - Full Clash Profile (direct import, includes anti-loop DIRECT rules): http://127.0.0.1:18080/clash.yaml
-#   - Merge override snippet (for existing Clash subscriptions):           http://127.0.0.1:18080/merge.yaml
-#   - Pure proxy-providers fragment:                                       http://127.0.0.1:18080/proxies.yaml
+# Local Clash & telemetry URLs served automatically by kot.exe:
+#   - Full Clash Profile:      http://127.0.0.1:18080/clash.yaml
+#   - Merge override snippet:  http://127.0.0.1:18080/merge.yaml
+#   - Pure proxy-providers:    http://127.0.0.1:18080/proxies.yaml
+#   - Live JSON telemetry:     http://127.0.0.1:18080/status.json
 
 mode: client
 psk: "replace-with-random-hex-psk"
 cipher: auto
-# Optional extra server ports/ranges for multi-port ECMP quality hunting (inherited by all endpoints)
+# "auto" (default), "faketcp", "udp" (zero-privilege), or "xhttp" (zero-privilege)
+transport: auto
+# Optional extra server ports/O(1) ranges inherited by all endpoints (e.g. ["40443"] or ["40000-45000"])
 # server_ports: ["40443"]
 verify_checksum: true
 keepalive_interval: 20s
 conn_num: 1
-# Adaptive single-stream multi-pipe striping ("auto" scales 1..8 pipes by live loss/RTT/utilization; pin 1..8 to override)
 stripe_conns: auto
 
 tls:
@@ -26,11 +29,13 @@ tls:
 kcp:
   mode: brutal
   mtu: 1350
-  sndwnd: 4096
-  rcvwnd: 4096
+  sndwnd: 8192
+  rcvwnd: 8192
   data_shards: 10
   parity_shards: 3
+  auto_fec: true
   bandwidth_mbps: 250
+  auto_tune: true
   brutal_max_loss: 0.50
   brutal_burst_kb: 48
 
@@ -39,7 +44,7 @@ clash_provider:
   public_host: "127.0.0.1"
 
 endpoints:
-  - name: "jp-faketcp-vless"
+  - name: "jp-vless"
     server_addr: "203.0.113.10:40443"
     vless:
       listen: "127.0.0.1:10811"
@@ -47,7 +52,7 @@ endpoints:
     http:
       listen: "127.0.0.1:10821"
 
-  - name: "hk-faketcp-vless"
+  - name: "hk-vless"
     server_addr: "203.0.113.20:40443"
     vless:
       listen: "127.0.0.1:10812"
