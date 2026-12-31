@@ -189,7 +189,9 @@ func (s *Server) handleSOCKS5(ctx context.Context, conn net.Conn) {
 		if err := writeS5Reply(conn, 0x00, "0.0.0.0:0"); err != nil {
 			return
 		}
-		_ = s.cfg.Dispatcher.HandleTCP(ctx, conn, target)
+		if err := s.cfg.Dispatcher.HandleTCP(ctx, conn, target); err != nil && s.cfg.OnError != nil {
+			s.cfg.OnError("socks5:"+target, err)
+		}
 	case 0x03: // UDP ASSOCIATE
 		s.handleSOCKS5UDP(ctx, conn)
 	default:
@@ -309,7 +311,10 @@ func (s *Server) handleSOCKS4(ctx context.Context, conn net.Conn) {
 		return
 	}
 	_ = conn.SetReadDeadline(time.Time{})
-	_ = s.cfg.Dispatcher.HandleTCP(ctx, conn, net.JoinHostPort(host, strconv.Itoa(int(port))))
+	target := net.JoinHostPort(host, strconv.Itoa(int(port)))
+	if err := s.cfg.Dispatcher.HandleTCP(ctx, conn, target); err != nil && s.cfg.OnError != nil {
+		s.cfg.OnError("socks4:"+target, err)
+	}
 }
 
 func readCString(r io.Reader, maxLen int) (string, error) {
@@ -338,7 +343,9 @@ func (s *Server) handleVLESS(ctx context.Context, br *bufio.Reader, conn net.Con
 	_ = conn.SetReadDeadline(time.Time{})
 	switch req.Cmd {
 	case vless.CmdTCP:
-		_ = s.cfg.Dispatcher.HandleTCP(ctx, proxyutil.NewBufferedConn(conn, br), req.Target)
+		if err := s.cfg.Dispatcher.HandleTCP(ctx, proxyutil.NewBufferedConn(conn, br), req.Target); err != nil && s.cfg.OnError != nil {
+			s.cfg.OnError("vless:"+req.Target, err)
+		}
 	case vless.CmdUDP:
 		var wmu sync.Mutex
 		relay := s.cfg.Dispatcher.NewUDPRelay(ctx, func(_ string, payload []byte) {
@@ -409,7 +416,9 @@ func (s *Server) handleHTTP(ctx context.Context, br *bufio.Reader, conn net.Conn
 			target = net.JoinHostPort(strings.Trim(target, "[]"), "443")
 		}
 		_, _ = conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
-		_ = s.cfg.Dispatcher.HandleTCP(ctx, proxyutil.NewBufferedConn(conn, br), target)
+		if err := s.cfg.Dispatcher.HandleTCP(ctx, proxyutil.NewBufferedConn(conn, br), target); err != nil && s.cfg.OnError != nil {
+			s.cfg.OnError("http-connect:"+target, err)
+		}
 		return
 	}
 	if req.URL.Scheme == "" {
