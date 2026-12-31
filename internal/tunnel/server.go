@@ -73,6 +73,21 @@ func NewServer(conn transport.ServerPacketConn, cfg *config.Config, handler func
 	return srv, nil
 }
 
+// ShareStripeHub binds s to share primary's striped-stream rendezvous hub so
+// multi-pipe flows whose pipes arrive across co-hosted transports (e.g.
+// Fake-TCP + UDP/H3-Masquerade during a client tier transition) still bond
+// cleanly instead of timing out as orphaned pipes. Must be called before Serve.
+func (s *Server) ShareStripeHub(primary *Server) {
+	if s == nil || primary == nil || s == primary || primary.stripes == nil {
+		return
+	}
+	old := s.stripes
+	s.stripes = primary.stripes
+	if old != nil && old != primary.stripes {
+		old.close()
+	}
+}
+
 // SetOutboundInterfaceProvider registers a dynamic lookup for the egress interface
 // used by Full-Cone NAT UDP sockets (enabling zero-downtime hot reload).
 func (s *Server) SetOutboundInterfaceProvider(fn func() string) {

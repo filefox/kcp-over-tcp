@@ -533,6 +533,26 @@ func (p *ClientPool) buildWarmEntry() (warmStreamEntry, bool) {
 	if !autoStripe {
 		baseIdx = int(p.rr.Add(1)-1) % len(p.slots)
 	}
+	warmBestTier := 0
+	warmMixedTier := false
+	for i := 0; i < stripeN; i++ {
+		t := p.slots[(baseIdx+i)%len(p.slots)].tier()
+		if t <= 0 {
+			continue
+		}
+		if warmBestTier == 0 {
+			warmBestTier = t
+		} else if t != warmBestTier {
+			warmMixedTier = true
+			if t < warmBestTier {
+				warmBestTier = t
+			}
+		}
+	}
+	if warmMixedTier {
+		go p.drainWorseTierSlots(nil, warmBestTier)
+		return warmStreamEntry{}, false
+	}
 	entry := warmStreamEntry{
 		pipes:     make([]net.Conn, stripeN),
 		loadFns:   make([]func() int, stripeN),
@@ -611,6 +631,35 @@ type slotOpenResult struct {
 	ok       bool
 }
 
+// selectSameTierResults ensures every pipe in a StripedConn belongs to the same
+// transport tier (preferring the lowest non-zero tier when mixed), closing any
+// mismatched pipes and reporting the winning tier if a mismatch was detected.
+func selectSameTierResults(results []slotOpenResult) (kept []slotOpenResult, bestTier int, hadMismatch bool) {
+	kept = make([]slotOpenResult, 0, len(results))
+	for _, r := range results {
+		if !r.ok || r.slot == nil {
+			continue
+		}
+		if t := r.slot.tier(); t > 0 && (bestTier == 0 || t < bestTier) {
+			bestTier = t
+		}
+	}
+	for _, r := range results {
+		if !r.ok {
+			continue
+		}
+		if bestTier > 0 && r.slot != nil {
+			if t := r.slot.tier(); t > 0 && t != bestTier {
+				hadMismatch = true
+				_ = r.pipe.Close()
+				continue
+			}
+		}
+		kept = append(kept, r)
+	}
+	return kept, bestTier, hadMismatch
+}
+
 func openExistingSlotWorker(slot *poolSlot, dst *slotOpenResult, wg *sync.WaitGroup) {
 	defer wg.Done()
 	if st, loadFn, metricFn, _, _, ok := slot.tryOpenExistingStream(); ok {
@@ -634,17 +683,19 @@ func (p *ClientPool) openStreamsOnSlots(idxs []int) (net.Conn, bool) {
 	}
 	wg.Wait()
 
-	pipes := make([]net.Conn, 0, len(idxs))
-	loadFns := make([]func() int, 0, len(idxs))
-	metricFns := make([]func() PipeMetrics, 0, len(idxs))
-	succSlots := make([]*poolSlot, 0, len(idxs))
-	for _, r := range results {
-		if r.ok {
-			pipes = append(pipes, r.pipe)
-			loadFns = append(loadFns, r.loadFn)
-			metricFns = append(metricFns, r.metricFn)
-			succSlots = append(succSlots, r.slot)
-		}
+	kept, bestTier, hadMismatch := selectSameTierResults(results)
+	if hadMismatch && bestTier > 0 {
+		go p.drainWorseTierSlots(nil, bestTier)
+	}
+	pipes := make([]net.Conn, 0, len(kept))
+	loadFns := make([]func() int, 0, len(kept))
+	metricFns := make([]func() PipeMetrics, 0, len(kept))
+	succSlots := make([]*poolSlot, 0, len(kept))
+	for _, r := range kept {
+		pipes = append(pipes, r.pipe)
+		loadFns = append(loadFns, r.loadFn)
+		metricFns = append(metricFns, r.metricFn)
+		succSlots = append(succSlots, r.slot)
 	}
 	if len(pipes) == 0 {
 		return nil, false
@@ -697,6 +748,7 @@ func (p *ClientPool) wrapElasticSinglePipe(slotIdx int, st net.Conn, loadFn func
 	p.attachStripePolicies(sc, p.slots[slotIdx])
 	var usedSlots sync.Mutex
 	joined := map[int]bool{slotIdx: true}
+	anchorTier := p.slots[slotIdx].tier()
 	sc.SetElasticGrowHook(func(conn *StripedConn) {
 		if p.isClosed() {
 			return
@@ -714,6 +766,11 @@ func (p *ClientPool) wrapElasticSinglePipe(slotIdx int, st net.Conn, loadFn func
 			usedSlots.Unlock()
 			if already || sl.draining.Load() {
 				continue
+			}
+			if anchorTier > 0 {
+				if slTier := sl.tier(); slTier > 0 && slTier != anchorTier {
+					continue
+				}
 			}
 			newSt, newLF, newMF, _, _, ok := sl.tryOpenExistingStream()
 			if !ok {
@@ -1045,20 +1102,26 @@ func (p *ClientPool) OpenStream(ctx context.Context) (net.Conn, error) {
 	}
 	wg.Wait()
 
-	pipes := make([]net.Conn, 0, useN)
-	loadFns := make([]func() int, 0, useN)
-	metricFns := make([]func() PipeMetrics, 0, useN)
-	succSlots := make([]*poolSlot, 0, useN)
+	kept, bestTier, hadMismatch := selectSameTierResults(results)
+	if hadMismatch && bestTier > 0 {
+		go p.drainWorseTierSlots(nil, bestTier)
+	}
+	pipes := make([]net.Conn, 0, len(kept))
+	loadFns := make([]func() int, 0, len(kept))
+	metricFns := make([]func() PipeMetrics, 0, len(kept))
+	succSlots := make([]*poolSlot, 0, len(kept))
 	var firstErr error
-	for i, r := range results {
-		if r.ok {
-			pipes = append(pipes, r.pipe)
-			loadFns = append(loadFns, r.loadFn)
-			metricFns = append(metricFns, r.metricFn)
-			succSlots = append(succSlots, r.slot)
-		} else if firstErr == nil && errs[i] != nil {
-			firstErr = errs[i]
+	for _, err := range errs {
+		if err != nil {
+			firstErr = err
+			break
 		}
+	}
+	for _, r := range kept {
+		pipes = append(pipes, r.pipe)
+		loadFns = append(loadFns, r.loadFn)
+		metricFns = append(metricFns, r.metricFn)
+		succSlots = append(succSlots, r.slot)
 	}
 	if len(pipes) == 0 {
 		if firstErr == nil {

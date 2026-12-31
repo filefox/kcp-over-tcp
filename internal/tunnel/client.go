@@ -44,6 +44,7 @@ type poolSlot struct {
 	streamSess    transport.StreamSession
 	streamMetrics *StreamMetricsTracker
 	caps          transport.Capabilities
+	transportTier atomic.Int32
 	paced         *PacedPacketConn
 	kcpSess       *kcp.UDPSession
 	smuxSess      *smux.Session
@@ -255,9 +256,14 @@ func (s *poolSlot) detachDrainingLocked(now time.Time) (drainingSlotSession, boo
 	s.streamMetrics = nil
 	s.fakeConn = nil
 	s.caps = transport.Capabilities{}
+	s.transportTier.Store(0)
 	s.hopAt = time.Time{}
 	s.hopBytes.Store(0)
 	return ds, true
+}
+
+func (s *poolSlot) tier() int {
+	return int(s.transportTier.Load())
 }
 
 func (s *poolSlot) closeLocked() {
@@ -290,6 +296,7 @@ func (s *poolSlot) closeLocked() {
 	s.streamMetrics = nil
 	s.fakeConn = nil
 	s.caps = transport.Capabilities{}
+	s.transportTier.Store(0)
 	s.hopAt = time.Time{}
 	s.hopBytes.Store(0)
 	s.warmStreams.Store(0)
@@ -1569,6 +1576,8 @@ func (p *ClientPool) dialSlotWithExcludeLocked(ctx context.Context, slot *poolSl
 			slot.streamMetrics = nil
 		}
 		slot.caps = res.Caps
+		newTier := transport.TierForName(res.Caps.Name)
+		slot.transportTier.Store(int32(newTier))
 		if fc, ok := res.Packet.(*faketcp.ClientConn); ok {
 			slot.fakeConn = fc
 		} else {
@@ -1590,6 +1599,10 @@ func (p *ClientPool) dialSlotWithExcludeLocked(ctx context.Context, slot *poolSl
 		slot.lastStreamAt.Store(nowDial.UnixNano())
 
 		p.launchSlotInitAndWatch(slot, res, paced, kcpSess, smuxSess)
+
+		if newTier > 0 {
+			go p.drainWorseTierSlots(slot, newTier)
+		}
 
 		if isReconnect && p.onReconnect != nil {
 			go p.onReconnect()
@@ -1694,6 +1707,49 @@ func (p *ClientPool) kickDialExpress() {
 	select {
 	case p.slotDialKick <- struct{}{}:
 	default:
+	}
+}
+
+func (p *ClientPool) drainWorseTierSlots(winnerSlot *poolSlot, winnerTier int) {
+	if p.isClosed() || winnerTier <= 0 {
+		return
+	}
+	now := time.Now()
+	drained := 0
+	expressDrained := false
+	drainSlot := func(sl *poolSlot, isExpress bool) {
+		if sl == nil || sl == winnerSlot {
+			return
+		}
+		sl.mu.Lock()
+		slTier := int(sl.transportTier.Load())
+		if !sl.isHealthyLocked() || sl.draining.Load() || slTier <= winnerTier {
+			sl.mu.Unlock()
+			return
+		}
+		sl.draining.Store(true)
+		sl.drainSince = now
+		sl.outlierSince = time.Time{}
+		sl.mu.Unlock()
+		p.drainWarmEntriesForSlot(sl)
+		drained++
+		if isExpress {
+			expressDrained = true
+		}
+	}
+	for _, sl := range p.slots {
+		drainSlot(sl, false)
+	}
+	if p.expressSlot != nil {
+		drainSlot(p.expressSlot, true)
+	}
+	if drained > 0 && !p.isClosed() {
+		p.logf("[pool] node=%s tier-%d active: draining %d lower-tier slot(s) for transport convergence",
+			p.currentServerAddr(), winnerTier, drained)
+		p.kickDialSlots(max(p.activeStripeConns(), 1))
+		if expressDrained {
+			p.kickDialExpress()
+		}
 	}
 }
 

@@ -828,6 +828,9 @@ func runServer(ctx context.Context, cfg *config.Config, cfgPath string, autoFW b
 					return 1
 				}
 			} else {
+				if sr.tunSrv != nil {
+					uTun.ShareStripeHub(sr.tunSrv)
+				}
 				uTun.SetOutboundInterfaceProvider(sr.currentOutboundInterface)
 				uTun.SetFECLogger(logger.Printf)
 				sr.udpConn = uConn

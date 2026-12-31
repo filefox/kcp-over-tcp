@@ -1405,10 +1405,11 @@ type pendingStripe struct {
 }
 
 type stripeHub struct {
-	mu      sync.Mutex
-	pending map[uint64]*pendingStripe
-	active  map[uint64]*StripedConn
-	doneCh  chan struct{}
+	mu        sync.Mutex
+	pending   map[uint64]*pendingStripe
+	active    map[uint64]*StripedConn
+	doneCh    chan struct{}
+	closeOnce sync.Once
 }
 
 func newStripeHub() *stripeHub {
@@ -1454,17 +1455,19 @@ func (h *stripeHub) gcLoop() {
 }
 
 func (h *stripeHub) close() {
-	close(h.doneCh)
-	h.mu.Lock()
-	for id, ps := range h.pending {
-		for _, p := range ps.pipes {
-			if p != nil {
-				_ = p.Close()
+	h.closeOnce.Do(func() {
+		close(h.doneCh)
+		h.mu.Lock()
+		for id, ps := range h.pending {
+			for _, p := range ps.pipes {
+				if p != nil {
+					_ = p.Close()
+				}
 			}
+			delete(h.pending, id)
 		}
-		delete(h.pending, id)
-	}
-	h.mu.Unlock()
+		h.mu.Unlock()
+	})
 }
 
 func (h *stripeHub) removeActive(flowID uint64, sc *StripedConn) {

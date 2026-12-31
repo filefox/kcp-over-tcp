@@ -345,6 +345,7 @@ func (p *ClientPool) maybeHopSingleSlot(ctx context.Context, target *poolTarget,
 		slot.streamMetrics = nil
 	}
 	slot.caps = res.Caps
+	slot.transportTier.Store(int32(transport.TierForName(res.Caps.Name)))
 	slot.paced = paced
 	slot.kcpSess = kcpSess
 	slot.smuxSess = smuxSess
