@@ -282,7 +282,8 @@ func (r *clientRuntime) buildUnprivilegedDialer(item *resolvedClientEndpoint, se
 	obfs := r.effectiveUDPObfs(ep)
 	var lastUDPErrLog atomic.Int64
 	udpCand := transport.Candidate{
-		Name: "udp-h3masq",
+		Name:      "udp-h3masq",
+		MultiPort: true,
 		Dial: func(dctx context.Context, port uint16) (*transport.DialResult, error) {
 			if port == 0 {
 				port = item.serverPort
@@ -333,7 +334,8 @@ func (r *clientRuntime) buildClientDialer(item *resolvedClientEndpoint, mm *mana
 	}
 	dialPort := makeDialPortFn(item, mm, *env, serverIP)
 	fakeCand := transport.Candidate{
-		Name: "faketcp",
+		Name:      "faketcp",
+		MultiPort: true,
 		Dial: func(dctx context.Context, port uint16) (*transport.DialResult, error) {
 			if port == 0 {
 				port = item.serverPort
@@ -347,7 +349,8 @@ func (r *clientRuntime) buildClientDialer(item *resolvedClientEndpoint, mm *mana
 	}
 	obfs := r.effectiveUDPObfs(ep)
 	udpCand := transport.Candidate{
-		Name: "udp-h3masq",
+		Name:      "udp-h3masq",
+		MultiPort: true,
 		Dial: func(dctx context.Context, port uint16) (*transport.DialResult, error) {
 			if port == 0 {
 				port = item.serverPort

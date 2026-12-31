@@ -166,7 +166,11 @@ func (p *ClientPool) maybeHopSingleSlot(ctx context.Context, target *poolTarget,
 
 	defer slot.hopping.Store(false)
 
-	nextPort := target.ports.pickHopPort(curPort, now)
+	hopCands := target.ports.pickHopCandidates(curPort, 3, now)
+	if len(hopCands) == 0 {
+		return
+	}
+	nextPort := hopCands[0]
 	if nextPort == 0 || nextPort == curPort {
 		return
 	}
@@ -199,30 +203,45 @@ func (p *ClientPool) maybeHopSingleSlot(ctx context.Context, target *poolTarget,
 		return
 	}
 
-	// Make-Before-Break path (Fake-TCP): dial the replacement session without locking
-	// or closing the old slot, swap atomically, and gracefully drain the old session.
+	// Make-Before-Break path (Fake-TCP): dial the replacement session on the same
+	// (or better) transport tier only — never falling back to UDP/XHTTP or mutating
+	// sticky transport state when a hop port is blocked (e.g. transparent proxy on :8443).
 	dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	dialStart := time.Now()
-	res, err := p.dialTargetPort(dctx, target, nextPort)
-	dialRTT := time.Since(dialStart)
-	cancel()
-	if err != nil {
-		target.ports.recordFail(nextPort, time.Now())
-		return
+	var (
+		res     *transport.DialResult
+		dialRTT time.Duration
+	)
+	for _, candPort := range hopCands {
+		if dctx.Err() != nil {
+			break
+		}
+		dialStart := time.Now()
+		candRes, err := p.dialTargetPortMaxTier(dctx, target, candPort, curTier)
+		dialRTT = time.Since(dialStart)
+		if err != nil {
+			target.ports.recordFail(candPort, time.Now())
+			continue
+		}
+		// Defensive check in case a custom dialer does not implement TierDialer.
+		newTier := transport.TierForName(candRes.Caps.Name)
+		if curTier > 0 && newTier > curTier {
+			_ = candRes.Close()
+			target.ports.recordFail(candPort, time.Now())
+			p.logf("[port-hop] node=%s slot[%d] skipped tier-downgrade hop %d (tier-%d) -> %d (tier-%d)",
+				p.currentServerAddr(), slot.slotIdx, curPort, curTier, candPort, newTier)
+			continue
+		}
+		nextPort = candPort
+		res = candRes
+		break
 	}
-	// Never downgrade a healthy slot to a worse transport tier during a proactive
-	// port-hop (e.g. hopping a Tier-1 Fake-TCP slot onto a UDP/XHTTP-only port).
-	newTier := transport.TierForName(res.Caps.Name)
-	if curTier > 0 && newTier > curTier {
-		_ = res.Close()
-		target.ports.recordFail(nextPort, time.Now())
+	cancel()
+	if res == nil {
 		slot.mu.Lock()
 		if !p.isClosed() && slot.pktSess == pktSess {
 			slot.hopAt, slot.hopByteLimit = p.scheduleSlotHop(time.Now())
 		}
 		slot.mu.Unlock()
-		p.logf("[port-hop] node=%s slot[%d] skipped tier-downgrade hop %d (tier-%d) -> %d (tier-%d)",
-			p.currentServerAddr(), slot.slotIdx, curPort, curTier, nextPort, newTier)
 		return
 	}
 	target.ports.recordSuccess(nextPort, time.Now())

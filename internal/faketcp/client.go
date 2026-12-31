@@ -476,9 +476,9 @@ func (c *ClientConn) waitHandshakeSYNACK(ctx context.Context) (uint32, time.Dura
 		case <-ctx.Done():
 			timer.Stop()
 			if txDrops > 0 {
-				return 0, 0, fmt.Errorf("%w: %w (tx_sent=%d tx_drops=%d last_tx_err=%v): %v", ErrHandshakeFail, ErrSYNACKTimeout, txSent, txDrops, lastTXErr, ctx.Err())
+				return 0, 0, fmt.Errorf("%w: %w (tx_sent=%d tx_drops=%d last_tx_err=%v): %w", ErrHandshakeFail, ErrSYNACKTimeout, txSent, txDrops, lastTXErr, ctx.Err())
 			}
-			return 0, 0, fmt.Errorf("%w: %w (tx_sent=%d tx_drops=0): %v", ErrHandshakeFail, ErrSYNACKTimeout, txSent, ctx.Err())
+			return 0, 0, fmt.Errorf("%w: %w (tx_sent=%d tx_drops=0): %w", ErrHandshakeFail, ErrSYNACKTimeout, txSent, ctx.Err())
 		case <-timer.C:
 			backoff = min((backoff*3)/2, 1000*time.Millisecond)
 		}
@@ -581,7 +581,7 @@ func (c *ClientConn) performHandshake(ctx context.Context) error {
 			return c.getClosedErr()
 		case <-ctx.Done():
 			timer.Stop()
-			return fmt.Errorf("%w: ServerAuth timeout: %v", ErrHandshakeFail, ctx.Err())
+			return fmt.Errorf("%w: ServerAuth timeout: %w", ErrHandshakeFail, ctx.Err())
 		case <-timer.C:
 			attempt++
 			backoff = min((backoff*3)/2, 1200*time.Millisecond)

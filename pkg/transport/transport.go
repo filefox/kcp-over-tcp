@@ -143,3 +143,17 @@ type Dialer interface {
 	Preflight() error
 	Dial(ctx context.Context, port uint16) (*DialResult, error)
 }
+
+// MultiPortDialer is optionally implemented by multi-tier dialers (such as
+// HappyEyeballsDialer) so higher tiers (e.g. Tier-1 Fake-TCP) exhaust all
+// candidate ports before falling back to lower tiers (Tier-2 UDP -> Tier-3 XHTTP).
+type MultiPortDialer interface {
+	DialPorts(ctx context.Context, ports []uint16, onPortFail func(port uint16)) (*DialResult, error)
+}
+
+// TierDialer is optionally implemented by multi-tier dialers to dial a specific
+// target port restricted to transports with tier <= maxTier without falling back
+// to worse tiers or mutating sticky transport state (used by proactive port hopping).
+type TierDialer interface {
+	DialTier(ctx context.Context, port uint16, maxTier int) (*DialResult, error)
+}

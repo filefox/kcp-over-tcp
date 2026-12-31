@@ -251,36 +251,62 @@ func (pt *portTracker) pickRandomFromRangesLocked(excludePort uint16, now time.T
 }
 
 func (pt *portTracker) pickHopPort(excludePort uint16, now time.Time) uint16 {
-	if pt == nil {
+	cands := pt.pickHopCandidates(excludePort, 1, now)
+	if len(cands) == 0 {
 		return 0
+	}
+	return cands[0]
+}
+
+// pickHopCandidates returns up to maxCount ready alternate ports (excluding excludePort)
+// for proactive port hopping so a blocked hop port (e.g. transparent proxy on :8443)
+// can be cooled down and bypassed cleanly without falling back to a worse tier.
+func (pt *portTracker) pickHopCandidates(excludePort uint16, maxCount int, now time.Time) []uint16 {
+	if pt == nil || maxCount <= 0 {
+		return nil
 	}
 	pt.mu.Lock()
 	defer pt.mu.Unlock()
 	if pt.total <= 1 {
-		return pt.primary
+		if pt.primary != 0 && pt.primary != excludePort {
+			return []uint16{pt.primary}
+		}
+		return nil
 	}
+	out := make([]uint16, 0, min(maxCount, pt.total))
+	seen := make(map[uint16]struct{}, min(maxCount, 16))
 	if len(pt.ports) > 0 && len(pt.ports) <= 16 {
 		start := cryptoRandIntn(len(pt.ports))
-		for i := 0; i < len(pt.ports); i++ {
+		for i := 0; i < len(pt.ports) && len(out) < maxCount; i++ {
 			p := pt.ports[(start+i)%len(pt.ports)]
 			if p == excludePort {
 				continue
 			}
 			if st := pt.stats[p]; st.isReady(now) {
 				pt.ensureStatLocked(p, now).lastTriedAt = now
-				return p
+				out = append(out, p)
+				seen[p] = struct{}{}
 			}
 		}
+		if len(out) > 0 {
+			return out
+		}
 	}
-	return pt.pickRandomFromRangesLocked(excludePort, now)
+	for attempt := 0; attempt < maxCount*4 && len(out) < maxCount; attempt++ {
+		p := pt.pickRandomFromRangesLocked(excludePort, now)
+		if p == 0 || p == excludePort {
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	return out
 }
 
-func (pt *portTracker) pickPort(slotIdx int, excludePort uint16, now time.Time) uint16 {
-	if pt == nil {
-		return 0
-	}
-	pt.mu.Lock()
-	defer pt.mu.Unlock()
+func (pt *portTracker) pickPortLocked(slotIdx int, excludePort uint16, now time.Time) uint16 {
 	if pt.total == 0 {
 		return 0
 	}
@@ -330,4 +356,105 @@ func (pt *portTracker) pickPort(slotIdx int, excludePort uint16, now time.Time) 
 	}
 	pt.ensureStatLocked(best, now).lastTriedAt = now
 	return best
+}
+
+func (pt *portTracker) pickPort(slotIdx int, excludePort uint16, now time.Time) uint16 {
+	if pt == nil {
+		return 0
+	}
+	pt.mu.Lock()
+	defer pt.mu.Unlock()
+	return pt.pickPortLocked(slotIdx, excludePort, now)
+}
+
+// candidatePorts returns an ordered list of candidate ports for tier-first
+// multi-port hunting: best/ready ports come first, followed by cooldown ports
+// as a last resort so Tier-1 exhausts all configured ports before falling back
+// to Tier-2 UDP or Tier-3 XHTTP.
+func (pt *portTracker) candidatePorts(slotIdx int, excludePort uint16, maxCount int, now time.Time) []uint16 {
+	if pt == nil {
+		return nil
+	}
+	pt.mu.Lock()
+	defer pt.mu.Unlock()
+	if pt.total == 0 {
+		return nil
+	}
+	if pt.total == 1 {
+		return []uint16{pt.primary}
+	}
+	limit := maxCount
+	if len(pt.ports) > 0 && len(pt.ports) <= 16 {
+		limit = len(pt.ports)
+	} else if limit <= 0 {
+		limit = 6
+	}
+
+	first := pt.pickPortLocked(slotIdx, excludePort, now)
+	if first == 0 {
+		return nil
+	}
+	out := make([]uint16, 0, min(limit, pt.total))
+	seen := make(map[uint16]struct{}, min(limit, 16))
+	out = append(out, first)
+	seen[first] = struct{}{}
+
+	if len(pt.ports) > 0 {
+		var readyRest []uint16
+		var coolRest []uint16
+		for _, p := range pt.ports {
+			if _, ok := seen[p]; ok || p == excludePort {
+				continue
+			}
+			if st := pt.stats[p]; st.isReady(now) {
+				readyRest = append(readyRest, p)
+			} else {
+				coolRest = append(coolRest, p)
+			}
+		}
+		for _, p := range readyRest {
+			if len(out) >= limit {
+				break
+			}
+			seen[p] = struct{}{}
+			out = append(out, p)
+		}
+		for _, p := range coolRest {
+			if len(out) >= limit {
+				break
+			}
+			seen[p] = struct{}{}
+			out = append(out, p)
+		}
+		if excludePort != 0 && len(out) < limit {
+			if _, ok := seen[excludePort]; !ok {
+				out = append(out, excludePort)
+			}
+		}
+		return out
+	}
+
+	if pt.primary != 0 && pt.primary != excludePort {
+		if _, ok := seen[pt.primary]; !ok {
+			if st := pt.stats[pt.primary]; st.isReady(now) {
+				out = append([]uint16{pt.primary}, out...)
+				seen[pt.primary] = struct{}{}
+				if len(out) > limit {
+					out = out[:limit]
+				}
+			}
+		}
+	}
+	for attempt := 0; attempt < limit*4 && len(out) < limit; attempt++ {
+		p := pt.pickRandomFromRangesLocked(excludePort, now)
+		if p == 0 {
+			continue
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	return out
 }

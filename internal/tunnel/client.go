@@ -1167,7 +1167,16 @@ func (p *ClientPool) dialSlotLocked(ctx context.Context, slot *poolSlot, isRecon
 }
 
 func (p *ClientPool) dialTargetPort(ctx context.Context, target *poolTarget, port uint16) (*transport.DialResult, error) {
+	return p.dialTargetPortMaxTier(ctx, target, port, 0)
+}
+
+func (p *ClientPool) dialTargetPortMaxTier(ctx context.Context, target *poolTarget, port uint16, maxTier int) (*transport.DialResult, error) {
 	if target.dialer != nil {
+		if maxTier > 0 {
+			if td, ok := target.dialer.(transport.TierDialer); ok {
+				return td.DialTier(ctx, port, maxTier)
+			}
+		}
 		return target.dialer.Dial(ctx, port)
 	}
 	if target.dialPortFn != nil && port != 0 {
@@ -1186,6 +1195,25 @@ func (p *ClientPool) dialTargetPort(ctx context.Context, target *poolTarget, por
 
 func dialTargetAttempt(ctx context.Context, target *poolTarget, slotIdx int, excludePort uint16) (*transport.DialResult, uint16, uint16, error) {
 	if target.ports != nil && (target.dialer != nil || target.dialPortFn != nil) {
+		if target.dialer != nil {
+			if mpd, ok := target.dialer.(transport.MultiPortDialer); ok {
+				cands := target.ports.candidatePorts(slotIdx, excludePort, 6, time.Now())
+				if len(cands) > 1 {
+					res, err := mpd.DialPorts(ctx, cands, func(failedPort uint16) {
+						target.ports.recordFail(failedPort, time.Now())
+					})
+					if err != nil {
+						return nil, cands[0], cands[0], err
+					}
+					dialedPort := res.Port
+					if dialedPort == 0 {
+						dialedPort = cands[0]
+					}
+					target.ports.recordSuccess(dialedPort, time.Now())
+					return res, dialedPort, excludePort, nil
+				}
+			}
+		}
 		dialedPort := target.ports.pickPort(slotIdx, excludePort, time.Now())
 		if dialedPort != 0 {
 			var (
