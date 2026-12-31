@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"runtime"
 	"sort"
 
 	"kot/internal/config"
@@ -108,6 +109,11 @@ func (sr *serverRuntime) applyServerConfig(ctx context.Context, newCfg *config.C
 	} else {
 		newUseSharePort, newSharedRanges, newDedicatedRanges = splitServerPortRanges(newCfg, newListenRanges, sr.logger)
 	}
+	newFakeTCPRanges := newListenRanges
+	if sr.xhttpSrv != nil || sr.reservedXHTTP > 0 {
+		_, newUseSharePort, newSharedRanges, newDedicatedRanges, newFakeTCPRanges, _ =
+			planXHTTPPortCoexistence(newCfg, newListenRanges[0].Start, newUseSharePort, newSharedRanges, newDedicatedRanges, newListenRanges, runtime.GOOS == "linux", sr.logger)
+	}
 	newQueueNum := newCfg.ResolvedShareQueueNum()
 
 	curListenRanges := sr.listenRanges
@@ -172,7 +178,7 @@ func (sr *serverRuntime) applyServerConfig(ctx context.Context, newCfg *config.C
 			return err
 		}
 		spec.Ports = nil
-		spec.PortRanges = toRawPortRanges(newListenRanges)
+		spec.PortRanges = toRawPortRanges(newFakeTCPRanges)
 		newLink, err := sr.openLive(env.InterfaceName, spec)
 		if err != nil {
 			if newNFQ != nil {
@@ -201,7 +207,7 @@ func (sr *serverRuntime) applyServerConfig(ctx context.Context, newCfg *config.C
 		}
 
 		// Swap RawLink + port ranges config BEFORE retiring old NFQUEUE loop.
-		sr.srvConn.SwapListenRangesConfig(newLink, nil, toRawPortRanges(newListenRanges), nil, toRawPortRanges(newSharedRanges), newUseSharePort, newUseSharePort && hasDynHijack, shareVerdict)
+		sr.srvConn.SwapListenRangesConfig(newLink, nil, toRawPortRanges(newFakeTCPRanges), nil, toRawPortRanges(newSharedRanges), newUseSharePort, newUseSharePort && hasDynHijack, shareVerdict)
 		sr.activeLink = newLink
 
 		if newNFQ != nil {

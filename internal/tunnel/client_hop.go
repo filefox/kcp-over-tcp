@@ -152,7 +152,15 @@ func (p *ClientPool) maybeHopSingleSlot(ctx context.Context, target *poolTarget,
 	}
 	curPort := slot.port
 	pktSess := slot.pktSess
-	canInPlace := pktSess != nil && slot.caps.SupportsPortHop
+	// Stream-based transports (Tier-3 XHTTP / Cloudflare dynamic origin) do not
+	// benefit from UDP/Fake-TCP server_ports hopping; hopping them across
+	// server_ports churns live streams and causes Tier-1/Tier-3 flapping.
+	if slot.streamSess != nil || pktSess == nil {
+		slot.mu.Unlock()
+		return
+	}
+	curTier := transport.TierForName(slot.caps.Name)
+	canInPlace := slot.caps.SupportsPortHop
 	slot.hopping.Store(true)
 	slot.mu.Unlock()
 
@@ -181,6 +189,14 @@ func (p *ClientPool) maybeHopSingleSlot(ctx context.Context, target *poolTarget,
 			return
 		}
 		target.ports.recordFail(nextPort, now)
+		// In-place HopPort failed (e.g. port unreachable for UDP); keep the healthy
+		// current session instead of tearing it down to fall back to another tier.
+		slot.mu.Lock()
+		if !p.isClosed() && slot.pktSess == pktSess {
+			slot.hopAt, slot.hopByteLimit = p.scheduleSlotHop(time.Now())
+		}
+		slot.mu.Unlock()
+		return
 	}
 
 	// Make-Before-Break path (Fake-TCP): dial the replacement session without locking
@@ -192,6 +208,21 @@ func (p *ClientPool) maybeHopSingleSlot(ctx context.Context, target *poolTarget,
 	cancel()
 	if err != nil {
 		target.ports.recordFail(nextPort, time.Now())
+		return
+	}
+	// Never downgrade a healthy slot to a worse transport tier during a proactive
+	// port-hop (e.g. hopping a Tier-1 Fake-TCP slot onto a UDP/XHTTP-only port).
+	newTier := transport.TierForName(res.Caps.Name)
+	if curTier > 0 && newTier > curTier {
+		_ = res.Close()
+		target.ports.recordFail(nextPort, time.Now())
+		slot.mu.Lock()
+		if !p.isClosed() && slot.pktSess == pktSess {
+			slot.hopAt, slot.hopByteLimit = p.scheduleSlotHop(time.Now())
+		}
+		slot.mu.Unlock()
+		p.logf("[port-hop] node=%s slot[%d] skipped tier-downgrade hop %d (tier-%d) -> %d (tier-%d)",
+			p.currentServerAddr(), slot.slotIdx, curPort, curTier, nextPort, newTier)
 		return
 	}
 	target.ports.recordSuccess(nextPort, time.Now())

@@ -24,7 +24,7 @@ func main() {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "Usage: kot <init|run|share|url|cf-import|client|server|firewall-rules|clash-provider|version> [flags]")
+	fmt.Fprintln(w, "Usage: kot <init|run|share|url|cf-import|client|server|firewall-rules|clash-provider|update|version> [flags]")
 	fmt.Fprintln(w, "Subcommands:")
 	fmt.Fprintln(w, "  init            Generate minimal v3.0.0 server config, kot:// share URI, and QR code (supports --transport auto|faketcp|udp|xhttp)")
 	fmt.Fprintln(w, "  run             Start client directly from a kot:// share URI (supports --cf, --mixed, --tun, --system-proxy, --routing-mode)")
@@ -35,6 +35,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  server          Run multi-transport proxy server (Fake-TCP + zero-privilege UDP-H3Masq + XHTTP)")
 	fmt.Fprintln(w, "  firewall-rules  Print exact OS firewall rules to suppress kernel RST packets")
 	fmt.Fprintln(w, "  clash-provider  Print OpenClash/Mihomo proxy-providers YAML for configured endpoints")
+	fmt.Fprintln(w, "  update          Check for new kot releases and self-update with SHA256 verification (use --check to inspect only)")
 	fmt.Fprintln(w, "  version         Print version information (aliases: -v, -V, -version, --version; --short for tag only)")
 }
 
@@ -63,6 +64,8 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return runFirewallRules(args[1:], stdout, stderr)
 	case "clash-provider":
 		return runClashProvider(args[1:], stdout, stderr)
+	case "update", "self-update", "upgrade":
+		return runUpdate(args[1:], stdout, stderr)
 	case "version", "-v", "-V", "-version", "--version":
 		return runVersion(args[1:], stdout, stderr)
 	case "-h", "--help", "help":

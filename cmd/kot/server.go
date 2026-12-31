@@ -41,6 +41,7 @@ type serverRuntime struct {
 	sharedRanges    []config.PortRange
 	dedicatedPorts  []uint16
 	dedicatedRanges []config.PortRange
+	reservedXHTTP   uint16
 	queueNum        uint16
 	nfq             *nfqueue.Queue
 	nfqCancel       context.CancelFunc
@@ -475,8 +476,7 @@ func selectAutoXHTTPPort(primaryPort uint16, useSharePort bool, dedicatedRanges,
 	return primaryPort
 }
 
-// resolveReservedXHTTPPort determines the TCP port that XHTTP should own
-// exclusively so Fake-TCP RST-drop rules never block kernel TCP/TLS XHTTP traffic.
+// resolveReservedXHTTPPort determines the TCP port that XHTTP should listen on.
 func resolveReservedXHTTPPort(cfg *config.Config, primaryPort uint16, useSharePort bool, dedicatedRanges, listenRanges []config.PortRange, logger *log.Logger) uint16 {
 	if raw := strings.TrimSpace(cfg.XHTTP.Listen); raw != "" {
 		if _, pStr, err := net.SplitHostPort(raw); err == nil {
@@ -489,6 +489,55 @@ func resolveReservedXHTTPPort(cfg *config.Config, primaryPort uint16, useSharePo
 		return 0
 	}
 	return selectAutoXHTTPPort(primaryPort, useSharePort, dedicatedRanges, listenRanges, cfg, logger)
+}
+
+// planXHTTPPortCoexistence reconciles the XHTTP TCP listener port with Fake-TCP
+// port ranges so every port in listenRanges stays Fake-TCP compatible whenever
+// Linux share_port (NFQUEUE) is available:
+//   - On Linux with share_port enabled: moves the XHTTP port from dedicatedRanges
+//     into sharedRanges so Fake-TCP (via NFQUEUE hijack) and kernel XHTTP TLS
+//     (via NFQUEUE pass-through) coexist natively on the exact same port.
+//   - Otherwise (share_port disabled or non-Linux): excludes the XHTTP port from
+//     dedicated Fake-TCP RST-drop rules so kernel XHTTP TCP traffic is not blocked.
+func planXHTTPPortCoexistence(
+	cfg *config.Config,
+	primaryPort uint16,
+	useSharePort bool,
+	sharedRanges, dedicatedRanges, listenRanges []config.PortRange,
+	isLinux bool,
+	logger *log.Logger,
+) (reservedPort uint16, outUseShare bool, outShared, outDedicated, outFakeTCP []config.PortRange, addedShareOnly bool) {
+	outUseShare = useSharePort
+	outShared = sharedRanges
+	outDedicated = dedicatedRanges
+	outFakeTCP = listenRanges
+
+	xp := resolveReservedXHTTPPort(cfg, primaryPort, useSharePort, dedicatedRanges, listenRanges, logger)
+	if xp == 0 || !rangesContainPort(dedicatedRanges, xp) {
+		return 0, outUseShare, outShared, outDedicated, outFakeTCP, false
+	}
+
+	dedWithoutX, _ := config.SubtractPortRanges(dedicatedRanges, map[uint16]bool{xp: true})
+	if isLinux && cfg.SharePortEnabled() {
+		hadExternalShared := useSharePort && len(sharedRanges) > 0
+		mergedShared := make([]config.PortRange, 0, len(sharedRanges)+1)
+		mergedShared = append(mergedShared, sharedRanges...)
+		mergedShared = append(mergedShared, config.PortRange{Start: xp, End: xp})
+		mergedShared = config.CoalescePortRanges(mergedShared)
+		if logger != nil {
+			logger.Printf("sharing TCP port %d between Fake-TCP (share_port NFQUEUE) and XHTTP TLS (all listen_ports remain Fake-TCP compatible)", xp)
+		}
+		return xp, true, mergedShared, dedWithoutX, listenRanges, !hadExternalShared
+	}
+
+	allWithoutX, _ := config.SubtractPortRanges(listenRanges, map[uint16]bool{xp: true})
+	if len(allWithoutX) > 0 {
+		if logger != nil {
+			logger.Printf("reserved TCP port %d exclusively for XHTTP (share_port unavailable; excluded from Fake-TCP RST-drop)", xp)
+		}
+		return xp, outUseShare, outShared, dedWithoutX, allWithoutX, false
+	}
+	return 0, outUseShare, outShared, outDedicated, outFakeTCP, false
 }
 
 func runServer(ctx context.Context, cfg *config.Config, cfgPath string, autoFW bool, fwBackend string, counters *stats.Counters, logger *log.Logger) int {
@@ -547,20 +596,13 @@ func runServer(ctx context.Context, cfg *config.Config, cfgPath string, autoFW b
 		} else {
 			useSharePort, sharedRanges, dedicatedRanges := splitServerPortRanges(cfg, listenRanges, logger)
 			fakeTCPRanges := listenRanges
+			xhttpShareOnly := false
 			if wantXHTTP {
-				xp := resolveReservedXHTTPPort(cfg, primaryPort, useSharePort, dedicatedRanges, listenRanges, logger)
-				if xp > 0 && rangesContainPort(dedicatedRanges, xp) {
-					dedWithoutX, _ := config.SubtractPortRanges(dedicatedRanges, map[uint16]bool{xp: true})
-					allWithoutX, _ := config.SubtractPortRanges(listenRanges, map[uint16]bool{xp: true})
-					if len(allWithoutX) > 0 {
-						reservedXHTTPPort = xp
-						dedicatedRanges = dedWithoutX
-						fakeTCPRanges = allWithoutX
-						logger.Printf("reserved TCP port %d exclusively for XHTTP (excluded from Fake-TCP RST-drop)", xp)
-					}
-				}
+				reservedXHTTPPort, useSharePort, sharedRanges, dedicatedRanges, fakeTCPRanges, xhttpShareOnly =
+					planXHTTPPortCoexistence(cfg, primaryPort, useSharePort, sharedRanges, dedicatedRanges, listenRanges, runtime.GOOS == "linux", logger)
 			}
 			var nfq *nfqueue.Queue
+			skipFakeTCP := false
 			if useSharePort {
 				q, qerr := nfqueue.Open(sr.queueNum)
 				if qerr != nil {
@@ -568,13 +610,28 @@ func runServer(ctx context.Context, cfg *config.Config, cfgPath string, autoFW b
 						logger.Printf("open nfqueue %d failed (required for share_port): %v", sr.queueNum, qerr)
 						return 1
 					}
-					logger.Printf("share_port nfqueue %d unavailable (%v); skipping Fake-TCP", sr.queueNum, qerr)
-					useSharePort = false
+					if xhttpShareOnly && reservedXHTTPPort > 0 {
+						// NFQUEUE was only requested for XHTTP coexistence (no external web service on primary port);
+						// fall back cleanly to running Fake-TCP on the remaining dedicated ports while XHTTP keeps its port.
+						allWithoutX, _ := config.SubtractPortRanges(listenRanges, map[uint16]bool{reservedXHTTPPort: true})
+						if len(allWithoutX) > 0 {
+							logger.Printf("share_port nfqueue %d unavailable (%v); falling back to exclusive XHTTP port %d and Fake-TCP on %v", sr.queueNum, qerr, reservedXHTTPPort, allWithoutX)
+							useSharePort = false
+							sharedRanges = nil
+							fakeTCPRanges = allWithoutX
+						} else {
+							logger.Printf("share_port nfqueue %d unavailable (%v); skipping Fake-TCP", sr.queueNum, qerr)
+							skipFakeTCP = true
+						}
+					} else {
+						logger.Printf("share_port nfqueue %d unavailable (%v); skipping Fake-TCP", sr.queueNum, qerr)
+						skipFakeTCP = true
+					}
 				} else {
 					nfq = q
 				}
 			}
-			if !useSharePort || nfq != nil {
+			if !skipFakeTCP && (!useSharePort || nfq != nil) {
 				targetHint := netip.IPv4Unspecified()
 				if listenIP.Is6() {
 					targetHint = netip.IPv6Unspecified()
@@ -646,6 +703,7 @@ func runServer(ctx context.Context, cfg *config.Config, cfgPath string, autoFW b
 							sr.useSharePort = useSharePort
 							sr.sharedRanges = sharedRanges
 							sr.dedicatedRanges = dedicatedRanges
+							sr.reservedXHTTP = reservedXHTTPPort
 							sr.nfq = nfq
 							sr.fwState = fwState
 							sr.activeLink = link
@@ -656,8 +714,11 @@ func runServer(ctx context.Context, cfg *config.Config, cfgPath string, autoFW b
 								go runNFQueueLoop(nctx, nfq, srvConn, logger)
 							}
 							var sharedHint []uint16
-							if len(sharedRanges) > 0 {
-								sharedHint = []uint16{sharedRanges[0].Start}
+							for _, r := range sharedRanges {
+								if r.Start > 0 && r.Start != reservedXHTTPPort {
+									sharedHint = []uint16{r.Start}
+									break
+								}
 							}
 							startTLSProfileProbe(ctx, cfg, env, sharedHint, useSharePort, fallbackAddr, srvConn, logger)
 							tunSrv, terr := tunnel.NewServer(srvConn, cfg, streamHandler)
